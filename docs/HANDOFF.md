@@ -56,18 +56,28 @@ All 8 Go packages (`main`, `core/provider`, `wire`, `api`, `gpt`, `grok`, `acp`,
 
 ---
 
-## 3. Next Phase Roadmap
+## 3. Master 8-Phase Deployment Roadmap
 
-### Phase 2: `core/harness`
-Design first (mindmap + package/file spec review before coding, matching Phase 1 discipline), then migrate from legacy `WittyCode/core/harness` & `core/prompt` & `core/tools`:
-1. **Architecture & Boundaries**:
-   - Consumes `core/provider` (`Switcher` + `ModelData`) exclusively — zero vendor protocol knowledge inside `core/harness`.
-   - Components to design cleanly under `core/harness/`:
-     - Agentic execution loop & turn state machine (`harness.go`)
-     - Tool registry & execution pipeline (`tools.go` / workspace read, edit, grep, glob, shell with OS process-tree guard)
-     - Context budgeting, tool-result masking (`mask`), and compaction/summarization (`compact`)
-     - Prompt envelope & system instructions builder
-     - Harness-level routing (distinguished from `provider.Switcher`)
-     - Rating / telemetry / token ledger hooks
-2. **Migration Integration**:
-   - Mount migrated `core/harness` onto `temp/` bridge and verify live chat + tool execution in Electron before starting Phase 3 (`core/fusion`) and Phase 4 (`core/session` + Wails v3).
+Follow Phase 1 discipline for every phase: **architecture mindmap + package/file spec approved first -> implement with bilingual comments & consolidated `<pkg>_test.go` -> mount on `temp/` bridge & verify E2E -> push green CI**.
+
+| Phase | Domain | Core Scope | Status |
+| :--- | :--- | :--- | :--- |
+| **Phase 1** | `core/provider` | Unified `ModelData`, `Switcher`, `SecretBox`, `wire` (5 codecs), `api`, `gpt`, `grok`, stateless `acp` + `temp/` bridge | **DONE** |
+| **Phase 2** | **Session Core** (`core/session`) | Session SSE, Context Local Caching, Indexing Local SQLite, Context Compact, Context Persistence, Context Basis | **NEXT** |
+| **Phase 3** | **Harness Core** (`core/harness`) | Router, Basic Tool Use, Loop Control, Asking, Fallback, Plan/Goal, Self-Pushing | Planned |
+| **Phase 4** | **Tool & Sandbox** | Computer Use, Off-Screen Testing, Off-Screen Web-Browsers, Sandbox Control, Permission Control, System Memory Safe | Planned |
+| **Phase 5** | **Local Memory Sharing** (`core/memory`) | Cross-provider local shared memory (SQLite) shared across all native / BYOK / ACP providers | Planned |
+| **Phase 6** | **Remote Sync & Cloud Services** | Session Context Indexing Remote PGV (pgvector), Remote Memory Sync (PGV), Project-Level `MetaId` Remote IO, User Login (WittyCode Users, thin services for remote functions) | Planned |
+| **Phase 7** | **Fusion & Fusion Drive** (`core/fusion`) | Multi-model seat orchestration, cross-model handoff, and Bring Your Work Anywhere Drive experience | Planned |
+| **Phase 8** | **Wails v3 UI + UX-Reborn** | Unified `WittyChat` + `WittyCode` desktop app, UX-Reborn, cleanly delete `package temp` | Planned |
+
+### Phase 2 Starting Notes (`core/session` — Session Core)
+- Reference legacy implementation (read-only): `../WittyCode/core/session/` (`transcript.py`, `turn.py`, `context.py`, `token_count.py`, `archive*.py`, `checkpoint_*.py`, `output_store.py`, `masking.py`, `recall.py`, `event_journal.py`) and `../WittyCode/core/harness/compact.py`, `mask.py`.
+- **Key Architectural Invariants to Lock in Phase 2**:
+  1. **SQLite & `CGO_ENABLED=0` Decision (Confirm Before Coding)**: Decide with Ryuji whether Phase 2 approves a pure-Go SQLite dependency (e.g. `modernc.org/sqlite`, zero CGO) for local SQLite FTS5 indexing, or starts with a zero-dependency local index layer behind a `SessionIndex` interface.
+  2. **Cloud-Ready Content/Logical Pointers from Day 1**: Compaction summaries and externalized tool outputs must reference immutable logical/content IDs (`arch:<session_id>:<gen>`, `out:<sha256>`, `ws:<workspace_id>`) — never raw local OS paths or SQLite auto-increment rowids — so Phase 5/6/7 PGVector & cross-machine sync plug in with zero rewrite.
+  3. **Zero Vendor Leakage**: `core/session` consumes `provider.ModelData` and `provider.Message` exclusively.
+
+### Phase 8 Open-Core Sync Boundary
+- **Project-Level `MetaId`**: Immutable UUID/ULID primary key stored in `project/<pid>/meta.json` decoupled from mutable folder content hashes; resolved across machines via zero-intrusion local path mapping and multi-signal fingerprint confirmation.
+- **Pluggable Sync Backends (`core/cloud`)**: Open-core client `SyncDriver` abstraction supporting bring-your-own storage backends (Git, WebDAV, standard cloud drives) and optional hosted cloud sync via a thin HTTP client. Hosted server-side indexing, metering, and billing live strictly outside this Apache-2.0 repository.
