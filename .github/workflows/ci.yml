@@ -69,10 +69,18 @@ jobs:
           cache: true
 
       - name: Run unit tests (CGO_ENABLED=0)
+        shell: bash
         env:
           CGO_ENABLED: "0"
           WITTYCODE_OFFLINE: "1"
-        run: go test -v -count=1 -coverprofile=coverage.out ./...
+        run: |
+          set -o pipefail
+          if ! go test -v -count=1 -coverprofile=coverage.out ./... 2>&1 | tee test-output.log; then
+            grep -E "FAIL:|^\s+.*_test\.go:[0-9]+:" test-output.log | head -n 20 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 1
+          fi
 
       - name: Run race detector (Linux)
         if: runner.os == 'Linux'

@@ -89,10 +89,12 @@ func findTestPython(t *testing.T) string {
 	t.Helper()
 	for _, name := range []string{"python", "python3"} {
 		if path, err := exec.LookPath(name); err == nil {
-			return path
+			if exec.Command(path, "-c", "import sys").Run() == nil {
+				return path
+			}
 		}
 	}
-	t.Skip("python interpreter not available in PATH")
+	t.Skip("working python interpreter not available in PATH")
 	return ""
 }
 

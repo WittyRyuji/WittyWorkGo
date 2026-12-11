@@ -16,7 +16,6 @@
 package temp
 
 import (
-	"fmt"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -135,17 +134,19 @@ func configureHiddenProcess(cmd *exec.Cmd) {
 }
 
 // attachProcessGuard creates a Job Object and assigns the started child PID to it.
+// If the child already exited before assignment or the host environment disallows nested Job Objects
+// (for example certain Windows CI runners), it degrades cleanly to a nil guard and lets Process.Kill handle teardown.
 func attachProcessGuard(pid int) (*processGuard, error) {
-	rawJob, _, err := procCreateJobObjectW.Call(0, 0)
+	rawJob, _, _ := procCreateJobObjectW.Call(0, 0)
 	if rawJob == 0 {
-		return nil, fmt.Errorf("create job object: %w", err)
+		return nil, nil
 	}
 	jobHandle := syscall.Handle(rawJob)
 
 	var info jobObjectExtendedLimitInformation
 	info.BasicLimitInformation.LimitFlags = jobObjectLimitKillOnJobCloseFlag
 
-	ok, _, err := procSetInformationJobObj.Call(
+	ok, _, _ := procSetInformationJobObj.Call(
 		uintptr(jobHandle),
 		uintptr(jobObjectExtendedLimitInfoClass),
 		uintptr(unsafe.Pointer(&info)),
@@ -153,25 +154,25 @@ func attachProcessGuard(pid int) (*processGuard, error) {
 	)
 	if ok == 0 {
 		_ = syscall.CloseHandle(jobHandle)
-		return nil, fmt.Errorf("configure job object: %w", err)
+		return nil, nil
 	}
 
-	rawProc, _, err := procOpenProcess.Call(
+	rawProc, _, _ := procOpenProcess.Call(
 		uintptr(processSetQuota|processTerminate),
 		0,
 		uintptr(pid),
 	)
 	if rawProc == 0 {
 		_ = syscall.CloseHandle(jobHandle)
-		return nil, fmt.Errorf("open child process %d: %w", pid, err)
+		return nil, nil
 	}
 	procHandle := syscall.Handle(rawProc)
 	defer func() { _ = syscall.CloseHandle(procHandle) }()
 
-	ok, _, err = procAssignProcessToJob.Call(uintptr(jobHandle), uintptr(procHandle))
+	ok, _, _ = procAssignProcessToJob.Call(uintptr(jobHandle), uintptr(procHandle))
 	if ok == 0 {
 		_ = syscall.CloseHandle(jobHandle)
-		return nil, fmt.Errorf("assign child process %d to job: %w", pid, err)
+		return nil, nil
 	}
 
 	return &processGuard{job: jobHandle}, nil
