@@ -1,0 +1,106 @@
+# `core/provider` 架构与命名设计（定稿）
+
+本设计严格遵守 [docs/go_style_guide.md](go_style_guide.md)：**单向无环依赖、零第三方 SDK（`CGO_ENABLED=0`）、强类型禁止内部 `map[string]any`、每包唯一 `<packageName>.go` 契约锚点 + 唯一 `<packageName>_test.go` 汇总单测、文件内 `// region ...` / `//endregion` 分区。**
+
+---
+
+## 1. 依赖层次（严格单向无环，子包零同级互引）
+
+```text
+上层业务: core/session (唯一会话与审批所有权) · core/harness (含 Agentic Router) · core/fusion · temp
+                                         │
+                                         ▼  唯一出口: provider.Switcher → 统一 provider.ModelData 流
+              ┌────────────────────────────────────────────────────────────┐
+              │       core/provider (父包 · 100% 厂商中立 · 零子包依赖)       │
+              │  Switcher · ModelData · StreamEmitter · Discovery · Error  │
+              │  HTTPClient · SSEReader · Handoff · SecretBox · RPCClient  │
+              └──────────────────────────────▲─────────────────────────────┘
+                                             │
+                       ┌─────────────────────┼─────────────────────┐
+                       │                     │                     │
+              core/provider/wire             │             core/provider/acp
+             (纯无状态 5 协议编解码)           │            (纯标准 ACP 翻译器)
+              ▲        ▲        ▲            │            (无会话 · 无审批策略)
+              │        │        │            │
+     provider/api  provider/gpt  provider/grok
+     (BYOK 5线)    (Plan SIWC)   (机器码 OAuth)
+```
+
+- **唯一出口**：`provider.Switcher`（内部 `map` 按后端前缀切换，绝不反向 `import` 子包；由 `main.go` 装配期调用 `RegisterStream` / `RegisterAgent` 注入）。
+- **唯一信息流**：`provider.ModelData`（所有后端在离开 `provider` 前翻译成统一 `ModelData` 流，上层 `session` / `harness` / `fusion` 不写多后端 `switch`）。
+- **ACP 边界**：`core/provider/acp` 不存 `Transcript`、不做审批决策；收到外部 CLI 权限/提问 RPC 后经 `InteractFunc` 回调上抛给 `core/session`。
+
+---
+
+## 2. 六个包文件与职责清单
+
+### 2.1 `core/provider/`（`package provider` — 厂商中立父包）
+| 文件 | 职责 |
+| :--- | :--- |
+| `provider.go` | 核心对外接口与结构体：`Switcher`、`ModelData`、`DataKind`、`Request`、`Message`/`Part`/`ReasoningOpaque`、`Usage`/`Tokens`、`InteractionRequest`/`InteractionDecision`、`ModelInfo`/`Capabilities`/`Effort`、`StreamBackend`/`AgentBackend`/`AuthBackend`/`ModelSource` |
+| `decode.go` | 统一流归约发射器 `StreamEmitter`（任意协议转 `ModelData` 的唯一规范化状态机：首帧 `Started` 去重、未关闭块自动 `Done` 收尾、缺失 ID 兜底、参数分片拼接、`Usage` + `Finished` 终态收口） |
+| `discovery.go` | 通用模型发现与规格补全（配 `//go:embed model_specs.json`）：`DiscoverOpenAIModels`、`DiscoverGeminiModels`、`LookupBuiltinSpec`、`EnrichModelInfo`、`NormalizeEffort`、`CatalogCache` |
+| `error.go` | 统一错误体系：`Error`、`ErrorKind`、`ClassifyHTTPStatus`、`IsRetryable` |
+| `http.go` | 统一流式 HTTP 客户端：`HTTPClient`、`DoJSON`、`DoStream`、`SanitizeHeaders` |
+| `sse.go` | 流式 SSE 解码器：`SSEReader`、`SSEFrame`、`Next(ctx)` |
+| `handoff.go` | 跨源历史清洗：`SanitizeHistory`（按 `Origin` 与能力裁剪/保留原厂签名与附件）、`ParseDataURL` |
+| `secret.go` | 单一跨平台纯 Go 密盒 `SecretBox`：`AES-256-GCM` + `HKDF-SHA256`（`crypto/rand` 生成 32B 随机主密钥，经本机用户 SID/主机指纹包装落盘 `0600`） |
+| `jsonrpc.go` | 有序 stdio JSON-RPC 2.0 传输引擎：`RPCClient`（供 `acp` 及后续 MCP 复用） |
+| `provider_test.go` | 父包唯一汇总单测（`// region` 分区） |
+
+### 2.2 `core/provider/wire/`（`package wire` — 纯无状态 5 协议编解码）
+| 文件 | 职责 |
+| :--- | :--- |
+| `wire.go` | 核心选项 `Route`、`StreamOptions`、公共编解码辅助 |
+| `responses.go` | OpenAI **Responses** 协议编解码（供 `api/openai`、BYOK xAI、`gpt`、`grok` 共用） |
+| `chat.go` | Generic **Chat Completions** 协议编解码（DeepSeek / Qwen / OpenRouter / Ollama） |
+| `anthropic.go` | **Anthropic Messages** 协议编解码（Prompt Cache 断点 + Extended Thinking `signature`） |
+| `bedrock.go` | **AWS Bedrock Converse Stream**（纯 Go SigV4 + 二进制 EventStream prelude/CRC32 解码） |
+| `gemini.go` | **Google Gemini 原生 REST/SSE**（`streamGenerateContent?alt=sse`、`thoughtSignature`、`thinkingConfig`、`usageMetadata`、`inlineData`） |
+| `wire_test.go` | 5 条协议线离线假流/二进制帧表驱动单测 |
+
+### 2.3 `core/provider/api/`（`package api` — BYOK 配置、密钥与分发）
+- `api.go`：`Config`、`Client`、`RouteKind`（5 种）、`ProviderEntry`、`ModelEntry`、`New(cfg)`、`Stream`、`Models`
+- `store.go`：`models.json` 读写、环境变量优先 + `SecretBox` 密钥解析、`normalizeBaseURL`
+- `api_test.go`：唯一汇总单测
+
+### 2.4 `core/provider/gpt/`（`package gpt` — ChatGPT Plan 官方 SIWC 订阅）
+- `gpt.go`：`Config`、`Client`、`Endpoints`、`TokenSet`、`AccountRecord`、`ServiceTier`、`New(cfg)`、`Stream`（401 流前重试，调 `wire.StreamResponses`）、`Models`、认证方法组
+- `oauth.go`：官方 SIWC OAuth 2.0 + PKCE 回环登录、换码、刷新、注销
+- `account.go`：多账号仓库、并发刷新锁、原子写盘、JWT 解析
+- `gpt_test.go`：唯一汇总单测
+
+### 2.5 `core/provider/grok/`（`package grok` — Grok 机器码 Device OAuth，可插拔）
+- `grok.go`：`Config`、`Client`、`DeviceChallenge`、`New(cfg)`、`Stream`（Proxy 头 + 字段裁剪，调 `wire.StreamResponses`）、`Models`、认证方法组
+- `device.go`：xAI Device Code 轮询、令牌续期与 `SecretBox` 存档
+- `grok_test.go`：唯一汇总单测
+
+### 2.6 `core/provider/acp/`（`package acp` — 纯标准 ACP 翻译器，无会话状态）
+- `acp.go`：`Config`、`Host`、`Profile`、`New(cfg)`、`Models`、`RunAgent`、`Close`、预设（`PresetAntigravity` / `PresetDevin` / `PresetFactory` / `CustomProfile`）
+- `protocol.go`：纯标准 ACP JSON-RPC 翻译（`session/update → ModelData`、`request_permission / elicitation → onInteract`）
+- `locate_windows.go` / `locate_unix.go`：CLI 二进制路径探测
+- `acp_test.go`：唯一汇总单测
+
+---
+
+## 3. 统一命名约定
+
+| 类别 | 规范 | 示例 |
+| :--- | :--- | :--- |
+| 构造函数 | 子包统一叫 `New` | `api.New(cfg)`、`gpt.New(cfg)`、`grok.New(cfg)`、`acp.New(cfg)` |
+| 推理与目录 | 子包签名严格一致 | `Stream(ctx, req, emit)`、`Models(ctx)`、`RunAgent(ctx, req, emit, onInteract)` |
+| 订阅认证 | `gpt` / `grok` 对齐 | `AccountStatus(ctx)`、`StartSignIn(ctx)`、`CancelSignIn()`、`SignOut(ctx)` |
+| 协议编解码 | `wire` 包统一动词 | `StreamResponses` / `Encode*Request` / `Decode*SSE` / `Decode*Stream` |
+| 内部辅助 | 统一动词前缀 | `parse*`（纯解析）、`normalize*`（归一化）、`sanitize*`（安全过滤） |
+
+---
+
+## 4. 推进里程碑
+
+1. **Step 1**：`core/provider` 父包 + `provider_test.go`
+2. **Step 2**：`core/provider/wire` 5 条纯 HTTP 协议线（优先含 Gemini 原生 SSE 与 OpenAI Responses）+ `wire_test.go`
+3. **Step 3**：`core/provider/api` + `api_test.go`
+4. **Step 4**：`core/provider/gpt` + `gpt_test.go`
+5. **Step 5**：`core/provider/grok` + `grok_test.go`
+6. **Step 6**：`core/provider/acp` + `acp_test.go`
+7. **Step 7**：在 `main.go` 装配 `Switcher` 并经 `temp.Bridge` 切流联调老版桌面端

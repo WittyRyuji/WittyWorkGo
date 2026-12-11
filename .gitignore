@@ -1,34 +1,70 @@
-# If you prefer the allow list template instead of the deny list, see community template:
-# https://github.com/github/gitignore/blob/main/community/Golang/Go.AllowList.gitignore
-#
-# Binaries for programs and plugins
+# ==============================================================================
+# WittyWorkGo .gitignore
+# ==============================================================================
+
+# --- Go binaries, shared libraries & test outputs -----------------------------
 *.exe
 *.exe~
 *.dll
 *.so
 *.dylib
-
-# Test binary, built with `go test -c`
 *.test
-
-# Code coverage profiles and other test artifacts
 *.out
+*.coverprofile
 coverage.html
 coverage.txt
 coverage.xml
-*.coverprofile
 profile.cov
+/wittycode
+/bin/
+/dist/
+/build/bin/
 
-# Dependency directories (remove the comment below to include it)
-# vendor/
-
-# Go workspace file
+# --- Go workspace local overrides ---------------------------------------------
 go.work
 go.work.sum
 
-# env file
+# --- Secrets, keys & local runtime profiles (NEVER commit) --------------------
 .env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+master.key
+models.json
+providers.json
+grok.json
+chatgpt_prefs.json
+antigravity_prefs.json
+model-specs-cache.json
+settings.json
 
-# Editor/IDE
-# .idea/
-# .vscode/
+# --- Temporary Python bridge & future Wails frontend caches -------------------
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+node_modules/
+frontend/dist/
+frontend/wailsjs/
+
+# --- IDE / Editor files -------------------------------------------------------
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# --- OS metadata & temp files -------------------------------------------------
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+*.tmp
+*.bak
+*.log
