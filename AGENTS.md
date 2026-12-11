@@ -8,18 +8,20 @@
 - **Goal**: Rebuild `WittyCode` in pure Go (`module wittycode`) and converge it with `WittyChat` into `WittyWorkGo` (Go core + CLI + future Wails v3 desktop UI).
 - **Strangler-Fig Migration Order** (strictly one layer at a time, design + mindmap approved before coding, solid & complete before moving on):
   1. **Phase 1 — `core/provider`** — **DONE** (unified `ModelData` stream, `Switcher`, `SecretBox`, `wire`, `api`, `gpt`, `grok`, stateless `acp`, plus temporary Electron/Python bridge in `temp/`).
-  2. **Phase 2 — `core/session` (Session Core)** — **NEXT**: Session SSE, Context Local Caching, Indexing Local SQLite, Context Compact, Context Persistence, Context Basis.
-  3. **Phase 3 — `core/harness` (Harness Core)**: Router, Basic Tool Use, Loop Control, Asking, Fallback, Plan/Goal, Self-Pushing.
-  4. **Phase 4 — Tool & Sandbox**: Computer Use, Off-Screen Testing, Off-Screen Web-Browsers, Sandbox Control, Permission Control, System Memory Safe.
+  2. **Phase 2 — `core/session` + `core/capsule` (Session Core & Context Capsule)** — **NEXT**:
+     - `core/session`: Session lifecycle, standardized single-stream `WittyData` SSE, session state & persistence.
+     - `core/capsule`: Dedicated context-engineering package (Context Basis, Context Local Caching, 2-tier storage: SQLite index/pointers + flat sharded JSONL, Context Compact, Context Persistence & Recall).
+  3. **Phase 3 — `core/harness` (Harness Core)**: Router, Basic Tool Use (starts on `Full` mode with `PermissionRouter` struct `AlwaysAsk / Automatic / Full` pre-wired), Loop Control, Asking, Fallback, Plan/Goal, Self-Pushing.
+  4. **Phase 4 — Tool & Sandbox**: Computer Use, Off-Screen Testing, Off-Screen Web-Browsers, Sandbox Control, Permission Control (wired behind Phase 3 `PermissionRouter`), System Memory Safe.
   5. **Phase 5 — Local Memory Sharing (`core/memory`)**: Cross-provider local shared memory (SQLite) across all native, BYOK, and ACP engines.
-  6. **Phase 6 — Remote Context/Memory & Thin Cloud Services (`core/sync`)**: Session Context Indexing Remote PGV (pgvector), Remote Memory Sync (PGV), Project-Level `MetaId` Remote IO, User Login (WittyCode Users, thin services for remote functions, BYO Git/WebDAV/Drive + official metered cloud storage).
+  6. **Phase 6 — Remote Context/Memory & Thin Cloud Services (`core/sync`)**: Session Context Indexing Remote PGV (pgvector), Remote Memory Sync (PGV), Project-Level `MetaId` Remote IO (one-time Project First Init), User Login (WittyCode Users, thin services for remote functions, BYO Git/WebDAV/Drive + official metered cloud storage).
   7. **Phase 7 — `core/fusion` & Fusion Drive**: Multi-model collaboration, seat orchestration, and Bring Your Work Anywhere end-to-end sync.
   8. **Phase 8 — Wails v3 UI + UX-Reborn**: Converge `WittyChat` + `WittyCode` into `WittyWorkGo`, replace temporary Electron/Python bridge, and delete `package temp` cleanly.
 
 ## 2. Hard Rules & Non-Negotiable Conventions
 
-1. **Zero External Dependencies (`CGO_ENABLED=0`)**:
-   - Keep `go.mod` strictly free of third-party dependencies unless explicitly approved by Ryuji.
+1. **Pure-Go Dependency Discipline (`CGO_ENABLED=0`)**:
+   - Keep `go.mod` strictly free of third-party dependencies, with **one explicitly approved pure-Go exception**: `modernc.org/sqlite` (starting Phase 2 for SQLite FTS5 indexing & Phase 5 local memory sharing).
    - All Windows/Unix platform helpers (Job Objects, Registry proxy/PATH lookup, DPAPI-free crypto, process groups) must compile cleanly across `windows/amd64`, `darwin/arm64`, and `linux/amd64` with `CGO_ENABLED=0`.
 2. **Directory & Package Layout** (see `docs/go_style_guide.md`):
    - **NEVER** create Go's `internal/` directory; packages live directly under `core/<domain>/...`.
@@ -37,9 +39,13 @@
    - Claude OAuth is intentionally out of scope (third-party subscription OAuth is unsupported by Anthropic); Claude runs via BYOK API / Bedrock / ACP CLIs.
    - **Never** read, write, or mutate the user's real `%APPDATA%\WittyCode` directory during unit or E2E tests (always isolate in `t.TempDir()`).
    - **Never** add hidden/unsolicited inference probes (`:countTokens`, `:generateContent`) to `TestConnection`: connection tests test connectivity only, and model discovery queries `/models` only.
-6. **Provider Architecture Boundaries**:
-   - `core/provider` is the **sole** multi-backend adapter (`Switcher`), emitting unified `provider.ModelData` streams so upper layers (`harness`, `fusion`, `session`) never switch on backend-specific payloads.
+6. **Provider, WittyData & Storage Architecture Boundaries**:
+   - `core/provider` is the **sole** multi-backend adapter (`Switcher`), emitting unified `provider.ModelData` streams so upper layers (`session`, `capsule`, `harness`, `fusion`) never switch on backend-specific payloads.
    - `core/provider/acp` is strictly stateless (zero session store, zero approval policy); interactive permissions/questions delegate upward via `provider.InteractFunc` (defaulting to safe cancellation when `nil`).
+   - Unified upper-layer output envelope is **`WittyData`** (standardized single stream, no multi-subscriber pub-sub broker): `Domain WittyDomain` (`uint8`, `0..64`), `Kind WittyKind` (`uint16`, 1,000 slots per domain where `domain == kind/1000`), `Seq uint32`, `Timestamp uint32` (Unix seconds), `SessionID string` (12-char lowercase Base36 `xxxx-xxxx-xxxx`).
+     - Domain registry: `0=System`, `1=Model`, `2=Session`, `3=Capsule`, `4=Harness`, `5=Tool`, `6=Memory`, `7=Fusion`, `8=Sync`; commercial/paid domains allocate downward from `64` (`64=Plan`).
+   - Cloud `UserID` uses 8-char case-sensitive Base62 (`xxxxxxxx`, `[A-Za-z0-9]`).
+   - **Two-Tier Flat Storage** (keeps SQLite fast on low-spec machines and avoids Windows `MAX_PATH=260` / UNC depth issues): SQLite holds lightweight metadata, FTS5 indexes, and shard/byte-offset pointers ONLY (never bulky verbatim transcripts); verbatim turns/outputs live in flat sharded JSONL (`s/<sid>/0001.jsonl`) and flat content-addressed blobs (`b/<hash>.dat`).
 
 ## 3. Repository & CI Notes
 
