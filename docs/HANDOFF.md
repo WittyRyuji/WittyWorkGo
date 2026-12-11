@@ -56,18 +56,33 @@ All 8 Go packages (`main`, `core/provider`, `wire`, `api`, `gpt`, `grok`, `acp`,
 
 ---
 
-## 3. Next Phase Roadmap (Start Here on Home Machine)
+## 3. Master 8-Phase Deployment Roadmap (Start at Phase 2 on Home Machine)
 
-### Phase 2: `core/harness`
-Design first (mindmap + package/file spec review before coding, matching Phase 1 discipline), then migrate from legacy `WittyCode/core/harness` & `core/prompt` & `core/tools`:
-1. **Architecture & Boundaries**:
-   - Consumes `core/provider` (`Switcher` + `ModelData`) exclusively — zero vendor protocol knowledge inside `core/harness`.
-   - Components to design cleanly under `core/harness/`:
-     - Agentic execution loop & turn state machine (`harness.go`)
-     - Tool registry & execution pipeline (`tools.go` / workspace read, edit, grep, glob, shell with OS process-tree guard)
-     - Context budgeting, tool-result masking (`mask`), and compaction/summarization (`compact`)
-     - Prompt envelope & system instructions builder
-     - Harness-level routing (distinguished from `provider.Switcher`)
-     - Rating / telemetry / token ledger hooks
-2. **Migration Integration**:
-   - Mount migrated `core/harness` onto `temp/` bridge and verify live chat + tool execution in Electron before starting Phase 3 (`core/fusion`) and Phase 4 (`core/session` + Wails v3).
+Follow Phase 1 discipline for every phase: **architecture mindmap + package/file spec approved first -> implement with bilingual comments & consolidated `<pkg>_test.go` -> mount on `temp/` bridge & verify E2E -> push green CI**.
+
+| Phase | Domain | Core Scope | Status |
+| :--- | :--- | :--- | :--- |
+| **Phase 1** | `core/provider` | Unified `ModelData`, `Switcher`, `SecretBox`, `wire` (5 codecs), `api`, `gpt`, `grok`, stateless `acp` + `temp/` bridge | **DONE** |
+| **Phase 2** | **Session Core** (`core/session`) | Session SSE, Context Local Caching, Indexing Local SQLite, Context Compact, Context Persistence, Context Basis | **NEXT** |
+| **Phase 3** | **Harness Core** (`core/harness`) | Router, Basic Tool Use, Loop Control, Asking, Fallback, Plan/Goal, Self-Pushing | Planned |
+| **Phase 4** | **Tool & Sandbox** | Computer Use, Off-Screen Testing, Off-Screen Web-Browsers, Sandbox Control, Permission Control, System Memory Safe | Planned |
+| **Phase 5** | **Local Memory Sharing** (`core/memory`) | Cross-provider local shared memory (SQLite) shared across all native / BYOK / ACP providers | Planned |
+| **Phase 6** | **Remote Sync & Cloud Services** | Session Context Indexing Remote PGV (pgvector), Remote Memory Sync (PGV), Project-Level `MetaId` Remote IO, User Login (WittyCode Users, thin services for remote functions) | Planned |
+| **Phase 7** | **Fusion & Fusion Drive** (`core/fusion`) | Multi-model seat orchestration, cross-model handoff, and Bring Your Work Anywhere Drive experience | Planned |
+| **Phase 8** | **Wails v3 UI + UX-Reborn** | Unified `WittyChat` + `WittyCode` desktop app, UX-Reborn, cleanly delete `package temp` | Planned |
+
+### Phase 2 Starting Notes (`core/session` — Session Core)
+- Reference legacy implementation (read-only): `../WittyCode/core/session/` (`transcript.py`, `turn.py`, `context.py`, `token_count.py`, `archive*.py`, `checkpoint_*.py`, `output_store.py`, `masking.py`, `recall.py`, `event_journal.py`) and `../WittyCode/core/harness/compact.py`, `mask.py`.
+- **Key Architectural Invariants to Lock in Phase 2**:
+  1. **SQLite & `CGO_ENABLED=0` Decision (Confirm Before Coding)**: Decide with Ryuji whether Phase 2 approves a pure-Go SQLite dependency (e.g. `modernc.org/sqlite`, zero CGO) for local SQLite FTS5 indexing, or starts with a zero-dependency local index layer behind a `SessionIndex` interface.
+  2. **Cloud-Ready Content/Logical Pointers from Day 1**: Compaction summaries and externalized tool outputs must reference immutable logical/content IDs (`arch:<session_id>:<gen>`, `out:<sha256>`, `ws:<workspace_id>`) — never raw local OS paths or SQLite auto-increment rowids — so Phase 5/6/7 PGVector & cross-machine sync plug in with zero rewrite.
+  3. **Zero Vendor Leakage**: `core/session` consumes `provider.ModelData` and `provider.Message` exclusively.
+
+### Phase 6–7 Product & Compliance Architecture Notes (Recorded for Continuity)
+- **Project-Level `MetaId` (`workspace_id`)**: Immutable UUID/ULID primary key decoupled from mutable folder content hashes; resolved across machines via optional workspace anchor + zero-intrusion local path mapping (`%UserData%/WittyCode/workspaces.json`) + multi-signal fingerprint candidate confirmation (Git remote/root commit, cloud-drive relative path, top-level structure similarity).
+- **Pluggable Sync Backends (`core/sync`)**: Git, WebDAV, official metered WittyCloud (fixed-bandwidth unmetered server + internal-free S3 + PGVector, dynamic bandwidth metering without harsh single-file size caps), plus mainstream cloud drives (**Google Drive, OneDrive, Dropbox, iCloud**, and later **AliyunDrive**; Baidu / Jianguoyun explicitly excluded).
+- **Subscription Tiers & Hong Kong Entity Compliance Boundaries**:
+  - **Starter (\$4–\$8/mo)**: Cloud PGVector memory sync & indexing (with monthly write/size quotas) + BYO storage.
+  - **Plus (\$20/mo)**: Official 20GB cloud space + guaranteed `> 100KB/s` bandwidth floor + native Bring Your Work Anywhere.
+  - **Pro (\$60/mo)**: 100GB + `> 300KB/s` + bundled ~\$50 equivalent API credits strictly restricted to regions legally supported for a Hong Kong entity (e.g. Google/Gemini/Antigravity, DeepSeek, MiniMax, Qwen). No reselling of OpenAI / Anthropic official API credits (users connect their own BYOK / personal subscriptions locally).
+

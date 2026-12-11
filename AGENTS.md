@@ -6,12 +6,15 @@
 ## 1. Mission & Migration Architecture
 
 - **Goal**: Rebuild `WittyCode` in pure Go (`module wittycode`) and converge it with `WittyChat` into `WittyWorkGo` (Go core + CLI + future Wails v3 desktop UI).
-- **Strangler-Fig Migration Order** (strictly one layer at a time, solid & complete before moving on):
-  1. `core/provider` — **DONE** (unified `ModelData` stream, `Switcher`, `wire`, `api`, `gpt`, `grok`, stateless `acp`).
-  2. `core/harness` — **NEXT** (agentic execution loop, router, compaction/masking, tool runner, prompt assembly).
-  3. `core/fusion` — Multi-model collaboration & seat orchestration.
-  4. `core/session` — Unified session store, approval policies (ACP/Factory/native), transcript history.
-  5. **Wails v3 UI** — Replace temporary Electron/Python bridge and delete `package temp` cleanly.
+- **Strangler-Fig Migration Order** (strictly one layer at a time, design + mindmap approved before coding, solid & complete before moving on):
+  1. **Phase 1 — `core/provider`** — **DONE** (unified `ModelData` stream, `Switcher`, `SecretBox`, `wire`, `api`, `gpt`, `grok`, stateless `acp`, plus temporary Electron/Python bridge in `temp/`).
+  2. **Phase 2 — `core/session` (Session Core)** — **NEXT**: Session SSE, Context Local Caching, Indexing Local SQLite, Context Compact, Context Persistence, Context Basis.
+  3. **Phase 3 — `core/harness` (Harness Core)**: Router, Basic Tool Use, Loop Control, Asking, Fallback, Plan/Goal, Self-Pushing.
+  4. **Phase 4 — Tool & Sandbox**: Computer Use, Off-Screen Testing, Off-Screen Web-Browsers, Sandbox Control, Permission Control, System Memory Safe.
+  5. **Phase 5 — Local Memory Sharing (`core/memory`)**: Cross-provider local shared memory (SQLite) across all native, BYOK, and ACP engines.
+  6. **Phase 6 — Remote Context/Memory & Thin Cloud Services (`core/sync`)**: Session Context Indexing Remote PGV (pgvector), Remote Memory Sync (PGV), Project-Level `MetaId` Remote IO, User Login (WittyCode Users, thin services for remote functions, BYO Git/WebDAV/Drive + official metered cloud storage).
+  7. **Phase 7 — `core/fusion` & Fusion Drive**: Multi-model collaboration, seat orchestration, and Bring Your Work Anywhere end-to-end sync.
+  8. **Phase 8 — Wails v3 UI + UX-Reborn**: Converge `WittyChat` + `WittyCode` into `WittyWorkGo`, replace temporary Electron/Python bridge, and delete `package temp` cleanly.
 
 ## 2. Hard Rules & Non-Negotiable Conventions
 
