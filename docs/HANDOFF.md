@@ -63,20 +63,31 @@ Follow Phase 1 discipline for every phase: **architecture mindmap + package/file
 | Phase | Domain | Core Scope | Status |
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | `core/provider` | Unified `ModelData`, `Switcher`, `SecretBox`, `wire` (5 codecs), `api`, `gpt`, `grok`, stateless `acp` + `temp/` bridge | **DONE** |
-| **Phase 2** | **Session Core** (`core/session`) | Session SSE, Context Local Caching, Indexing Local SQLite, Context Compact, Context Persistence, Context Basis | **NEXT** |
-| **Phase 3** | **Harness Core** (`core/harness`) | Router, Basic Tool Use, Loop Control, Asking, Fallback, Plan/Goal, Self-Pushing | Planned |
-| **Phase 4** | **Tool & Sandbox** | Computer Use, Off-Screen Testing, Off-Screen Web-Browsers, Sandbox Control, Permission Control, System Memory Safe | Planned |
+| **Phase 2** | **Session Core & Context Capsule** (`core/session` + `core/capsule`) | `core/session` (lifecycle, unified `WittyData` SSE); `core/capsule` (Context Basis, Local Caching, 2-tier SQLite index/pointers + flat sharded JSONL, Context Compact, Persistence & Recall) | **NEXT** |
+| **Phase 3** | **Harness Core** (`core/harness`) | Router, Basic Tool Use (`Full` mode + `PermissionRouter` struct `AlwaysAsk/Automatic/Full`), Loop Control, Asking, Fallback, Plan/Goal, Self-Pushing | Planned |
+| **Phase 4** | **Tool & Sandbox** | Computer Use, Off-Screen Testing, Off-Screen Web-Browsers, Sandbox Control, Permission Control (wired into Phase 3 `PermissionRouter`), System Memory Safe | Planned |
 | **Phase 5** | **Local Memory Sharing** (`core/memory`) | Cross-provider local shared memory (SQLite) shared across all native / BYOK / ACP providers | Planned |
-| **Phase 6** | **Remote Sync & Cloud Services** | Session Context Indexing Remote PGV (pgvector), Remote Memory Sync (PGV), Project-Level `MetaId` Remote IO, User Login (WittyCode Users, thin services for remote functions) | Planned |
+| **Phase 6** | **Remote Sync & Cloud Services** | Session Context Indexing Remote PGV (pgvector), Remote Memory Sync (PGV), Project-Level `MetaId` Remote IO (Project First Init), User Login (WittyCode Users, thin services for remote functions) | Planned |
 | **Phase 7** | **Fusion & Fusion Drive** (`core/fusion`) | Multi-model seat orchestration, cross-model handoff, and Bring Your Work Anywhere Drive experience | Planned |
 | **Phase 8** | **Wails v3 UI + UX-Reborn** | Unified `WittyChat` + `WittyCode` desktop app, UX-Reborn, cleanly delete `package temp` | Planned |
 
-### Phase 2 Starting Notes (`core/session` — Session Core)
+### Phase 2 Locked Design Decisions (`core/session` + `core/capsule`)
 - Reference legacy implementation (read-only): `../WittyCode/core/session/` (`transcript.py`, `turn.py`, `context.py`, `token_count.py`, `archive*.py`, `checkpoint_*.py`, `output_store.py`, `masking.py`, `recall.py`, `event_journal.py`) and `../WittyCode/core/harness/compact.py`, `mask.py`.
-- **Key Architectural Invariants to Lock in Phase 2**:
-  1. **SQLite & `CGO_ENABLED=0` Decision (Confirm Before Coding)**: Decide with Ryuji whether Phase 2 approves a pure-Go SQLite dependency (e.g. `modernc.org/sqlite`, zero CGO) for local SQLite FTS5 indexing, or starts with a zero-dependency local index layer behind a `SessionIndex` interface.
-  2. **Cloud-Ready Content/Logical Pointers from Day 1**: Compaction summaries and externalized tool outputs must reference immutable logical/content IDs (`arch:<session_id>:<gen>`, `out:<sha256>`, `ws:<workspace_id>`) — never raw local OS paths or SQLite auto-increment rowids — so Phase 5/6/7 PGVector & cross-machine sync plug in with zero rewrite.
-  3. **Zero Vendor Leakage**: `core/session` consumes `provider.ModelData` and `provider.Message` exclusively.
+- **1. Package Split**:
+  - `core/session`: Session state machine, turn/transcript lifecycle, standardized single-stream **`WittyData` SSE** (no over-engineered multi-subscriber pub-sub).
+  - `core/capsule`: Dedicated single-word context-engineering package (Context Basis, Local Caching, SQLite FTS5 pointer index, Masking, Context Compact with injectable `Summarizer`, Persistence & Recall).
+- **2. Approved SQLite Driver**: `modernc.org/sqlite` (sole approved third-party dependency, pure Go, `CGO_ENABLED=0`, native SQLite FTS5 + `trigram`).
+- **3. Two-Tier Flat Storage (Fast on Low-Spec Machines + Windows `MAX_PATH` Safe)**:
+  - **Tier 1 — SQLite (`idx/witty.db`)**: Lightweight metadata, FTS5 search index, and shard/offset pointers ONLY (**never** stuff bulky verbatim conversation transcripts or huge tool outputs directly into SQLite). Include nullable `meta_id TEXT DEFAULT ''` column for zero-migration Phase 6 Project First Init.
+  - **Tier 2 — Flat Sharded JSONL & Blobs**: Append-only sharded verbatim logs under flat path `s/<sid>/0001.jsonl` (~70 chars total path) + flat content-addressed large tool outputs under `b/<hash>.dat` (no 5-level project/context folder nesting).
+- **4. Unified `WittyData` Envelope & ID Formats**:
+  - `WittyDomain` (`uint8`, hard cap `0..64`) + `WittyKind` (`uint16`, 1,000 slots/domain; `WittyDomain(kind/1000) == domain`):
+    - `0=System` (`0–999`), `1=Model` (`1000–1999`), `2=Session` (`2000–2999`), `3=Capsule` (`3000–3999`), `4=Harness` (`4000–4999`), `5=Tool` (`5000–5999`), `6=Memory` (`6000–6999`), `7=Fusion` (`7000–7999`), `8=Sync` (`8000–8999`).
+    - Paid/commercial domains allocate downward from `64`: `64=Plan` (`64000–64999`), `63`, `62`...
+  - Compact header: `Seq uint32`, `Timestamp uint32` (Unix seconds, valid until 2106), `Kind WittyKind` (`uint16`), `Domain WittyDomain` (`uint8`).
+  - `SessionID`: 12-char lowercase Base36 (`[a-z0-9]`, `xxxx-xxxx-xxxx`, Windows NTFS case-insensitive safe, $36^{12} \approx 4.74 \times 10^{18}$).
+  - Cloud `UserID` (Phase 6): 8-char case-sensitive Base62 (`[A-Za-z0-9]`, `xxxxxxxx`, $62^8 \approx 2.18 \times 10^{14}$).
+- **5. Zero Vendor Leakage**: Both `core/session` and `core/capsule` consume `provider.ModelData` / `provider.Message` exclusively.
 
 ### Phase 6–7 Product & Compliance Architecture Notes (Recorded for Continuity)
 - **Project-Level `MetaId` (`workspace_id`)**: Immutable UUID/ULID primary key decoupled from mutable folder content hashes; resolved across machines via optional workspace anchor + zero-intrusion local path mapping (`%UserData%/WittyCode/workspaces.json`) + multi-signal fingerprint candidate confirmation (Git remote/root commit, cloud-drive relative path, top-level structure similarity).
