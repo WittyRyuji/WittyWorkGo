@@ -63,35 +63,45 @@ Follow Phase 1 discipline for every phase: **architecture mindmap + package/file
 | Phase | Domain | Core Scope | Status |
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | `core/provider` | Unified `ModelData`, `Switcher`, `SecretBox`, `wire` (5 codecs), `api`, `gpt`, `grok`, stateless `acp` + `temp/` bridge | **DONE** |
-| **Phase 2** | **Session Core & Context Capsule** (`core/session` + `core/capsule`) | `core/session` (lifecycle, unified `WittyData` SSE); `core/capsule` (Context Basis, Local Caching, 2-tier SQLite index/pointers + flat sharded JSONL, Context Compact, Persistence & Recall) | **NEXT** |
-| **Phase 3** | **Harness Core** (`core/harness`) | Router, Basic Tool Use (`Full` mode + `PermissionRouter` struct `AlwaysAsk/Automatic/Full`), Loop Control, Asking, Fallback, Plan/Goal, Self-Pushing | Planned |
-| **Phase 4** | **Tool & Sandbox** | Computer Use, Off-Screen Testing, Off-Screen Web-Browsers, Sandbox Control, Permission Control (wired into Phase 3 `PermissionRouter`), System Memory Safe | Planned |
-| **Phase 5** | **Local Memory Sharing** (`core/memory`) | Cross-provider local shared memory (SQLite) shared across all native / BYOK / ACP providers | Planned |
-| **Phase 6** | **Remote Sync & Cloud Services** | Session Context Indexing Remote PGV (pgvector), Remote Memory Sync (PGV), Project-Level `MetaId` Remote IO (Project First Init), User Login (WittyCode Users, thin services for remote functions) | Planned |
+| **Phase 2** | **Kernel, Session & Capsule** (`core` + `core/capsule` + `core/session`) | `core` (`core.go`, `data_gate.go`, `userdata_layout.go`); `core/capsule` (Basis, per-session `index.db` pointers+FTS5, 32MB/90% shards, `>4K` eager output store, Compact, Recall); `core/session` (lifecycle, single-stream `WittyData` SSE, `catalog.db`, 3-turn lazy load, `A→B` switch) | **NEXT** |
+| **Phase 3** | **Harness & Basic Tool** (`core/harness` + `core/tool` base) | Router, Basic Tool Use (`Full` mode + `PermissionRouter` struct `AlwaysAsk/Automatic/Full`), Loop Control, Asking, Fallback, Plan/Goal, Self-Pushing | Planned |
+| **Phase 4** | **Tool & Sandbox** (`core/tool`: `sandbox/`, `browser/`, `screen/`) | Computer Use, Off-Screen Testing, Off-Screen Web-Browsers, Sandbox Control, Permission Control (wired into Phase 3 `PermissionRouter`), System Memory Safe | Planned |
+| **Phase 5** | **Local Memory Sharing** (`core/memory`) | Cross-provider 100% self-contained local shared memory (`memory.db`, `journal.jsonl`, `YYMMDD/mem.xxxx.md` + `YYMMDD/asset/`) across all native / BYOK / ACP providers | Planned |
+| **Phase 6** | **Remote Sync & Cloud Services** (`core/cloudsync`) | Session Context Indexing Remote PGV (pgvector), Remote Memory Sync (PGV), Project-Level `MetaId` Remote IO (Project First Init), User Login (WittyCode Users, thin services for remote functions) | Planned |
 | **Phase 7** | **Fusion & Fusion Drive** (`core/fusion`) | Multi-model seat orchestration, cross-model handoff, and Bring Your Work Anywhere Drive experience | Planned |
-| **Phase 8** | **Wails v3 UI + UX-Reborn** | Unified `WittyChat` + `WittyCode` desktop app, UX-Reborn, cleanly delete `package temp` | Planned |
+| **Phase 8** | **Desktop UI + UX-Reborn** (`desktop/`) | Unified `WittyChat` + `WittyCode` Wails v3 desktop app (`desktop/frontend/`), UX-Reborn, cleanly delete `package temp` | Planned |
 
-### Phase 2 Locked Design Decisions (`core/session` + `core/capsule`)
+> **Hard Scope Rule**: **Phases 1–8 contain ZERO experimental feature implementations.** Any experimental concepts (such as 3-tier Soul/Workspace memory isolation & Workspace personas) are parked strictly outside Phases 1–8 in `docs/layout_spec.md` Appendix.
+
+### Phase 2 Locked Design Decisions (`core` + `core/capsule` + `core/session`)
+- Full locked `DataRoot` and Go Repository specification: **`docs/layout_spec.md`**.
 - Reference legacy implementation (read-only): `../WittyCode/core/session/` (`transcript.py`, `turn.py`, `context.py`, `token_count.py`, `archive*.py`, `checkpoint_*.py`, `output_store.py`, `masking.py`, `recall.py`, `event_journal.py`) and `../WittyCode/core/harness/compact.py`, `mask.py`.
-- **1. Package Split**:
-  - `core/session`: Session state machine, turn/transcript lifecycle, standardized single-stream **`WittyData` SSE** (no over-engineered multi-subscriber pub-sub).
-  - `core/capsule`: Dedicated single-word context-engineering package (Context Basis, Local Caching, SQLite FTS5 pointer index, Masking, Context Compact with injectable `Summarizer`, Persistence & Recall).
+- **1. Package Split (Unidirectional DAG)**:
+  - `core` (`core.go`, `data_gate.go`, `userdata_layout.go`, `core_test.go`): Thin stdlib-only kernel holding `WittyData` / `WittyDomain` / `WittyKind`, ID & invariant validation gates, and the sole `DataRoot` path resolver (zero circular imports across all 8 phases).
+  - `core/capsule`: Dedicated single-word context-engineering package (Context Basis, Local Caching, per-session SQLite `index.db` pointer+FTS5, `>4K` eager tool-output externalization, 32MB/90% sharded JSONL, Context Compact with injectable `Summarizer`, Persistence & Recall).
+  - `core/session`: Session state machine, standardized single-stream **`WittyData` SSE** (no multi-subscriber pub-sub), `session/catalog.db` sidebar cache, 3-turn lazy pagination, and lazy same-session `A → B` model switching.
 - **2. Approved SQLite Driver**: `modernc.org/sqlite` (sole approved third-party dependency, pure Go, `CGO_ENABLED=0`, native SQLite FTS5 + `trigram`).
-- **3. Two-Tier Flat Storage (Fast on Low-Spec Machines + Windows `MAX_PATH` Safe)**:
-  - **Tier 1 — SQLite (`idx/witty.db`)**: Lightweight metadata, FTS5 search index, and shard/offset pointers ONLY (**never** stuff bulky verbatim conversation transcripts or huge tool outputs directly into SQLite). Include nullable `meta_id TEXT DEFAULT ''` column for zero-migration Phase 6 Project First Init.
-  - **Tier 2 — Flat Sharded JSONL & Blobs**: Append-only sharded verbatim logs under flat path `s/<sid>/0001.jsonl` (~70 chars total path) + flat content-addressed large tool outputs under `b/<hash>.dat` (no 5-level project/context folder nesting).
+- **3. Locked `DataRoot` Storage (`docs/layout_spec.md`, All Singular Names, Uniform `YYMMDD`)**:
+  - Top-level: `settings.json`, `workspace.json`, plus 6 singular dirs: `auth/` (local-only secrets), `cache/` (local-only disposable caches), `session/`, `project/`, `memory/`, `log/` (local-only). Phase 1 root files remain compatible during `temp/` transition.
+  - `session/catalog.db`: Local-only sidebar cache (rebuilt automatically from `session/*/index.db`).
+  - `session/<sid>/index.db`: Per-session SQLite holding shard/byte-offset pointers, FTS5 `trigram`, and nullable `meta_id TEXT DEFAULT ''` ONLY (never bulky transcripts). Window activation seeks latest **3 turns** (+3 per scroll up).
+  - `session/<sid>/current_context.jsonl` + `context.0001.jsonl`: Neutral active snapshot + letter-prefixed append-only shards (**32 MB** target, roll at **90% = 28.8 MB** after finishing current record intact; **63.9 MB** hard cap; **64 MB** reader single-read limit).
+  - `project/<pid>/meta.json` + `output/YYMMDD/`: Tool outputs `> 4K tokens` eagerly externalized on write, pruned oldest-first via Storage Manager UI.
+  - Same-session switch `A → B`: lazy on Send from `current_context.jsonl`; fits B → send directly; exceeds B → B compacts at normal quality (never forces `EffortOff`, never calls A).
+  - `memory/` (Phase 5, 100% self-contained): `memory.db` (`mid`, `day`, `source_sid` provenance only, FTS5), `journal.jsonl`, `YYMMDD/mem.xxxx.md` (4-char Base36 `mid`) + `YYMMDD/asset/` (independent media copies).
 - **4. Unified `WittyData` Envelope & ID Formats**:
   - `WittyDomain` (`uint8`, hard cap `0..64`) + `WittyKind` (`uint16`, 1,000 slots/domain; `WittyDomain(kind/1000) == domain`):
     - `0=System` (`0–999`), `1=Model` (`1000–1999`), `2=Session` (`2000–2999`), `3=Capsule` (`3000–3999`), `4=Harness` (`4000–4999`), `5=Tool` (`5000–5999`), `6=Memory` (`6000–6999`), `7=Fusion` (`7000–7999`), `8=Sync` (`8000–8999`).
     - Paid/commercial domains allocate downward from `64`: `64=Plan` (`64000–64999`), `63`, `62`...
   - Compact header: `Seq uint32`, `Timestamp uint32` (Unix seconds, valid until 2106), `Kind WittyKind` (`uint16`), `Domain WittyDomain` (`uint8`).
   - `SessionID`: 12-char lowercase Base36 (`[a-z0-9]`, `xxxx-xxxx-xxxx`, Windows NTFS case-insensitive safe, $36^{12} \approx 4.74 \times 10^{18}$).
+  - `MemoryID`: 4-char lowercase Base36 per day (`mem.xxxx.md`, $36^4 = 1,679,616$/day).
   - Cloud `UserID` (Phase 6): 8-char case-sensitive Base62 (`[A-Za-z0-9]`, `xxxxxxxx`, $62^8 \approx 2.18 \times 10^{14}$).
 - **5. Zero Vendor Leakage**: Both `core/session` and `core/capsule` consume `provider.ModelData` / `provider.Message` exclusively.
 
 ### Phase 6–7 Product & Compliance Architecture Notes (Recorded for Continuity)
-- **Project-Level `MetaId` (`workspace_id`)**: Immutable UUID/ULID primary key decoupled from mutable folder content hashes; resolved across machines via optional workspace anchor + zero-intrusion local path mapping (`%UserData%/WittyCode/workspaces.json`) + multi-signal fingerprint candidate confirmation (Git remote/root commit, cloud-drive relative path, top-level structure similarity).
-- **Pluggable Sync Backends (`core/sync`)**: Git, WebDAV, official metered WittyCloud (fixed-bandwidth unmetered server + internal-free S3 + PGVector, dynamic bandwidth metering without harsh single-file size caps), plus mainstream cloud drives (**Google Drive, OneDrive, Dropbox, iCloud**, and later **AliyunDrive**; Baidu / Jianguoyun explicitly excluded).
+- **Project-Level `MetaId`**: Immutable UUID/ULID primary key stored in `project/<pid>/meta.json` decoupled from mutable folder content hashes; resolved across machines via zero-intrusion local path mapping + multi-signal fingerprint candidate confirmation (Git remote/root commit, cloud-drive relative path, top-level structure similarity).
+- **Pluggable Sync Backends (`core/cloudsync`)**: Git, WebDAV, official metered WittyCloud (fixed-bandwidth unmetered server + internal-free S3 + PGVector, dynamic bandwidth metering without harsh single-file size caps), plus mainstream cloud drives (**Google Drive, OneDrive, Dropbox, iCloud**, and later **AliyunDrive**; Baidu / Jianguoyun explicitly excluded).
 - **Subscription Tiers & Hong Kong Entity Compliance Boundaries**:
   - **Starter (\$4–\$8/mo)**: Cloud PGVector memory sync & indexing (with monthly write/size quotas) + BYO storage.
   - **Plus (\$20/mo)**: Official 20GB cloud space + guaranteed `> 100KB/s` bandwidth floor + native Bring Your Work Anywhere.
