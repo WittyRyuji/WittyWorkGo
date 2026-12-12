@@ -27,7 +27,9 @@
 - **单向无环依赖**：依赖方向只能自上而下（如 `cmd -> session -> harness -> provider`）。父包定契约，子包去实现，父包绝不反向导入子包。
 
 ### 2.2 文件命名与跨平台隔离
-- **一律全小写 `snake_case.go`**：如 `turn_flow.go`、`job_store.go`。禁止大写文件名（避免 Windows/macOS 与 Rocky Linux 文件系统大小写敏感度不一致引发 Git 冲突）。
+- **一律全小写 `snake_case.go`（子模块前缀在前、严禁重复包名）**：
+  - 每个包固定以 **`<packageName>.go`** 作为类似 `.h` 的清爽总契约入口（放核心对外接口、领域常量注册表、包级哨兵错误），紧跟唯一的聚合单测 **`<packageName>_test.go`**。
+  - 包内其余业务文件直接按职责命名（如 `index.go`、`shard.go`、`compact.go`、`sse.go`），**严禁重复所在包名作前缀**（例如 `capsule/` 下写 `shard.go` 而非 `capsule_shard.go`）。只有当包内同一子模块有多个关联文件时，才按 **`<submodule>_<role>.go`** 聚簇排序（如 `core/` 下的 `data_local.go`、`data_witty.go`、`id_codec.go`，或 `acp/` 下的 `locate_windows.go`、`locate_unix.go`）。禁止大写文件名（避免 Windows/macOS 与 Rocky Linux 文件系统大小写敏感度不一致引发 Git 冲突）。
 - **编译期平台隔离**：核心层保持 `CGO_ENABLED=0`。涉及操作系统底层差异时，**严禁**在通用业务代码中散落运行时系统判断，统一使用编译器保留后缀隔离：
   - `xxx_windows.go`（Windows 10/11）
   - `xxx_darwin.go`（macOS）
@@ -45,6 +47,7 @@
 | **专有缩写词** | `ID`、`URL`、`HTTP`、`JSON`、`SSE`、`MCP`、`API`、`ACL` **整体同大或同小** | `UserID`、`userID`、`baseURL`、`readSSE`、`httpClient` | `UserId`、`BaseUrl`、`ReadSse` |
 | **消除重复（No Stutter）** | 包名已表达的词，内部类型和函数**绝不重复** | `openai.Client`、`openai.New()`、`session.Store` | `openai.OpenAIClient`、`openai.NewOpenAI()` |
 | **读取器（Getter）** | Go **不加 `Get` 前缀**；修改器才加 `Set` | `s.Owner()`、`s.SetOwner(u)` | `s.GetOwner()` |
+| **构造与值类型包级函数** | 构造函数统一 **`New<Type>`**；纯值类型的校验/解析/转换函数统一 **`<Type><Action>`**（便与 IDE 按主体前缀 Tab 联想，且所有 `*Validate` 统一返回 `error`） | `NewDataWitty`、`DataWittyValidate`、`SessionIDParse`、`SessionIDValidate`、`WittyKindToDomain` | 裸 `Validate()`、返回 `bool` 与 `error` 混杂的 `Valid*` |
 | **方法接收者（Receiver）** | 1~2 个小写字母（取类型首字母），**禁用 `this` / `self`** | `func (c *Client) Stream(...)` | `func (self *Client) Stream(...)` |
 
 > [!IMPORTANT]
