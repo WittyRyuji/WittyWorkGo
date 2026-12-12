@@ -1,0 +1,64 @@
+# WittyWorkGo — Engineering Guideline
+
+> Authoritative project engineering standards for `module wittycode` (Go `1.27`, `CGO_ENABLED=0`).  
+> Read alongside `docs/layout_spec.md` (locked storage & DAG), `docs/go_style_guide.md` (Go coding details), and `docs/HANDOFF.md` (active phase status).
+
+---
+
+## 1. Scope & Migration Discipline
+
+- **Goal**: Rebuild `WittyCode` in pure Go and converge it with `WittyChat` into `WittyWorkGo` (Go core + CLI + Phase 8 Wails v3 desktop app) via an 8-phase Strangler-Fig migration.
+- **Zero Experimental Features in Phases 1–8**: Experimental explorations (such as 3-tier Soul/Workspace memory scope isolation and Workspace personas) stay parked outside Phases 1–8 in `docs/layout_spec.md` Appendix.
+- **Strangler-Fig Isolation (`temp/`)**: Keep all temporary Electron/Python bridge hooks (stdio frame bridge, loopback HTTP callbacks, Python bootstrap hooks, runtime-injected HTML cards) strictly inside `package temp` so Phase 8 deletes `temp/` cleanly with zero leftovers. Avoid modifying tracked files in the sibling legacy checkout (`../WittyCode`); discuss with Ryuji first if an unavoidable edge case arises.
+
+---
+
+## 2. Pure-Go Dependency Discipline (`CGO_ENABLED=0`)
+
+- Keep `go.mod` strictly free of third-party dependencies, with **one explicitly approved pure-Go exception**: **`modernc.org/sqlite`** (starting Phase 2 for SQLite FTS5 `trigram` indexing & Phase 5 local memory sharing).
+- All OS-specific helpers (Windows Job Objects, Registry proxy/PATH lookup, process groups, sandbox guards) must cross-compile cleanly on `windows/amd64`, `darwin/arm64`, and `linux/amd64` with `CGO_ENABLED=0` via `*_windows.go` / `*_darwin.go` / `*_linux.go` / `*_unix.go` build-tag files.
+
+---
+
+## 3. Directory, File & Identifier Naming
+
+Full rules live in `docs/go_style_guide.md` and `docs/layout_spec.md`:
+- **No `internal/`**: Packages live directly under `core/` (`core` base + `core/<domain>/...`), strictly obeying the Layer 0→4 unidirectional DAG (zero import cycles; `core/cloud` has zero dependency on `core/provider`, `core/fusion`, or `core/memory`).
+- **Single Lowercase Singular Names**: All Go packages (`core`, `provider`, `capsule`, `session`, `harness`, `sandbox`, `tool`, `browser`, `screen`, `memory`, `cloud`, `fusion`, `desktop`) and `DataLocal` folders (`auth`, `cache`, `session`, `project`, `memory`, `log`, `asset`) use single lowercase singular English words. Plural folders exist only at repo root for non-build directories (`docs/`, `tests/`).
+- **`.h`-Style Header + Consolidated Test**: Keep `<packageName>.go` crisp for core interfaces, domain constants, and sentinel errors, paired with one consolidated `<packageName>_test.go` per package using `// region ...` / `//endregion` sections.
+- **No `<packageName>_` Stutter**: Name files concisely in `snake_case.go` without repeating the parent package name (`capsule/shard.go`, `session/sse.go`, `cloud/qos.go` — never `capsule_shard.go`). Use `<submodule>_<role>.go` when clustering multi-file sub-modules inside a package (`core/data_local.go`, `core/data_witty.go`, `core/id_codec.go`, `acp/locate_windows.go`, `acp/locate_unix.go`).
+- **Constructors & Value-Type Operations**: Align primary structs with their file (`data_local.go` → `DataLocal`, `data_witty.go` → `DataWitty`), use `New<Type>` for constructors, and `<Type><Action>` for package-level validation/parsing/conversion helpers (`DataWittyValidate`, `SessionIDParse`, `SessionIDValidate`, `WittyKindToDomain`). All `*Validate` functions uniformly return `error`.
+- **Strong Typing**: Never pass `map[string]any` across core boundaries; decode external JSON into concrete structs immediately at the boundary.
+
+---
+
+## 4. Mandatory Bilingual Comments (English Above, Chinese Below)
+
+- Every `struct`, `interface`, `func`, method, package-level `var`, and `const` in `core/...`, `main.go`, and `temp/provider_bridge.go` must carry **English doc comments on top and Chinese doc comments directly below**.
+- Maintain **zero** missing or monolingual declarations across the codebase.
+
+---
+
+## 5. Security, Crypto & Privacy Boundaries
+
+- **Credentials**: Encrypt API keys and OAuth tokens via `SecretBox` (AES-256-GCM + HKDF-SHA256 + machine/user-bound salt + AAD purpose binding). No legacy DPAPI fallback.
+- **Claude OAuth Out of Scope**: Third-party subscription OAuth is unsupported by Anthropic; Claude runs via BYOK API / Bedrock / ACP CLIs.
+- **Test Isolation**: Always isolate filesystem state inside `t.TempDir()` — avoid touching the user's real `%APPDATA%\WittyCode` directory during unit or E2E tests.
+- **No Hidden Inference Probes**: `TestConnection` tests connectivity only (`GET /models` or equivalent); model discovery queries `/models` only — never send unsolicited `:countTokens` or `:generateContent` probes.
+- **Provider & ACP Boundaries**: `core/provider` is the sole multi-backend adapter (`Switcher` + unified `ModelData`); `core/provider/acp` stays strictly stateless (interactive approvals delegate upward via `provider.InteractFunc`, defaulting to safe cancellation when `nil`).
+
+---
+
+## 6. Git, LFS & Pre-Push Verification
+
+- **Git SHA-256 Object Format**: This repository uses `extensions.objectformat=sha256`. Always use `actions/checkout@v7` (or `>= v6`) in GitHub Actions workflows (`v4`/`v5` fail on SHA-256 remotes).
+- **Git LFS**: Configured in `.gitattributes` for binary assets (images, fonts, installers, archives).
+- **Branch & Worktree Workflow**:
+  - Keep `main` clean and green; build new phases/features on `dev` or feature branches using `git worktree` when isolating edits, and remove/prune temporary worktrees once merged.
+  - Never commit, push, or force-push without explicit confirmation from Ryuji.
+- **Required Checks Before Pushing**:
+  ```powershell
+  gofmt -w .
+  go vet ./...
+  $env:CGO_ENABLED="0"; $env:WITTYCODE_OFFLINE="1"; go test -cover -count=1 ./...
+  ```
