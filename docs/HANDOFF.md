@@ -1,14 +1,20 @@
 # WittyWorkGo — Cross-Machine Handoff & Status
 
-Last Updated: 2026-12-12  
-Active Branch: `main` (`git@github.com:WittyRyuji/WittyWorkGo.git`)  
+Last Updated: 2026-12-14  
+Active Branch: `dev` (`git@github.com:WittyRyuji/WittyWorkGo.git`)  
 Go Version: `1.27` (`CGO_ENABLED=0`, zero external dependencies)
 
 ---
 
-## 1. Completed Milestone: Phase 1 — `core/provider` + Temporary Strangler-Fig Bridge (`temp/`)
+## 1. Completed Milestone: Phase 1 — `core/provider` + `core/locale` + Frozen Strangler-Fig Bridge (`temp/`)
 
-All 8 Go packages (`main`, `core/provider`, `wire`, `api`, `gpt`, `grok`, `acp`, `temp`) are implemented, tested, bilingual-comment audited (`ISSUES: 0`), and verified end-to-end with the real Electron UI + legacy Python sidecar.
+All 9 Go packages (`main`, `core/locale`, `core/provider`, `wire`, `api`, `gpt`, `grok`, `acp`, `temp`) are implemented, tested, bilingual-comment audited, and verified end-to-end with the real Electron UI + legacy Python sidecar.
+
+### `core/locale` Multi-Surface Localization Router (`core/locale/`)
+- Standalone Layer 0 stdlib-only package (`locale.go`, `router.go`, `locale_test.go`, `cli/*.md`, `desktop/*.md`).
+- Routes lookups by `Surface` index enum (`SurfaceCLI = 0`, `SurfaceDesktop = 1`, extensible for future frontends) via O(1) embedded `//go:embed` Markdown catalogs (`key: "JSON string"`, `{name}` named placeholders).
+- Canonical schema & startup default language: **`en-US`** (`BaseLanguage`), with exact → primary language family → `en-US` fallback and strict CI parity validation across every shipped language file.
+- Structured `*locale.Error` preserves stable `en-US` diagnostic text in `Error()` for logs while `Router.FormatError(err)` renders user-facing output in the active language.
 
 ### `core/provider` Architecture (`docs/provider_design.md`)
 - **`core/provider`** (`provider.go`, `decode.go`, `discovery.go`, `error.go`, `handoff.go`, `http.go`, `jsonrpc.go`, `secret.go`, `sse.go`, `model_specs.json`):
@@ -30,16 +36,18 @@ All 8 Go packages (`main`, `core/provider`, `wire`, `api`, `gpt`, `grok`, `acp`,
   - Stateless standard ACP JSON-RPC 2.0 host with presets: `PresetAntigravity()` (`agy acp`), `PresetDevin()` (`devin acp`), `PresetFactory()` (`droid exec --output-format acp`).
   - Windows pure-Go Win32 Job Object (`KILL_ON_JOB_CLOSE`), Registry `Path` discovery, `Factory\app-*\resources\bin\droid.exe`, `agy.exe`/`agy.cmd` (`.cmd`/`.bat` launched via `cmd.exe /d /c`), `ProfileStatus`, `SetProfilePath`, `ProbeModels` (`session/new` `availableModels` + `session/set_model`).
 
-### `temp/` Strangler-Fig Bridge (Delete Once Wails v3 Replaces Electron/Python)
+### `temp/` Strangler-Fig Bridge (Frozen After Phase 1; Delete at End of Phase 7)
 - `temp/python.go` & `temp/python_entry.go`:
   - Hosts unmodified legacy Electron + Python sidecar; writes sidecar bootstrap to a temporary `.py` file (avoiding Windows' 32KB `CreateProcess` command-line limit).
   - Syncs ChatGPT Plan, Grok, BYOK API, and Antigravity ACP catalogs to Python's `ModelMenu` via non-blocking `?scope=local` (<1ms) + `?scope=gpt` (10s bounded) and monotonic `catalogVersion` watcher.
   - Enriches Factory Droid model `contextWindow` via `POST /v1/provider/enrich-windows` (live verified 79/80 concrete models populated; only dynamic `factory:auto` stays `0`).
   - Runtime-patches a temporary copy of `desktop/ui_dist/index.html` (`preparePatchedPageFile`) with:
-    1. **Antigravity CLI (ACP) card** (`.antigravity-card` beside Factory/Devin with status dot, recheck, enable toggle, custom path input) tunneled through Electron's allowlisted `providers.envStatus` command.
-    2. **ProviderEditor reasoning effort filter** (`__meta__:model:efforts`) hiding unsupported reasoning levels per model row in the API editor dropdown.
+    1. **Interface Settings panel** (`.witty-interface-panel` under Appearance: live `core/locale` language switcher, theme, UI/code fonts, font size, zoom scale, persisted to `settings.json` `"interface"`).
+    2. **Antigravity CLI (ACP) card** (`.antigravity-card` beside Factory/Devin with status dot, recheck, enable toggle, custom path input, live `wittycode:locale-changed` re-render) tunneled through Electron's allowlisted `providers.envStatus` command.
+    3. **ProviderEditor reasoning effort filter** (`__meta__:model:efforts`) hiding unsupported reasoning levels per model row in the API editor dropdown.
 - `temp/provider_bridge.go`:
-  - Native Go RPC handlers (`chatgpt.*`, `grok.*`, `providers.*`, `antigravity.*`, `provider.status`), `callID -> thoughtSignature` ring cache for legacy Python multi-turn Gemini replay, and loopback streaming (`POST /v1/provider/stream`) dispatching `acp:*` / `api:antigravity:*` to `Switcher.RunAgent`.
+  - Native Go RPC handlers (`chatgpt.*`, `grok.*`, `providers.*`, `antigravity.*`, `interface.*`, `provider.status`), all user-facing errors and notices routed through `core/locale` (`SurfaceDesktop`), `callID -> thoughtSignature` ring cache for legacy Python multi-turn Gemini replay, and loopback streaming (`POST /v1/provider/stream`) dispatching `acp:*` / `api:antigravity:*` to `Switcher.RunAgent`.
+- **Freeze Rule**: Starting Phase 2, **`temp/` is frozen** (no new UI patches or legacy bridge hacks); it remains strictly as a legacy fallback/parity reference while Phases 3–7 build every native UI directly in Wails v3 `desktop/`, and is deleted cleanly at the end of Phase 7.
 
 ---
 
@@ -56,20 +64,20 @@ All 8 Go packages (`main`, `core/provider`, `wire`, `api`, `gpt`, `grok`, `acp`,
 
 ---
 
-## 3. Master 8-Phase Deployment Roadmap
+## 3. Master 8-Phase Deployment Roadmap (Start at Phase 2)
 
-Follow Phase 1 discipline for every phase: **architecture mindmap + package/file spec approved first -> implement with bilingual comments & consolidated `<pkg>_test.go` -> mount on `temp/` bridge & verify E2E -> push green CI**.
+Follow Phase 1 discipline for every phase: **architecture mindmap + package/file spec approved first -> implement with bilingual comments & consolidated `<pkg>_test.go` -> verify natively (pure Go tests in Phase 2; native Wails v3 UI from Phase 3 onward) -> push green CI**.
 
 | Phase | Domain | Core Scope | Status |
 | :--- | :--- | :--- | :--- |
-| **Phase 1** | `core/provider` | Unified `ModelData`, `Switcher`, `SecretBox`, `wire` (5 codecs), `api`, `gpt`, `grok`, stateless `acp` + `temp/` bridge | **DONE** |
-| **Phase 2** | **Kernel, Session & Capsule** (`core` + `core/capsule` + `core/session`) | `core` (`core.go`, `data_local.go`, `data_witty.go`, `id_codec.go`); `core/capsule` (Basis, per-session `session_self.db` pointers+FTS5, 0-based 8MB/90% shards w/ inline `>4K` tool outputs, `current_window.jsonl`, Compact, Recall); `core/session` (lifecycle, single-stream `DataWitty` SSE, `session/index.db`, 3-turn instant window + lazy pagination, `A→B` switch) | **NEXT** |
-| **Phase 3** | **Harness & Basic Tool** (`core/harness` + `core/tool` base) | Single-model Agent Engine (Router, Basic Tool Use on `Full` mode + `PermissionRouter` struct `AlwaysAsk/Automatic/Full` + 4MB tool output cap, Loop Control, Asking, Fallback, Plan/Goal, Self-Pushing) | Planned |
-| **Phase 4** | **Sandbox & Tool** (`core/sandbox` + `core/tool`: `browser/`, `screen/`) | Standalone OS Sandbox Control & System Memory Safe (`core/sandbox`), Computer Use, Off-Screen Testing, Off-Screen Web-Browsers, Permission Control (wired into Phase 3 `PermissionRouter`) | Planned |
-| **Phase 5** | **Local Memory Sharing** (`core/memory`) | Cross-provider 100% self-contained local shared memory (`memory/index.db` L0 + FTS5, `journal.jsonl`, `YYMMDD/mem.xxxx.md` L1 + `YYMMDD/asset/`) across all native / BYOK / ACP providers | Planned |
-| **Phase 6** | **Remote Sync & Cloud Services** (`core/cloud`) | Layer 1 cloud client driven by `core/session` runtime state machine (for ANY session): Remote PGV (context/memory), Tier 0–2 lazy sync with priority recall, Project-Level `MetaId` Remote IO, User Login | Planned |
-| **Phase 7** | **Fusion & Fusion Drive** (`core/fusion`) | Multi-model seat orchestration (on top of `core/harness`), cross-model handoff, and Bring Your Work Anywhere Drive experience | Planned |
-| **Phase 8** | **Desktop UI + UX-Reborn** (`desktop/`) | Unified `WittyChat` + `WittyCode` Wails v3 desktop app (`desktop/ui/`, `desktop/src/`, optional `desktop/bridge/`), UX-Reborn, cleanly delete `package temp` | Planned |
+| **Phase 1** | `core/provider` + `core/locale` | Unified `ModelData`, `Switcher`, `SecretBox`, `wire` (5 codecs), `api`, `gpt`, `grok`, stateless `acp`, multi-surface `core/locale` (`en-US` default) + frozen `temp/` bridge | **DONE** |
+| **Phase 2** | **Kernel, Session & Capsule** (`core` + `core/capsule` + `core/session`) | `core` (`core.go`, `data_local.go`, `data_witty.go`, `id_codec.go`); `core/capsule` (Basis, per-session `session_self.db` pointers+FTS5, 0-based 8MB/90% shards w/ inline `>4K` tool outputs, `current_window.jsonl`, Compact, Recall); `core/session` (lifecycle, single-stream `DataWitty` SSE, `session/index.db`, 3-turn instant window + lazy pagination, `A→B` switch, optional `SyncDriver` hook). Pure Go verification; zero new `temp/` patches | **NEXT** |
+| **Phase 3** | **Desktop UI Base (`desktop/` Wails v3)** | Native Wails v3 desktop shell (`desktop/desktop.go`, `desktop/ui/`, `desktop/src/`, optional `desktop/bridge/`), full `core/locale` (`en-US` default), complete **Interface Settings** (language, light/dark/system theme, UI & mono fonts, font size, zoom), Providers/ACP management, session sidebar, and `DataWitty` streaming chat (usable native WittyChat) | Planned |
+| **Phase 4** | **Harness & Basic Tool** (`core/harness` + `core/tool` base) | Single-model Agent Engine (Router, Basic Tool Use on `Full` mode + `PermissionRouter` struct `AlwaysAsk/Automatic/Full` + 4MB tool output cap, Loop Control, Asking, Fallback, Plan/Goal, Self-Pushing) + native tool/approval UI in `desktop/` | Planned |
+| **Phase 5** | **Sandbox & Tool** (`core/sandbox` + `core/tool`: `browser/`, `screen/`) | Standalone OS Sandbox Control & System Memory Safe (`core/sandbox`), Computer Use, Off-Screen Testing, Off-Screen Web-Browsers, Permission Control (wired into Phase 4 `PermissionRouter`) + native preview/approval UI in `desktop/` | Planned |
+| **Phase 6** | **Local Memory Sharing** (`core/memory`) | Cross-provider 100% self-contained local shared memory (`memory/index.db` L0 + FTS5, `journal.jsonl`, `YYMMDD/mem.xxxx.md` L1 + `YYMMDD/asset/`) across all native / BYOK / ACP providers + native memory UI in `desktop/` | Planned |
+| **Phase 7** | **Fusion & Local Fusion Drive** (`core/fusion`) | Multi-model seat orchestration (on top of `core/harness`), cross-model handoff, and local Fusion Drive + native Fusion UI in `desktop/`. **100% pure-local parity complete — cleanly DELETE `package temp`** | Planned |
+| **Phase 8** | **Remote Sync, Cloud Services & UX-Reborn Release** (`core/cloud` + `desktop/` polish) | Layer 1 cloud client wired into `core/session` `SyncDriver` (for ANY session): User Login, Remote PGV (context/memory), Tier 0–2 lazy sync with priority recall, Project-Level `MetaId` Remote IO, multi-drive / Bring Your Work Anywhere, plus UX-Reborn final polish & release packaging (on a 100% zero-`temp/` repo) | Planned |
 
 > **Hard Scope Rule**: **Phases 1–8 contain ZERO experimental feature implementations.** Any experimental concepts (such as 3-tier Soul/Workspace memory isolation & Workspace personas) are parked strictly outside Phases 1–8 in `docs/layout_spec.md` Appendix.
 
@@ -87,9 +95,9 @@ Follow Phase 1 discipline for every phase: **architecture mindmap + package/file
   - `session/<sid>/session_self.db`: Per-session SQLite holding single-format `(shard, offset, len)` byte-offset pointers, FTS5 `trigram`, and nullable `meta_id TEXT DEFAULT ''` ONLY (never bulky transcripts).
   - `session/<sid>/current_context.jsonl` + `current_window.jsonl`: Tier 1 instant-open files (neutral LLM context snapshot + structured latest-3-turn UI render cache; scrolling up seeks 3 more turns per page via `session_self.db`).
   - `session/<sid>/context.0000.jsonl`: 0-based append-only verbatim + `>4K` tool output shards (**8 MB** target, roll at **90% = 7.2 MB** after finishing current record intact; **15.9 MB** hard cap; **16 MB** reader single-read gate; single tool output capped at **4 MB**; pruning strips raw bodies while preserving minimal receipt). Tier 2 reverse-order background lazy sync with priority preemption on user scroll or recall.
-  - `project/<pid>/meta.json`: Local path mapping + Phase 6 `MetaId` & fingerprint (no separate `output/` folder).
+  - `project/<pid>/meta.json`: Local path mapping + Phase 8 `MetaId` & fingerprint (no separate `output/` folder).
   - Same-session switch `A → B`: lazy on Send from `current_context.jsonl`; fits B → send directly; exceeds B → B compacts at normal quality (never forces `EffortOff`, never calls A).
-  - `memory/` (Phase 5, 100% self-contained, L0 → L1 recall): `index.db` (L0 minimal core summary + `YYMMDD` + `mid` + `source_sid` provenance + FTS5), `journal.jsonl`, `YYMMDD/mem.xxxx.md` (L1 full detail, 4-char Base36 `mid`) + `YYMMDD/asset/` (independent media copies).
+  - `memory/` (Phase 6, 100% self-contained, L0 → L1 recall): `index.db` (L0 minimal core summary + `YYMMDD` + `mid` + `source_sid` provenance + FTS5), `journal.jsonl`, `YYMMDD/mem.xxxx.md` (L1 full detail, 4-char Base36 `mid`) + `YYMMDD/asset/` (independent media copies).
 - **4. Unified `DataWitty` Envelope & Strongly Typed ID Formats**:
   - `WittyDomain` (`uint8`, hard cap `0..64`) + `WittyKind` (`uint16`, 1,000 slots/domain; `WittyKindToDomain(kind) == domain`):
     - `0=System` (`0–999`), `1=Model` (`1000–1999`), `2=Session` (`2000–2999`), `3=Capsule` (`3000–3999`), `4=Harness` (`4000–4999`), `5=Tool` (`5000–5999`), `6=Memory` (`6000–6999`), `7=Fusion` (`7000–7999`), `8=Cloud` (`8000–8999`).
@@ -98,7 +106,7 @@ Follow Phase 1 discipline for every phase: **architecture mindmap + package/file
   - `SessionID`: 12-char lowercase Base36 (`[a-z0-9]`, `xxxx-xxxx-xxxx`, Windows NTFS case-insensitive safe, $36^{12} \approx 4.74 \times 10^{18}$).
   - `ProjectID` / `WorkspaceID`: 8-char lowercase Base36 (`xxxx-xxxx`, $36^8 \approx 2.82 \times 10^{12}$).
   - `MemoryID`: 4-char lowercase Base36 per day (`mem.xxxx.md`, $36^4 = 1,679,616$/day).
-  - Cloud `UserID` (Phase 6): 8-char case-sensitive Base62 (`[A-Za-z0-9]`, `xxxxxxxx`, $62^8 \approx 2.18 \times 10^{14}$).
+  - Cloud `UserID` (Phase 8): 8-char case-sensitive Base62 (`[A-Za-z0-9]`, `xxxxxxxx`, $62^8 \approx 2.18 \times 10^{14}$).
 - **5. Zero Vendor Leakage**: Both `core/session` and `core/capsule` consume `provider.ModelData` / `provider.Message` exclusively.
 
 ### Phase 8 Open-Core Sync Boundary

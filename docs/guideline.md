@@ -7,15 +7,15 @@
 
 ## 1. Scope & Migration Discipline
 
-- **Goal**: Rebuild `WittyCode` in pure Go and converge it with `WittyChat` into `WittyWorkGo` (Go core + CLI + Phase 8 Wails v3 desktop app) via an 8-phase Strangler-Fig migration.
+- **Goal**: Rebuild `WittyCode` in pure Go and converge it with `WittyChat` into `WittyWorkGo` (Go core + CLI + Phase 3–8 Wails v3 desktop app) via an 8-phase Strangler-Fig migration (Phases 1–7 complete pure-local parity; Phase 8 optional cloud sync & release).
 - **Zero Experimental Features in Phases 1–8**: Experimental explorations (such as 3-tier Soul/Workspace memory scope isolation and Workspace personas) stay parked outside Phases 1–8 in `docs/layout_spec.md` Appendix.
-- **Strangler-Fig Isolation (`temp/`)**: Keep all temporary Electron/Python bridge hooks (stdio frame bridge, loopback HTTP callbacks, Python bootstrap hooks, runtime-injected HTML cards) strictly inside `package temp` so Phase 8 deletes `temp/` cleanly with zero leftovers. Avoid modifying tracked files in the sibling legacy checkout (`../WittyCode`); discuss with Ryuji first if an unavoidable edge case arises.
+- **Strangler-Fig Isolation & Freeze (`temp/`)**: Keep all temporary Electron/Python bridge hooks strictly inside `package temp`. **`temp/` is frozen after Phase 1** (no new legacy UI patches; Phases 3–8 build all UI natively in Wails v3 `desktop/`), retained only as a legacy fallback/parity reference until `package temp` is cleanly deleted at the end of Phase 7. Avoid modifying tracked files in the sibling legacy checkout (`../WittyCode`); discuss with Ryuji first if an unavoidable edge case arises.
 
 ---
 
 ## 2. Pure-Go Dependency Discipline (`CGO_ENABLED=0`)
 
-- Keep `go.mod` strictly free of third-party dependencies, with **one explicitly approved pure-Go exception**: **`modernc.org/sqlite`** (starting Phase 2 for SQLite FTS5 `trigram` indexing & Phase 5 local memory sharing).
+- Keep `go.mod` strictly free of third-party dependencies, with **one explicitly approved pure-Go exception**: **`modernc.org/sqlite`** (starting Phase 2 for SQLite FTS5 `trigram` indexing & Phase 6 local memory sharing).
 - All OS-specific helpers (Windows Job Objects, Registry proxy/PATH lookup, process groups, sandbox guards) must cross-compile cleanly on `windows/amd64`, `darwin/arm64`, and `linux/amd64` with `CGO_ENABLED=0` via `*_windows.go` / `*_darwin.go` / `*_linux.go` / `*_unix.go` build-tag files.
 
 ---
@@ -24,7 +24,7 @@
 
 Full rules live in `docs/go_style_guide.md` and `docs/layout_spec.md`:
 - **No `internal/`**: Packages live directly under `core/` (`core` base + `core/<domain>/...`), strictly obeying the Layer 0→4 unidirectional DAG (zero import cycles; `core/cloud` has zero dependency on `core/provider`, `core/fusion`, or `core/memory`).
-- **Single Lowercase Singular Names**: All Go packages (`core`, `provider`, `capsule`, `session`, `harness`, `sandbox`, `tool`, `browser`, `screen`, `memory`, `cloud`, `fusion`, `desktop`) and `DataLocal` folders (`auth`, `cache`, `session`, `project`, `memory`, `log`, `asset`) use single lowercase singular English words. Plural folders exist only at repo root for non-build directories (`docs/`, `tests/`).
+- **Single Lowercase Singular Names**: All Go packages (`core`, `locale`, `provider`, `capsule`, `session`, `harness`, `sandbox`, `tool`, `browser`, `screen`, `memory`, `cloud`, `fusion`, `desktop`) and `DataLocal` folders (`auth`, `cache`, `session`, `project`, `memory`, `log`, `asset`) use single lowercase singular English words. Plural folders exist only at repo root for non-build directories (`docs/`, `tests/`).
 - **`.h`-Style Header + Consolidated Test**: Keep `<packageName>.go` crisp for core interfaces, domain constants, and sentinel errors, paired with one consolidated `<packageName>_test.go` per package using `// region ...` / `//endregion` sections.
 - **No `<packageName>_` Stutter**: Name files concisely in `snake_case.go` without repeating the parent package name (`capsule/shard.go`, `session/sse.go`, `cloud/qos.go` — never `capsule_shard.go`). Use `<submodule>_<role>.go` when clustering multi-file sub-modules inside a package (`core/data_local.go`, `core/data_witty.go`, `core/id_codec.go`, `acp/locate_windows.go`, `acp/locate_unix.go`).
 - **Constructors & Value-Type Operations**: Align primary structs with their file (`data_local.go` → `DataLocal`, `data_witty.go` → `DataWitty`), use `New<Type>` for constructors, and `<Type><Action>` for package-level validation/parsing/conversion helpers (`DataWittyValidate`, `SessionIDParse`, `SessionIDValidate`, `WittyKindToDomain`). All `*Validate` functions uniformly return `error`.
@@ -39,7 +39,15 @@ Full rules live in `docs/go_style_guide.md` and `docs/layout_spec.md`:
 
 ---
 
-## 5. Security, Crypto & Privacy Boundaries
+## 5. Localization (`core/locale`)
+
+- **No Hardcoded User-Facing Copy**: All user-facing UI labels, status messages, CLI output, and user-facing error texts must go through `core/locale` (`Router` + `Surface` index enum: `SurfaceCLI = 0`, `SurfaceDesktop = 1`, extensible for future frontends) using Markdown catalog keys (`core/locale/<surface>/<lang>.md`), never hardcoded natural-language literals.
+- **Language-Neutral Internals vs. Localized Boundaries**: Low-level packages (`core/provider`, storage/transport internals) remain language-neutral and return structured or sentinel errors for stable English diagnostics in logs; boundary layers return `*locale.Error` or format output via `Router.Text(surface, key, args...)` / `Router.FormatError(err)`.
+- **Catalog Parity Gate**: Within each surface directory, every `<lang>.md` catalog must match `en-US.md` in exact key set and `{arg}` placeholder set (enforced by `core/locale/locale_test.go`).
+
+---
+
+## 6. Security, Crypto & Privacy Boundaries
 
 - **Credentials**: Encrypt API keys and OAuth tokens via `SecretBox` (AES-256-GCM + HKDF-SHA256 + machine/user-bound salt + AAD purpose binding). No legacy DPAPI fallback.
 - **Claude OAuth Out of Scope**: Third-party subscription OAuth is unsupported by Anthropic; Claude runs via BYOK API / Bedrock / ACP CLIs.
@@ -49,7 +57,7 @@ Full rules live in `docs/go_style_guide.md` and `docs/layout_spec.md`:
 
 ---
 
-## 6. Git, LFS & Pre-Push Verification
+## 7. Git, LFS & Pre-Push Verification
 
 - **Git SHA-256 Object Format**: This repository uses `extensions.objectformat=sha256`. Always use `actions/checkout@v7` (or `>= v6`) in GitHub Actions workflows (`v4`/`v5` fail on SHA-256 remotes).
 - **Git LFS**: Configured in `.gitattributes` for binary assets (images, fonts, installers, archives).

@@ -31,6 +31,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"wittycode/core/locale"
 )
 
 // region Constants & Errors ------------------------------------------------
@@ -55,7 +57,8 @@ var (
 	// ErrBridgeClosed indicates an operation was attempted after bridge teardown.
 	ErrBridgeClosed = errors.New("desktop bridge closed")
 	// ErrTooManyCalls matches the localized overload message returned by desktop/ui/service.py.
-	ErrTooManyCalls = errors.New("后台请求过多。")
+	// ErrTooManyCalls 表示桌面端后台并发请求超限，通过 core/locale 路由到桌面词表渲染。
+	ErrTooManyCalls = locale.NewError(locale.SurfaceDesktop, "bridge.too_many_calls")
 	// ErrPythonDropped indicates the Python sidecar closed stdout before Electron closed stdin.
 	ErrPythonDropped = errors.New("python sidecar disconnected unexpectedly")
 )
@@ -144,7 +147,8 @@ type callbackServer struct {
 // Migrated capabilities register Go handlers via HandleCall and HandleCallback;
 // everything else passes transparently to the Python sidecar.
 type Bridge struct {
-	cfg Config
+	cfg    Config
+	locale *locale.Router
 
 	mu             sync.RWMutex
 	callHandlers   map[string]CallHandler
@@ -165,15 +169,27 @@ type Bridge struct {
 // region Constructors ------------------------------------------------------
 
 // NewBridge creates a Bridge ready for registering migrated Go handlers before Serve is called.
+// NewBridge 创建临时桌面桥接实例并挂载多语言路由器，供 Serve 前注册原生 Go RPC 处理器。
 func NewBridge(cfg Config) *Bridge {
+	router := cfg.Locale
+	if router == nil {
+		router = locale.MustNewRouter(ResolveLanguage(cfg.SettingsPath))
+	}
 	b := &Bridge{
 		cfg:          cfg,
+		locale:       router,
 		callHandlers: make(map[string]CallHandler),
 		callbackMux:  http.NewServeMux(),
 		pendingHost:  make(map[int64]hostWaiter),
 	}
 	b.callbackMux.HandleFunc("GET /health", handleCallbackHealth)
 	return b
+}
+
+// Locale returns the active multi-surface localization router owned by this Bridge.
+// Locale 返回当前 Bridge 持有的多端本地化路由器实例。
+func (b *Bridge) Locale() *locale.Router {
+	return b.locale
 }
 
 //endregion -----------------------------------------------------------------
@@ -535,7 +551,7 @@ func (b *Bridge) dispatchCall(
 			Kind:    "reply",
 			ID:      id,
 			OK:      false,
-			Payload: ErrTooManyCalls.Error(),
+			Payload: b.locale.FormatError(ErrTooManyCalls),
 		}
 		return eOut.writeJSON(overload)
 	}
@@ -554,7 +570,7 @@ func (b *Bridge) executeGoCall(
 			Kind:    "reply",
 			ID:      id,
 			OK:      false,
-			Payload: err.Error(),
+			Payload: b.locale.FormatError(err),
 		}
 		_ = eOut.writeJSON(reply)
 		return

@@ -26,6 +26,7 @@ import (
 	"strings"
 	"syscall"
 
+	"wittycode/core/locale"
 	"wittycode/core/provider"
 	"wittycode/core/provider/acp"
 	"wittycode/core/provider/api"
@@ -100,7 +101,7 @@ func parseArgs(args []string, stderr io.Writer) (cliOptions, error) {
 		return opts, nil
 	}
 	if pyModule != "desktop.ui.service_entry" {
-		return cliOptions{}, fmt.Errorf("parse args: unsupported -m target %q", pyModule)
+		return opts, locale.NewError(locale.SurfaceCLI, "cli.args.unsupported_module", locale.NewArg("target", pyModule))
 	}
 
 	opts.serviceMode = true
@@ -209,6 +210,8 @@ func buildProviderBundle(profileDir string, logger *log.Logger) (temp.ProviderBu
 func registerMigratedHandlers(bridge *temp.Bridge, cfg temp.Config, logger *log.Logger) func() {
 	profileDir := resolveProfileDir(cfg.SettingsPath)
 	bundle, cleanup := buildProviderBundle(profileDir, logger)
+	bundle.Locale = bridge.Locale()
+	bundle.SettingsPath = cfg.SettingsPath
 	temp.MountProviderHost(bridge, bundle)
 	return cleanup
 }
@@ -216,14 +219,19 @@ func registerMigratedHandlers(bridge *temp.Bridge, cfg temp.Config, logger *log.
 // run executes either the Electron launcher or the stdio backend host and returns the process exit code.
 // run 根据参数决定启动 Electron 桌面壳还是 stdio 后端宿主，并返回进程退出码。
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	router := locale.MustNewRouter(locale.BaseLanguage)
+
 	opts, err := parseArgs(args, stderr)
+	router.SetLanguage(temp.ResolveLanguage(opts.config.SettingsPath))
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		fmt.Fprintf(stderr, "wittycode: %v\n", err)
+		fmt.Fprintf(stderr, "wittycode: %s\n", router.FormatError(err))
 		return 2
 	}
+
+	opts.config.Locale = router
 
 	// Diagnostics must never touch stdout because Electron reserves stdout for binary frames.
 	logger := log.New(stderr, "[wittycode-go] ", log.LstdFlags)
@@ -232,7 +240,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if opts.serviceMode {
 		return runService(ctx, opts.config, stdin, stdout, logger)
 	}
-	return runLauncher(ctx, opts.config, stderr)
+	return runLauncher(ctx, opts.config, router, stderr)
 }
 
 // runService starts the Go stdio service host with core/provider mounted and proxies remaining RPCs to Python.
@@ -256,10 +264,10 @@ func runService(ctx context.Context, cfg temp.Config, stdin io.Reader, stdout io
 
 // runLauncher boots the legacy Electron window pointing --python back at this Go executable.
 // runLauncher 启动旧版 Electron 壳进程，并将 --python 指向当前 Go 可执行文件。
-func runLauncher(ctx context.Context, cfg temp.Config, stderr io.Writer) int {
+func runLauncher(ctx context.Context, cfg temp.Config, router *locale.Router, stderr io.Writer) int {
 	code, err := temp.LaunchElectron(ctx, cfg)
 	if err != nil {
-		fmt.Fprintf(stderr, "wittycode: %v\n", err)
+		fmt.Fprintf(stderr, "wittycode: %s\n", router.FormatError(err))
 		return 1
 	}
 	return code

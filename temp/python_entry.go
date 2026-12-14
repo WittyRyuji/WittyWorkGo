@@ -15,6 +15,7 @@ package temp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +25,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"wittycode/core/locale"
 )
 
 // region Constants ---------------------------------------------------------
@@ -60,6 +63,15 @@ import weakref
 legacy_root = os.environ.get("WITTYCODE_LEGACY_ROOT", "").strip()
 if legacy_root and legacy_root not in sys.path:
     sys.path.insert(0, legacy_root)
+
+_GO_LOCALE = json.loads(__WITTY_LOCALE_JSON__)
+
+
+def _loc(key, **kwargs):
+    text = _GO_LOCALE.get(key, key)
+    for name, val in kwargs.items():
+        text = text.replace("{" + name + "}", str(val))
+    return text
 
 
 def _install_go_provider_hook():
@@ -225,7 +237,7 @@ def _install_go_provider_hook():
                     native=native,
                     display=str(row.get("DisplayName") or native),
                     provider_id=GROK_PROVIDER_ID,
-                    provider_name="Grok 订阅",
+                    provider_name=_loc("provider.grok.subscription_name"),
                     kind="openai",
                     base_url=SUBSCRIPTION_URL,
                     window=window,
@@ -574,8 +586,8 @@ def _install_go_provider_hook():
                 if err_code == "expired_token":
                     raise TimeoutError
                 if err_code == "access_denied":
-                    raise GrokError("Grok 登录未授权。")
-                raise GrokError(f"无法完成 Grok 设备授权（HTTP {status}）。")
+                    raise GrokError(_loc("provider.grok.auth_denied"))
+                raise GrokError(_loc("provider.grok.device_auth_failed", status=status))
 
         GrokSubscription.specs = _go_grok_specs
         GrokSubscription.account = _go_grok_account
@@ -863,6 +875,17 @@ const antigravityCardScript = `<script id="wittycode-go-antigravity-card">
   if (window.__wittyAntigravityCardInstalled) return;
   window.__wittyAntigravityCardInstalled = true;
 
+  var LOCALE = window.__wittyDesktopLocale || __WITTY_DESKTOP_LOCALE__;
+  window.__wittyDesktopLocale = LOCALE;
+  function t(key, vars) {
+    var dict = window.__wittyDesktopLocale || LOCALE;
+    var text = Object.prototype.hasOwnProperty.call(dict, key) ? dict[key] : key;
+    if (!vars) return text;
+    return text.replace(/\{([a-z][a-z0-9_]*)\}/g, function (whole, name) {
+      return Object.prototype.hasOwnProperty.call(vars, name) ? String(vars[name]) : whole;
+    });
+  }
+
   var state = { cli: "missing", cliPath: "", path: "", enabled: true, models: [] };
   var busy = false;
   var loadedOnce = false;
@@ -895,19 +918,19 @@ const antigravityCardScript = `<script id="wittycode-go-antigravity-card">
     var found = state.cli === "found";
     var tone = busy ? "busy" : found ? "ok" : (state.path ? "warn" : "off");
     var statusText = busy
-      ? "正在检测…"
+      ? t("antigravity.status.checking")
       : found
-        ? "已检测到 agy · 通过标准 ACP（agy acp）连接"
+        ? t("antigravity.status.found")
         : state.path
-          ? "已保存的路径不可用 · 请清空恢复自动检测或修正路径"
-          : "没有找到 agy 命令行 · 不影响其他模型使用";
+          ? t("antigravity.status.invalid_path")
+          : t("antigravity.status.missing");
 
     var head = document.createElement("header");
     head.className = "pcard-head";
 
     var left = document.createElement("div");
     var title = document.createElement("h4");
-    title.textContent = "Antigravity CLI（ACP）";
+    title.textContent = t("antigravity.card.title");
     left.appendChild(title);
 
     var pstate = document.createElement("div");
@@ -924,7 +947,7 @@ const antigravityCardScript = `<script id="wittycode-go-antigravity-card">
     var recheckBtn = document.createElement("button");
     recheckBtn.type = "button";
     recheckBtn.className = "btn small";
-    recheckBtn.textContent = "重新检测";
+    recheckBtn.textContent = t("antigravity.action.recheck");
     recheckBtn.disabled = busy;
     recheckBtn.addEventListener("click", function () {
       refresh(true);
@@ -935,19 +958,19 @@ const antigravityCardScript = `<script id="wittycode-go-antigravity-card">
 
     var note1 = document.createElement("p");
     note1.className = "pcard-note";
-    note1.appendChild(document.createTextNode("使用本机 Antigravity CLI，通过标准 ACP（"));
+    note1.appendChild(document.createTextNode(t("antigravity.note.intro_before_cmd")));
     var c1 = document.createElement("code");
     c1.textContent = "agy acp";
     note1.appendChild(c1);
-    note1.appendChild(document.createTextNode("）连接，由 Go "));
+    note1.appendChild(document.createTextNode(t("antigravity.note.intro_after_cmd")));
     var c2 = document.createElement("code");
     c2.textContent = "core/provider/acp";
     note1.appendChild(c2);
-    note1.appendChild(document.createTextNode(" 无状态翻译流式事件。未登录时可先在终端运行 "));
+    note1.appendChild(document.createTextNode(t("antigravity.note.intro_after_pkg")));
     var c3 = document.createElement("code");
     c3.textContent = "agy acp --login";
     note1.appendChild(c3);
-    note1.appendChild(document.createTextNode(" 完成登录；WittyCode 不读取或复制其令牌。"));
+    note1.appendChild(document.createTextNode(t("antigravity.note.intro_after_login")));
     cardEl.appendChild(note1);
 
     var toggleRow = document.createElement("div");
@@ -955,10 +978,10 @@ const antigravityCardScript = `<script id="wittycode-go-antigravity-card">
     var toggleText = document.createElement("div");
     var toggleLabel = document.createElement("div");
     toggleLabel.className = "field-label";
-    toggleLabel.textContent = "在模型菜单中启用 Antigravity";
+    toggleLabel.textContent = t("antigravity.toggle.label");
     var toggleHint = document.createElement("div");
     toggleHint.className = "field-hint";
-    toggleHint.textContent = "关掉后只是隐藏，不会影响已打开的会话。";
+    toggleHint.textContent = t("antigravity.toggle.hint");
     toggleText.appendChild(toggleLabel);
     toggleText.appendChild(toggleHint);
     toggleRow.appendChild(toggleText);
@@ -967,7 +990,7 @@ const antigravityCardScript = `<script id="wittycode-go-antigravity-card">
     sw.type = "button";
     sw.setAttribute("role", "switch");
     sw.setAttribute("aria-checked", state.enabled ? "true" : "false");
-    sw.setAttribute("aria-label", "启用 Antigravity CLI");
+    sw.setAttribute("aria-label", t("antigravity.toggle.aria_label"));
     sw.className = "switch" + (state.enabled ? " on" : "");
     sw.disabled = busy;
     sw.appendChild(document.createElement("span"));
@@ -984,13 +1007,13 @@ const antigravityCardScript = `<script id="wittycode-go-antigravity-card">
     input.type = "text";
     input.className = "textin selectable mono antigravity-path-input";
     input.style.flex = "1";
-    input.placeholder = "自动检测 agy（留空自动查找，或粘贴 agy 可执行文件完整路径）";
+    input.placeholder = t("antigravity.path.placeholder");
     input.value = draftPath !== null ? draftPath : (state.path || "");
     input.disabled = busy;
     var saveBtn = document.createElement("button");
     saveBtn.type = "button";
     saveBtn.className = "btn small";
-    saveBtn.textContent = "保存路径";
+    saveBtn.textContent = t("antigravity.action.save_path");
     saveBtn.disabled = busy;
     saveBtn.addEventListener("click", function () {
       configure({ path: input.value.trim() });
@@ -1019,15 +1042,15 @@ const antigravityCardScript = `<script id="wittycode-go-antigravity-card">
       pathSpan.textContent = state.cliPath;
       meta.appendChild(pathSpan);
       if (Array.isArray(state.models) && state.models.length > 0) {
-        var names = state.models.map(function (m) { return m.displayName || m.id; }).join("、");
-        meta.appendChild(document.createTextNode(" · " + state.models.length + " 个模型：" + names));
+        var names = state.models.map(function (m) { return m.displayName || m.id; }).join(t("antigravity.meta.list_separator"));
+        meta.appendChild(document.createTextNode(t("antigravity.meta.models", { count: state.models.length, names: names })));
       }
       cardEl.appendChild(meta);
     }
 
     var note2 = document.createElement("p");
     note2.className = "pcard-note faint";
-    note2.textContent = "Antigravity 会话由外部 ACP CLI 执行。如尚未安装独立 CLI，安装后点击右上角「重新检测」或填写路径即可。";
+    note2.textContent = t("antigravity.note.footer");
     cardEl.appendChild(note2);
   }
 
@@ -1043,13 +1066,13 @@ const antigravityCardScript = `<script id="wittycode-go-antigravity-card">
           loadedOnce = true;
           if (isExplicit) {
             notice = val.cli === "found"
-              ? "已检测到 Antigravity CLI，模型列表已刷新。"
-              : "未检测到 agy 命令行，请确认已安装或手动指定路径。";
+              ? t("antigravity.notice.found_refreshed")
+              : t("antigravity.notice.not_found");
           }
         }
       })
       .catch(function (err) {
-        notice = "检测失败：" + (err && err.message ? err.message : String(err));
+        notice = t("antigravity.notice.check_failed", { detail: err && err.message ? err.message : String(err) });
       })
       .finally(function () {
         busy = false;
@@ -1069,21 +1092,21 @@ const antigravityCardScript = `<script id="wittycode-go-antigravity-card">
           loadedOnce = true;
           if ("enabled" in patch) {
             notice = !val.enabled
-              ? "已停用 Antigravity 模型；已打开的会话不被中断。"
+              ? t("antigravity.notice.disabled")
               : val.cli === "found"
-                ? "已启用 Antigravity CLI，正在刷新模型菜单。"
-                : "已开启开关，但尚未检测到 agy 命令行。";
+                ? t("antigravity.notice.enabled_refreshing")
+                : t("antigravity.notice.enabled_missing");
           } else if ("path" in patch) {
             notice = val.cli === "found"
-              ? "路径已保存，已检测到 Antigravity CLI。"
+              ? t("antigravity.notice.path_saved_found")
               : val.path
-                ? "路径已保存，但该位置找不到可执行文件。"
-                : "已恢复自动检测。";
+                ? t("antigravity.notice.path_saved_missing")
+                : t("antigravity.notice.auto_detect_restored");
           }
         }
       })
       .catch(function (err) {
-        notice = "保存失败：" + (err && err.message ? err.message : String(err));
+        notice = t("antigravity.notice.save_failed", { detail: err && err.message ? err.message : String(err) });
       })
       .finally(function () {
         busy = false;
@@ -1126,12 +1149,534 @@ const antigravityCardScript = `<script id="wittycode-go-antigravity-card">
     });
   }
 
+  window.addEventListener("wittycode:locale-changed", function (ev) {
+    if (ev && ev.detail && ev.detail.catalog) {
+      LOCALE = ev.detail.catalog;
+      window.__wittyDesktopLocale = LOCALE;
+      renderCard();
+    }
+  });
+
   function startObserver() {
     ensureCard();
     var observer = new MutationObserver(function () {
       ensureCard();
     });
     observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", startObserver);
+  } else {
+    startObserver();
+  }
+})();
+</script>`
+
+// interfaceSettingsScript injects a live Go-backed Interface Settings panel (language, color scheme,
+// UI & code fonts, font size, zoom scale, and core/locale live preview) into the temporary Electron HTML copy.
+// interfaceSettingsScript 在启动 Electron 时注入界面设置面板（语言、明暗配色、字体、字号、缩放与 core/locale 实时预览），零改动旧仓库。
+const interfaceSettingsScript = `<script id="wittycode-go-interface-settings">
+(function () {
+  if (window.__wittyInterfaceSettingsInstalled) return;
+  window.__wittyInterfaceSettingsInstalled = true;
+
+  var LOCALE = __WITTY_DESKTOP_LOCALE__;
+  window.__wittyDesktopLocale = LOCALE;
+
+  var state = {
+    settings: {
+      language: __WITTY_INITIAL_LANG__,
+      theme: "system",
+      fontFamily: "",
+      monoFontFamily: "",
+      fontSize: 15,
+      zoom: 1.0
+    },
+    languages: __WITTY_DESKTOP_LANGS__,
+    languageNames: __WITTY_DESKTOP_LANG_NAMES__,
+    catalog: LOCALE
+  };
+  var loadedOnce = false;
+  var busy = false;
+  var notice = "";
+  var panelEl = null;
+
+  var UI_FONT_OPTIONS = [
+    { value: "", key: "settings.interface.font_default" },
+    { value: "system-ui, -apple-system, 'Segoe UI', sans-serif", key: "settings.interface.font_system_ui" },
+    { value: "'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans CJK SC', sans-serif", key: "settings.interface.font_yahei" },
+    { value: "Georgia, 'Noto Serif CJK SC', 'Songti SC', serif", key: "settings.interface.font_serif" }
+  ];
+
+  var MONO_FONT_OPTIONS = [
+    { value: "", key: "settings.interface.mono_default" },
+    { value: "'Cascadia Mono', Consolas, 'Microsoft YaHei UI', monospace", key: "settings.interface.mono_cascadia" },
+    { value: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace", key: "settings.interface.mono_system" }
+  ];
+
+  function t(key, vars) {
+    var dict = window.__wittyDesktopLocale || LOCALE;
+    var text = Object.prototype.hasOwnProperty.call(dict, key) ? dict[key] : key;
+    if (!vars) return text;
+    return text.replace(/\{([a-z][a-z0-9_]*)\}/g, function (whole, name) {
+      return Object.prototype.hasOwnProperty.call(vars, name) ? String(vars[name]) : whole;
+    });
+  }
+
+  function envCmd() {
+    return window.wittycode && window.wittycode.commands && window.wittycode.commands["providers.envStatus"];
+  }
+
+  function callInterface(action, payload) {
+    var fn = envCmd();
+    if (!fn) return Promise.resolve(null);
+    var names = [action];
+    if (payload !== undefined) names.push(JSON.stringify(payload));
+    return fn({ names: names });
+  }
+
+  function clearChildren(el) {
+    while (el.firstChild) el.removeChild(el.firstChild);
+  }
+
+  function ensureBaseStyles() {
+    if (document.getElementById("wittycode-go-interface-style")) return;
+    var style = document.createElement("style");
+    style.id = "wittycode-go-interface-style";
+    style.textContent =
+      ".settings-scroll:has(.witty-interface-panel) > .field { display: none !important; }\n" +
+      ".witty-interface-panel { display: flex; flex-direction: column; gap: 16px; }\n" +
+      ".witty-if-select { width: 100%; max-width: 320px; height: 32px; padding: 0 10px; background: var(--bg); color: var(--fg); border: 1px solid var(--line-s); border-radius: 0; font: var(--fs-ui)/1 var(--font-sans); }\n" +
+      ".witty-if-range-row { display: flex; align-items: center; gap: 10px; max-width: 360px; }\n" +
+      ".witty-if-range-row input[type=range] { flex: 1; accent-color: var(--fg); }\n" +
+      ".witty-if-val { min-width: 48px; text-align: center; font: 700 12.5px var(--font-mono); font-variant-numeric: tabular-nums; }\n" +
+      ".witty-if-preview { padding: 12px 14px; border: 1px solid var(--line-s); background: var(--code-bg); display: flex; flex-direction: column; gap: 6px; }\n" +
+      ".witty-if-preview-title { font: 700 12.5px var(--font-sans); }\n" +
+      ".witty-if-preview-meta { font: 12px/1.5 var(--font-mono); color: var(--muted); }\n" +
+      ".witty-if-preview-sample { font: 13px/1.5 var(--font-sans); }\n" +
+      ".witty-if-footer { display: flex; align-items: center; gap: 12px; padding-top: 8px; border-top: 1px solid var(--line); }\n" +
+      ".witty-if-notice { font-size: 12px; color: var(--muted); }\n";
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function resolveThemeMode(choice) {
+    if (choice === "light" || choice === "dark") return choice;
+    if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+      return "dark";
+    }
+    return "light";
+  }
+
+  function applyVisuals() {
+    ensureBaseStyles();
+    var cfg = state.settings;
+    var root = document.documentElement;
+    var effectiveTheme = resolveThemeMode(cfg.theme);
+    if (root.getAttribute("data-theme") !== effectiveTheme) {
+      root.setAttribute("data-theme", effectiveTheme);
+    }
+
+    var fs = Number(cfg.fontSize) || 15;
+    if (fs < 12) fs = 12;
+    if (fs > 22) fs = 22;
+    var uiFS = Math.max(11, Math.round((fs - 1.5) * 2) / 2);
+    var codeFS = Math.max(11, fs - 2);
+
+    var varLines = [
+      "--fs-body: " + fs + "px !important;",
+      "--fs-ui: " + uiFS + "px !important;",
+      "--fs-code: " + codeFS + "px !important;"
+    ];
+    if (cfg.fontFamily) {
+      varLines.push("--font-sans: " + cfg.fontFamily + " !important;");
+    }
+    if (cfg.monoFontFamily) {
+      varLines.push("--font-mono: " + cfg.monoFontFamily + " !important;");
+    }
+
+    var varStyle = document.getElementById("wittycode-go-interface-vars");
+    if (!varStyle) {
+      varStyle = document.createElement("style");
+      varStyle.id = "wittycode-go-interface-vars";
+      (document.head || document.documentElement).appendChild(varStyle);
+    }
+    varStyle.textContent = ":root, html[data-fs] {\n  " + varLines.join("\n  ") + "\n}\n";
+
+    var z = Number(cfg.zoom) || 1.0;
+    if (z < 0.8) z = 0.8;
+    if (z > 1.5) z = 1.5;
+    root.style.zoom = Math.abs(z - 1.0) < 0.001 ? "" : String(z);
+  }
+
+  function applyServerState(res) {
+    if (!res || typeof res !== "object") return;
+    if (res.settings && typeof res.settings === "object") {
+      state.settings = res.settings;
+    }
+    if (Array.isArray(res.languages) && res.languages.length > 0) {
+      state.languages = res.languages;
+    }
+    if (res.languageNames && typeof res.languageNames === "object") {
+      state.languageNames = res.languageNames;
+    }
+    if (res.catalog && typeof res.catalog === "object") {
+      state.catalog = res.catalog;
+      LOCALE = res.catalog;
+      window.__wittyDesktopLocale = res.catalog;
+      window.dispatchEvent(new CustomEvent("wittycode:locale-changed", {
+        detail: { language: state.settings.language, catalog: res.catalog }
+      }));
+    }
+    applyVisuals();
+  }
+
+  function makeField(labelText, hintText, controlEl) {
+    var wrap = document.createElement("div");
+    wrap.className = "field";
+    var label = document.createElement("div");
+    label.className = "field-label";
+    label.textContent = labelText;
+    wrap.appendChild(label);
+    if (hintText) {
+      var hint = document.createElement("div");
+      hint.className = "field-hint";
+      hint.textContent = hintText;
+      wrap.appendChild(hint);
+    }
+    wrap.appendChild(controlEl);
+    return wrap;
+  }
+
+  function makeSeg(options, current, onPick) {
+    var seg = document.createElement("div");
+    seg.className = "seg";
+    options.forEach(function (opt) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = opt.id === current ? "on" : "";
+      btn.textContent = opt.label;
+      btn.disabled = busy;
+      btn.addEventListener("click", function () {
+        if (opt.id !== current) onPick(opt.id);
+      });
+      seg.appendChild(btn);
+    });
+    return seg;
+  }
+
+  function renderPanel() {
+    if (!panelEl) return;
+    clearChildren(panelEl);
+
+    var cfg = state.settings;
+    var heading = document.createElement("h3");
+    heading.className = "settings-section-title";
+    heading.textContent = t("settings.interface.title");
+    panelEl.appendChild(heading);
+
+    // 1. Language selector (from Go core/locale SurfaceDesktop languages).
+    var langOptions = (state.languages || ["en-US"]).map(function (code) {
+      var names = state.languageNames || {};
+      return { id: code, label: names[code] || code };
+    });
+    panelEl.appendChild(makeField(
+      t("settings.interface.language.label"),
+      t("settings.interface.language.hint"),
+      makeSeg(langOptions, cfg.language, function (lang) {
+        update({ language: lang });
+      })
+    ));
+
+    // 2. Color Scheme (system / light / dark).
+    var themeOptions = [
+      { id: "system", label: t("settings.interface.theme.system") },
+      { id: "light", label: t("settings.interface.theme.light") },
+      { id: "dark", label: t("settings.interface.theme.dark") }
+    ];
+    panelEl.appendChild(makeField(
+      t("settings.interface.theme.label"),
+      t("settings.interface.theme.hint"),
+      makeSeg(themeOptions, cfg.theme, function (theme) {
+        update({ theme: theme });
+      })
+    ));
+
+    // 3. Interface Font Family.
+    var uiSelect = document.createElement("select");
+    uiSelect.className = "witty-if-select";
+    uiSelect.disabled = busy;
+    UI_FONT_OPTIONS.forEach(function (opt) {
+      var o = document.createElement("option");
+      o.value = opt.value;
+      o.textContent = t(opt.key);
+      if (opt.value === (cfg.fontFamily || "")) o.selected = true;
+      uiSelect.appendChild(o);
+    });
+    uiSelect.addEventListener("change", function () {
+      update({ fontFamily: uiSelect.value });
+    });
+    panelEl.appendChild(makeField(
+      t("settings.interface.font_family.label"),
+      t("settings.interface.font_family.hint"),
+      uiSelect
+    ));
+
+    // 4. Code Font Family.
+    var monoSelect = document.createElement("select");
+    monoSelect.className = "witty-if-select";
+    monoSelect.disabled = busy;
+    MONO_FONT_OPTIONS.forEach(function (opt) {
+      var o = document.createElement("option");
+      o.value = opt.value;
+      o.textContent = t(opt.key);
+      if (opt.value === (cfg.monoFontFamily || "")) o.selected = true;
+      monoSelect.appendChild(o);
+    });
+    monoSelect.addEventListener("change", function () {
+      update({ monoFontFamily: monoSelect.value });
+    });
+    panelEl.appendChild(makeField(
+      t("settings.interface.mono_font.label"),
+      t("settings.interface.mono_font.hint"),
+      monoSelect
+    ));
+
+    // 5. Font Size (12px - 22px).
+    var fsRow = document.createElement("div");
+    fsRow.className = "witty-if-range-row";
+    var fsMinus = document.createElement("button");
+    fsMinus.type = "button";
+    fsMinus.className = "btn small";
+    fsMinus.textContent = "-";
+    fsMinus.disabled = busy || cfg.fontSize <= 12;
+    fsMinus.addEventListener("click", function () {
+      update({ fontSize: Math.max(12, (cfg.fontSize || 15) - 1) });
+    });
+    var fsSlider = document.createElement("input");
+    fsSlider.type = "range";
+    fsSlider.min = "12";
+    fsSlider.max = "22";
+    fsSlider.step = "1";
+    fsSlider.value = String(cfg.fontSize || 15);
+    fsSlider.disabled = busy;
+    var fsVal = document.createElement("span");
+    fsVal.className = "witty-if-val";
+    fsVal.textContent = String(cfg.fontSize || 15) + "px";
+    fsSlider.addEventListener("input", function () {
+      fsVal.textContent = fsSlider.value + "px";
+      state.settings.fontSize = Number(fsSlider.value);
+      applyVisuals();
+    });
+    fsSlider.addEventListener("change", function () {
+      update({ fontSize: Number(fsSlider.value) });
+    });
+    var fsPlus = document.createElement("button");
+    fsPlus.type = "button";
+    fsPlus.className = "btn small";
+    fsPlus.textContent = "+";
+    fsPlus.disabled = busy || cfg.fontSize >= 22;
+    fsPlus.addEventListener("click", function () {
+      update({ fontSize: Math.min(22, (cfg.fontSize || 15) + 1) });
+    });
+    fsRow.appendChild(fsMinus);
+    fsRow.appendChild(fsSlider);
+    fsRow.appendChild(fsVal);
+    fsRow.appendChild(fsPlus);
+    panelEl.appendChild(makeField(
+      t("settings.interface.font_size.label"),
+      t("settings.interface.font_size.hint"),
+      fsRow
+    ));
+
+    // 6. Zoom Scale (80% - 150%).
+    var zoomPct = Math.round((cfg.zoom || 1.0) * 100);
+    var zRow = document.createElement("div");
+    zRow.className = "witty-if-range-row";
+    var zMinus = document.createElement("button");
+    zMinus.type = "button";
+    zMinus.className = "btn small";
+    zMinus.textContent = "-";
+    zMinus.disabled = busy || zoomPct <= 80;
+    zMinus.addEventListener("click", function () {
+      update({ zoom: Math.max(80, zoomPct - 5) / 100 });
+    });
+    var zSlider = document.createElement("input");
+    zSlider.type = "range";
+    zSlider.min = "80";
+    zSlider.max = "150";
+    zSlider.step = "5";
+    zSlider.value = String(zoomPct);
+    zSlider.disabled = busy;
+    var zVal = document.createElement("span");
+    zVal.className = "witty-if-val";
+    zVal.textContent = String(zoomPct) + "%";
+    zSlider.addEventListener("input", function () {
+      zVal.textContent = zSlider.value + "%";
+      state.settings.zoom = Number(zSlider.value) / 100;
+      applyVisuals();
+    });
+    zSlider.addEventListener("change", function () {
+      update({ zoom: Number(zSlider.value) / 100 });
+    });
+    var zPlus = document.createElement("button");
+    zPlus.type = "button";
+    zPlus.className = "btn small";
+    zPlus.textContent = "+";
+    zPlus.disabled = busy || zoomPct >= 150;
+    zPlus.addEventListener("click", function () {
+      update({ zoom: Math.min(150, zoomPct + 5) / 100 });
+    });
+    zRow.appendChild(zMinus);
+    zRow.appendChild(zSlider);
+    zRow.appendChild(zVal);
+    zRow.appendChild(zPlus);
+    panelEl.appendChild(makeField(
+      t("settings.interface.zoom.label"),
+      t("settings.interface.zoom.hint"),
+      zRow
+    ));
+
+    // 7. Live core/locale verification readout.
+    var preview = document.createElement("div");
+    preview.className = "witty-if-preview";
+    var pTitle = document.createElement("div");
+    pTitle.className = "witty-if-preview-title";
+    pTitle.textContent = t("settings.interface.preview.label");
+    var pMeta = document.createElement("div");
+    pMeta.className = "witty-if-preview-meta";
+    pMeta.textContent = t("settings.interface.preview.hint", {
+      language: cfg.language,
+      count: Object.keys(window.__wittyDesktopLocale || LOCALE).length
+    });
+    var pSample = document.createElement("div");
+    pSample.className = "witty-if-preview-sample";
+    pSample.textContent = t("settings.interface.preview.sample", {
+      sample: t("provider.test.connected", { ms: 42 })
+    });
+    preview.appendChild(pTitle);
+    preview.appendChild(pMeta);
+    preview.appendChild(pSample);
+    panelEl.appendChild(preview);
+
+    // 8. Reset action + feedback notice.
+    var footer = document.createElement("div");
+    footer.className = "witty-if-footer";
+    var resetBtn = document.createElement("button");
+    resetBtn.type = "button";
+    resetBtn.className = "btn small";
+    resetBtn.textContent = t("settings.interface.reset");
+    resetBtn.disabled = busy;
+    resetBtn.addEventListener("click", function () {
+      update({ reset: true });
+    });
+    footer.appendChild(resetBtn);
+    if (notice) {
+      var nEl = document.createElement("span");
+      nEl.className = "witty-if-notice";
+      nEl.textContent = notice;
+      footer.appendChild(nEl);
+    }
+    panelEl.appendChild(footer);
+  }
+
+  function loadInitial() {
+    if (loadedOnce) return;
+    if (!envCmd()) return;
+    loadedOnce = true;
+    callInterface("__ui__:interface:get")
+      .then(function (res) {
+        if (res && res.settings) {
+          applyServerState(res);
+          renderPanel();
+        }
+      })
+      .catch(function () {
+        loadedOnce = false;
+      });
+  }
+
+  function update(patch) {
+    if (busy) return;
+    busy = true;
+    renderPanel();
+    callInterface("__ui__:interface:set", patch)
+      .then(function (res) {
+        if (res && res.settings) {
+          applyServerState(res);
+          notice = patch && patch.reset
+            ? t("settings.interface.reset_done")
+            : t("settings.interface.saved", { language: state.settings.language });
+        }
+      })
+      .catch(function (err) {
+        notice = t("settings.interface.save_failed", { detail: err && err.message ? err.message : String(err) });
+      })
+      .finally(function () {
+        busy = false;
+        renderPanel();
+      });
+  }
+
+  function isAppearanceTabOpen() {
+    var settings = document.querySelector(".settings");
+    if (!settings) return false;
+    var firstNav = settings.querySelector(".settings-nav .snav");
+    return !!(firstNav && firstNav.classList.contains("on"));
+  }
+
+  function ensurePanel() {
+    loadInitial();
+    if (!isAppearanceTabOpen()) {
+      if (panelEl && panelEl.parentNode) {
+        panelEl.parentNode.removeChild(panelEl);
+      }
+      panelEl = null;
+      return;
+    }
+    var scroll = document.querySelector(".settings .settings-scroll");
+    if (!scroll) return;
+    var existing = scroll.querySelector(".witty-interface-panel");
+    if (existing) {
+      panelEl = existing;
+      return;
+    }
+    panelEl = document.createElement("div");
+    panelEl.className = "witty-interface-panel";
+    scroll.appendChild(panelEl);
+    renderPanel();
+  }
+
+  if (window.matchMedia) {
+    var mq = window.matchMedia("(prefers-color-scheme: dark)");
+    if (mq && typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", function () {
+        if (state.settings.theme === "system") applyVisuals();
+      });
+    }
+  }
+
+  function startObserver() {
+    ensureBaseStyles();
+    ensurePanel();
+    var bootRetries = 0;
+    var bootTimer = setInterval(function () {
+      bootRetries++;
+      loadInitial();
+      if (loadedOnce || bootRetries >= 30) {
+        clearInterval(bootTimer);
+      }
+    }, 100);
+    var observer = new MutationObserver(function () {
+      ensurePanel();
+      if (loadedOnce && state.settings.theme !== "system") {
+        var desired = resolveThemeMode(state.settings.theme);
+        if (document.documentElement.getAttribute("data-theme") !== desired) {
+          document.documentElement.setAttribute("data-theme", desired);
+        }
+      }
+    });
+    observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-theme"] });
   }
 
   if (document.readyState === "loading") {
@@ -1367,6 +1912,9 @@ type Config struct {
 	CustomPythonScript string
 	// Stderr receives diagnostic logs emitted by the Python sidecar (defaults to os.Stderr).
 	Stderr io.Writer
+	// Locale supplies the shared multi-surface localization router (nil initializes from settings.json).
+	// Locale 提供共享的多端本地化路由器，为 nil 时按 settings.json 自动初始化。
+	Locale *locale.Router
 }
 
 // PythonProcess owns one running Python sidecar child process, its binary stdio pipes,
@@ -1537,7 +2085,7 @@ func ResolveLegacyRoot(override string) (string, error) {
 	}
 
 	if len(tried) == 0 {
-		return "", fmt.Errorf("locate legacy root: set --legacy-root or %s", EnvLegacyRoot)
+		return "", locale.NewError(locale.SurfaceCLI, "cli.launch.missing_legacy_root", locale.NewArg("env", EnvLegacyRoot))
 	}
 	return "", fmt.Errorf("locate legacy root: missing desktop/ui/service_entry.py in [%s]", strings.Join(tried, ", "))
 }
@@ -1571,7 +2119,7 @@ func ResolvePythonExe(override, legacyRoot string) (string, error) {
 		}
 	}
 
-	return "", fmt.Errorf("resolve python: interpreter not found, set --python or %s", EnvLegacyPython)
+	return "", locale.NewError(locale.SurfaceCLI, "cli.launch.missing_python", locale.NewArg("env", EnvLegacyPython))
 }
 
 // LaunchElectron starts the legacy Electron desktop window and passes the current Go
@@ -1582,18 +2130,28 @@ func LaunchElectron(ctx context.Context, cfg Config) (int, error) {
 		return 1, err
 	}
 
+	router := cfg.Locale
+	if router == nil {
+		router = locale.MustNewRouter(ResolveLanguage(cfg.SettingsPath))
+	}
+
 	hostDir := filepath.Join(legacyRoot, "desktop", "ui")
 	electronExe := filepath.Join(hostDir, "node_modules", "electron", "dist", electronBinaryName())
 	entryJS := filepath.Join(hostDir, "build", "entry.js")
 	if !isFile(electronExe) || !isFile(entryJS) {
-		return 1, fmt.Errorf("launch electron: missing built host (%s or %s)", electronExe, entryJS)
+		return 1, router.Error(
+			locale.SurfaceCLI,
+			"cli.launch.missing_electron_host",
+			locale.NewArg("exe", electronExe),
+			locale.NewArg("entry", entryJS),
+		)
 	}
 
 	pageFile, err := resolvePageFile(cfg.PageFile, legacyRoot)
 	if err != nil {
 		return 1, err
 	}
-	patchedPage, cleanupPage, err := preparePatchedPageFile(pageFile)
+	patchedPage, cleanupPage, err := preparePatchedPageFile(pageFile, router)
 	if err == nil {
 		defer cleanupPage()
 		pageFile = patchedPage
@@ -1682,7 +2240,11 @@ func resolveSidecarRoot(cfg Config) (string, error) {
 func buildSidecarCmd(pythonExe, legacyRoot string, cfg Config, bridgeURL, bridgeToken string) (*exec.Cmd, string, error) {
 	script := cfg.CustomPythonScript
 	if script == "" {
-		script = bootstrapScript
+		router := cfg.Locale
+		if router == nil {
+			router = locale.MustNewRouter(ResolveLanguage(cfg.SettingsPath))
+		}
+		script = renderBootstrapScript(router)
 	}
 
 	tmp, err := os.CreateTemp("", "wittycode-sidecar-*.py")
@@ -1774,18 +2336,131 @@ func probePython(raw string) (string, bool) {
 	return "", false
 }
 
-// preparePatchedPageFile injects the runtime Antigravity ACP card and ProviderEditor effort-filter scripts
-// into a temporary copy of index.html so the legacy desktop/ui_dist/index.html stays completely unmodified on disk.
-// preparePatchedPageFile 将 Antigravity ACP 卡片与 API 编辑页思考档位过滤脚本注入 index.html 临时副本，零改动旧仓库。
-func preparePatchedPageFile(origPageFile string) (string, func(), error) {
+// ResolveLanguage reads the optional language preference from settings.json (interface.language or top-level language),
+// defaulting to locale.BaseLanguage ("en-US") when unset or set to "auto".
+// ResolveLanguage 从 settings.json 读取语言偏好（优先 interface.language，兼容顶层 language），未配置时默认使用基准语言 en-US。
+func ResolveLanguage(settingsPath string) string {
+	candidate := strings.TrimSpace(settingsPath)
+	if candidate == "" {
+		candidate = strings.TrimSpace(os.Getenv(EnvSettings))
+	}
+	if candidate == "" {
+		if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+			candidate = filepath.Join(cfgDir, "WittyCode", "settings.json")
+		}
+	}
+	if candidate == "" {
+		return locale.BaseLanguage
+	}
+	raw, err := os.ReadFile(candidate)
+	if err != nil {
+		return locale.BaseLanguage
+	}
+	var doc struct {
+		Language  string `json:"language"`
+		Interface *struct {
+			Language string `json:"language"`
+		} `json:"interface"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return locale.BaseLanguage
+	}
+	lang := ""
+	if doc.Interface != nil {
+		lang = strings.TrimSpace(doc.Interface.Language)
+	}
+	if lang == "" {
+		lang = strings.TrimSpace(doc.Language)
+	}
+	if lang == "" || strings.EqualFold(lang, "auto") {
+		return locale.BaseLanguage
+	}
+	return lang
+}
+
+// renderBootstrapScript hydrates the sidecar Python bootstrap script with Desktop catalog entries from router.
+// renderBootstrapScript 将 router 中的桌面端词表注入临时 Python 引导脚本，消除侧车内硬编码提示文案。
+func renderBootstrapScript(router *locale.Router) string {
+	if router == nil {
+		router = locale.MustNewRouter(locale.BaseLanguage)
+	}
+	rawCatalog, err := router.CatalogJSON(locale.SurfaceDesktop, router.Language())
+	if err != nil {
+		rawCatalog = []byte("{}")
+	}
+	quoted, err := json.Marshal(string(rawCatalog))
+	if err != nil {
+		quoted = []byte(`"{}"`)
+	}
+	return strings.Replace(bootstrapScript, "__WITTY_LOCALE_JSON__", string(quoted), 1)
+}
+
+// renderAntigravityCardScript injects the active Desktop locale JSON catalog into the Antigravity UI card script.
+// renderAntigravityCardScript 将当前激活语言的桌面端词表 JSON 注入 Antigravity 卡片脚本。
+func renderAntigravityCardScript(router *locale.Router) string {
+	if router == nil {
+		router = locale.MustNewRouter(locale.BaseLanguage)
+	}
+	rawCatalog, err := router.CatalogJSON(locale.SurfaceDesktop, router.Language())
+	if err != nil {
+		rawCatalog = []byte("{}")
+	}
+	return strings.Replace(antigravityCardScript, "__WITTY_DESKTOP_LOCALE__", string(rawCatalog), 1)
+}
+
+// renderInterfaceSettingsScript hydrates the Interface Settings panel script with active catalog and language list.
+// renderInterfaceSettingsScript 将当前激活词表、语言标签与可用桌面语言列表注入界面设置脚本。
+func renderInterfaceSettingsScript(router *locale.Router) string {
+	if router == nil {
+		router = locale.MustNewRouter(locale.BaseLanguage)
+	}
+	rawCatalog, err := router.CatalogJSON(locale.SurfaceDesktop, router.Language())
+	if err != nil {
+		rawCatalog = []byte("{}")
+	}
+	langJSON, err := json.Marshal(router.Language())
+	if err != nil {
+		langJSON = []byte(`"en-US"`)
+	}
+	langs := router.Languages(locale.SurfaceDesktop)
+	langsJSON, err := json.Marshal(langs)
+	if err != nil {
+		langsJSON = []byte(`["en-US"]`)
+	}
+	langNames := make(map[string]string, len(langs))
+	for _, code := range langs {
+		name := router.TextIn(locale.SurfaceDesktop, code, "meta.language_name")
+		if name == "meta.language_name" {
+			name = code
+		}
+		langNames[code] = name
+	}
+	langNamesJSON, err := json.Marshal(langNames)
+	if err != nil {
+		langNamesJSON = []byte(`{}`)
+	}
+	out := strings.Replace(interfaceSettingsScript, "__WITTY_DESKTOP_LOCALE__", string(rawCatalog), 1)
+	out = strings.Replace(out, "__WITTY_INITIAL_LANG__", string(langJSON), 1)
+	out = strings.Replace(out, "__WITTY_DESKTOP_LANGS__", string(langsJSON), 1)
+	out = strings.Replace(out, "__WITTY_DESKTOP_LANG_NAMES__", string(langNamesJSON), 1)
+	return out
+}
+
+// preparePatchedPageFile injects the runtime Interface Settings, Antigravity ACP card, and ProviderEditor effort-filter
+// scripts into a temporary copy of index.html so legacy desktop/ui_dist/index.html stays completely unmodified on disk.
+// preparePatchedPageFile 将界面设置面板、Antigravity ACP 卡片与 API 思考档位过滤脚本注入 index.html 临时副本，零改动旧仓库。
+func preparePatchedPageFile(origPageFile string, router *locale.Router) (string, func(), error) {
 	raw, err := os.ReadFile(origPageFile)
 	if err != nil {
 		return "", func() {}, err
 	}
 	html := string(raw)
 	var scripts []string
+	if !strings.Contains(html, `id="wittycode-go-interface-settings"`) {
+		scripts = append(scripts, renderInterfaceSettingsScript(router))
+	}
 	if !strings.Contains(html, `id="wittycode-go-antigravity-card"`) {
-		scripts = append(scripts, antigravityCardScript)
+		scripts = append(scripts, renderAntigravityCardScript(router))
 	}
 	if !strings.Contains(html, `id="wittycode-go-editor-efforts"`) {
 		scripts = append(scripts, editorEffortsScript)
@@ -1833,7 +2508,7 @@ func resolvePageFile(override, legacyRoot string) (string, error) {
 	}
 
 	if !isFile(pageFile) {
-		return "", fmt.Errorf("launch electron: missing built page %s", pageFile)
+		return "", locale.NewError(locale.SurfaceCLI, "cli.launch.missing_page", locale.NewArg("path", pageFile))
 	}
 	return pageFile, nil
 }

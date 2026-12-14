@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"wittycode/core/locale"
 	"wittycode/core/provider"
 	"wittycode/core/provider/acp"
 	"wittycode/core/provider/api"
@@ -38,7 +39,7 @@ import (
 
 // envRefExtractPattern extracts variable names from "${VAR}" strings in provider drafts.
 // envRefExtractPattern 从设置页传入的 "${VAR}" 字符串中提取环境变量名。
-var envRefExtractPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+var envRefExtractPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)}`)
 
 //endregion -----------------------------------------------------------------
 // region Structs -----------------------------------------------------------
@@ -52,7 +53,9 @@ type ProviderBundle struct {
 	Grok          *grok.Client
 	ACP           *acp.Host
 	HTTP          *provider.HTTPClient
+	Locale        *locale.Router
 	ProfileDir    string
+	SettingsPath  string
 	SpecCachePath string
 	SpecSourceURL string
 }
@@ -69,6 +72,8 @@ type callSignatureEntry struct {
 type providerHost struct {
 	bridge *Bridge
 	bundle ProviderBundle
+	router *locale.Router
+	loc    *locale.Locale
 
 	catalogVersion atomic.Int64
 	specSyncing    atomic.Bool
@@ -87,6 +92,40 @@ type providerHost struct {
 	antigravityEnabled   bool
 	antigravityPath      string
 	antigravityPrefsPath string
+	settingsPath         string
+	interfaceCfg         interfaceSettings
+}
+
+// interfaceSettings holds user-configurable UI presentation preferences persisted in settings.json.
+// interfaceSettings 保存持久化到 settings.json "interface" 节的界面显示偏好（语言、明暗配色、字体、字号与缩放）。
+type interfaceSettings struct {
+	Language       string  `json:"language"`
+	Theme          string  `json:"theme"`
+	FontFamily     string  `json:"fontFamily"`
+	MonoFontFamily string  `json:"monoFontFamily"`
+	FontSize       int     `json:"fontSize"`
+	Zoom           float64 `json:"zoom"`
+}
+
+// interfaceSettingsPatch carries optional field updates submitted by the Interface Settings UI.
+// interfaceSettingsPatch 承载界面设置面板提交的增量更新字段（nil 表示保持原值不变）。
+type interfaceSettingsPatch struct {
+	Language       *string  `json:"language,omitempty"`
+	Theme          *string  `json:"theme,omitempty"`
+	FontFamily     *string  `json:"fontFamily,omitempty"`
+	MonoFontFamily *string  `json:"monoFontFamily,omitempty"`
+	FontSize       *int     `json:"fontSize,omitempty"`
+	Zoom           *float64 `json:"zoom,omitempty"`
+	Reset          bool     `json:"reset,omitempty"`
+}
+
+// interfaceStateView returns active interface settings, supported Desktop languages, and the active catalog.
+// interfaceStateView 返回当前界面设置、桌面端可用语言列表与当前语言词表，支撑界面即时热切换。
+type interfaceStateView struct {
+	Settings      interfaceSettings `json:"settings"`
+	Languages     []string          `json:"languages"`
+	LanguageNames map[string]string `json:"languageNames"`
+	Catalog       map[string]string `json:"catalog"`
 }
 
 // chatGPTPrefsFile persists ChatGPT Plan UI toggle preferences inside the profile directory.
@@ -409,16 +448,32 @@ func MountProviderHost(bridge *Bridge, bundle ProviderBundle) {
 		return
 	}
 
+	router := bundle.Locale
+	if router == nil {
+		router = bridge.Locale()
+	}
+	if router == nil {
+		router = locale.MustNewRouter(locale.BaseLanguage)
+	}
+
 	h := &providerHost{
 		bridge:             bridge,
 		bundle:             bundle,
+		router:             router,
+		loc:                locale.MustNewLocale(router, locale.SurfaceDesktop),
 		sigCache:           make(map[string]callSignatureEntry),
 		discoveredEfforts:  make(map[string]modelEffortsView),
 		gptEnabled:         true,
 		gptWelcomed:        false,
 		antigravityEnabled: true,
+		interfaceCfg:       defaultInterfaceSettings(),
 	}
 	h.catalogVersion.Store(1)
+	h.settingsPath = strings.TrimSpace(bundle.SettingsPath)
+	if h.settingsPath == "" && strings.TrimSpace(bundle.ProfileDir) != "" {
+		h.settingsPath = filepath.Join(bundle.ProfileDir, "settings.json")
+	}
+	h.loadInterfaceSettings()
 	if strings.TrimSpace(bundle.ProfileDir) != "" {
 		h.gptPrefsPath = filepath.Join(bundle.ProfileDir, "chatgpt_prefs.json")
 		h.loadGPTPrefs()
@@ -465,9 +520,8 @@ func MountProviderHost(bridge *Bridge, bundle ProviderBundle) {
 	if bundle.ACP != nil {
 		h.mountAntigravityRPCs()
 	}
-	if bundle.API != nil || bundle.ACP != nil {
-		h.mountEnvStatusTunnelRPC()
-	}
+	h.mountInterfaceRPCs()
+	h.mountEnvStatusTunnelRPC()
 
 	// Authenticated loopback HTTP callbacks for Python sidecar sync & inference.
 	bridge.HandleCallback("GET /v1/provider/status", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -503,8 +557,8 @@ func MountProviderHost(bridge *Bridge, bundle ProviderBundle) {
 //endregion -----------------------------------------------------------------
 // region ChatGPT Plan RPC Handlers -----------------------------------------
 
-// mountChatGPTRPCs registers chatgpt.* desktop commands directly onto Go's core/provider/gpt.
-// mountChatGPTRPCs 将 chatgpt.* 桌面命令直接绑定到 Go 版 core/provider/gpt（恒定输出 available=true）。
+// mountChatGPTRPCs registers ChatGPT.* desktop commands directly onto Go's core/provider/gpt.
+// mountChatGPTRPCs 将 ChatGPT.* 桌面命令直接绑定到 Go 版 core/provider/gpt（恒定输出 available=true）。
 func (h *providerHost) mountChatGPTRPCs() {
 	h.bridge.HandleCall("chatgpt.account", func(_ context.Context, _ json.RawMessage) (any, error) {
 		return h.chatGPTView(), nil
@@ -565,7 +619,7 @@ func (h *providerHost) mountChatGPTRPCs() {
 			ClientID string `json:"clientId"`
 		}
 		if err := json.Unmarshal(params, &req); err != nil || strings.TrimSpace(req.ClientID) == "" {
-			return nil, errors.New("缺少 clientId")
+			return nil, h.loc.Error("provider.chatgpt.missing_client_id")
 		}
 		if err := h.bundle.GPT.UseAccount(req.ClientID); err != nil {
 			return nil, err
@@ -885,7 +939,7 @@ func (h *providerHost) mountProviderEditorRPCs() {
 			Draft providerDraftPayload `json:"draft"`
 		}
 		if err := json.Unmarshal(params, &req); err != nil {
-			return providerTestResult{OK: false, Text: "配置格式不正确。"}, nil
+			return providerTestResult{OK: false, Text: h.loc.Text("provider.config.invalid_format")}, nil
 		}
 		return h.handleProviderTest(ctx, req.Draft), nil
 	})
@@ -895,7 +949,7 @@ func (h *providerHost) mountProviderEditorRPCs() {
 			Draft providerDraftPayload `json:"draft"`
 		}
 		if err := json.Unmarshal(params, &req); err != nil {
-			return nil, errors.New("配置格式不正确。")
+			return nil, h.loc.Error("provider.config.invalid_format")
 		}
 		return h.handleProviderListModels(ctx, req.Draft)
 	})
@@ -905,7 +959,7 @@ func (h *providerHost) mountProviderEditorRPCs() {
 			Draft providerDraftPayload `json:"draft"`
 		}
 		if err := json.Unmarshal(params, &req); err != nil {
-			return nil, errors.New("配置格式不正确。")
+			return nil, h.loc.Error("provider.config.invalid_format")
 		}
 		return h.handleProviderSave(req.Draft)
 	})
@@ -915,7 +969,7 @@ func (h *providerHost) mountProviderEditorRPCs() {
 			ID string `json:"id"`
 		}
 		if err := json.Unmarshal(params, &req); err != nil || strings.TrimSpace(req.ID) == "" {
-			return nil, errors.New("缺少 Provider ID。")
+			return nil, h.loc.Error("provider.config.missing_id")
 		}
 		if err := h.bundle.API.RemoveProvider(req.ID); err != nil {
 			return nil, err
@@ -946,7 +1000,7 @@ func (h *providerHost) mountEnvStatusTunnelRPC() {
 				}
 				if len(req.Names) > 1 {
 					if err := json.Unmarshal([]byte(req.Names[1]), &cfg); err != nil {
-						return nil, errors.New("Antigravity 配置参数格式无效。")
+						return nil, h.loc.Error("provider.antigravity.invalid_config")
 					}
 				}
 				return h.configureAntigravity(ctx, cfg.Enabled, cfg.Path), nil
@@ -954,10 +1008,20 @@ func (h *providerHost) mountEnvStatusTunnelRPC() {
 				var q modelEffortsQuery
 				if len(req.Names) > 1 {
 					if err := json.Unmarshal([]byte(req.Names[1]), &q); err != nil {
-						return nil, errors.New("模型思考档位查询参数无效。")
+						return nil, h.loc.Error("provider.model.invalid_efforts_query")
 					}
 				}
 				return h.resolveEditorModelEfforts(q), nil
+			case "__ui__:interface:get":
+				return h.interfaceView(), nil
+			case "__ui__:interface:set":
+				var patch interfaceSettingsPatch
+				if len(req.Names) > 1 {
+					if err := json.Unmarshal([]byte(req.Names[1]), &patch); err != nil {
+						return nil, h.loc.Error("settings.interface.invalid_payload")
+					}
+				}
+				return h.updateInterfaceSettings(patch)
 			}
 		}
 		if h.bundle.API == nil {
@@ -984,10 +1048,208 @@ func (h *providerHost) mountAntigravityRPCs() {
 			Path    *string `json:"path"`
 		}
 		if err := json.Unmarshal(params, &req); err != nil {
-			return nil, errors.New("Antigravity 配置参数格式无效。")
+			return nil, h.loc.Error("provider.antigravity.invalid_config")
 		}
 		return h.configureAntigravity(ctx, req.Enabled, req.Path), nil
 	})
+}
+
+// mountInterfaceRPCs registers native interface.get and interface.set desktop RPCs backed by core/locale and settings.json.
+// mountInterfaceRPCs 注册原生 interface.get 与 interface.set 桌面命令，联动 core/locale 与 settings.json 持久化。
+func (h *providerHost) mountInterfaceRPCs() {
+	h.bridge.HandleCall("interface.get", func(_ context.Context, _ json.RawMessage) (any, error) {
+		return h.interfaceView(), nil
+	})
+
+	h.bridge.HandleCall("interface.set", func(_ context.Context, params json.RawMessage) (any, error) {
+		var patch interfaceSettingsPatch
+		if err := json.Unmarshal(params, &patch); err != nil {
+			return nil, h.loc.Error("settings.interface.invalid_payload")
+		}
+		return h.updateInterfaceSettings(patch)
+	})
+}
+
+// defaultInterfaceSettings returns the canonical default interface preferences (en-US, system theme, 15px, 100% zoom).
+// defaultInterfaceSettings 返回标准默认界面设置（基准语言 en-US、跟随系统主题、15px 字号与 100% 缩放）。
+func defaultInterfaceSettings() interfaceSettings {
+	return interfaceSettings{
+		Language:       locale.BaseLanguage,
+		Theme:          "system",
+		FontFamily:     "",
+		MonoFontFamily: "",
+		FontSize:       15,
+		Zoom:           1.0,
+	}
+}
+
+// normalizeInterfaceSettings clamps numeric ranges and validates language and theme values.
+// normalizeInterfaceSettings 校验并规范化语言、明暗主题、字体名长度、字号与缩放比例边界。
+func (h *providerHost) normalizeInterfaceSettings(cfg interfaceSettings) interfaceSettings {
+	def := defaultInterfaceSettings()
+	cfg.Language = h.router.ResolveLanguage(locale.SurfaceDesktop, cfg.Language)
+	switch strings.ToLower(strings.TrimSpace(cfg.Theme)) {
+	case "light", "dark", "system":
+		cfg.Theme = strings.ToLower(strings.TrimSpace(cfg.Theme))
+	default:
+		cfg.Theme = def.Theme
+	}
+	cfg.FontFamily = strings.TrimSpace(cfg.FontFamily)
+	if len(cfg.FontFamily) > 200 {
+		cfg.FontFamily = cfg.FontFamily[:200]
+	}
+	cfg.MonoFontFamily = strings.TrimSpace(cfg.MonoFontFamily)
+	if len(cfg.MonoFontFamily) > 200 {
+		cfg.MonoFontFamily = cfg.MonoFontFamily[:200]
+	}
+	if cfg.FontSize == 0 {
+		cfg.FontSize = def.FontSize
+	} else if cfg.FontSize < 12 {
+		cfg.FontSize = 12
+	} else if cfg.FontSize > 22 {
+		cfg.FontSize = 22
+	}
+	if cfg.Zoom == 0 {
+		cfg.Zoom = def.Zoom
+	} else if cfg.Zoom < 0.80 {
+		cfg.Zoom = 0.80
+	} else if cfg.Zoom > 1.50 {
+		cfg.Zoom = 1.50
+	}
+	return cfg
+}
+
+// loadInterfaceSettings reads interface preferences from settings.json (if present) and aligns the active locale router.
+// loadInterfaceSettings 从 settings.json 读取界面偏好并同步到当前多语言路由器。
+func (h *providerHost) loadInterfaceSettings() {
+	cfg := defaultInterfaceSettings()
+	if h.settingsPath != "" {
+		if raw, err := os.ReadFile(h.settingsPath); err == nil {
+			var doc struct {
+				Language  string             `json:"language"`
+				Interface *interfaceSettings `json:"interface"`
+			}
+			if json.Unmarshal(raw, &doc) == nil {
+				if doc.Interface != nil {
+					cfg = *doc.Interface
+				}
+				if strings.TrimSpace(cfg.Language) == "" && strings.TrimSpace(doc.Language) != "" {
+					cfg.Language = doc.Language
+				}
+			}
+		}
+	}
+	cfg = h.normalizeInterfaceSettings(cfg)
+
+	h.prefsMu.Lock()
+	h.interfaceCfg = cfg
+	h.prefsMu.Unlock()
+	h.router.SetLanguage(cfg.Language)
+}
+
+// interfaceView builds a snapshot of current interface settings, available Desktop languages, and active catalog.
+// interfaceView 构造当前界面偏好、桌面端可选语言列表及激活词表的完整视图快照。
+func (h *providerHost) interfaceView() interfaceStateView {
+	h.prefsMu.Lock()
+	cfg := h.interfaceCfg
+	h.prefsMu.Unlock()
+
+	langs := h.router.Languages(locale.SurfaceDesktop)
+	langNames := make(map[string]string, len(langs))
+	for _, code := range langs {
+		name := h.router.TextIn(locale.SurfaceDesktop, code, "meta.language_name")
+		if name == "meta.language_name" {
+			name = code
+		}
+		langNames[code] = name
+	}
+
+	return interfaceStateView{
+		Settings:      cfg,
+		Languages:     langs,
+		LanguageNames: langNames,
+		Catalog:       h.router.Catalog(locale.SurfaceDesktop, cfg.Language),
+	}
+}
+
+// updateInterfaceSettings applies patch, switches the live locale router immediately, and persists settings.json atomically.
+// updateInterfaceSettings 合并界面设置增量补丁、热切换 Go 侧多语言路由器并原子写回 settings.json。
+func (h *providerHost) updateInterfaceSettings(patch interfaceSettingsPatch) (interfaceStateView, error) {
+	h.prefsMu.Lock()
+	next := h.interfaceCfg
+	if patch.Reset {
+		next = defaultInterfaceSettings()
+	} else {
+		if patch.Language != nil {
+			next.Language = *patch.Language
+		}
+		if patch.Theme != nil {
+			next.Theme = *patch.Theme
+		}
+		if patch.FontFamily != nil {
+			next.FontFamily = *patch.FontFamily
+		}
+		if patch.MonoFontFamily != nil {
+			next.MonoFontFamily = *patch.MonoFontFamily
+		}
+		if patch.FontSize != nil {
+			next.FontSize = *patch.FontSize
+		}
+		if patch.Zoom != nil {
+			next.Zoom = *patch.Zoom
+		}
+	}
+	next = h.normalizeInterfaceSettings(next)
+	settingsPath := h.settingsPath
+	if settingsPath != "" {
+		if err := saveInterfaceSettingsFile(settingsPath, next); err != nil {
+			h.prefsMu.Unlock()
+			return interfaceStateView{}, h.loc.WrapError(err, "settings.interface.save_failed", locale.NewArg("detail", err.Error()))
+		}
+	}
+	h.interfaceCfg = next
+	h.prefsMu.Unlock()
+
+	h.router.SetLanguage(next.Language)
+	return h.interfaceView(), nil
+}
+
+// saveInterfaceSettingsFile merges interface settings into settings.json without discarding unrelated legacy fields.
+// saveInterfaceSettingsFile 将界面设置合并写回 settings.json（保留原有其他设置字段）并通过临时文件原子替换。
+func saveInterfaceSettingsFile(path string, cfg interfaceSettings) error {
+	doc := make(map[string]json.RawMessage)
+	if raw, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(raw)) != "" {
+		_ = json.Unmarshal(raw, &doc)
+	}
+	ifaceBytes, err := json.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("encode interface settings: %w", err)
+	}
+	langBytes, err := json.Marshal(cfg.Language)
+	if err != nil {
+		return fmt.Errorf("encode interface language: %w", err)
+	}
+	doc["interface"] = ifaceBytes
+	doc["language"] = langBytes
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create settings dir: %w", err)
+	}
+	payload, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal settings.json: %w", err)
+	}
+	payload = append(payload, '\n')
+
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, payload, 0o600); err != nil {
+		return fmt.Errorf("write settings temp file: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("replace settings.json: %w", err)
+	}
+	return nil
 }
 
 // isAntigravityEnabled returns whether the Antigravity ACP models toggle is enabled.
@@ -1189,21 +1451,21 @@ func (h *providerHost) handleEnrichWindowsHTTP(w http.ResponseWriter, r *http.Re
 func (h *providerHost) handleProviderTest(ctx context.Context, draft providerDraftPayload) providerTestResult {
 	kind := api.RouteKind(strings.TrimSpace(draft.Kind))
 	if kind == api.RouteBedrock {
-		return providerTestResult{OK: false, Text: "Bedrock 请先保存后直接发送一条消息测试（会自动验证 AWS 凭据与区域）。"}
+		return providerTestResult{OK: false, Text: h.loc.Text("provider.test.bedrock_save_first")}
 	}
 	apiKey, err := h.resolveDraftKey(draft)
 	if err != nil {
-		return providerTestResult{OK: false, Text: err.Error()}
+		return providerTestResult{OK: false, Text: h.loc.FormatError(err)}
 	}
 	headers := draftHeadersWithAuth(draft, apiKey)
 	elapsed, err := h.bundle.API.TestConnection(ctx, kind, draft.BaseURL, apiKey, headers)
 	if err != nil {
-		return providerTestResult{OK: false, Text: err.Error()}
+		return providerTestResult{OK: false, Text: h.loc.FormatError(err)}
 	}
 	ms := elapsed.Milliseconds()
 	return providerTestResult{
 		OK:   true,
-		Text: fmt.Sprintf("连接成功 · %d ms", ms),
+		Text: h.loc.Text("provider.test.connected", locale.NewIntArg("ms", ms)),
 		MS:   &ms,
 	}
 }
@@ -1383,10 +1645,10 @@ func (h *providerHost) handleProviderSave(draft providerDraftPayload) (apiProvid
 	kind := api.RouteKind(strings.TrimSpace(draft.Kind))
 	baseURL := strings.TrimSpace(draft.BaseURL)
 	if kind != api.RouteBedrock && baseURL == "" {
-		return apiProviderView{}, errors.New("请填写 Base URL。")
+		return apiProviderView{}, h.loc.Error("provider.save.missing_base_url")
 	}
 	if len(draft.Models) == 0 {
-		return apiProviderView{}, errors.New("至少添加一个模型。")
+		return apiProviderView{}, h.loc.Error("provider.save.missing_models")
 	}
 
 	// Prepare credentials according to keyMode (env, none, protected via SecretBox).
@@ -1401,7 +1663,7 @@ func (h *providerHost) handleProviderSave(draft providerDraftPayload) (apiProvid
 			if strings.TrimSpace(edit.Key) != "" {
 				cipher, err := h.bundle.API.SealKey(strings.TrimSpace(edit.Key), kind, baseURL)
 				if err != nil {
-					return apiProviderView{}, fmt.Errorf("加密 API Key 失败：%w", err)
+					return apiProviderView{}, h.loc.WrapError(err, "provider.save.seal_key_failed", locale.NewArg("detail", err.Error()))
 				}
 				sealedSlots = append(sealedSlots, api.SealedKeySlot{Name: strings.TrimSpace(edit.Name), Ciphertext: cipher})
 			} else if edit.StoredIndex != nil && *edit.StoredIndex >= 0 && *edit.StoredIndex < len(existingSlots) {
@@ -1414,7 +1676,7 @@ func (h *providerHost) handleProviderSave(draft providerDraftPayload) (apiProvid
 			sealedSlots = existingSlots
 		}
 		if len(sealedSlots) == 0 {
-			return apiProviderView{}, errors.New("请先输入 API Key。")
+			return apiProviderView{}, h.loc.Error("provider.save.missing_api_key")
 		}
 	case "inline":
 		rawAPIKey = h.existingInlineKey(draft.ID)
@@ -1423,14 +1685,14 @@ func (h *providerHost) handleProviderSave(draft providerDraftPayload) (apiProvid
 	var extraArgs json.RawMessage
 	if trimmed := strings.TrimSpace(draft.ExtraArgs); trimmed != "" {
 		if !json.Valid([]byte(trimmed)) {
-			return apiProviderView{}, errors.New("extraArgs 必须是合法 JSON 对象。")
+			return apiProviderView{}, h.loc.Error("provider.save.invalid_extra_args")
 		}
 		extraArgs = json.RawMessage(trimmed)
 	}
 	var reasoningArgs map[string]json.RawMessage
 	if trimmed := strings.TrimSpace(draft.ReasoningArgs); trimmed != "" {
 		if err := json.Unmarshal([]byte(trimmed), &reasoningArgs); err != nil {
-			return apiProviderView{}, errors.New("reasoningArgs 必须是合法 JSON 对象。")
+			return apiProviderView{}, h.loc.Error("provider.save.invalid_reasoning_args")
 		}
 	}
 
@@ -1617,12 +1879,12 @@ func (h *providerHost) resolveDraftKey(draft providerDraftPayload) (string, erro
 	case "env":
 		names := extractEnvNames(draft.KeyHint)
 		if len(names) == 0 {
-			return "", errors.New("请填写环境变量名（如 GEMINI_API_KEY）。")
+			return "", h.loc.Error("provider.env.missing_name")
 		}
 		if v, ok := h.bundle.API.LookupEnv(names[0]); ok && strings.TrimSpace(v) != "" {
 			return strings.TrimSpace(v), nil
 		}
-		return "", fmt.Errorf("环境变量 %s 没有设置。", names[0])
+		return "", h.loc.Error("provider.env.not_set", locale.NewArg("name", names[0]))
 	case "protected":
 		if len(draft.NewAPIKeys) > 0 {
 			first := draft.NewAPIKeys[0]
@@ -1640,7 +1902,7 @@ func (h *providerHost) resolveDraftKey(draft providerDraftPayload) (string, erro
 		if len(slots) > 0 {
 			return h.bundle.API.UnsealKey(slots[0].Ciphertext, api.RouteKind(draft.Kind), draft.BaseURL)
 		}
-		return "", errors.New("请先输入 API Key。")
+		return "", h.loc.Error("provider.save.missing_api_key")
 	case "inline":
 		return h.existingInlineKey(draft.ID), nil
 	default:

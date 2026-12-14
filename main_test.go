@@ -174,6 +174,10 @@ func TestParseArgs(t *testing.T) {
 func TestMainCLIFlags(t *testing.T) {
 	binPath := buildMainBinary(t)
 	emptyDir := t.TempDir()
+	zhSettings := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(zhSettings, []byte(`{"interface":{"language":"zh-CN"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	cases := []struct {
 		name       string
@@ -188,10 +192,16 @@ func TestMainCLIFlags(t *testing.T) {
 			wantStderr: "Usage of wittycode",
 		},
 		{
-			name:       "unsupported_python_module",
-			args:       []string{"-m", "http.server"},
+			name:       "unsupported_python_module_default_en",
+			args:       []string{"--settings", filepath.Join(t.TempDir(), "missing.json"), "-m", "http.server"},
 			wantExit:   2,
-			wantStderr: "unsupported -m target",
+			wantStderr: "Unsupported -m target: http.server",
+		},
+		{
+			name:       "unsupported_python_module_zh",
+			args:       []string{"--settings", zhSettings, "-m", "http.server"},
+			wantExit:   2,
+			wantStderr: "不支持的 -m 目标：http.server",
 		},
 		{
 			name:       "missing_legacy_root",

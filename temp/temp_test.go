@@ -31,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	"wittycode/core/locale"
 	"wittycode/core/provider"
 	"wittycode/core/provider/acp"
 	"wittycode/core/provider/api"
@@ -919,24 +920,115 @@ func TestAntigravityBridgeAndFactoryWindowEnrichment(t *testing.T) {
 		t.Fatalf("unexpected enriched windows: %+v", enriched.Windows)
 	}
 
-	// 5. preparePatchedPageFile injects Antigravity card script cleanly without modifying original HTML.
+	// 5. preparePatchedPageFile injects localized Antigravity card script cleanly (zh-CN default and en-US switch).
 	origHTML := filepath.Join(dir, "index.html")
 	origContent := "<!doctype html><html><body><div id=\"root\"></div></body></html>"
 	if err := os.WriteFile(origHTML, []byte(origContent), 0o600); err != nil {
 		t.Fatalf("write orig html: %v", err)
 	}
-	patchedPath, cleanup, err := preparePatchedPageFile(origHTML)
+	patchedPath, cleanup, err := preparePatchedPageFile(origHTML, locale.MustNewRouter("zh-CN"))
 	if err != nil {
-		t.Fatalf("preparePatchedPageFile: %v", err)
+		t.Fatalf("preparePatchedPageFile(zh-CN): %v", err)
 	}
 	patchedRaw, err := os.ReadFile(patchedPath)
 	if err != nil {
 		t.Fatalf("read patched html: %v", err)
 	}
-	if !strings.Contains(string(patchedRaw), `id="wittycode-go-antigravity-card"`) ||
+	if !strings.Contains(string(patchedRaw), `id="wittycode-go-interface-settings"`) ||
+		!strings.Contains(string(patchedRaw), `id="wittycode-go-antigravity-card"`) ||
 		!strings.Contains(string(patchedRaw), "Antigravity CLI（ACP）") ||
 		!strings.Contains(string(patchedRaw), `id="wittycode-go-editor-efforts"`) {
-		t.Fatalf("patched html missing antigravity card or editor efforts filter script")
+		t.Fatalf("patched zh-CN html missing interface settings, antigravity card, or editor efforts filter script")
+	}
+
+	patchedENPath, cleanupEN, err := preparePatchedPageFile(origHTML, locale.MustNewRouter("en-US"))
+	if err != nil {
+		t.Fatalf("preparePatchedPageFile(en-US): %v", err)
+	}
+	defer cleanupEN()
+	patchedENRaw, err := os.ReadFile(patchedENPath)
+	if err != nil {
+		t.Fatalf("read patched en-US html: %v", err)
+	}
+	if !strings.Contains(string(patchedENRaw), `id="wittycode-go-interface-settings"`) ||
+		!strings.Contains(string(patchedENRaw), "Antigravity CLI (ACP)") ||
+		strings.Contains(string(patchedENRaw), "Antigravity CLI（ACP）") {
+		t.Fatalf("patched en-US html did not render English Antigravity/Interface catalog")
+	}
+
+	// Verify Interface Settings tunnel persists settings.json and hot-switches Go locale router live.
+	settingsFile := filepath.Join(dir, "settings.json")
+	if err := os.WriteFile(settingsFile, []byte(`{"legacyKey":"keep-me"}`), 0o600); err != nil {
+		t.Fatalf("seed settings.json: %v", err)
+	}
+	ifaceBridge := NewBridge(Config{SettingsPath: settingsFile})
+	MountProviderHost(ifaceBridge, ProviderBundle{
+		Switcher:     provider.NewSwitcher(),
+		ProfileDir:   dir,
+		SettingsPath: settingsFile,
+	})
+	getParams, _ := json.Marshal(map[string]any{"names": []string{"__ui__:interface:get"}})
+	rawView, err := ifaceBridge.callHandlers["providers.envStatus"](context.Background(), getParams)
+	if err != nil {
+		t.Fatalf("__ui__:interface:get err: %v", err)
+	}
+	view0 := rawView.(interfaceStateView)
+	if view0.Settings.Language != locale.BaseLanguage || view0.Settings.FontSize != 15 || view0.Settings.Zoom != 1.0 {
+		t.Fatalf("default interface view = %+v, want en-US/15/1.0", view0.Settings)
+	}
+	if view0.Catalog["settings.interface.title"] != "Interface" {
+		t.Fatalf("default catalog title = %q, want Interface", view0.Catalog["settings.interface.title"])
+	}
+
+	patchJSON := `{"language":"zh-CN","theme":"dark","fontFamily":"Georgia, serif","fontSize":18,"zoom":1.25}`
+	setParams, _ := json.Marshal(map[string]any{"names": []string{"__ui__:interface:set", patchJSON}})
+	rawView1, err := ifaceBridge.callHandlers["providers.envStatus"](context.Background(), setParams)
+	if err != nil {
+		t.Fatalf("__ui__:interface:set err: %v", err)
+	}
+	view1 := rawView1.(interfaceStateView)
+	if view1.Settings.Language != "zh-CN" || view1.Settings.Theme != "dark" || view1.Settings.FontSize != 18 || view1.Settings.Zoom != 1.25 {
+		t.Fatalf("updated interface view = %+v", view1.Settings)
+	}
+	if view1.Catalog["settings.interface.title"] != "界面" {
+		t.Fatalf("switched catalog title = %q, want 界面", view1.Catalog["settings.interface.title"])
+	}
+	if ifaceBridge.Locale().Language() != "zh-CN" {
+		t.Fatalf("bridge active language = %q, want zh-CN", ifaceBridge.Locale().Language())
+	}
+	savedRaw, err := os.ReadFile(settingsFile)
+	if err != nil {
+		t.Fatalf("read persisted settings.json: %v", err)
+	}
+	if !strings.Contains(string(savedRaw), `"legacyKey": "keep-me"`) || !strings.Contains(string(savedRaw), `"zoom": 1.25`) {
+		t.Fatalf("persisted settings.json missing legacyKey or zoom: %s", string(savedRaw))
+	}
+
+	// Reset restores default en-US and hot-switches back immediately.
+	resetParams, _ := json.Marshal(map[string]any{"names": []string{"__ui__:interface:set", `{"reset":true}`}})
+	rawView2, err := ifaceBridge.callHandlers["providers.envStatus"](context.Background(), resetParams)
+	if err != nil {
+		t.Fatalf("__ui__:interface:set reset err: %v", err)
+	}
+	view2 := rawView2.(interfaceStateView)
+	if view2.Settings.Language != locale.BaseLanguage || view2.Settings.Theme != "system" || view2.Settings.FontSize != 15 || view2.Settings.Zoom != 1.0 {
+		t.Fatalf("reset interface view = %+v", view2.Settings)
+	}
+	if ifaceBridge.Locale().Language() != locale.BaseLanguage {
+		t.Fatalf("bridge language after reset = %q, want %q", ifaceBridge.Locale().Language(), locale.BaseLanguage)
+	}
+
+	// Verify localized RPC errors render in both zh-CN and en-US via Router.FormatError.
+	badCfgParams, _ := json.Marshal(map[string]any{"names": []string{"__acp__:antigravity:configure", "{bad-json"}})
+	_, cfgErr := bridge.callHandlers["providers.envStatus"](context.Background(), badCfgParams)
+	if cfgErr == nil {
+		t.Fatal("expected error for malformed antigravity configure payload")
+	}
+	if got := bridge.Locale().FormatErrorIn("zh-CN", cfgErr); got != "Antigravity 配置参数格式无效。" {
+		t.Fatalf("zh-CN formatted error = %q", got)
+	}
+	if got := bridge.Locale().FormatErrorIn("en-US", cfgErr); got != "Invalid Antigravity configuration parameters." {
+		t.Fatalf("en-US formatted error = %q", got)
 	}
 
 	// 6. __meta__:model:efforts tunnel returns exact per-model supported reasoning levels for ProviderEditor.
