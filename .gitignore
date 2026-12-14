@@ -58,6 +58,10 @@ frontend/wailsjs/
 *.swo
 *~
 
+# --- Local-only private notes (NEVER commit) ----------------------------------
+docs/private/
+*.private.md
+
 # --- OS metadata & temp files -------------------------------------------------
 .DS_Store
 .AppleDouble
