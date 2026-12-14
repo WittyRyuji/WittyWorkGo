@@ -1,0 +1,26 @@
+# Changelog
+
+All notable changes to **WittyWorkGo** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- **Phase 2 — Kernel, Context Capsule & Session Runtime** (`core`, `core/capsule`, `core/session`):
+  - Pure-stdlib Layer 0 `package core`: `WittyDomain` (`0..8`, `64=Plan`), `WittyKind`, `DataWitty` compact event envelope, atomic `DataSequence`, NTFS-safe Base36/Base62 ID codecs (`SessionID`, `ProjectID`, `WorkspaceID`, `MemoryID`, `UserID`), sole `DataLocal` path resolver (44-char worst-case relative path), and strongly typed `Settings` / `WorkspaceDocument` / `ProjectMeta` atomic IO.
+  - Layer 1 `package core/capsule` (backed by pure-Go `modernc.org/sqlite`): 0-based `context.XXXX.jsonl` shards (8 MiB target / 90% roll / 15.9 MiB hard cap / 16 MiB read gate), 4 MiB UTF-8-safe tool output cap, receipt-preserving `PruneToolOutputs`, PostgreSQL + pgvector (PGV) 1:1 compatible `session_self.db` with FTS5 `trigram` + short-query fallback and `RebuildIndex`, `current_context.jsonl` + 3-turn `current_window.jsonl` + lazy pagination, `MaskOldToolResults`, injectable `Summarizer` compaction, and budget-gated `Recall`.
+  - Layer 2 `package core/session`: `Manager` + single-slot `Session` runtime state machine, cross-model cumulative `TokenLedger`, PGV-compatible global sidebar `session/index.db` + `RebuildCatalog`, single-stream `DataWitty` SSE (`StreamBridge` + `EncodeSSE`), lazy same-session `A → B` model switching (direct send or Model-B normal-quality compaction), and optional 5-hook `SyncDriver` contract for Phase 8 `core/cloud`.
+- **Multi-Surface Localization (`core/locale`)**:
+  - Standalone Layer 0 stdlib-only localization router dispatched by `Surface` index (`SurfaceCLI = 0`, `SurfaceDesktop = 1`) with `//go:embed` single-source Markdown catalogs (`en-US` canonical base & default startup language, `zh-CN`), CI parity gate, and structured `*locale.Error`.
+  - Temporary Interface Settings panel injected in `temp/` supporting live language switching, color scheme, UI/code fonts, font size, and zoom scale persisted in `settings.json`.
+- **Phase 1 — Unified Multi-Provider Core (`core/provider`)**:
+  - Pure-stdlib `Switcher`, unified `ModelData` stream, `SecretBox` (`AES-256-GCM` + `HKDF-SHA256`), online public model spec sync, 5 wire codecs (`responses`, `chat`, `anthropic`, `bedrock`, `gemini`), `api` BYOK store, `gpt` OAuth PKCE, `grok` device-code OAuth, and stateless `acp` CLI host (`agy`, `devin`, `droid`).
+- **Repository & CI Infrastructure**:
+  - GitHub Actions `Go CI` running `gofmt`, `go vet`, `go mod verify`, Ubuntu (`-race`) + Windows tests, and 6-platform `CGO_ENABLED=0` cross-builds on `dev` and `main`.
+  - Repository documentation (`README.md`, `README.zh-CN.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `NOTICE`, PR & Issue templates).
+
+### Changed
+
+- Reordered 8-phase deployment roadmap to bring Phase 3 Wails v3 native desktop base forward, freeze `temp/` after Phase 1, complete pure-local parity and delete `package temp` at the end of Phase 7 (`core/fusion`), and deliver pluggable `core/cloud` sync client + UX-Reborn release in Phase 8.

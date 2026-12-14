@@ -1,0 +1,13 @@
+WittyWorkGo
+Copyright 2026 NiuXiao@WittyLoong Studio
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+WittyWorkGo is the pure-Go rebuild and evolution of WittyCode and WittyChat.
+Its agent loop and provider boundaries draw architectural inspiration from
+DeepSeek Harness (https://github.com/deepseek-ai/deepseek-harness, MIT License);
+no source code from that project is included.
+
+Third-party Go dependencies (including modernc.org/sqlite, BSD-3-Clause, and
+SQLite, Public Domain) remain under their respective licenses as recorded in
+go.mod and go.sum.

@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in WittyWorkGo
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please sanitize any personal usernames, paths, API keys, or OAuth tokens before submitting.
+        For security vulnerabilities, use [private vulnerability reporting](https://github.com/WittyRyuji/WittyWorkGo/security/advisories/new) instead.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the bug.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps or command sequence to reproduce the issue.
+      placeholder: |
+        1. Run '...'
+        2. Send '...'
+        3. Observe error '...'
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, architecture, Go version, and commit SHA / release version.
+      placeholder: "Windows 11 amd64 · Go 1.27.5 · dev (1d54bde)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs / output
+      description: Relevant error output or stack traces (redacted of secrets/tokens).
+      render: text

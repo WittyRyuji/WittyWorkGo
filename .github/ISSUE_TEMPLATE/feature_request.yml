@@ -1,0 +1,31 @@
+name: Feature or Architecture Proposal
+description: Propose a new capability, enhancement, or design change
+title: "[Proposal]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check [docs/HANDOFF.md](https://github.com/WittyRyuji/WittyWorkGo/blob/dev/docs/HANDOFF.md) and [docs/layout_spec.md](https://github.com/WittyRyuji/WittyWorkGo/blob/dev/docs/layout_spec.md) to see where your idea fits in the 8-phase roadmap.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What problem does this solve or what capability does it unlock?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Outline the package boundaries, API shape, or UX flow.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Trade-offs & alternatives considered
+      description: Any constraints (CGO_ENABLED=0, PGV compatibility, cross-platform, or DAG boundaries) and alternatives considered.
