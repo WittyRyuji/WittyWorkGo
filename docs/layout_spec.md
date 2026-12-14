@@ -130,11 +130,12 @@ WittyWorkGo/
 │   ├── provider_design.md              # Phase 1 design spec
 │   └── ...                             # One <phase>_design.md per phase
 ├── core/                               # Domain kernel & packages (NO internal/, all single lowercase singular words)
-│   ├── core.go                         # [P2 Base] .h-style header: WittyDomain (0..8, DomainCloud=8, DomainPlan=64), WittyKind, DataEmitter
-│   ├── core_test.go                    # [P2 Base] Consolidated unit tests for package core
-│   ├── data_local.go                   # [P2 Base] DataLocal struct, DataLocalDefaultDir, NewDataLocal, safe typed path resolvers
-│   ├── data_witty.go                   # [P2 Base] DataWitty envelope, NewDataWitty, DataWittyValidate, DataSequence, NewDataSequence
-│   ├── id_codec.go                     # [P2 Base] SessionID / ProjectID / WorkspaceID / MemoryID / UserID + New*ID / *IDParse / *IDValidate + Day*
+│   ├── core.go                         # [Phase 2 — DONE] .h-style header: WittyDomain (0..8, DomainCloud=8, DomainPlan=64), WittyKind, DataEmitter
+│   ├── core_test.go                    # [Phase 2 — DONE] Consolidated unit tests for package core
+│   ├── data_local.go                   # [Phase 2 — DONE] DataLocal struct, DataLocalDefaultDir, NewDataLocal, safe typed path resolvers
+│   ├── data_witty.go                   # [Phase 2 — DONE] DataWitty envelope, NewDataWitty, DataWittyValidate, DataSequence, NewDataSequence
+│   ├── id_codec.go                     # [Phase 2 — DONE] SessionID / ProjectID / WorkspaceID / MemoryID / UserID + New*ID / *IDParse / *IDValidate + Day*
+│   ├── settings.go                     # [Phase 2 — DONE] Strongly-typed settings.json (InterfaceSettings default en-US), workspace.json & project meta.json IO
 │   ├── locale/                         # [Phase 1 — DONE] Layer 0 multi-surface localization router (locale.go, router.go, cli/*.md, desktop/*.md; SurfaceCLI=0, SurfaceDesktop=1; default en-US)
 │   ├── provider/                       # [Phase 1 — DONE] Switcher, ModelData, SecretBox, Discovery (stdlib only)
 │   │   ├── wire/                       # 5 streaming codecs (responses, chat, anthropic, bedrock, gemini)
@@ -142,8 +143,8 @@ WittyWorkGo/
 │   │   ├── gpt/                        # ChatGPT Plan OAuth PKCE multi-account backend
 │   │   ├── grok/                       # xAI Grok Build device-code OAuth backend
 │   │   └── acp/                        # Stateless ACP CLI host (Antigravity / Devin / Factory)
-│   ├── capsule/                        # [Phase 2 — NEXT] Context engineering (capsule.go, index.go, shard.go, window.go, compact.go, recall.go)
-│   ├── session/                        # [Phase 2 — NEXT] Session runtime & sync state machine (session.go, index.go, sse.go, switch.go, sync.go)
+│   ├── capsule/                        # [Phase 2 — DONE] Context engineering (capsule.go, index.go, shard.go, window.go, compact.go, recall.go)
+│   ├── session/                        # [Phase 2 — DONE] Session runtime & sync state machine (session.go, index.go, sse.go, switch.go, sync.go)
 │   ├── harness/                        # [Phase 4] Single-model Agent Engine (harness.go, router.go, loop.go, ask.go, fallback.go, plan.go)
 │   ├── sandbox/                        # [Phase 5] Standalone OS-level sandbox isolation & System Memory Safe guards (sandbox.go, policy.go, guard_*.go)
 │   ├── tool/                           # [Phase 4–5] PermissionRouter (AlwaysAsk/Automatic/Full; P4 runs Full), basic IO/Shell (4MB cap)

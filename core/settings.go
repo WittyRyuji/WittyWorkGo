@@ -1,0 +1,364 @@
+/*
+    WITTYCODE APPLICATION
+
+	Strongly-typed settings.json, workspace.json, and project meta.json persistence
+
+    File    : core/settings.go
+	Author	: Ryuji
+	GitHub	: ryuji@wittyloong.com
+	Version	: 0.0.1 alpha
+	Update	: 2026/12/14 - 12:10
+	Note	: Shared across core/session and Phase 3 Wails desktop; preserves unknown legacy JSON keys on save.
+*/
+
+package core
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// region Constants & Structs -----------------------------------------------
+
+const (
+	// DefaultLanguage is the startup default language matching core/locale BaseLanguage ("en-US").
+	// DefaultLanguage 是默认启动语言（与 core/locale 基准语言 en-US 保持一致）。
+	DefaultLanguage = "en-US"
+
+	// DefaultTheme follows the operating system light/dark color scheme.
+	// DefaultTheme 默认跟随操作系统明暗配色。
+	DefaultTheme = "system"
+
+	// DefaultFontSize is the standard base UI/conversation font size in pixels.
+	// DefaultFontSize 是默认基础正文与界面字号（15px）。
+	DefaultFontSize = 15
+
+	// MinFontSize and MaxFontSize bound interface font size configuration.
+	// MinFontSize 与 MaxFontSize 约束界面字号允许设置的合法范围。
+	MinFontSize = 12
+	MaxFontSize = 22
+
+	// DefaultZoom, MinZoom, and MaxZoom bound overall interface magnification.
+	// DefaultZoom、MinZoom 与 MaxZoom 约束界面缩放比例的默认与合法上下界。
+	DefaultZoom = 1.0
+	MinZoom     = 0.80
+	MaxZoom     = 1.50
+)
+
+// InterfaceSettings stores UI language, theme, typography, font size, and zoom preferences.
+// InterfaceSettings 保存界面语言、明暗配色、界面/代码字体、字号与缩放比例偏好。
+type InterfaceSettings struct {
+	Language       string  `json:"language"`
+	Theme          string  `json:"theme"`
+	FontFamily     string  `json:"fontFamily"`
+	MonoFontFamily string  `json:"monoFontFamily"`
+	FontSize       int     `json:"fontSize"`
+	Zoom           float64 `json:"zoom"`
+}
+
+// DefaultTurnSettings stores default model, reasoning effort, and permission mode for new sessions.
+// DefaultTurnSettings 保存新建会话默认使用的模型、推理档位与权限模式。
+type DefaultTurnSettings struct {
+	ModelID        string `json:"modelId,omitempty"`
+	Effort         string `json:"effort,omitempty"`
+	PermissionMode string `json:"permissionMode,omitempty"`
+}
+
+// Settings represents the typed global application preferences persisted in <DataRoot>/settings.json.
+// Settings 表示持久化在 <DataRoot>/settings.json 中的全局应用偏好（不含任何敏感密钥）。
+type Settings struct {
+	Interface InterfaceSettings   `json:"interface"`
+	Proxy     string              `json:"proxy,omitempty"`
+	Defaults  DefaultTurnSettings `json:"defaults,omitempty"`
+}
+
+// WorkspaceEntry defines one logical workspace mounting zero or more physical ProjectID pointers.
+// WorkspaceEntry 定义一个逻辑工作区，可挂载 0 个或多个物理 ProjectID。
+type WorkspaceEntry struct {
+	ID        WorkspaceID `json:"wid"`
+	Name      string      `json:"name"`
+	Projects  []ProjectID `json:"projects"`
+	CreatedAt int64       `json:"createdAt"`
+	UpdatedAt int64       `json:"updatedAt"`
+}
+
+// WorkspaceDocument represents <DataRoot>/workspace.json.
+// WorkspaceDocument 表示 <DataRoot>/workspace.json 的强类型文档结构。
+type WorkspaceDocument struct {
+	Workspaces []WorkspaceEntry `json:"workspaces"`
+}
+
+// ProjectFingerprint stores multi-signal metadata used in Phase 8 for cross-machine project confirmation.
+// ProjectFingerprint 保存用于 Phase 8 跨机项目映射候选确认的多信号指纹特征。
+type ProjectFingerprint struct {
+	GitRemote     string   `json:"gitRemote,omitempty"`
+	GitRootCommit string   `json:"gitRootCommit,omitempty"`
+	CloudRelPath  string   `json:"cloudRelPath,omitempty"`
+	TopLevelDirs  []string `json:"topLevelDirs,omitempty"`
+}
+
+// ProjectMeta represents <DataRoot>/project/<pid>/meta.json.
+// ProjectMeta 表示单物理项目的本地路径映射与 Phase 8 不可变 MetaId 元数据文件。
+type ProjectMeta struct {
+	ID          ProjectID          `json:"pid"`
+	Name        string             `json:"name,omitempty"`
+	LocalPath   string             `json:"localPath,omitempty"`
+	MetaID      string             `json:"metaId,omitempty"`
+	Fingerprint ProjectFingerprint `json:"fingerprint,omitempty"`
+	UpdatedAt   int64              `json:"updatedAt"`
+}
+
+//endregion -----------------------------------------------------------------
+// region Settings Constructors, Normalization & IO -------------------------
+
+// DefaultSettings returns canonical default global preferences (en-US, system theme, 15px, 100% zoom).
+// DefaultSettings 返回标准默认全局设置（默认语言 en-US、跟随系统明暗、15px 字号与 100% 缩放）。
+func DefaultSettings() Settings {
+	return Settings{
+		Interface: InterfaceSettings{
+			Language: DefaultLanguage,
+			Theme:    DefaultTheme,
+			FontSize: DefaultFontSize,
+			Zoom:     DefaultZoom,
+		},
+	}
+}
+
+// SettingsNormalize clamps out-of-range interface values and fills missing defaults safely.
+// SettingsNormalize 对设置中的语言、主题、字体名长度、字号与缩放比例进行边界裁剪与默认值兜底。
+func SettingsNormalize(s Settings) Settings {
+	def := DefaultSettings()
+
+	lang := strings.TrimSpace(s.Interface.Language)
+	if lang == "" || strings.EqualFold(lang, "auto") {
+		lang = def.Interface.Language
+	}
+	s.Interface.Language = lang
+
+	switch strings.ToLower(strings.TrimSpace(s.Interface.Theme)) {
+	case "light", "dark", "system":
+		s.Interface.Theme = strings.ToLower(strings.TrimSpace(s.Interface.Theme))
+	default:
+		s.Interface.Theme = def.Interface.Theme
+	}
+
+	s.Interface.FontFamily = trimLen(strings.TrimSpace(s.Interface.FontFamily), 200)
+	s.Interface.MonoFontFamily = trimLen(strings.TrimSpace(s.Interface.MonoFontFamily), 200)
+
+	if s.Interface.FontSize == 0 {
+		s.Interface.FontSize = def.Interface.FontSize
+	} else if s.Interface.FontSize < MinFontSize {
+		s.Interface.FontSize = MinFontSize
+	} else if s.Interface.FontSize > MaxFontSize {
+		s.Interface.FontSize = MaxFontSize
+	}
+
+	if s.Interface.Zoom == 0 {
+		s.Interface.Zoom = def.Interface.Zoom
+	} else if s.Interface.Zoom < MinZoom {
+		s.Interface.Zoom = MinZoom
+	} else if s.Interface.Zoom > MaxZoom {
+		s.Interface.Zoom = MaxZoom
+	}
+
+	s.Proxy = strings.TrimSpace(s.Proxy)
+	s.Defaults.ModelID = strings.TrimSpace(s.Defaults.ModelID)
+	s.Defaults.Effort = strings.TrimSpace(s.Defaults.Effort)
+	s.Defaults.PermissionMode = strings.TrimSpace(s.Defaults.PermissionMode)
+	return s
+}
+
+// LoadSettings reads settings.json if present (falling back to DefaultSettings when missing).
+// LoadSettings 读取 settings.json（文件不存在时返回默认配置，兼容顶层 language 字段）。
+func LoadSettings(path string) (Settings, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return DefaultSettings(), nil
+		}
+		return Settings{}, fmt.Errorf("read settings: %w", err)
+	}
+	if strings.TrimSpace(string(raw)) == "" {
+		return DefaultSettings(), nil
+	}
+
+	var doc struct {
+		Language  string              `json:"language"`
+		Interface *InterfaceSettings  `json:"interface"`
+		Proxy     string              `json:"proxy"`
+		Defaults  DefaultTurnSettings `json:"defaults"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return Settings{}, fmt.Errorf("%w: %v", ErrInvalidSettings, err)
+	}
+
+	out := DefaultSettings()
+	hasIfaceLang := false
+	if doc.Interface != nil {
+		out.Interface = *doc.Interface
+		hasIfaceLang = strings.TrimSpace(doc.Interface.Language) != ""
+	}
+	if !hasIfaceLang && strings.TrimSpace(doc.Language) != "" {
+		out.Interface.Language = doc.Language
+	}
+	out.Proxy = doc.Proxy
+	out.Defaults = doc.Defaults
+	return SettingsNormalize(out), nil
+}
+
+// SaveSettings atomically persists normalized settings into path while preserving unrelated legacy JSON keys.
+// SaveSettings 将规范化后的设置原子写回 settings.json，并完整保留文件中未识别的旧版扩展字段。
+func SaveSettings(path string, s Settings) error {
+	s = SettingsNormalize(s)
+	doc := make(map[string]json.RawMessage)
+	if raw, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(raw)) != "" {
+		_ = json.Unmarshal(raw, &doc)
+	}
+
+	if err := setJSONField(doc, "interface", s.Interface); err != nil {
+		return err
+	}
+	if err := setJSONField(doc, "language", s.Interface.Language); err != nil {
+		return err
+	}
+	if s.Proxy != "" {
+		if err := setJSONField(doc, "proxy", s.Proxy); err != nil {
+			return err
+		}
+	} else {
+		delete(doc, "proxy")
+	}
+	if s.Defaults != (DefaultTurnSettings{}) {
+		if err := setJSONField(doc, "defaults", s.Defaults); err != nil {
+			return err
+		}
+	} else {
+		delete(doc, "defaults")
+	}
+
+	return writeJSONAtomic(path, doc)
+}
+
+//endregion -----------------------------------------------------------------
+// region Workspace & Project Metadata IO -----------------------------------
+
+// LoadWorkspaces reads workspace.json (returning an empty list when the file does not exist).
+// LoadWorkspaces 读取 workspace.json（文件不存在时返回空列表）。
+func LoadWorkspaces(path string) (WorkspaceDocument, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return WorkspaceDocument{Workspaces: []WorkspaceEntry{}}, nil
+		}
+		return WorkspaceDocument{}, fmt.Errorf("read workspaces: %w", err)
+	}
+	if strings.TrimSpace(string(raw)) == "" {
+		return WorkspaceDocument{Workspaces: []WorkspaceEntry{}}, nil
+	}
+	var doc WorkspaceDocument
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return WorkspaceDocument{}, fmt.Errorf("%w: %v", ErrInvalidSettings, err)
+	}
+	if doc.Workspaces == nil {
+		doc.Workspaces = []WorkspaceEntry{}
+	}
+	return doc, nil
+}
+
+// SaveWorkspaces validates all WorkspaceID and ProjectID references and atomically writes workspace.json.
+// SaveWorkspaces 校验所有工作区与项目 ID 合法性后原子写入 workspace.json。
+func SaveWorkspaces(path string, doc WorkspaceDocument) error {
+	for i := range doc.Workspaces {
+		ws := &doc.Workspaces[i]
+		if err := WorkspaceIDValidate(ws.ID); err != nil {
+			return err
+		}
+		if ws.Projects == nil {
+			ws.Projects = []ProjectID{}
+		}
+		for _, pid := range ws.Projects {
+			if err := ProjectIDValidate(pid); err != nil {
+				return err
+			}
+		}
+	}
+	if doc.Workspaces == nil {
+		doc.Workspaces = []WorkspaceEntry{}
+	}
+	return writeJSONAtomic(path, doc)
+}
+
+// LoadProjectMeta reads <DataRoot>/project/<pid>/meta.json.
+// LoadProjectMeta 读取指定物理项目的 meta.json 元数据文件。
+func LoadProjectMeta(path string) (ProjectMeta, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ProjectMeta{}, fmt.Errorf("read project meta: %w", err)
+	}
+	var meta ProjectMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return ProjectMeta{}, fmt.Errorf("%w: %v", ErrInvalidSettings, err)
+	}
+	if err := ProjectIDValidate(meta.ID); err != nil {
+		return ProjectMeta{}, err
+	}
+	return meta, nil
+}
+
+// SaveProjectMeta validates ProjectID and atomically writes project/<pid>/meta.json.
+// SaveProjectMeta 校验 ProjectID 后原子写入 project/<pid>/meta.json。
+func SaveProjectMeta(path string, meta ProjectMeta) error {
+	if err := ProjectIDValidate(meta.ID); err != nil {
+		return err
+	}
+	return writeJSONAtomic(path, meta)
+}
+
+// setJSONField marshals value into doc[key].
+// setJSONField 将 value 编码为 JSON 并写入映射字段 doc[key]。
+func setJSONField(doc map[string]json.RawMessage, key string, value any) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Errorf("encode %s: %w", key, err)
+	}
+	doc[key] = raw
+	return nil
+}
+
+// writeJSONAtomic serializes v as indented JSON and replaces path atomically via a temp sibling file.
+// writeJSONAtomic 将对象序列化为缩进 JSON，并通过同目录临时文件原子替换目标文件。
+func writeJSONAtomic(path string, v any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create parent dir: %w", err)
+	}
+	payload, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal json: %w", err)
+	}
+	payload = append(payload, '\n')
+
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, payload, 0o600); err != nil {
+		return fmt.Errorf("write temp json: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("replace %s: %w", filepath.Base(path), err)
+	}
+	return nil
+}
+
+// trimLen caps s at maxLen bytes without breaking ASCII bounds for CSS font stack strings.
+// trimLen 将字符串长度截断在 maxLen 字节以内，防止异常超长字体配置写入。
+func trimLen(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen]
+}
+
+//endregion -----------------------------------------------------------------

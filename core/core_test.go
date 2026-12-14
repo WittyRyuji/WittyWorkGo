@@ -1,0 +1,389 @@
+/*
+    WITTYCODE APPLICATION
+
+	Consolidated white-box unit tests for Layer 0 package core
+
+    File    : core/core_test.go
+	Author	: Ryuji
+	GitHub	: ryuji@wittyloong.com
+	Version	: 0.0.1 alpha
+	Update	: 2026/12/14 - 12:10
+	Note	: Verifies WittyDomain/WittyKind, DataWitty/DataSequence, ID codecs, DataLocal paths, and Settings IO.
+*/
+
+package core
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// region Domain, Kind & DataWitty Envelope Tests ---------------------------
+
+// TestWittyDomainAndKindValidation verifies 0..64 domain bounds and 1,000-slot kind mapping.
+// TestWittyDomainAndKindValidation 验证 0..64 业务域边界以及每域 1,000 槽位的事件类型映射。
+func TestWittyDomainAndKindValidation(t *testing.T) {
+	domainCases := []struct {
+		name    string
+		domain  WittyDomain
+		wantStr string
+		wantErr bool
+	}{
+		{name: "system", domain: DomainSystem, wantStr: "system"},
+		{name: "model", domain: DomainModel, wantStr: "model"},
+		{name: "session", domain: DomainSession, wantStr: "session"},
+		{name: "capsule", domain: DomainCapsule, wantStr: "capsule"},
+		{name: "cloud", domain: DomainCloud, wantStr: "cloud"},
+		{name: "plan_max", domain: DomainPlan, wantStr: "plan"},
+		{name: "out_of_cap", domain: WittyDomain(65), wantStr: "domain_65", wantErr: true},
+	}
+
+	for _, tc := range domainCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := WittyDomainValidate(tc.domain)
+			if tc.wantErr {
+				if !errors.Is(err, ErrInvalidDomain) {
+					t.Fatalf("WittyDomainValidate(%d) = %v, want ErrInvalidDomain", tc.domain, err)
+				}
+			} else if err != nil {
+				t.Fatalf("WittyDomainValidate(%d) unexpected err: %v", tc.domain, err)
+			}
+			if tc.domain.String() != tc.wantStr {
+				t.Fatalf("WittyDomain(%d).String() = %q, want %q", tc.domain, tc.domain.String(), tc.wantStr)
+			}
+		})
+	}
+
+	if got := WittyKindToDomain(KindModelTextDelta); got != DomainModel {
+		t.Fatalf("WittyKindToDomain(KindModelTextDelta) = %v, want DomainModel", got)
+	}
+	if got := WittyKindToDomain(KindSessionTurnDone); got != DomainSession {
+		t.Fatalf("WittyKindToDomain(KindSessionTurnDone) = %v, want DomainSession", got)
+	}
+	if got := WittyKindToDomain(KindCapsuleShardRolled); got != DomainCapsule {
+		t.Fatalf("WittyKindToDomain(KindCapsuleShardRolled) = %v, want DomainCapsule", got)
+	}
+	if err := WittyKindValidate(0); !errors.Is(err, ErrInvalidKind) {
+		t.Fatalf("WittyKindValidate(0) = %v, want ErrInvalidKind", err)
+	}
+	if err := WittyKindValidate(WittyKind(65000)); !errors.Is(err, ErrInvalidKind) {
+		t.Fatalf("WittyKindValidate(65000) = %v, want ErrInvalidKind", err)
+	}
+}
+
+// TestDataWittyAndSequence verifies envelope validation, DataEmitterFunc, and concurrent monotonic sequence generation.
+// TestDataWittyAndSequence 验证事件信封合法性校验、函数适配器以及并发单调递增发号器。
+func TestDataWittyAndSequence(t *testing.T) {
+	sid, err := NewSessionID()
+	if err != nil {
+		t.Fatalf("NewSessionID: %v", err)
+	}
+
+	seq := NewDataSequence()
+	const workers = 8
+	const perWorker = 25
+	seen := make(chan uint32, workers*perWorker)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range perWorker {
+				evt, nextErr := seq.Next(KindSessionTurnStart, sid, "ok")
+				if nextErr != nil {
+					t.Errorf("seq.Next: %v", nextErr)
+					return
+				}
+				if evt.Domain != DomainSession || evt.SessionID != sid || evt.Timestamp == 0 {
+					t.Errorf("unexpected envelope: %+v", evt)
+					return
+				}
+				seen <- evt.Seq
+			}
+		}()
+	}
+	wg.Wait()
+	close(seen)
+
+	unique := make(map[uint32]struct{}, workers*perWorker)
+	for n := range seen {
+		if _, dup := unique[n]; dup {
+			t.Fatalf("duplicate seq %d", n)
+		}
+		unique[n] = struct{}{}
+	}
+	if len(unique) != workers*perWorker {
+		t.Fatalf("unique count = %d, want %d", len(unique), workers*perWorker)
+	}
+
+	// Mismatched domain vs kind must fail DataWittyValidate.
+	bad := DataWitty{Seq: 1, Kind: KindModelTextDelta, Domain: DomainSession, SessionID: sid}
+	if err := DataWittyValidate(bad); !errors.Is(err, ErrInvalidEnvelope) {
+		t.Fatalf("DataWittyValidate mismatch = %v, want ErrInvalidEnvelope", err)
+	}
+	badSID := DataWitty{Seq: 1, Kind: KindSessionTurnStart, Domain: DomainSession, SessionID: SessionID("../escape")}
+	if err := DataWittyValidate(badSID); !errors.Is(err, ErrInvalidEnvelope) {
+		t.Fatalf("DataWittyValidate bad sid = %v, want ErrInvalidEnvelope", err)
+	}
+
+	var emitted DataWitty
+	emitter := DataEmitterFunc(func(_ context.Context, evt DataWitty) error {
+		emitted = evt
+		return nil
+	})
+	evt, err := NewDataWitty(KindSystemNotice, "", 1, "ready")
+	if err != nil {
+		t.Fatalf("NewDataWitty: %v", err)
+	}
+	if err := emitter.Emit(context.Background(), evt); err != nil {
+		t.Fatalf("emitter.Emit: %v", err)
+	}
+	if emitted.Kind != KindSystemNotice || emitted.Domain != DomainSystem {
+		t.Fatalf("emitted = %+v", emitted)
+	}
+}
+
+//endregion -----------------------------------------------------------------
+// region ID Codecs & Date Bucket Tests -------------------------------------
+
+// TestIDCodecsAndDates verifies generation, parsing, and rejection of malformed or traversal IDs and dates.
+// TestIDCodecsAndDates 验证全部 ID 生成、解析与非法/路径穿越输入及日期分桶拦截。
+func TestIDCodecsAndDates(t *testing.T) {
+	sid, err := NewSessionID()
+	if err != nil || SessionIDValidate(sid) != nil {
+		t.Fatalf("NewSessionID = (%q, %v)", sid, err)
+	}
+	if parsed, err := SessionIDParse(" " + string(sid) + "\n"); err != nil || parsed != sid {
+		t.Fatalf("SessionIDParse = (%q, %v)", parsed, err)
+	}
+
+	pid, err := NewProjectID()
+	if err != nil || ProjectIDValidate(pid) != nil {
+		t.Fatalf("NewProjectID = (%q, %v)", pid, err)
+	}
+	if parsed, err := ProjectIDParse(string(pid)); err != nil || parsed != pid {
+		t.Fatalf("ProjectIDParse = (%q, %v)", parsed, err)
+	}
+
+	wid, err := NewWorkspaceID()
+	if err != nil || WorkspaceIDValidate(wid) != nil {
+		t.Fatalf("NewWorkspaceID = (%q, %v)", wid, err)
+	}
+	if parsed, err := WorkspaceIDParse(string(wid)); err != nil || parsed != wid {
+		t.Fatalf("WorkspaceIDParse = (%q, %v)", parsed, err)
+	}
+
+	mid, err := NewMemoryID()
+	if err != nil || MemoryIDValidate(mid) != nil {
+		t.Fatalf("NewMemoryID = (%q, %v)", mid, err)
+	}
+	if parsed, err := MemoryIDParse(string(mid)); err != nil || parsed != mid {
+		t.Fatalf("MemoryIDParse = (%q, %v)", parsed, err)
+	}
+
+	uid, err := NewUserID()
+	if err != nil || UserIDValidate(uid) != nil {
+		t.Fatalf("NewUserID = (%q, %v)", uid, err)
+	}
+	if parsed, err := UserIDParse(string(uid)); err != nil || parsed != uid {
+		t.Fatalf("UserIDParse = (%q, %v)", parsed, err)
+	}
+
+	badSIDs := []string{"", "ABCD-1234-5678", "a7k2-m9p4", "a7k2_m9p4_x3q8", "../a7k2-m9p4-x3", "a7k2-m9p4-x3q!"}
+	for _, raw := range badSIDs {
+		if _, err := SessionIDParse(raw); !errors.Is(err, ErrInvalidID) {
+			t.Fatalf("SessionIDParse(%q) = %v, want ErrInvalidID", raw, err)
+		}
+	}
+	if _, err := ProjectIDParse("A123-4567"); !errors.Is(err, ErrInvalidID) {
+		t.Fatalf("uppercase ProjectID should fail")
+	}
+	if _, err := MemoryIDParse("ab123"); !errors.Is(err, ErrInvalidID) {
+		t.Fatalf("5-char MemoryID should fail")
+	}
+	if _, err := UserIDParse("ab12-567"); !errors.Is(err, ErrInvalidID) {
+		t.Fatalf("hyphenated UserID should fail")
+	}
+
+	sample := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	day := DayFormat(sample)
+	if day != "261214" || DayValidate(day) != nil {
+		t.Fatalf("DayFormat = %q", day)
+	}
+	if err := DayValidate("260230"); !errors.Is(err, ErrInvalidDay) {
+		t.Fatalf("invalid calendar date 260230 should fail, got %v", err)
+	}
+	logDay := LogDayFormat(sample)
+	if logDay != "20261214" || LogDayValidate(logDay) != nil {
+		t.Fatalf("LogDayFormat = %q", logDay)
+	}
+	if err := LogDayValidate("20261301"); !errors.Is(err, ErrInvalidDay) {
+		t.Fatalf("invalid log date 20261301 should fail, got %v", err)
+	}
+}
+
+//endregion -----------------------------------------------------------------
+// region DataLocal Paths & MAX_PATH Budget Tests ---------------------------
+
+// TestDataLocalLayoutAndBudget verifies base dir creation, typed path safety, and the 44-char relative path budget.
+// TestDataLocalLayoutAndBudget 验证 6 个单数目录初始化、强类型路径安全校验及 44 字符最长相对路径预算。
+func TestDataLocalLayoutAndBudget(t *testing.T) {
+	if _, err := NewDataLocal("   "); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("empty NewDataLocal err = %v, want ErrInvalidPath", err)
+	}
+
+	root := filepath.Join(t.TempDir(), "WittyCode")
+	dl, err := NewDataLocal(root)
+	if err != nil {
+		t.Fatalf("NewDataLocal: %v", err)
+	}
+	if err := dl.EnsureBaseDirs(); err != nil {
+		t.Fatalf("EnsureBaseDirs: %v", err)
+	}
+
+	for _, dir := range []string{dl.AuthDir(), dl.CacheDir(), dl.SessionRootDir(), dl.ProjectRootDir(), dl.MemoryRootDir(), dl.LogDir()} {
+		info, statErr := os.Stat(dir)
+		if statErr != nil || !info.IsDir() {
+			t.Fatalf("expected base dir %s to exist", dir)
+		}
+	}
+
+	sid := SessionID("a7k2-m9p4-x3q8")
+	pid := ProjectID("p1a2-b3c4")
+	mid := MemoryID("ax82")
+
+	ctxPath, err := dl.SessionCurrentContext(sid)
+	if err != nil {
+		t.Fatalf("SessionCurrentContext: %v", err)
+	}
+	rel, err := filepath.Rel(dl.Root(), ctxPath)
+	if err != nil {
+		t.Fatalf("filepath.Rel: %v", err)
+	}
+	if len(rel) > 44 {
+		t.Fatalf("relative path %q length = %d, exceeds locked 44-char budget", rel, len(rel))
+	}
+
+	shardPath, err := dl.SessionContextShard(sid, 7)
+	if err != nil || !strings.HasSuffix(shardPath, filepath.Join("session", string(sid), "context.0007.jsonl")) {
+		t.Fatalf("SessionContextShard = (%q, %v)", shardPath, err)
+	}
+	if _, err := dl.ProjectMetaFile(pid); err != nil {
+		t.Fatalf("ProjectMetaFile: %v", err)
+	}
+	if notePath, err := dl.MemoryNoteFile("261214", mid); err != nil || !strings.HasSuffix(notePath, filepath.Join("memory", "261214", "mem.ax82.md")) {
+		t.Fatalf("MemoryNoteFile = (%q, %v)", notePath, err)
+	}
+	if errLog, err := dl.LogErrorFile("20261214", 0); err != nil || !strings.HasSuffix(errLog, filepath.Join("log", "error.20261214.0000.log")) {
+		t.Fatalf("LogErrorFile = (%q, %v)", errLog, err)
+	}
+
+	// Path traversal via invalid IDs must always be rejected.
+	if _, err := dl.SessionDir(SessionID("../../etc")); !errors.Is(err, ErrInvalidID) {
+		t.Fatalf("traversal SessionDir err = %v, want ErrInvalidID", err)
+	}
+	if _, err := dl.MemoryAssetDir("../261214"); !errors.Is(err, ErrInvalidDay) {
+		t.Fatalf("traversal MemoryAssetDir err = %v, want ErrInvalidDay", err)
+	}
+}
+
+//endregion -----------------------------------------------------------------
+// region Settings, Workspace & ProjectMeta Persistence Tests ---------------
+
+// TestSettingsWorkspaceAndProjectMetaIO verifies defaults, clamping, unknown-key preservation, and atomic roundtrips.
+// TestSettingsWorkspaceAndProjectMetaIO 验证默认设置（en-US）、越界裁剪、未知旧字段保留及工作区/项目元数据读写。
+func TestSettingsWorkspaceAndProjectMetaIO(t *testing.T) {
+	dl, err := NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDataLocal: %v", err)
+	}
+
+	// Missing settings.json returns en-US defaults.
+	def, err := LoadSettings(dl.SettingsFile())
+	if err != nil {
+		t.Fatalf("LoadSettings missing: %v", err)
+	}
+	if def.Interface.Language != DefaultLanguage || def.Interface.FontSize != DefaultFontSize || def.Interface.Zoom != DefaultZoom {
+		t.Fatalf("unexpected defaults: %+v", def)
+	}
+
+	// Seed an unknown legacy field to ensure SaveSettings preserves it.
+	if err := os.WriteFile(dl.SettingsFile(), []byte(`{"legacyFlag":true,"language":"zh-CN"}`), 0o600); err != nil {
+		t.Fatalf("seed settings: %v", err)
+	}
+	loadedLegacy, err := LoadSettings(dl.SettingsFile())
+	if err != nil || loadedLegacy.Interface.Language != "zh-CN" {
+		t.Fatalf("LoadSettings legacy = (%+v, %v)", loadedLegacy, err)
+	}
+
+	// Clamp out-of-range font size / zoom and verify persistence + preservation.
+	loadedLegacy.Interface.Theme = "DARK"
+	loadedLegacy.Interface.FontSize = 99
+	loadedLegacy.Interface.Zoom = 0.25
+	if err := SaveSettings(dl.SettingsFile(), loadedLegacy); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	reloaded, err := LoadSettings(dl.SettingsFile())
+	if err != nil {
+		t.Fatalf("LoadSettings reloaded: %v", err)
+	}
+	if reloaded.Interface.Theme != "dark" || reloaded.Interface.FontSize != MaxFontSize || reloaded.Interface.Zoom != MinZoom {
+		t.Fatalf("clamped settings = %+v", reloaded.Interface)
+	}
+	rawSettings, _ := os.ReadFile(dl.SettingsFile())
+	if !strings.Contains(string(rawSettings), `"legacyFlag": true`) {
+		t.Fatalf("SaveSettings dropped unknown legacy key: %s", string(rawSettings))
+	}
+
+	// Workspaces & ProjectMeta roundtrip.
+	wid, _ := NewWorkspaceID()
+	pid, _ := NewProjectID()
+	wsDoc := WorkspaceDocument{
+		Workspaces: []WorkspaceEntry{{
+			ID:        wid,
+			Name:      "Main",
+			Projects:  []ProjectID{pid},
+			CreatedAt: 1700000000,
+			UpdatedAt: 1700000001,
+		}},
+	}
+	if err := SaveWorkspaces(dl.WorkspaceFile(), wsDoc); err != nil {
+		t.Fatalf("SaveWorkspaces: %v", err)
+	}
+	gotWS, err := LoadWorkspaces(dl.WorkspaceFile())
+	if err != nil || len(gotWS.Workspaces) != 1 || gotWS.Workspaces[0].ID != wid {
+		t.Fatalf("LoadWorkspaces = (%+v, %v)", gotWS, err)
+	}
+
+	metaPath, err := dl.ProjectMetaFile(pid)
+	if err != nil {
+		t.Fatalf("ProjectMetaFile: %v", err)
+	}
+	meta := ProjectMeta{
+		ID:        pid,
+		Name:      "WittyWorkGo",
+		LocalPath: `/workspace/demo`,
+		MetaID:    "01JFA1234567890ABCDEFGHJKM",
+		Fingerprint: ProjectFingerprint{
+			GitRemote:    "git@github.com:WittyRyuji/WittyWorkGo.git",
+			TopLevelDirs: []string{"core", "docs", "temp"},
+		},
+		UpdatedAt: 1700000002,
+	}
+	if err := SaveProjectMeta(metaPath, meta); err != nil {
+		t.Fatalf("SaveProjectMeta: %v", err)
+	}
+	gotMeta, err := LoadProjectMeta(metaPath)
+	if err != nil || gotMeta.ID != pid || gotMeta.MetaID != meta.MetaID {
+		t.Fatalf("LoadProjectMeta = (%+v, %v)", gotMeta, err)
+	}
+}
+
+//endregion -----------------------------------------------------------------

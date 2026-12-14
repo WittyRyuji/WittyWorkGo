@@ -6,9 +6,19 @@ Go Version: `1.27` (`CGO_ENABLED=0`, zero external dependencies)
 
 ---
 
-## 1. Completed Milestone: Phase 1 — `core/provider` + `core/locale` + Frozen Strangler-Fig Bridge (`temp/`)
+## 1. Completed Milestones
 
-All 9 Go packages (`main`, `core/locale`, `core/provider`, `wire`, `api`, `gpt`, `grok`, `acp`, `temp`) are implemented, tested, bilingual-comment audited, and verified end-to-end with the real Electron UI + legacy Python sidecar.
+### Phase 1 — `core/provider` + `core/locale` + Frozen Strangler-Fig Bridge (`temp/`)
+
+All 9 Phase 1 Go packages (`main`, `core/locale`, `core/provider`, `wire`, `api`, `gpt`, `grok`, `acp`, `temp`) are implemented, tested, bilingual-comment audited, and verified end-to-end with the real Electron UI + legacy Python sidecar.
+
+### Phase 2 — Kernel (`core`), Context Engine (`core/capsule`), and Session Runtime (`core/session`) (`docs/session_design.md`)
+- **`core`** (`core.go`, `id_codec.go`, `data_witty.go`, `data_local.go`, `settings.go`, `core_test.go`):
+  - Pure stdlib Layer 0 kernel: `WittyDomain` (`0..8`, `64=Plan`), `WittyKind` (1,000 slots/domain), `DataWitty` + atomic `DataSequence`, strongly typed Base36/Base62 IDs (`SessionID`, `ProjectID`, `WorkspaceID`, `MemoryID`, `UserID`) + `YYMMDD`/`YYYYMMDD` validators, sole `DataLocal` path resolver (44-char worst-case relative path), and atomic `Settings` (`InterfaceSettings` default `en-US`) / `WorkspaceDocument` / `ProjectMeta` IO.
+- **`core/capsule`** (`capsule.go`, `shard.go`, `index.go`, `window.go`, `compact.go`, `recall.go`, `capsule_test.go`):
+  - 0-based `context.XXXX.jsonl` shards (**8 MiB target / 90% roll / 15.9 MiB hard cap / 16 MiB read gate**), **4 MiB** UTF-8-safe tool output cap, receipt-preserving `PruneToolOutputs`, PGV-compatible `session_self.db` (`session_header`, `records` with `shard_no`/`byte_offset`/`byte_len`/`content_hash`, FTS5 `trigram` + short-query fallback, `RebuildIndex`), `current_context.jsonl` + 3-turn `current_window.jsonl` + lazy pagination, `MaskOldToolResults` + injectable `Summarizer` `Compact`, and budget-gated `Recall`.
+- **`core/session`** (`session.go`, `index.go`, `sse.go`, `switch.go`, `sync.go`, `session_test.go`):
+  - `Manager` + single-slot `Session` runtime state machine, cross-model cumulative `TokenLedger`, PGV-compatible global sidebar `session/index.db` + `RebuildCatalog`, single-stream `DataWitty` SSE (`StreamBridge` + `EncodeSSE`), lazy same-session `A → B` switching (sanitized direct send or Model-B normal-quality compaction; never forces `EffortOff`, never calls dead A), and optional 5-hook `SyncDriver` (`NopSyncDriver` locally; Phase 8 `core/cloud` ready).
 
 ### `core/locale` Multi-Surface Localization Router (`core/locale/`)
 - Standalone Layer 0 stdlib-only package (`locale.go`, `router.go`, `locale_test.go`, `cli/*.md`, `desktop/*.md`).
@@ -64,15 +74,15 @@ All 9 Go packages (`main`, `core/locale`, `core/provider`, `wire`, `api`, `gpt`,
 
 ---
 
-## 3. Master 8-Phase Deployment Roadmap (Start at Phase 2)
+## 3. Master 8-Phase Deployment Roadmap (Start at Phase 3)
 
 Follow Phase 1 discipline for every phase: **architecture mindmap + package/file spec approved first -> implement with bilingual comments & consolidated `<pkg>_test.go` -> verify natively (pure Go tests in Phase 2; native Wails v3 UI from Phase 3 onward) -> push green CI**.
 
 | Phase | Domain | Core Scope | Status |
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | `core/provider` + `core/locale` | Unified `ModelData`, `Switcher`, `SecretBox`, `wire` (5 codecs), `api`, `gpt`, `grok`, stateless `acp`, multi-surface `core/locale` (`en-US` default) + frozen `temp/` bridge | **DONE** |
-| **Phase 2** | **Kernel, Session & Capsule** (`core` + `core/capsule` + `core/session`) | `core` (`core.go`, `data_local.go`, `data_witty.go`, `id_codec.go`); `core/capsule` (Basis, per-session `session_self.db` pointers+FTS5, 0-based 8MB/90% shards w/ inline `>4K` tool outputs, `current_window.jsonl`, Compact, Recall); `core/session` (lifecycle, single-stream `DataWitty` SSE, `session/index.db`, 3-turn instant window + lazy pagination, `A→B` switch, optional `SyncDriver` hook). Pure Go verification; zero new `temp/` patches | **NEXT** |
-| **Phase 3** | **Desktop UI Base (`desktop/` Wails v3)** | Native Wails v3 desktop shell (`desktop/desktop.go`, `desktop/ui/`, `desktop/src/`, optional `desktop/bridge/`), full `core/locale` (`en-US` default), complete **Interface Settings** (language, light/dark/system theme, UI & mono fonts, font size, zoom), Providers/ACP management, session sidebar, and `DataWitty` streaming chat (usable native WittyChat) | Planned |
+| **Phase 2** | **Kernel, Session & Capsule** (`core` + `core/capsule` + `core/session`) | `core` (`core.go`, `data_local.go`, `data_witty.go`, `id_codec.go`, `settings.go`); `core/capsule` (PGV-compatible `session_self.db` pointers+FTS5, 0-based 8MB/90% shards w/ inline `>4K` tool outputs & 4MB cap, `current_window.jsonl`, Mask/Compact, Recall); `core/session` (lifecycle, single-stream `DataWitty` SSE, PGV-compatible `session/index.db`, 3-turn instant window + lazy pagination, lazy `A→B` switch, `SyncDriver` hook) | **DONE** |
+| **Phase 3** | **Desktop UI Base (`desktop/` Wails v3)** | Native Wails v3 desktop shell (`desktop/desktop.go`, `desktop/ui/`, `desktop/src/`, optional `desktop/bridge/`), full `core/locale` (`en-US` default), complete **Interface Settings** (language, light/dark/system theme, UI & mono fonts, font size, zoom), Providers/ACP management, session sidebar, and `DataWitty` streaming chat (usable native WittyChat) | **NEXT** |
 | **Phase 4** | **Harness & Basic Tool** (`core/harness` + `core/tool` base) | Single-model Agent Engine (Router, Basic Tool Use on `Full` mode + `PermissionRouter` struct `AlwaysAsk/Automatic/Full` + 4MB tool output cap, Loop Control, Asking, Fallback, Plan/Goal, Self-Pushing) + native tool/approval UI in `desktop/` | Planned |
 | **Phase 5** | **Sandbox & Tool** (`core/sandbox` + `core/tool`: `browser/`, `screen/`) | Standalone OS Sandbox Control & System Memory Safe (`core/sandbox`), Computer Use, Off-Screen Testing, Off-Screen Web-Browsers, Permission Control (wired into Phase 4 `PermissionRouter`) + native preview/approval UI in `desktop/` | Planned |
 | **Phase 6** | **Local Memory Sharing** (`core/memory`) | Cross-provider 100% self-contained local shared memory (`memory/index.db` L0 + FTS5, `journal.jsonl`, `YYMMDD/mem.xxxx.md` L1 + `YYMMDD/asset/`) across all native / BYOK / ACP providers + native memory UI in `desktop/` | Planned |
