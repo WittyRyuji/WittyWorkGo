@@ -313,7 +313,7 @@ export function TelemetryBar({
                   backdropFilter: "blur(18px)",
                 }}
               >
-                <div className="mb-2 flex items-center justify-between gap-2">
+                <div className="mb-2 flex min-h-[22px] items-center justify-between gap-2">
                   <span className="text-[12.5px] font-semibold" style={{ color: "var(--text-primary)" }}>
                     {t(lang, "telemetry.token.title")}
                   </span>
@@ -481,19 +481,6 @@ export function TelemetryBar({
                         : formatCompactTokens(activeBreakdown.cacheWrite)}
                     </dd>
                   </div>
-                  {!hoveredSlice && (
-                    <div className="flex items-center justify-between">
-                      <dt style={{ color: "var(--text-secondary)" }}>{t(lang, "telemetry.unknown")}</dt>
-                      <dd
-                        title={String(Math.max(0, totalTokens - Object.values(u.byModel).reduce((a, b) => a + b, 0)))}
-                        style={{ color: "var(--text-faint)" }}
-                      >
-                        {formatCompactTokens(
-                          Math.max(0, totalTokens - Object.values(u.byModel).reduce((a, b) => a + b, 0)),
-                        )}
-                      </dd>
-                    </div>
-                  )}
                   <div className="flex items-center justify-between">
                     <dt style={{ color: "var(--text-secondary)" }}>{t(lang, "telemetry.token.cache_read")}</dt>
                     <dd title={activeBreakdown.cacheRead.toLocaleString()} style={{ color: "var(--text-primary)" }}>

@@ -28,6 +28,7 @@ import type {
 } from "../bridge/types";
 import { Titlebar } from "../ui/Titlebar";
 import { Sidebar } from "../ui/Sidebar";
+import { SelectField } from "../ui/SelectField";
 import { ChatStream } from "../ui/ChatStream";
 import { ProEditor } from "../ui/ProEditor";
 import { RightPanel } from "../ui/RightPanel";
@@ -59,11 +60,12 @@ export function App() {
   const [files, setFiles] = useState<WorkspaceFile[]>(INITIAL_FILES);
   const [activeFilePath, setActiveFilePath] = useState<string>(INITIAL_FILES[0].path);
 
-  const [agents, setAgents] = useState<AgentSeat[]>(INITIAL_AGENTS);
+  const [agents] = useState<AgentSeat[]>(INITIAL_AGENTS);
   const [focusedAgentId, setFocusedAgentId] = useState<string>("main");
 
   const [rightOpen, setRightOpen] = useState<boolean>(true);
   const [rightTab, setRightTab] = useState<RightPanelTab>("team");
+  const [irisActive, setIrisActive] = useState<boolean>(false);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsPage, setSettingsPage] = useState<SettingsPageId>("appearance");
@@ -419,18 +421,6 @@ export function App() {
     setFiles((prev) => prev.map((f) => (f.path === path ? { ...f, content } : f)));
   };
 
-  const handleUpdateAgentPack = (agentId: string, patch: Partial<AgentSeat["pack"]>) => {
-    setAgents((prev) =>
-      prev.map((a) => (a.id === agentId ? { ...a, pack: { ...a.pack, ...patch } } : a)),
-    );
-  };
-
-  const handleResetAgentPack = (agentId: string) => {
-    const orig = INITIAL_AGENTS.find((a) => a.id === agentId);
-    if (!orig) return;
-    setAgents((prev) => prev.map((a) => (a.id === agentId ? orig : a)));
-  };
-
   return (
     <div
       className="relative flex h-full w-full flex-col overflow-hidden"
@@ -468,6 +458,24 @@ export function App() {
           sessions={sessions}
           activeSessionId={activeSession.id}
           mode={settings.workspaceMode}
+          irisActive={irisActive}
+          aafServiceState={(() => {
+            if (!irisActive) return "unconfigured" as const;
+            if (prefs.aafMode === "custom") {
+              const p = prefs.aafPath.trim();
+              if (!p) return "unconfigured" as const;
+              if (/(error|missing|invalid)/i.test(p) || !/\.(json|exe|app)$/i.test(p)) {
+                return "error" as const;
+              }
+              return "online" as const;
+            }
+            return prefs.aafFound.trim() ? ("online" as const) : ("unconfigured" as const);
+          })()}
+          onToggleIris={() => setIrisActive((v) => !v)}
+          onOpenAafSettings={() => {
+            setSettingsPage("programs");
+            setSettingsOpen(true);
+          }}
           onSelectTab={handleSelectSession}
           onCloseTab={handleCloseTab}
           onNewTab={() => openNewSessionModal(activeSession.project)}
@@ -556,6 +564,8 @@ export function App() {
                 hiddenModels={prefs.hiddenModels}
                 compactAt={prefs.compactAt}
                 compactAuto={prefs.compactAuto}
+                composerSeed={composerSeed}
+                onClearComposerSeed={() => setComposerSeed("")}
                 onSendMessage={handleSendMessage}
                 onApproveDiff={handleApproveDiff}
                 onOpenFileReview={(path) => {
@@ -658,7 +668,6 @@ export function App() {
                 lang={settings.language}
                 width={settings.rightWidth}
                 resolvedTheme={resolvedTheme}
-                reducedMotion={settings.reducedMotion}
                 hiddenModels={prefs.hiddenModels}
                 compactAt={prefs.compactAt}
                 compactAuto={prefs.compactAuto}
@@ -669,17 +678,19 @@ export function App() {
                 activeFile={activeFile}
                 files={files}
                 session={activeSession}
-                sessions={sessions}
                 providers={providers}
                 composerSeed={composerSeed}
                 onClearComposerSeed={() => setComposerSeed("")}
                 onChangeTab={setRightTab}
                 onCollapse={() => setRightOpen(false)}
                 onFocusAgent={setFocusedAgentId}
-                onUpdateAgentPack={handleUpdateAgentPack}
-                onResetAgentPack={handleResetAgentPack}
+                onMentionAgent={(tag) => {
+                  setComposerSeed(tag);
+                  if (settings.workspaceMode === "pro") {
+                    setRightTab("chat");
+                  }
+                }}
                 onSelectFile={handleOpenFile}
-                onSelectSession={handleSelectSession}
                 onOpenInPro={handleOpenInPro}
                 onOpenProviderSettings={() => openSettingsAt("providers")}
                 onSendMessage={handleSendMessage}
@@ -828,47 +839,42 @@ export function App() {
                     <label className="mb-1 block font-medium" style={{ color: "var(--text-secondary)" }}>
                       {settings.language === "zh-CN" ? "所属项目" : "Project"}
                     </label>
-                    <select
+                    <SelectField
                       value={newSessionDialog.project}
-                      onChange={(e) =>
-                        setNewSessionDialog((d) => (d ? { ...d, project: e.target.value } : d))
+                      onChange={(next) =>
+                        setNewSessionDialog((d) => (d ? { ...d, project: next } : d))
                       }
-                      className="h-[32px] w-full rounded-[7px] border px-2 py-0 text-[12px] leading-none"
-                      style={{
-                        background: "var(--bg-card-soft)",
-                        borderColor: "var(--border-strong)",
-                        color: "var(--text-primary)",
-                      }}
-                    >
-                      {prefs.projects.map((p) => (
-                        <option key={p.id} value={p.name}>
-                          {p.name}
-                        </option>
-                      ))}
-                    </select>
+                      options={prefs.projects.map((p) => ({ value: p.name, label: p.name }))}
+                      className="h-[32px] w-full rounded-[7px]"
+                    />
                   </div>
                   <div>
                     <label className="mb-1 block font-medium" style={{ color: "var(--text-secondary)" }}>
                       {settings.language === "zh-CN" ? "权限策略" : "Permission"}
                     </label>
-                    <select
+                    <SelectField
                       value={newSessionDialog.permissionMode}
-                      onChange={(e) =>
+                      onChange={(next) =>
                         setNewSessionDialog((d) =>
-                          d ? { ...d, permissionMode: e.target.value as PermissionMode } : d,
+                          d ? { ...d, permissionMode: next as PermissionMode } : d,
                         )
                       }
-                      className="h-[32px] w-full rounded-[7px] border px-2 py-0 text-[12px] leading-none"
-                      style={{
-                        background: "var(--bg-card-soft)",
-                        borderColor: "var(--border-strong)",
-                        color: "var(--text-primary)",
-                      }}
-                    >
-                      <option value="always-ask">{settings.language === "zh-CN" ? "始终询问 (Always Ask)" : "Always Ask"}</option>
-                      <option value="auto">{settings.language === "zh-CN" ? "工作区自动 (Auto)" : "Auto"}</option>
-                      <option value="full-access">{settings.language === "zh-CN" ? "完全权限 (Full Access)" : "Full Access"}</option>
-                    </select>
+                      options={[
+                        {
+                          value: "always-ask",
+                          label: settings.language === "zh-CN" ? "始终询问 (Always Ask)" : "Always Ask",
+                        },
+                        {
+                          value: "auto",
+                          label: settings.language === "zh-CN" ? "工作区自动 (Auto)" : "Auto",
+                        },
+                        {
+                          value: "full-access",
+                          label: settings.language === "zh-CN" ? "完全权限 (Full Access)" : "Full Access",
+                        },
+                      ]}
+                      className="h-[32px] w-full rounded-[7px]"
+                    />
                   </div>
                 </div>
 
@@ -876,29 +882,24 @@ export function App() {
                   <label className="mb-1 block font-medium" style={{ color: "var(--text-secondary)" }}>
                     {settings.language === "zh-CN" ? "默认协同模型" : "Model"}
                   </label>
-                  <select
+                  <SelectField
                     value={newSessionDialog.model}
-                    onChange={(e) =>
-                      setNewSessionDialog((d) => (d ? { ...d, model: e.target.value } : d))
+                    onChange={(next) =>
+                      setNewSessionDialog((d) => (d ? { ...d, model: next } : d))
                     }
-                    className="h-[32px] w-full rounded-[7px] border px-2 py-0 text-[12px] leading-none"
-                    style={{
-                      background: "var(--bg-card-soft)",
-                      borderColor: "var(--border-strong)",
-                      color: "var(--text-primary)",
-                    }}
-                  >
-                    <option value="Fusion">✦ Fusion (L1/L2/L3 Orchestrator)</option>
-                    {providers
-                      .filter((p) => p.enabled)
-                      .flatMap((p) =>
-                        p.models.map((m) => (
-                          <option key={`${p.id}:${m.id}`} value={m.label || m.id}>
-                            {p.name} · {m.label || m.id}
-                          </option>
-                        )),
-                      )}
-                  </select>
+                    options={[
+                      { value: "Fusion", label: "✦ Fusion (L1/L2/L3 Orchestrator)" },
+                      ...providers
+                        .filter((p) => p.enabled)
+                        .flatMap((p) =>
+                          p.models.map((m) => ({
+                            value: m.label || m.id,
+                            label: `${p.name} · ${m.label || m.id}`,
+                          })),
+                        ),
+                    ]}
+                    className="h-[32px] w-full rounded-[7px]"
+                  />
                 </div>
               </div>
 

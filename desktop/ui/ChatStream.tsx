@@ -169,7 +169,7 @@ function ThoughtPill({ summary, trace }: { summary: string; trace?: string[] }) 
             className="overflow-hidden"
           >
             <div
-              className="font-code space-y-1 rounded-lg border px-3 py-2 text-[11.5px]"
+              className="font-code space-y-1 rounded-lg border px-3 py-2 text-[11.5px] select-text"
               style={{
                 background: "var(--bg-card-soft)",
                 borderColor: "var(--border)",
@@ -364,7 +364,7 @@ export function ChatStream({
                 </div>
               )}
               <div
-                className="max-w-[78%] rounded-[12px] rounded-br-[4px] border px-3.5 py-2.5 text-[13.5px] leading-[1.55]"
+                className="max-w-[78%] rounded-[12px] rounded-br-[4px] border px-3.5 py-2.5 text-[13.5px] leading-[1.55] select-text"
                 style={{
                   background: "var(--bg-user-pill)",
                   borderColor: "var(--border)",
@@ -383,7 +383,7 @@ export function ChatStream({
               className="flex items-start gap-3"
             >
               <img
-                src={msg.avatarUrl || "./iris_avatar.jpg"}
+                src={msg.avatarUrl || "./iris_closeup.png"}
                 alt={msg.authorName}
                 className="mt-0.5 h-[30px] w-[30px] shrink-0 rounded-full border object-cover object-[50%_15%]"
                 style={{ borderColor: "var(--border-strong)" }}
@@ -427,7 +427,7 @@ export function ChatStream({
                 )}
 
                 <div
-                  className="text-[13.6px] leading-[1.64]"
+                  className="text-[13.6px] leading-[1.64] select-text"
                   style={{ color: "var(--text-body)" }}
                 >
                   {renderInlineMarkdown(msg.content)}
@@ -1214,7 +1214,7 @@ export function ChatStream({
                           className="cursor-pointer font-medium"
                           style={{ color: "var(--accent-ink)" }}
                         >
-                          {lang === "zh-CN" ? "打开舞台 →" : "Open Stage →"}
+                          {lang === "zh-CN" ? "查看 Team →" : "Open Team →"}
                         </button>
                       </div>
                       {agents.map((ag) => (

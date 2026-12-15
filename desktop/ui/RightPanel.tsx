@@ -1,27 +1,25 @@
-import { type CSSProperties, useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { type CSSProperties, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowLeft,
   ArrowRight,
+  AtSign,
   Check,
   ChevronRight,
   Circle,
   CircleDot,
   Copy,
+  Cpu,
   ExternalLink,
   FileCode2,
   GitCompare,
   Globe,
   ListTodo,
   Maximize2,
+  Minimize2,
   PanelRightClose,
-  Play,
-  RotateCcw,
   RotateCw,
-  Upload,
-  Volume2,
-  X,
+  Terminal,
 } from "lucide-react";
 import { marked } from "marked";
 import type {
@@ -32,7 +30,6 @@ import type {
   ProviderSummary,
   RightPanelTab,
   SessionRecord,
-  SessionRunState,
   WorkspaceFile,
   WorkspaceMode,
 } from "../bridge/types";
@@ -40,28 +37,269 @@ import { t } from "../bridge/locale";
 import { formatCompactTokens } from "../bridge/format";
 import { HighlightedSource } from "./CodeBlock";
 import { ChatStream } from "./ChatStream";
-import { StarlightConstellation } from "./StarlightConstellation";
-import { ModelBackdropLogo, SubAgentAvatar } from "./AnimeSilhouetteAvatar";
+import { SubAgentAvatar } from "./AnimeSilhouetteAvatar";
+import { SessionAgentFlow, type TeamGroupBucket } from "./SessionAgentFlow";
+import { SelectField } from "./SelectField";
 
-interface AAFManifestLive {
-  available: boolean;
-  packId?: string;
-  name?: string;
-  strollEnabled?: boolean;
-  topPeekDisabled?: boolean;
-  states?: Record<SessionRunState | "done", string>;
-  peeks?: {
-    side?: string[];
-    bottom?: string;
+interface GroupThemeSpec {
+  labelKey?: Parameters<typeof t>[1];
+  fallbackLabel: string;
+  accent: string;
+  peak: string;
+  tint: string;
+  borderAlpha: string;
+  runningClass: string;
+}
+
+const GROUP_THEME_TABLE: Record<string, GroupThemeSpec> = {
+  coders: {
+    labelKey: "group.coders",
+    fallbackLabel: "Coders",
+    accent: "#1A73E8",
+    peak: "#60A5FA",
+    tint: "var(--accent-tint)",
+    borderAlpha: "rgba(26, 115, 232, 0.24)",
+    runningClass: "running-border-blue",
+  },
+  runners: {
+    labelKey: "group.runners",
+    fallbackLabel: "Runners",
+    accent: "#10A37F",
+    peak: "#34D399",
+    tint: "var(--status-ok-bg)",
+    borderAlpha: "rgba(16, 185, 129, 0.26)",
+    runningClass: "running-border",
+  },
+  "quality-samplers": {
+    labelKey: "group.quality_samplers",
+    fallbackLabel: "QualitySamplers",
+    accent: "#7C3AED",
+    peak: "#A78BFA",
+    tint: "rgba(124, 58, 237, 0.11)",
+    borderAlpha: "rgba(124, 58, 237, 0.26)",
+    runningClass: "running-border-violet",
+  },
+  observers: {
+    labelKey: "group.observers",
+    fallbackLabel: "Observers",
+    accent: "#0E7C7B",
+    peak: "#2DD4BF",
+    tint: "rgba(14, 124, 123, 0.11)",
+    borderAlpha: "rgba(14, 124, 123, 0.26)",
+    runningClass: "running-border",
+  },
+  verifiers: {
+    labelKey: "group.verifiers",
+    fallbackLabel: "Verifiers",
+    accent: "#10A37F",
+    peak: "#34D399",
+    tint: "var(--status-ok-bg)",
+    borderAlpha: "rgba(16, 185, 129, 0.26)",
+    runningClass: "running-border",
+  },
+};
+
+const DEFAULT_GROUP_ORDER = ["coders", "runners", "quality-samplers", "observers", "verifiers"];
+
+function resolveGroupTheme(groupId: string): GroupThemeSpec {
+  return (
+    GROUP_THEME_TABLE[groupId] ?? {
+      fallbackLabel: groupId
+        .split(/[-_\s]+/)
+        .filter(Boolean)
+        .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+        .join(" "),
+      accent: "#6C8EE8",
+      peak: "#93C5FD",
+      tint: "var(--accent-tint)",
+      borderAlpha: "rgba(108, 142, 232, 0.26)",
+      runningClass: "running-border-blue",
+    }
+  );
+}
+
+interface SubAgentTraceStep {
+  id: string;
+  time: string;
+  kind: "thought" | "tool" | "output" | "error" | "asking";
+  label: string;
+  detail: string;
+}
+
+function buildWorkingContext(
+  agent: AgentSeat,
+  session: SessionRecord,
+  lang: LanguageCode,
+): { brief: string; steps: SubAgentTraceStep[] } {
+  const zh = lang === "zh-CN";
+  if (agent.status === "error") {
+    return {
+      brief: zh
+        ? `定位 ${session.title} 中的上游调用故障并生成最小修复补丁。`
+        : `Diagnose upstream fault in ${session.title} and prepare minimal patch.`,
+      steps: [
+        {
+          id: "err-1",
+          time: "18:56",
+          kind: "tool",
+          label: "dispatch · locale_router_test.go",
+          detail: zh ? "调用核心路由测试集并捕获响应头" : "Invoking locale router test suite and capturing headers",
+        },
+        {
+          id: "err-2",
+          time: "18:57",
+          kind: "error",
+          label: "HTTP 502 · Upstream Gateway",
+          detail: "upstream timeout after 15.0s · waiting for user Retry or model switch",
+        },
+      ],
+    };
+  }
+  if (agent.status === "asking") {
+    return {
+      brief: zh
+        ? `验证 core/capsule/shard.go 15.9 MiB 硬上限防线，并向用户确认压测范围。`
+        : `Verify 15.9 MiB hard shard cap in core/capsule/shard.go and confirm stress-test scope.`,
+      steps: [
+        {
+          id: "ask-1",
+          time: "16:18",
+          kind: "tool",
+          label: "go test -race ./core/capsule/...",
+          detail: "PASS · ok wittyworkgo/core/capsule 1.42s (12/12 assertions green)",
+        },
+        {
+          id: "ask-2",
+          time: "16:19",
+          kind: "asking",
+          label: zh ? "等待审批 · 16 MiB 边界压测策略" : "Awaiting Decision · 16 MiB Stress Fixture",
+          detail: zh
+            ? "已在主对话流发出审批卡片，等待确认是否运行完整 16 MiB 竞态压测。"
+            : "Decision prompt posted to session stream; paused until user confirms.",
+        },
+      ],
+    };
+  }
+  if (agent.id === "go-coder") {
+    return {
+      brief: zh
+        ? `实现 shard.go 预写边界防线，确保单条 4 MiB 工具输出不会突破 15.9 MiB 硬上限。`
+        : `Implement pre-write boundary guard in shard.go so 4 MiB payloads never breach 15.9 MiB cap.`,
+      steps: [
+        {
+          id: "go-1",
+          time: "18:56",
+          kind: "thought",
+          label: zh ? "分析 WriteRecord 滚动条件" : "Analyzing WriteRecord roll guard",
+          detail: zh
+            ? "检查 w.written + len(payload) > HardShardCapBytes，避免大块日志越界。"
+            : "Guarding w.written + len(payload) > HardShardCapBytes prior to appendAtomic.",
+        },
+        {
+          id: "go-2",
+          time: "18:57",
+          kind: "tool",
+          label: "edit · core/capsule/shard.go (+6 -2)",
+          detail: "Applied pre-write rollLocked() check · gofmt verified cleanly.",
+        },
+      ],
+    };
+  }
+  if (agent.id === "qa-runner") {
+    return {
+      brief: zh
+        ? `在独立只读沙箱运行单元测试与竞态检测，回传客观通过证据。`
+        : `Run unit suite & race detector in isolated sandbox and return objective verification evidence.`,
+      steps: [
+        {
+          id: "qa-1",
+          time: "18:57",
+          kind: "tool",
+          label: "go test -v -race ./core/capsule/...",
+          detail: "Running TestShardRollGuard, TestCompactWindow, TestRecallIndex...",
+        },
+        {
+          id: "qa-2",
+          time: "18:58",
+          kind: "output",
+          label: "stdout · 12/12 passed (1.42s)",
+          detail: "0 race conditions detected · streaming summary back to Iris Orchestrator.",
+        },
+      ],
+    };
+  }
+  if (agent.id === "quality-sampler") {
+    return {
+      brief: zh
+        ? `独立抽查本轮 Diff 改动与实测证据，核对边界条件与双语注释规范。`
+        : `Independently sample diff hunks and test evidence against boundary & style specs.`,
+      steps: [
+        {
+          id: "qs-1",
+          time: "18:58",
+          kind: "thought",
+          label: zh ? "抽检 L38–L50 边界条件" : "Sampling diff hunks L38–L50",
+          detail: zh
+            ? "核实 w.written > 0 守卫可避免空分片死循环切分；双语注释完整。"
+            : "Verified w.written > 0 prevents infinite empty-shard roll loop; bilingual comments intact.",
+        },
+        {
+          id: "qs-2",
+          time: "18:58",
+          kind: "output",
+          label: zh ? "抽检状态 · 进行中" : "Sampling verdict · In progress",
+          detail: zh ? "等待 QA Runner 完整测试日志汇总后签发验收。" : "Waiting for QA Runner final log to seal sign-off.",
+        },
+      ],
+    };
+  }
+  if (agent.group === "main") {
+    return {
+      brief: zh
+        ? `主控编排当前会话「${session.title}」，按 Fusion 策略分发编码、执行与独立抽检工单。`
+        : `Orchestrating "${session.title}" and routing work orders across Coders, Runners, and QualitySamplers.`,
+      steps: [
+        {
+          id: "mn-1",
+          time: "18:56",
+          kind: "thought",
+          label: zh ? "路由决策 · Fusion L2 并发派工" : "Route Plan · Fusion L2 Parallel Dispatch",
+          detail: zh
+            ? "已派发 Go Coder 修改 shard.go，并行触发 QA Runner 与 QualitySampler 交叉校验。"
+            : "Dispatched Go Coder for shard.go patch; spawned QA Runner & QualitySampler in parallel.",
+        },
+        {
+          id: "mn-2",
+          time: "18:58",
+          kind: "output",
+          label: zh ? "主控汇总" : "Orchestrator Sync",
+          detail: zh ? "所有子工单上下文均实时镜像于右侧检查区，可随时点击节点切看。" : "Live sub-agent traces mirrored below; select any node in the flow tree to inspect.",
+        },
+      ],
+    };
+  }
+  return {
+    brief: zh
+      ? `归属当前会话 ${agent.roleLabel} 席位，待主代理按需派工。`
+      : `Standing by as ${agent.roleLabel} in this session roster.`,
+    steps: [
+      {
+        id: "idle-1",
+        time: "—",
+        kind: "output",
+        label: zh ? "待命 · 无活跃上下文" : "Standby · Clean Context",
+        detail: zh
+          ? "可通过右上角「指派 @」直接向该成员下发子任务。"
+          : "Use @Mention above to route a targeted task directly to this seat.",
+      },
+    ],
   };
-  fallbackImage?: string;
 }
 
 interface RightPanelProps {
   lang: LanguageCode;
   width: number;
   resolvedTheme: "light" | "dark";
-  reducedMotion: boolean;
   hiddenModels: string[];
   compactAt: number;
   compactAuto: boolean;
@@ -72,17 +310,14 @@ interface RightPanelProps {
   activeFile: WorkspaceFile;
   files: WorkspaceFile[];
   session: SessionRecord;
-  sessions: SessionRecord[];
   providers: ProviderSummary[];
   composerSeed?: string;
   onClearComposerSeed?: () => void;
   onChangeTab: (tab: RightPanelTab) => void;
   onCollapse: () => void;
   onFocusAgent: (id: string) => void;
-  onUpdateAgentPack: (agentId: string, patch: Partial<AgentSeat["pack"]>) => void;
-  onResetAgentPack: (agentId: string) => void;
+  onMentionAgent: (tag: string) => void;
   onSelectFile: (path: string) => void;
-  onSelectSession?: (id: string) => void;
   onOpenInPro: (path: string) => void;
   onOpenProviderSettings: () => void;
   onSendMessage: (text: string, attachments?: Array<{ name: string; sizeLabel: string }>) => void;
@@ -93,26 +328,10 @@ interface RightPanelProps {
   onTogglePlanStep?: (stepId: string) => void;
 }
 
-// Smooth YCbCr chroma-key matching AgentAvatarFramework/platform/windows/compositor.go
-function smoothstep(edge0: number, edge1: number, x: number): number {
-  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
-  return t * t * (3 - 2 * t);
-}
-
-const STAGE_SNOW_MOTES = [
-  { left: "14%", top: "6%", size: 3.5, dur: "14s", delay: "0s" },
-  { left: "28%", top: "12%", size: 2.5, dur: "16.5s", delay: "3.2s" },
-  { left: "71%", top: "8%", size: 3.0, dur: "15s", delay: "1.8s" },
-  { left: "86%", top: "14%", size: 2.5, dur: "17.5s", delay: "5.4s" },
-  { left: "42%", top: "4%", size: 2.2, dur: "13.8s", delay: "7.1s" },
-  { left: "63%", top: "11%", size: 2.8, dur: "15.8s", delay: "9.2s" },
-];
-
 export function RightPanel({
   lang,
   width,
   resolvedTheme,
-  reducedMotion,
   hiddenModels,
   compactAt,
   compactAuto,
@@ -123,17 +342,14 @@ export function RightPanel({
   activeFile,
   files,
   session,
-  sessions,
   providers,
   composerSeed,
   onClearComposerSeed,
   onChangeTab,
   onCollapse,
   onFocusAgent,
-  onUpdateAgentPack,
-  onResetAgentPack,
+  onMentionAgent,
   onSelectFile,
-  onSelectSession,
   onOpenInPro,
   onOpenProviderSettings,
   onSendMessage,
@@ -143,249 +359,113 @@ export function RightPanel({
   onChangePermission,
   onTogglePlanStep,
 }: RightPanelProps) {
-  const [expandedStage, setExpandedStage] = useState(false);
-  const [swapModalOpen, setSwapModalOpen] = useState(false);
-  const [sweepingId, setSweepingId] = useState("");
-  const [pulseSeq, setPulseSeq] = useState(0);
-  const [dragHover, setDragHover] = useState(false);
-  const [starfieldOn, setStarfieldOn] = useState(true);
-  const [chromaKeyOn, setChromaKeyOn] = useState(false);
-  const [hoveredStarId, setHoveredStarId] = useState<string | null>(null);
-  const [aafManifest, setAafManifest] = useState<AAFManifestLive | null>(null);
-  const [peekMode, setPeekMode] = useState<"none" | "left" | "right" | "bottom">("none");
-  const [stageMenu, setStageMenu] = useState<{ x: number; y: number } | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
+  const [expandedContext, setExpandedContext] = useState(false);
   const [browserHistory, setBrowserHistory] = useState<string[]>(["wittyworkgo://preview"]);
   const [browserIdx, setBrowserIdx] = useState(0);
   const [browserInput, setBrowserInput] = useState("wittyworkgo://preview");
   const [browserReloadKey, setBrowserReloadKey] = useState(0);
 
-  const stageFileRef = useRef<HTMLInputElement>(null);
-  const avatarFileRef = useRef<HTMLInputElement>(null);
-  const voiceFileRef = useRef<HTMLInputElement>(null);
-  const audioRef = useRef<HTMLAudioElement>(null);
-  const chromaCanvasRef = useRef<HTMLCanvasElement>(null);
-  const chromaVideoRef = useRef<HTMLVideoElement>(null);
-  const chromaImgRef = useRef<HTMLImageElement>(null);
-  const chromaRafRef = useRef<number>(0);
-  const stageMenuRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!stageMenu) return;
-    const onDown = (e: MouseEvent) => {
-      if (stageMenuRef.current && !stageMenuRef.current.contains(e.target as Node)) {
-        setStageMenu(null);
-      }
-    };
-    const onEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setStageMenu(null);
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onEsc);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onEsc);
-    };
-  }, [stageMenu]);
-
-  // Discover real local AAF pack (/aaf-live/manifest.json) for genuine green-screen state streaming (#9, #12)
-  useEffect(() => {
-    let cancelled = false;
-    fetch("./aaf-live/manifest.json")
-      .then((res) => (res.ok ? (res.json() as Promise<AAFManifestLive>) : { available: false }))
-      .then((data) => {
-        if (!cancelled && data?.available) {
-          setAafManifest(data);
-          setChromaKeyOn(true);
-        }
-      })
-      .catch(() => {
-        // Standalone build without local AAF runtime falls back cleanly to iris_alpha.png
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
   const mainAgent = agents.find((a) => a.group === "main") ?? agents[0];
-  const focusedAgent = agents.find((a) => a.id === focusedAgentId) ?? mainAgent;
-  const rawCoders = agents.filter((a) => a.group === "coders");
-  const rawVerifiers = agents.filter((a) => a.group === "verifiers");
+  const rawSubAgents = agents.filter((a) => a.group !== "main");
 
-  // #2 True Global AAF Session Handler: aggregates across ALL sessions & targets the highest-priority session
-  const errorSessions = sessions.filter((s) => s.runState === "error");
-  const askingSessions = sessions.filter((s) => s.runState === "asking");
-  const workingSessions = sessions.filter((s) => s.runState === "working");
-  const prioritySession =
-    errorSessions[0] ?? askingSessions[0] ?? workingSessions[0] ?? session;
-  const globalRunState: SessionRunState =
-    errorSessions.length > 0
+  // Synchronize sub-agent seat statuses to active session.runState uniformly across arbitrary groups
+  const scopedSubAgents: AgentSeat[] = rawSubAgents.map((ag) => {
+    if (session.runState === "error") {
+      if (ag.id === "ui-coder") {
+        return { ...ag, status: "error", activity: "HTTP 502 · Upstream" };
+      }
+      if (ag.id === "qa-runner") {
+        return { ...ag, status: "idle", activity: "Halted on error" };
+      }
+      return { ...ag, status: "idle" };
+    }
+    if (session.runState === "asking") {
+      if (ag.id === "qa-runner") {
+        return { ...ag, status: "asking", activity: "Awaiting confirm" };
+      }
+      return ag;
+    }
+    if (session.runState === "working") {
+      if (ag.id === "go-coder") {
+        return { ...ag, status: "running", activity: "Editing shard.go" };
+      }
+      if (ag.id === "qa-runner") {
+        return { ...ag, status: "running", activity: "go test" };
+      }
+      if (ag.id === "quality-sampler") {
+        return { ...ag, status: "running", activity: "Sampling diff" };
+      }
+      return ag;
+    }
+    return ag;
+  });
+
+  // Group sub-agents dynamically so Coders, Runners, QualitySamplers, Observers, or future groups all render cleanly
+  const discoveredGroups = Array.from(new Set(scopedSubAgents.map((a) => a.group))).sort((a, b) => {
+    const ia = DEFAULT_GROUP_ORDER.indexOf(a);
+    const ib = DEFAULT_GROUP_ORDER.indexOf(b);
+    return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+  });
+
+  const teamGroups: TeamGroupBucket[] = discoveredGroups.map((groupId) => {
+    const members = scopedSubAgents.filter((a) => a.group === groupId);
+    const spec = resolveGroupTheme(groupId);
+    const hasError = members.some((a) => a.status === "error");
+    const hasAsking = members.some((a) => a.status === "asking");
+    const hasRunning = members.some((a) => a.status === "running");
+    const status: TeamGroupBucket["status"] = hasError
       ? "error"
-      : askingSessions.length > 0
+      : hasAsking
         ? "asking"
-        : workingSessions.length > 0
-          ? "working"
-          : sessions.some((s) => s.runState === "done")
-            ? "done"
-            : session.runState;
-  // Pure Global Handler: Iris mirrors overall system urgency across sessions
-  const aafEffectiveState: SessionRunState = globalRunState;
-
-  // #4 Sync Sub-Agent statuses accurately with active problem (Asking -> Amber, Error -> Red, Working -> Running)
-  const coders: AgentSeat[] =
-    session.runState === "error"
-      ? rawCoders.map((ag, idx) =>
-          idx === 1 ? { ...ag, status: "error", activity: "HTTP 502 · Upstream" } : { ...ag, status: "idle" },
-        )
-      : session.runState === "working"
-        ? rawCoders.map((ag, idx) =>
-            idx === 0 ? { ...ag, status: "running", activity: "Editing shard.go" } : ag,
-          )
-        : rawCoders;
-  const verifiers: AgentSeat[] =
-    session.runState === "asking"
-      ? rawVerifiers.map((ag, idx) =>
-          idx === 0 ? { ...ag, status: "asking", activity: "Awaiting confirm" } : ag,
-        )
-      : session.runState === "error"
-        ? rawVerifiers.map((ag, idx) =>
-            idx === 0 ? { ...ag, status: "idle", activity: "Halted on error" } : ag,
-          )
-        : rawVerifiers;
-  const subAgents = [...coders, ...verifiers];
-  const totalAgentsCount = subAgents.length + 1;
-
-  const codersRunning = coders.some((a) => a.status === "running");
-  const codersAsking = coders.some((a) => a.status === "asking");
-  const codersError = coders.some((a) => a.status === "error");
-  const verifiersRunning = verifiers.some((a) => a.status === "running");
-  const verifiersAsking = verifiers.some((a) => a.status === "asking");
-  const verifiersError = verifiers.some((a) => a.status === "error");
-
-  const useLiveAafForFocused =
-    Boolean(aafManifest?.available) &&
-    focusedAgent.id === mainAgent.id &&
-    focusedAgent.pack.stageUrl === "./iris_alpha.png";
-
-  const activePeekSrc =
-    peekMode === "bottom"
-      ? aafManifest?.peeks?.bottom
-      : peekMode === "left" || peekMode === "right"
-        ? aafManifest?.peeks?.side?.[peekMode === "left" ? 0 : 1]
-        : undefined;
-
-  const resolvedStageSrc = useLiveAafForFocused
-    ? activePeekSrc ||
-      aafManifest?.states?.[aafEffectiveState] ||
-      aafManifest?.states?.idle ||
-      focusedAgent.pack.stageUrl
-    : focusedAgent.pack.stageUrl;
-
-  const resolvedStageKind: "image" | "video" =
-    useLiveAafForFocused && /\.(mp4|webm)$/i.test(resolvedStageSrc)
-      ? "video"
-      : focusedAgent.pack.stageKind;
-
-  const isChromaActive = chromaKeyOn || (useLiveAafForFocused && resolvedStageSrc.includes("green_"));
-
-  const triggerAgentFocus = (id: string) => {
-    onFocusAgent(id);
-    setPeekMode("none");
-    setSweepingId("");
-    requestAnimationFrame(() => setSweepingId(id));
-    setPulseSeq((n) => n + 1);
-  };
-
-  const handleMediaDropOrPick = (file: File, slot: "stage" | "avatar" | "voice") => {
-    const url = URL.createObjectURL(file);
-    if (slot === "stage") {
-      const isVideo = file.type.startsWith("video/") || /\.(webm|mp4|mov)$/i.test(file.name);
-      if (/green/i.test(file.name)) {
-        setChromaKeyOn(true);
-      }
-      onUpdateAgentPack(focusedAgent.id, {
-        stageUrl: url,
-        stageKind: isVideo ? "video" : "image",
-        motionLabel: file.name,
-      });
-    } else if (slot === "avatar") {
-      onUpdateAgentPack(focusedAgent.id, { avatarUrl: url });
-    } else {
-      onUpdateAgentPack(focusedAgent.id, { voiceUrl: url, voiceName: file.name });
-    }
-  };
-
-  const drawChromaFrame = (source: HTMLVideoElement | HTMLImageElement) => {
-    const canvas = chromaCanvasRef.current;
-    if (!canvas) return;
-    const sw = source instanceof HTMLVideoElement ? source.videoWidth : source.naturalWidth;
-    const sh = source instanceof HTMLVideoElement ? source.videoHeight : source.naturalHeight;
-    if (!sw || !sh) return;
-    // Scale down large 1080p frames nicely to stage resolution (~480px wide) for effortless 60fps CPU chroma-key
-    const scale = sw > 480 ? 480 / sw : 1;
-    const dw = Math.round(sw * scale);
-    const dh = Math.round(sh * scale);
-    if (canvas.width !== dw || canvas.height !== dh) {
-      canvas.width = dw;
-      canvas.height = dh;
-    }
-    const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    if (!ctx) return;
-    ctx.drawImage(source, 0, 0, dw, dh);
-    const frame = ctx.getImageData(0, 0, dw, dh);
-    const d = frame.data;
-    for (let i = 0; i < d.length; i += 4) {
-      const r = d[i] / 255;
-      const g = d[i + 1] / 255;
-      const b = d[i + 2] / 255;
-      const maxRB = r > b ? r : b;
-      const gDom = g - maxRB;
-      if (gDom <= -0.04) continue;
-
-      const cb = -0.168736 * r - 0.331264 * g + 0.5 * b;
-      const cr = 0.5 * r - 0.418688 * g - 0.081312 * b;
-      const dcb = cb + 0.331264;
-      const dcr = cr + 0.418688;
-      const distSq = dcb * dcb + dcr * dcr;
-
-      if (distSq >= 0.2116) {
-        if (g > maxRB) {
-          const spill = g - maxRB;
-          d[i + 1] = Math.round((maxRB + spill * 0.06) * 255);
-        }
-        continue;
-      }
-
-      const dist = Math.sqrt(distSq);
-      let alpha = Math.max(smoothstep(0.26, 0.46, dist), (1 - smoothstep(0.05, 0.24, gDom)) * 0.94);
-      if (gDom > 0.10 && dist < 0.36) {
-        alpha *= 1 - smoothstep(0.10, 0.22, gDom) * (1 - smoothstep(0.24, 0.36, dist));
-      }
-      if (alpha < 0.92) alpha = smoothstep(0.08, 0.92, alpha);
-      if (alpha <= 0.015) {
-        d[i + 3] = 0;
-        continue;
-      }
-      d[i + 3] = Math.round(Math.min(1, alpha) * 255);
-      if (g > maxRB) {
-        d[i + 1] = Math.round((maxRB + (g - maxRB) * 0.04) * 255);
-      }
-    }
-    ctx.putImageData(frame, 0, 0);
-  };
-
-  useEffect(() => {
-    return () => {
-      if (chromaRafRef.current) cancelAnimationFrame(chromaRafRef.current);
+        : hasRunning
+          ? "running"
+          : "idle";
+    return {
+      id: groupId,
+      label: spec.labelKey ? t(lang, spec.labelKey) : spec.fallbackLabel,
+      accent: spec.accent,
+      members,
+      status,
     };
-  }, []);
+  });
 
-  const playVoice = () => {
-    if (focusedAgent.pack.voiceUrl && audioRef.current) {
-      audioRef.current.currentTime = 0;
-      audioRef.current.play().catch(() => {});
-    }
+  const mainScoped: AgentSeat = {
+    ...mainAgent,
+    model: session.model || mainAgent.model,
+    status:
+      session.runState === "error"
+        ? "error"
+        : session.runState === "asking"
+          ? "asking"
+          : session.runState === "working"
+            ? "running"
+            : "active",
+    activity:
+      session.runState === "error"
+        ? lang === "zh-CN"
+          ? "上游异常 · 待排查"
+          : "Upstream fault · Review needed"
+        : session.runState === "asking"
+          ? lang === "zh-CN"
+            ? "等待用户审批确认"
+            : "Waiting for user decision"
+          : session.runState === "working"
+            ? lang === "zh-CN"
+              ? "正在并行调度当前会话"
+              : "Orchestrating active turn"
+            : mainAgent.activity,
+    tokensUsed:
+      session.usage.input +
+      session.usage.output +
+      (session.usage.cacheWrite ?? 0) +
+      session.usage.cacheRead,
   };
+
+  const sessionTeamAgents = [mainScoped, ...scopedSubAgents];
+  const focusedAgent =
+    sessionTeamAgents.find((a) => a.id === focusedAgentId) ?? mainScoped;
+  const totalAgentsCount = sessionTeamAgents.length;
 
   const tabs: Array<{ id: RightPanelTab; label: string; count?: number }> =
     workspaceMode === "pro"
@@ -423,1005 +503,484 @@ export function RightPanel({
   };
   const currentBrowserUrl = browserHistory[browserIdx] || "wittyworkgo://preview";
 
-  const stageStateBg =
-    aafEffectiveState === "error"
-      ? resolvedTheme === "dark"
-        ? "radial-gradient(ellipse 84% 72% at 50% 42%, rgba(209, 59, 75, 0.28) 0%, rgba(127, 29, 29, 0.16) 56%, var(--bg-card-soft) 100%)"
-        : "radial-gradient(ellipse 84% 72% at 50% 42%, rgba(239, 68, 68, 0.16) 0%, rgba(254, 226, 226, 0.42) 56%, var(--bg-card-soft) 100%)"
-      : aafEffectiveState === "asking"
-        ? resolvedTheme === "dark"
-          ? "radial-gradient(ellipse 84% 72% at 50% 42%, rgba(245, 158, 11, 0.24) 0%, rgba(120, 53, 15, 0.16) 56%, var(--bg-card-soft) 100%)"
-          : "radial-gradient(ellipse 84% 72% at 50% 42%, rgba(245, 158, 11, 0.17) 0%, rgba(254, 243, 199, 0.46) 56%, var(--bg-card-soft) 100%)"
-        : "var(--bg-card-soft)";
-
-  const stageStateBorder = dragHover
-    ? "var(--accent)"
-    : aafEffectiveState === "error"
-      ? "rgba(209, 59, 75, 0.52)"
-      : aafEffectiveState === "asking"
-        ? "rgba(245, 158, 11, 0.52)"
-        : "var(--border)";
-
-  const overheadBubbleMeta =
-    aafEffectiveState === "error"
+  const sessionStateBadge =
+    session.runState === "error"
       ? {
+          label: lang === "zh-CN" ? "异常 · Error" : "Error",
           color: "#D13B4B",
-          bg: resolvedTheme === "dark" ? "rgba(38, 16, 22, 0.90)" : "rgba(255, 241, 242, 0.96)",
-          border: "rgba(209, 59, 75, 0.48)",
-          label:
-            lang === "zh-CN"
-              ? `⚡ ${errorSessions.length} 异常 · ${prioritySession.title}`
-              : `⚡ ${errorSessions.length} Error · ${prioritySession.title}`,
+          bg: "var(--status-err-bg)",
+          border: "rgba(209, 59, 75, 0.42)",
         }
-      : aafEffectiveState === "asking"
+      : session.runState === "asking"
         ? {
+            label: lang === "zh-CN" ? "待确认 · Asking" : "Asking",
             color: "#D97706",
-            bg: resolvedTheme === "dark" ? "rgba(36, 26, 12, 0.90)" : "rgba(255, 251, 235, 0.96)",
-            border: "rgba(245, 158, 11, 0.48)",
-            label:
-              lang === "zh-CN"
-                ? `? ${askingSessions.length} 待确认 · ${prioritySession.title}`
-                : `? ${askingSessions.length} Asking · ${prioritySession.title}`,
+            bg: resolvedTheme === "dark" ? "rgba(245, 158, 11, 0.14)" : "rgba(255, 251, 235, 0.94)",
+            border: "rgba(245, 158, 11, 0.44)",
           }
-        : aafEffectiveState === "working"
+        : session.runState === "working"
           ? {
-              color: "#1A73E8",
-              bg: resolvedTheme === "dark" ? "rgba(16, 24, 42, 0.90)" : "rgba(239, 246, 255, 0.96)",
-              border: "rgba(26, 115, 232, 0.42)",
-              label:
-                lang === "zh-CN"
-                  ? `✦ ${workingSessions.length} 运行中 · 全局调度`
-                  : `✦ ${workingSessions.length} Working · Global`,
+              label: lang === "zh-CN" ? "运行中 · Working" : "Working",
+              color: "var(--accent-ink)",
+              bg: "var(--accent-tint)",
+              border: "var(--border-active)",
             }
-          : aafEffectiveState === "done"
+          : session.runState === "done"
             ? {
-                color: "#10A37F",
-                bg: resolvedTheme === "dark" ? "rgba(12, 32, 26, 0.90)" : "rgba(236, 253, 245, 0.96)",
-                border: "rgba(16, 163, 127, 0.42)",
-                label: lang === "zh-CN" ? "✓ 全局任务已就绪" : "✓ All Sessions Verified",
+                label: lang === "zh-CN" ? "已完成 · Done" : "Done",
+                color: "var(--status-ok)",
+                bg: "var(--status-ok-bg)",
+                border: "rgba(16, 185, 129, 0.36)",
               }
             : {
+                label: lang === "zh-CN" ? "待命 · Idle" : "Idle",
                 color: "var(--text-secondary)",
-                bg: "var(--stage-dock)",
+                bg: "var(--bg-card)",
                 border: "var(--border)",
-                label: lang === "zh-CN" ? "● 全局待命" : "● Global Standby",
               };
 
-  // Window-frame perch alignment (#12/#13: NO stroll, NO top-perch — flush edge alignment for left/right/bottom!)
-  const figureFrameClass =
-    peekMode === "left"
-      ? "items-end justify-start"
-      : peekMode === "right"
-        ? "items-end justify-end"
-        : peekMode === "bottom"
-          ? "items-end justify-center pb-0"
-          : "items-end justify-center pt-5 pb-11";
-
-  const figureEdgeOffsetStyle: CSSProperties =
-    peekMode === "left"
-      ? { transform: "translate(-22px, 10px)" }
-      : peekMode === "right"
-        ? { transform: "translate(22px, 10px) scaleX(-1)" }
-        : peekMode === "bottom"
-          ? { transform: "translateY(14px)" }
-          : {};
-
-  const renderStageFigure = (large = false) => (
-    <div
-      onContextMenu={(e) => {
-        e.preventDefault();
-        setStageMenu({ x: e.clientX, y: e.clientY });
-      }}
-      onDragOver={(e) => {
-        e.preventDefault();
-        setDragHover(true);
-      }}
-      onDragLeave={() => setDragHover(false)}
-      onDrop={(e) => {
-        e.preventDefault();
-        setDragHover(false);
-        const f = e.dataTransfer.files?.[0];
-        if (f) {
-          const isAudio = f.type.startsWith("audio/");
-          handleMediaDropOrPick(f, isAudio ? "voice" : "stage");
+  const focusedStatusMeta =
+    focusedAgent.status === "error"
+      ? {
+          badge: "ERR",
+          color: "#D13B4B",
+          bg: "var(--status-err-bg)",
+          border: "rgba(209, 59, 75, 0.46)",
+          note:
+            lang === "zh-CN"
+              ? "检测到当前会话工具调用异常，可在对话流点击 Retry 或直接 @ 对应成员接管。"
+              : "Tool execution fault detected in this session. Retry or @mention this agent to inspect.",
         }
-      }}
-      className="relative flex w-full flex-1 flex-col items-center justify-end overflow-hidden rounded-[12px] border transition-all duration-300 select-none"
+      : focusedAgent.status === "asking"
+        ? {
+            badge: "ASK",
+            color: "#D97706",
+            bg: resolvedTheme === "dark" ? "rgba(245, 158, 11, 0.14)" : "rgba(255, 251, 235, 0.94)",
+            border: "rgba(245, 158, 11, 0.50)",
+            note:
+              lang === "zh-CN"
+                ? "正在等待你在当前会话对话流中选择方案并点击 Confirm。"
+                : "Paused awaiting your confirmation in the active session stream.",
+          }
+        : focusedAgent.status === "running"
+          ? {
+              badge: "RUN",
+              color: "var(--accent-ink)",
+              bg: "var(--accent-tint)",
+              border: "var(--border-active)",
+              note:
+                lang === "zh-CN"
+                  ? "正在当前会话沙箱内并行执行子任务，输出会实时回流至主调度。"
+                  : "Actively executing a scoped sub-task and streaming output back to Orchestrator.",
+            }
+          : {
+              badge: focusedAgent.group === "main" ? "ROOT" : "IDLE",
+              color: "var(--accent-ink)",
+              bg: "var(--accent-tint)",
+              border: "var(--border-active)",
+              note:
+                lang === "zh-CN"
+                  ? "当前节点归属此会话编制，随时可通过下方 @ 快捷指派到输入框。"
+                  : "Assigned to this session team roster and ready via @mention routing.",
+            };
+
+  return (
+    <aside
+      className="flex h-full shrink-0 flex-col select-none"
       style={{
-        minHeight: large ? "72vh" : "240px",
-        background: stageStateBg,
-        borderColor: stageStateBorder,
-        outline: dragHover ? "2px dashed var(--accent)" : "none",
+        width: `${width}px`,
+        background: "var(--bg-rail)",
+        backdropFilter: "blur(20px) saturate(130%)",
       }}
     >
-      {/* Dynamic Breathing Stage Backdrop Aura (#11 & #1 Error/Asking Tint) */}
+      {/* Header tabs with restored silk spring sliding indicator */}
       <div
-        aria-hidden="true"
-        className="stage-dynamic-aura pointer-events-none absolute inset-0 z-0"
-        style={{
-          background:
-            aafEffectiveState === "error" || aafEffectiveState === "asking"
-              ? stageStateBg
-              : "var(--stage-aura)",
-          opacity: 0.82,
-        }}
-      />
-
-      {/* #1 Crimson Electrostatic Micro-Lightning Arcs when AAF is in ERROR state */}
-      {aafEffectiveState === "error" && (
-        <svg
-          aria-hidden="true"
-          viewBox="0 0 320 380"
-          className="pointer-events-none absolute inset-0 z-[3] h-full w-full"
-        >
-          {[
-            { d: "M 92 78 L 106 94 L 98 106 L 114 122", dur: "1.6s", delay: "0s" },
-            { d: "M 228 84 L 214 102 L 222 114 L 204 134", dur: "2.1s", delay: "0.4s" },
-            { d: "M 74 176 L 94 184 L 84 198 L 102 212", dur: "1.8s", delay: "0.9s" },
-            { d: "M 244 190 L 224 202 L 234 214 L 216 230", dur: "2.3s", delay: "0.2s" },
-            { d: "M 134 52 L 146 66 L 138 74 L 152 84", dur: "1.5s", delay: "1.1s" },
-          ].map((arc, idx) => (
-            <g key={`arc-${idx}`}>
-              <path
-                d={arc.d}
-                fill="none"
-                stroke="#EF4444"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                className="aaf-static-arc"
-                style={
-                  {
-                    filter: "drop-shadow(0 0 5px rgba(239, 68, 68, 0.85))",
-                    "--spark-dur": arc.dur,
-                    "--spark-delay": arc.delay,
-                  } as CSSProperties
-                }
-              />
-              <path
-                d={arc.d}
-                fill="none"
-                stroke="#FECACA"
-                strokeWidth="0.9"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                className="aaf-static-arc"
-                style={
-                  {
-                    "--spark-dur": arc.dur,
-                    "--spark-delay": arc.delay,
-                  } as CSSProperties
-                }
-              />
-            </g>
-          ))}
-        </svg>
-      )}
-
-      {/* #3 Clickable Overhead AAF Global Handler Thought Bubble (jumps to priority global session #2) */}
-      {peekMode !== "bottom" && (
-        <button
-          type="button"
-          onClick={() => onSelectSession?.(prioritySession.id)}
-          title={lang === "zh-CN" ? `点击切换至 ${prioritySession.title}` : `Jump to ${prioritySession.title}`}
-          className="absolute top-9 left-1/2 z-20 flex -translate-x-1/2 cursor-pointer flex-col items-center transition-opacity hover:opacity-90"
-        >
-          <div
-            className="font-code inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10.5px] font-semibold whitespace-nowrap"
-            style={{
-              background: overheadBubbleMeta.bg,
-              borderColor: overheadBubbleMeta.border,
-              color: overheadBubbleMeta.color,
-              boxShadow: "var(--shadow-card)",
-              backdropFilter: "blur(10px)",
-            }}
-          >
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                aafEffectiveState === "working" || aafEffectiveState === "error" ? "animate-pulse" : ""
-              }`}
-              style={{ background: overheadBubbleMeta.color }}
-            />
-            <span>{overheadBubbleMeta.label}</span>
-          </div>
-          <span
-            className="-mt-[1px] h-2 w-2 rotate-45 border-r border-b"
-            style={{
-              background: overheadBubbleMeta.bg,
-              borderColor: overheadBubbleMeta.border,
-            }}
-          />
-        </button>
-      )}
-
-      {/* Translucent Model Logo Watermark behind Iris (#3) */}
-      <div className="pointer-events-none absolute inset-0 z-[1] flex items-center justify-center">
-        <ModelBackdropLogo
-          modelName={session.model}
-          resolvedTheme={resolvedTheme}
-          className="h-[215px] w-[215px] transition-all duration-500"
-          style={{
-            opacity: resolvedTheme === "dark" ? 0.22 : 0.16,
-            transform: "translateY(-18px)",
-          }}
-        />
-      </div>
-
-      {/* SILKY 60FPS ORGANIC STARLIGHT CONSTELLATION + DYNAMIC PETAL/SNOW FALL (#2, #14, #15) */}
-      {starfieldOn && (
-        <>
-          <StarlightConstellation
-            subAgents={subAgents}
-            focusedAgentId={focusedAgentId}
-            hoveredAgentId={hoveredStarId}
-            resolvedTheme={resolvedTheme}
-            reducedMotion={reducedMotion}
-            edgePerch={peekMode}
-            onHoverAgent={setHoveredStarId}
-            onSelectAgent={triggerAgentFocus}
-          />
-          <div className="pointer-events-none absolute inset-0 z-[1] overflow-hidden">
-            {[
-              { top: "6%", left: "78%", dur: "11.5s", delay: "0s" },
-              { top: "12%", left: "18%", dur: "13.5s", delay: "3.8s" },
-              { top: "18%", left: "86%", dur: "12.5s", delay: "7.2s" },
-              { top: "9%", left: "34%", dur: "14.2s", delay: "5.4s" },
-            ].map((pt, idx) => (
-              <span
-                key={`pt-${idx}`}
-                className="iris-petal"
-                style={
-                  {
-                    top: pt.top,
-                    left: pt.left,
-                    "--dur": pt.dur,
-                    "--delay": pt.delay,
-                  } as CSSProperties
-                }
-              />
-            ))}
-            {STAGE_SNOW_MOTES.map((mote, idx) => (
-              <span
-                key={`sm-${idx}`}
-                className="stage-snow-mote"
-                style={
-                  {
-                    left: mote.left,
-                    top: mote.top,
-                    width: mote.size,
-                    height: mote.size,
-                    "--dur": mote.dur,
-                    "--delay": mote.delay,
-                  } as CSSProperties
-                }
-              />
-            ))}
-          </div>
-        </>
-      )}
-
-      {/* Top-Right HUD inside Stage ONLY (#7 removed "AAF · FULL-BODY · 4"!) */}
-      <div className="absolute top-2.5 right-3 z-20 flex items-center gap-1.5 text-[11px]">
-        {useLiveAafForFocused && (
-          <span
-            className="font-code inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px]"
-            style={{
-              background: "var(--stage-dock)",
-              borderColor: "rgba(19, 138, 91, 0.34)",
-              color: "var(--status-ok)",
-              backdropFilter: "blur(10px)",
-            }}
-          >
-            <span className="h-1.5 w-1.5 rounded-full" style={{ background: "var(--status-ok)" }} />
-            AAF Live
-          </span>
-        )}
-        <button
-          type="button"
-          onClick={() => setStarfieldOn((v) => !v)}
-          className="font-code cursor-pointer rounded-full border px-2 py-0.5 transition-colors"
-          style={{
-            background: "var(--stage-dock)",
-            borderColor: starfieldOn ? "var(--border-active)" : "var(--border)",
-            color: starfieldOn ? "var(--accent-ink)" : "var(--text-secondary)",
-            backdropFilter: "blur(10px)",
-          }}
-          title={t(lang, "aaf.starlight_title")}
-        >
-          {starfieldOn ? t(lang, "aaf.starlight_on") : t(lang, "aaf.starlight_off")}
-        </button>
-      </div>
-
-      {/* LAYER 2 (MIDDLE, z-2): Double-Buffered Full-Body Transparent / Live AAF Chroma-Key Figure */}
-      <AnimatePresence mode="wait">
-        <motion.div
-          key={`${focusedAgent.id}:${resolvedStageSrc}:${isChromaActive}:${peekMode}`}
-          initial={{ opacity: 0, scale: 0.985 }}
-          animate={{ opacity: 1, scale: 1 }}
-          exit={{ opacity: 0, scale: 0.985 }}
-          transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
-          className={`pointer-events-none relative z-[2] flex h-full w-full transition-transform duration-300 ${figureFrameClass}`}
-        >
-          <div
-            className="flex h-full w-full items-end justify-center"
-            style={{
-              justifyContent: peekMode === "left" ? "flex-start" : peekMode === "right" ? "flex-end" : "center",
-              ...figureEdgeOffsetStyle,
-            }}
-          >
-          {isChromaActive ? (
-            <>
-              <canvas
-                ref={chromaCanvasRef}
-                className="h-auto w-auto max-w-full object-contain object-bottom"
-                style={{
-                  maxHeight: large ? "68vh" : peekMode !== "none" ? "98%" : "92%",
-                  filter: "drop-shadow(0 10px 20px rgba(15, 23, 42, 0.16))",
-                }}
-              />
-              {resolvedStageKind === "video" ? (
-                <video
-                  ref={chromaVideoRef}
-                  src={resolvedStageSrc}
-                  autoPlay
-                  loop
-                  muted
-                  playsInline
-                  className="hidden"
-                  onPlay={(e) => {
-                    const v = e.currentTarget;
-                    if (chromaRafRef.current) cancelAnimationFrame(chromaRafRef.current);
-                    const step = () => {
-                      if (v.paused || v.ended) return;
-                      drawChromaFrame(v);
-                      chromaRafRef.current = requestAnimationFrame(step);
-                    };
-                    chromaRafRef.current = requestAnimationFrame(step);
-                  }}
-                />
-              ) : (
-                <img
-                  ref={chromaImgRef}
-                  src={resolvedStageSrc}
-                  alt=""
-                  className="hidden"
-                  onLoad={(e) => drawChromaFrame(e.currentTarget)}
-                />
-              )}
-            </>
-          ) : resolvedStageKind === "video" ? (
-            <video
-              src={resolvedStageSrc}
-              autoPlay
-              loop
-              muted
-              playsInline
-              className="h-auto w-auto max-w-full object-contain object-bottom"
-              style={{
-                maxHeight: large ? "64vh" : "92%",
-                filter: "drop-shadow(0 10px 20px rgba(15, 23, 42, 0.16))",
-              }}
-            />
-          ) : (
-            <img
-              src={resolvedStageSrc}
-              alt={focusedAgent.name}
-              className="h-auto w-auto max-w-full object-contain object-bottom select-none"
-              style={{
-                maxHeight: large ? "68vh" : peekMode !== "none" ? "98%" : "92%",
-                filter: "drop-shadow(0 10px 20px rgba(15, 23, 42, 0.16))",
-              }}
-            />
-          )}
-          </div>
-        </motion.div>
-      </AnimatePresence>
-
-      {/* Subtle floor pedestal glow (hidden during flush edge-perch so frame touches cleanly #13) */}
-      {peekMode === "none" && (
-        <div
-          className="pointer-events-none absolute bottom-10 left-1/2 z-[1] h-7 w-[220px] -translate-x-1/2 rounded-full"
-          style={{ background: "var(--stage-pedestal)" }}
-        />
-      )}
-
-      {/* Sleek Clean Glass Global Handler Dock (#1 Perch controls moved cleanly to right-click menu!) */}
-      <div
-        className={`absolute z-20 flex items-center justify-between gap-2 rounded-[9px] border px-3 py-1.5 ${
-          peekMode === "bottom" ? "top-2.5 left-2.5" : "right-2.5 bottom-2.5 left-2.5"
-        }`}
-        style={{
-          background: "var(--stage-dock)",
-          borderColor: "var(--border)",
-          boxShadow: "var(--shadow-card)",
-          backdropFilter: "blur(14px)",
-        }}
+        className="flex h-[40px] shrink-0 items-center justify-between border-b px-4"
+        style={{ borderColor: "var(--border)" }}
       >
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="shrink-0 text-[12.5px] font-semibold" style={{ color: "var(--text-primary)" }}>
-            {focusedAgent.name}
-          </span>
-          {peekMode !== "bottom" && (
-            <div className="font-code flex min-w-0 items-center gap-1.5 truncate text-[10.5px]">
-              {errorSessions.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => onSelectSession?.(errorSessions[0].id)}
-                  className="cursor-pointer rounded px-1.5 py-0.5 font-semibold"
-                  style={{ background: "rgba(209,59,75,0.14)", color: "#D13B4B" }}
-                >
-                  {errorSessions.length} Err
-                </button>
-              )}
-              {askingSessions.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => onSelectSession?.(askingSessions[0].id)}
-                  className="cursor-pointer rounded px-1.5 py-0.5 font-semibold"
-                  style={{ background: "rgba(245,158,11,0.16)", color: "#D97706" }}
-                >
-                  {askingSessions.length} Ask
-                </button>
-              )}
-              {workingSessions.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => onSelectSession?.(workingSessions[0].id)}
-                  className="cursor-pointer rounded px-1.5 py-0.5 font-semibold"
-                  style={{ background: "rgba(26,115,232,0.14)", color: "#1A73E8" }}
-                >
-                  {workingSessions.length} Run
-                </button>
-              )}
-              <span className="hidden truncate sm:inline" style={{ color: "var(--text-faint)" }}>
-                · Global Handler
-              </span>
-            </div>
-          )}
+        <div className="flex h-[40px] items-center gap-5">
+          {tabs.map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => onChangeTab(tab.id)}
+                className="relative inline-flex h-[40px] cursor-pointer items-center gap-1.5 text-[12.5px] transition-colors"
+                style={{
+                  color: active ? "var(--accent-ink)" : "var(--text-secondary)",
+                  fontWeight: active ? 600 : 500,
+                }}
+              >
+                <span>{tab.label}</span>
+                {typeof tab.count === "number" && (
+                  <span
+                    className="font-code rounded-full px-1.5 text-[11px]"
+                    style={{ background: "var(--accent-tint)", color: "var(--accent-ink)" }}
+                  >
+                    {tab.count}
+                  </span>
+                )}
+                {active && (
+                  <motion.span
+                    layoutId="right-panel-tab-indicator"
+                    transition={{ type: "spring", stiffness: 520, damping: 38 }}
+                    className="pointer-events-none absolute right-0 bottom-0 left-0 h-[2px] rounded-full"
+                    style={{ background: "var(--accent)" }}
+                  />
+                )}
+              </button>
+            );
+          })}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          {focusedAgent.pack.voiceUrl && (
-            <button
-              type="button"
-              title={t(lang, "aaf.modal.test_voice")}
-              onClick={playVoice}
-              className="calm-ctl flex h-6 w-6 cursor-pointer items-center justify-center rounded border"
-              style={{
-                background: "var(--bg-card)",
-                borderColor: "var(--border-strong)",
-                color: "var(--accent-ink)",
-              }}
-            >
-              <Volume2 className="h-3 w-3" />
-            </button>
-          )}
+        <div className="flex items-center gap-1" style={{ color: "var(--text-secondary)" }}>
           <button
             type="button"
-            onClick={() => setSwapModalOpen(true)}
-            className="calm-ctl cursor-pointer rounded-[6px] border px-2.5 py-0.5 text-[11.5px] font-medium"
-            style={{
-              background: "var(--bg-card)",
-              borderColor: "var(--border-strong)",
-              color: "var(--text-primary)",
-            }}
+            title={t(lang, "right.collapse")}
+            onClick={onCollapse}
+            className="calm-ctl flex h-7 w-7 cursor-pointer items-center justify-center rounded-md"
           >
-            {t(lang, "aaf.swap")}
+            <PanelRightClose className="h-4 w-4" />
           </button>
         </div>
       </div>
-    </div>
-  );
 
-  const mainSelected = focusedAgentId === mainAgent.id;
-
-  return (
-    <>
-      <aside
-        className="flex h-full shrink-0 flex-col select-none"
-        style={{
-          width: `${width}px`,
-          background: "var(--bg-rail)",
-          backdropFilter: "blur(20px) saturate(130%)",
-        }}
-      >
-        {/* Header tabs */}
-        <div
-          className="flex h-[40px] shrink-0 items-center justify-between border-b px-4"
-          style={{ borderColor: "var(--border)" }}
+      {/* Smooth Silk Tab Content Transition */}
+      <AnimatePresence mode="wait" initial={false}>
+        <motion.div
+          key={activeTab}
+          initial={{ opacity: 0, y: 5 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -4 }}
+          transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+          className="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
-          <div className="flex h-[40px] items-center gap-5">
-            {tabs.map((tab) => {
-              const active = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => onChangeTab(tab.id)}
-                  className="inline-flex h-[40px] cursor-pointer items-center gap-1.5 border-b-2 text-[12.5px] transition-colors"
+      {/* BODY: PURE SESSION-SCOPED TEAM ORCHESTRATION & LIVE SUB-AGENT WORKING CONTEXT */}
+      {activeTab === "team" && (() => {
+        const workingCtx = buildWorkingContext(focusedAgent, session, lang);
+        const totalTok = focusedAgent.tokensUsed ?? 0;
+        const inTok = Math.round(totalTok * 0.52);
+        const outTok = Math.round(totalTok * 0.18);
+        const cacheTok = Math.max(0, totalTok - inTok - outTok);
+        return (
+        <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden px-3.5 pt-3 pb-3">
+          {/* 1. Active Session Scope Banner */}
+          {!expandedContext && (
+            <div
+              className="shrink-0 rounded-[10px] border px-3 py-2"
+              style={{
+                background: "var(--bg-card)",
+                borderColor: "var(--border-strong)",
+                boxShadow: "var(--shadow-card)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span
+                    className="font-code shrink-0 rounded px-1.5 py-0.5 text-[9.5px] font-semibold uppercase tracking-[0.06em]"
+                    style={{ background: "var(--accent-tint)", color: "var(--accent-ink)" }}
+                  >
+                    {lang === "zh-CN" ? "会话编制" : "Session Team"}
+                  </span>
+                  <span className="truncate text-[12px] font-semibold" style={{ color: "var(--text-primary)" }}>
+                    {session.title}
+                  </span>
+                </div>
+                <span
+                  className="font-code shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
                   style={{
-                    borderBottomColor: active ? "var(--accent)" : "transparent",
-                    color: active ? "var(--accent-ink)" : "var(--text-secondary)",
-                    fontWeight: active ? 600 : 500,
+                    background: sessionStateBadge.bg,
+                    borderColor: sessionStateBadge.border,
+                    color: sessionStateBadge.color,
                   }}
                 >
-                  <span>{tab.label}</span>
-                  {typeof tab.count === "number" && (
-                    <span
-                      className="font-code rounded-full px-1.5 text-[11px]"
-                      style={{ background: "var(--accent-tint)", color: "var(--accent-ink)" }}
-                    >
-                      {tab.count}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="flex items-center gap-1" style={{ color: "var(--text-secondary)" }}>
-            {activeTab === "team" && (
-              <button
-                type="button"
-                title={t(lang, "right.expand")}
-                onClick={() => setExpandedStage(true)}
-                className="calm-ctl flex h-7 w-7 cursor-pointer items-center justify-center rounded-md"
+                  {sessionStateBadge.label}
+                </span>
+              </div>
+              <div
+                className="font-code mt-1 flex items-center justify-between gap-2 text-[10.5px]"
+                style={{ color: "var(--text-faint)" }}
               >
-                <Maximize2 className="h-3.5 w-3.5" />
-              </button>
-            )}
-            <button
-              type="button"
-              title={t(lang, "right.collapse")}
-              onClick={onCollapse}
-              className="calm-ctl flex h-7 w-7 cursor-pointer items-center justify-center rounded-md"
-            >
-              <PanelRightClose className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
-
-        {/* BODY: TEAM VIEW — Exact 0.66 Stage / 0.34 Org Mindmap vertical split (#6 removed Dispatch Pulse, #4 continuous running flow) */}
-        {activeTab === "team" && (
-          <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden px-3.5 pt-3 pb-3">
-            {/* TOP ZONE (0.66): Real AAF Stage + Model Backdrop + Starlight Constellation */}
-            <div className="flex min-h-0 flex-[66] basis-0 flex-col">
-              {renderStageFigure(false)}
-            </div>
-
-            {/* BOTTOM ZONE (0.34): Continuous Unbroken Top-Down Mindmap Circuit + Running Streaming Pulse */}
-            <div className="flex min-h-0 flex-[34] basis-0 flex-col justify-center overflow-y-auto pt-1">
-              <div>
-                {/* LEVEL 1: Centered ROOT Main Node */}
-                <div className="flex justify-center">
-                  <button
-                    type="button"
-                    data-sweeping={sweepingId === mainAgent.id ? "true" : "false"}
-                    onClick={() => triggerAgentFocus(mainAgent.id)}
-                    className="calm-ctl select-sweep flex w-[78%] min-w-[260px] cursor-pointer items-center gap-2.5 rounded-[10px] border px-3 py-1.5 text-left"
-                    style={{
-                      background: mainSelected ? "var(--accent-tint)" : "var(--bg-card)",
-                      borderColor: mainSelected ? "var(--border-active)" : "var(--border-strong)",
-                      boxShadow: mainSelected
-                        ? "inset 3px 0 0 var(--accent), var(--shadow-card)"
-                        : "var(--shadow-card)",
-                    }}
-                  >
-                    <SubAgentAvatar
-                      src={mainAgent.pack.avatarUrl}
-                      alt={mainAgent.name}
-                      size={32}
-                      borderColor="var(--accent)"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="truncate text-[12.5px] font-semibold" style={{ color: "var(--text-primary)" }}>
-                          {mainAgent.name} · Main
-                        </span>
-                        <div className="flex shrink-0 items-center gap-1">
-                          <span
-                            className="font-code rounded px-1.5 py-0.5 text-[9.5px] font-medium"
-                            style={{ background: "var(--bg-card-soft)", color: "var(--text-secondary)" }}
-                          >
-                            {session.model || mainAgent.model}
-                          </span>
-                          <span
-                            className="font-code rounded px-1.5 py-0.5 text-[9.5px] font-semibold"
-                            style={{ background: "var(--accent-tint)", color: "var(--accent-ink)" }}
-                          >
-                            ROOT
-                          </span>
-                        </div>
-                      </div>
-                      <div className="mt-0.5 flex items-center justify-between gap-2 text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: "var(--status-ok)" }} />
-                          <span className="truncate">{mainAgent.activity}</span>
-                        </span>
-                        <span className="font-code shrink-0 tabular-nums" style={{ color: "var(--text-faint)" }}>
-                          {formatCompactTokens(
-                            session.usage.input +
-                              session.usage.output +
-                              (session.usage.cacheWrite ?? 0) +
-                              session.usage.cacheRead,
-                          )}
-                        </span>
-                      </div>
-                    </div>
-                  </button>
-                </div>
-
-                {/* UNBROKEN SINGLE-SVG ORTHOGONAL LIGHT-BAR CIRCUIT (continuous streaming light on running groups!) */}
-                <div className="relative h-[22px] w-full shrink-0">
-                  <svg
-                    viewBox="0 0 400 28"
-                    preserveAspectRatio="none"
-                    className="block h-full w-full"
-                    aria-hidden="true"
-                  >
-                    {/* Static base wires */}
-                    <path
-                      d="M 200 0 L 200 14 L 98 14 L 98 28"
-                      fill="none"
-                      stroke={codersError ? "var(--status-err)" : codersAsking ? "#F59E0B" : "var(--accent)"}
-                      strokeOpacity={codersError || codersAsking ? "0.65" : "0.45"}
-                      strokeWidth="2"
-                      vectorEffect="non-scaling-stroke"
-                    />
-                    <path
-                      d="M 200 0 L 200 14 L 302 14 L 302 28"
-                      fill="none"
-                      stroke={verifiersError ? "var(--status-err)" : verifiersAsking ? "#F59E0B" : "var(--status-ok)"}
-                      strokeOpacity={verifiersError || verifiersAsking ? "0.65" : "0.52"}
-                      strokeWidth="2"
-                      vectorEffect="non-scaling-stroke"
-                    />
-
-                    {/* Continuous Running / Asking / Error Light Stream + Click Firing Pulse (#4) */}
-                    <path
-                      key={`mp-l-${pulseSeq}`}
-                      pathLength={100}
-                      d="M 200 0 L 200 14 L 98 14 L 98 28"
-                      fill="none"
-                      stroke={codersError ? "var(--status-err)" : codersAsking ? "#F59E0B" : "var(--accent)"}
-                      strokeWidth="3"
-                      strokeLinecap="square"
-                      vectorEffect="non-scaling-stroke"
-                      className={
-                        codersRunning || codersError || codersAsking
-                          ? "mindmap-pulse streaming"
-                          : pulseSeq > 0
-                            ? "mindmap-pulse firing"
-                            : "mindmap-pulse"
-                      }
-                    />
-                    <path
-                      key={`mp-r-${pulseSeq}`}
-                      pathLength={100}
-                      d="M 200 0 L 200 14 L 302 14 L 302 28"
-                      fill="none"
-                      stroke={verifiersError ? "var(--status-err)" : verifiersAsking ? "#F59E0B" : "var(--status-ok)"}
-                      strokeWidth="3"
-                      strokeLinecap="square"
-                      vectorEffect="non-scaling-stroke"
-                      className={
-                        verifiersRunning || verifiersError || verifiersAsking
-                          ? "mindmap-pulse streaming"
-                          : pulseSeq > 0
-                            ? "mindmap-pulse firing"
-                            : "mindmap-pulse"
-                      }
-                    />
-                  </svg>
-                  <span
-                    aria-hidden="true"
-                    className="pointer-events-none absolute top-1/2 left-1/2 h-[6px] w-[6px] -translate-x-1/2 -translate-y-1/2 rounded-full"
-                    style={{
-                      background: "var(--accent)",
-                      boxShadow: "0 0 8px var(--accent-glow)",
-                    }}
-                  />
-                </div>
-
-                {/* LEVEL 2: Symmetric 2-Column Framed Mindmap Groups (#5 Anime Silhouette / Avatar, #4 Running & Error Border Glow!) */}
-                <div className="grid grid-cols-2 gap-3">
-                  {/* CODERS */}
-                  <div
-                    className="overflow-hidden rounded-[9px] border"
-                    style={{
-                      background: "var(--bg-card-soft)",
-                      borderColor: codersError ? "rgba(209, 59, 75, 0.45)" : "var(--border)",
-                    }}
-                  >
-                    <div
-                      className={`lightbar-h ${codersRunning || codersError ? "lightbar-h-stream" : pulseSeq > 0 ? "lightbar-h-scan" : ""}`}
-                      key={`hc-${pulseSeq}`}
-                      style={{ borderRadius: 0 }}
-                    >
-                      <div
-                        className="lightbar-h-fill"
-                        style={{
-                          borderRadius: 0,
-                          background: codersError
-                            ? "linear-gradient(90deg, transparent 0%, var(--status-err) 50%, transparent 100%)"
-                            : "linear-gradient(90deg, transparent 0%, var(--accent) 50%, transparent 100%)",
-                          boxShadow: codersError ? "0 0 8px rgba(209, 59, 75, 0.5)" : "0 0 8px var(--accent-glow)",
-                        }}
-                      />
-                    </div>
-                    <div className="space-y-1.5 p-2">
-                      <div
-                        className="flex items-center justify-between px-0.5 text-[10px] font-semibold tracking-[0.06em]"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        <span>{t(lang, "group.coders")}</span>
-                        <span className="font-code" style={{ color: codersError ? "var(--status-err)" : "var(--accent-ink)" }}>
-                          {coders.length}
-                        </span>
-                      </div>
-                      {coders.map((ag) => {
-                        const selected = ag.id === focusedAgentId;
-                        const running = ag.status === "running";
-                        const isErr = ag.status === "error";
-                        return (
-                          <button
-                            key={ag.id}
-                            type="button"
-                            data-sweeping={sweepingId === ag.id ? "true" : "false"}
-                            onMouseEnter={() => setHoveredStarId(ag.id)}
-                            onMouseLeave={() => setHoveredStarId(null)}
-                            onClick={() => triggerAgentFocus(ag.id)}
-                            className={`calm-ctl select-sweep ${
-                              isErr ? "running-border-error" : running ? "running-border-blue" : ""
-                            } flex w-full cursor-pointer items-center gap-2 rounded-[7px] border px-2 py-1.5 text-left`}
-                            style={{
-                              background: isErr
-                                ? "var(--status-err-bg)"
-                                : selected
-                                  ? "var(--accent-tint)"
-                                  : "var(--bg-card)",
-                              borderColor: isErr
-                                ? "rgba(209, 59, 75, 0.48)"
-                                : selected
-                                  ? "var(--border-active)"
-                                  : "var(--border)",
-                              boxShadow: isErr
-                                ? "inset 3px 0 0 var(--status-err)"
-                                : selected
-                                  ? "inset 3px 0 0 var(--accent)"
-                                  : "var(--shadow-card)",
-                            }}
-                          >
-                            <SubAgentAvatar
-                              src={ag.pack.avatarUrl}
-                              alt={ag.name}
-                              size={26}
-                              active={selected || ag.status === "active" || running || isErr}
-                              borderColor={isErr ? "var(--status-err)" : selected ? "var(--border-active)" : undefined}
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center justify-between gap-1">
-                                <span className="truncate text-[11.5px] font-semibold" style={{ color: "var(--text-primary)" }}>
-                                  {ag.name}
-                                </span>
-                                {isErr && (
-                                  <span
-                                    className="font-code shrink-0 rounded px-1 text-[9px] font-semibold"
-                                    style={{ background: "rgba(209, 59, 75, 0.16)", color: "#D13B4B" }}
-                                  >
-                                    ERR
-                                  </span>
-                                )}
-                              </div>
-                              <div className="flex items-center gap-1.5 truncate text-[10px]" style={{ color: isErr ? "var(--status-err)" : "var(--text-secondary)" }}>
-                                <span
-                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${running || isErr ? "animate-pulse" : ""}`}
-                                  style={{
-                                    background: isErr
-                                      ? "#D13B4B"
-                                      : ag.status === "active" || running
-                                        ? "var(--accent)"
-                                        : "var(--text-faint)",
-                                  }}
-                                />
-                                <span className="truncate">{ag.activity}</span>
-                              </div>
-                              <div
-                                className="font-code mt-0.5 flex items-center justify-between gap-1 text-[9.5px] tabular-nums"
-                                style={{ color: "var(--text-faint)" }}
-                              >
-                                <span className="truncate">{ag.model}</span>
-                                <span className="shrink-0">{formatCompactTokens(ag.tokensUsed ?? 0)}</span>
-                              </div>
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* VERIFIERS */}
-                  <div
-                    className="overflow-hidden rounded-[9px] border"
-                    style={{
-                      background: "var(--bg-card-soft)",
-                      borderColor: verifiersError
-                        ? "rgba(209, 59, 75, 0.45)"
-                        : verifiersAsking
-                          ? "rgba(245, 158, 11, 0.5)"
-                          : "var(--border)",
-                    }}
-                  >
-                    <div
-                      className={`lightbar-h ${verifiersRunning || verifiersError || verifiersAsking ? "lightbar-h-stream" : pulseSeq > 0 ? "lightbar-h-scan" : ""}`}
-                      key={`hv-${pulseSeq}`}
-                      style={{ borderRadius: 0 }}
-                    >
-                      <div
-                        className="lightbar-h-fill"
-                        style={{
-                          borderRadius: 0,
-                          background: verifiersError
-                            ? "linear-gradient(90deg, transparent 0%, var(--status-err) 50%, transparent 100%)"
-                            : verifiersAsking
-                              ? "linear-gradient(90deg, transparent 0%, #F59E0B 50%, transparent 100%)"
-                              : "linear-gradient(90deg, transparent 0%, var(--status-ok) 50%, transparent 100%)",
-                          boxShadow: verifiersError
-                            ? "0 0 8px rgba(209, 59, 75, 0.5)"
-                            : verifiersAsking
-                              ? "0 0 8px rgba(245, 158, 11, 0.5)"
-                              : "0 0 8px var(--status-ok-glow)",
-                        }}
-                      />
-                    </div>
-                    <div className="space-y-1.5 p-2">
-                      <div
-                        className="flex items-center justify-between px-0.5 text-[10px] font-semibold tracking-[0.06em]"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        <span>{t(lang, "group.verifiers")}</span>
-                        <span
-                          className="font-code"
-                          style={{
-                            color: verifiersError
-                              ? "var(--status-err)"
-                              : verifiersAsking
-                                ? "#D97706"
-                                : "var(--status-ok)",
-                          }}
-                        >
-                          {verifiers.length}
-                        </span>
-                      </div>
-                      {verifiers.map((ag) => {
-                        const selected = ag.id === focusedAgentId;
-                        const running = ag.status === "running";
-                        const asking = ag.status === "asking";
-                        const isErr = ag.status === "error";
-                        return (
-                          <button
-                            key={ag.id}
-                            type="button"
-                            data-sweeping={sweepingId === ag.id ? "true" : "false"}
-                            onMouseEnter={() => setHoveredStarId(ag.id)}
-                            onMouseLeave={() => setHoveredStarId(null)}
-                            onClick={() => triggerAgentFocus(ag.id)}
-                            className={`calm-ctl select-sweep ${
-                              isErr
-                                ? "running-border-error"
-                                : asking
-                                  ? "running-border-asking"
-                                  : running
-                                    ? "running-border"
-                                    : ""
-                            } flex w-full cursor-pointer items-center gap-2 rounded-[7px] border px-2 py-1.5 text-left`}
-                            style={{
-                              background: isErr
-                                ? "var(--status-err-bg)"
-                                : asking
-                                  ? resolvedTheme === "dark"
-                                    ? "rgba(245, 158, 11, 0.14)"
-                                    : "rgba(255, 251, 235, 0.92)"
-                                  : selected || running
-                                    ? "var(--status-ok-bg)"
-                                    : "var(--bg-card)",
-                              borderColor: isErr
-                                ? "rgba(209, 59, 75, 0.48)"
-                                : asking
-                                  ? "rgba(245, 158, 11, 0.55)"
-                                  : selected || running
-                                    ? "rgba(16, 185, 129, 0.5)"
-                                    : "var(--border)",
-                              boxShadow: isErr
-                                ? "inset 3px 0 0 var(--status-err)"
-                                : asking
-                                  ? "inset 3px 0 0 #F59E0B"
-                                  : selected || running
-                                    ? "inset 3px 0 0 var(--status-ok)"
-                                    : "var(--shadow-card)",
-                            }}
-                          >
-                            <SubAgentAvatar
-                              src={ag.pack.avatarUrl}
-                              alt={ag.name}
-                              size={26}
-                              active={selected || running || asking || isErr}
-                              borderColor={
-                                isErr
-                                  ? "var(--status-err)"
-                                  : asking
-                                    ? "#F59E0B"
-                                    : running
-                                      ? "var(--status-ok)"
-                                      : undefined
-                              }
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center justify-between gap-1">
-                                <span className="truncate text-[11.5px] font-semibold" style={{ color: "var(--text-primary)" }}>
-                                  {ag.name}
-                                </span>
-                                {isErr ? (
-                                  <span
-                                    className="font-code shrink-0 rounded px-1 text-[9px] font-semibold"
-                                    style={{ background: "rgba(209, 59, 75, 0.16)", color: "#D13B4B" }}
-                                  >
-                                    ERR
-                                  </span>
-                                ) : asking ? (
-                                  <span
-                                    className="font-code shrink-0 rounded px-1 text-[9px] font-semibold"
-                                    style={{ background: "rgba(245, 158, 11, 0.18)", color: "#D97706" }}
-                                  >
-                                    ASK
-                                  </span>
-                                ) : running ? (
-                                  <span
-                                    className="font-code shrink-0 rounded px-1 text-[9px] font-semibold"
-                                    style={{ background: "rgba(16, 185, 129, 0.16)", color: "var(--status-ok)" }}
-                                  >
-                                    RUN
-                                  </span>
-                                ) : null}
-                              </div>
-                              <div
-                                className="flex items-center gap-1.5 truncate text-[10px]"
-                                style={{
-                                  color: isErr ? "var(--status-err)" : asking ? "#D97706" : "var(--text-secondary)",
-                                }}
-                              >
-                                <span
-                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${running || isErr || asking ? "animate-pulse" : ""}`}
-                                  style={{
-                                    background: isErr
-                                      ? "#D13B4B"
-                                      : asking
-                                        ? "#F59E0B"
-                                        : running
-                                          ? "var(--status-ok)"
-                                          : "var(--text-faint)",
-                                  }}
-                                />
-                                <span className="truncate">{ag.activity}</span>
-                              </div>
-                              <div
-                                className="font-code mt-0.5 flex items-center justify-between gap-1 text-[9.5px] tabular-nums"
-                                style={{ color: "var(--text-faint)" }}
-                              >
-                                <span className="truncate">{ag.model}</span>
-                                <span className="shrink-0">{formatCompactTokens(ag.tokensUsed ?? 0)}</span>
-                              </div>
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </div>
+                <span className="truncate">{session.project} · {session.permissionMode.toUpperCase()}</span>
+                <span className="shrink-0">{session.model}</span>
               </div>
             </div>
+          )}
+
+          {/* 2. WittyCode-Style Left-to-Right Expandable Team Orchestration Tree */}
+          {!expandedContext && (
+            <SessionAgentFlow
+              lang={lang}
+              resolvedTheme={resolvedTheme}
+              mainAgent={mainScoped}
+              groups={teamGroups}
+              focusedAgentId={focusedAgent.id}
+              onFocusAgent={onFocusAgent}
+            />
+          )}
+
+          {/* 3. Live Sub-Agent Working Context & Work-Order Inspector (WittyCode AgentPanel parity) */}
+          <div
+            className={`relative flex min-h-0 flex-col overflow-hidden rounded-[12px] border p-3 ${
+              expandedContext ? "flex-1" : "flex-[46] basis-0"
+            }`}
+            style={{
+              background: "var(--bg-card)",
+              borderColor: focusedStatusMeta.border,
+              boxShadow: "var(--shadow-card)",
+            }}
+          >
+            {expandedContext && (
+              <div
+                className="relative z-10 mb-2 flex shrink-0 items-center justify-between border-b pb-2 text-[11.5px]"
+                style={{ borderColor: "var(--border)" }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setExpandedContext(false)}
+                  className="calm-ctl inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 font-medium"
+                  style={{ color: "var(--accent-ink)" }}
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  <span>{lang === "zh-CN" ? "返回 Team 编排图" : "Back to Team Flow"}</span>
+                </button>
+                <span className="font-code text-[10.5px]" style={{ color: "var(--text-faint)" }}>
+                  {lang === "zh-CN" ? "Sub-Agent 运行上下文" : "Sub-Agent Working Context"}
+                </span>
+              </div>
+            )}
+
+            {/* Header + Token Strip */}
+            <div className="relative z-10 shrink-0 space-y-2">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <div
+                    className="relative flex shrink-0 items-center justify-center rounded-full p-[1.5px]"
+                    style={{
+                      border:
+                        focusedAgent.status === "running" ||
+                        focusedAgent.status === "asking" ||
+                        focusedAgent.status === "error"
+                          ? `1.75px solid color-mix(in srgb, ${focusedStatusMeta.color} 28%, transparent)`
+                          : `1.5px solid ${focusedStatusMeta.color}`,
+                      background: "var(--bg-card)",
+                    }}
+                  >
+                    {(focusedAgent.status === "running" ||
+                      focusedAgent.status === "asking" ||
+                      focusedAgent.status === "error") && (
+                      <span
+                        aria-hidden="true"
+                        className={`avatar-orbit-ring ${
+                          focusedAgent.status === "asking"
+                            ? "asking"
+                            : focusedAgent.status === "error"
+                              ? "error"
+                              : ""
+                        }`}
+                        style={
+                          {
+                            ["--ring-c" as string]: focusedStatusMeta.color,
+                            ["--ring-peak" as string]:
+                              focusedAgent.status === "error"
+                                ? "#FB7185"
+                                : focusedAgent.status === "asking"
+                                  ? "#FCD34D"
+                                  : "#34D399",
+                            ["--ring-w" as string]: "1.75px",
+                            ["--ring-dur" as string]: "2.3s",
+                          } as CSSProperties
+                        }
+                      />
+                    )}
+                    <SubAgentAvatar
+                      src={focusedAgent.pack.avatarUrl}
+                      alt={focusedAgent.name}
+                      size={36}
+                      active={focusedAgent.status !== "idle"}
+                      borderColor="transparent"
+                    />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-[13px] font-semibold" style={{ color: "var(--text-primary)" }}>
+                        {focusedAgent.name}
+                      </span>
+                      <span
+                        className="font-code shrink-0 rounded px-1.5 py-0.5 text-[9px] font-semibold"
+                        style={{ background: focusedStatusMeta.bg, color: focusedStatusMeta.color }}
+                      >
+                        {focusedStatusMeta.badge}
+                      </span>
+                    </div>
+                    <div className="font-code flex items-center gap-1.5 truncate text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
+                      <span>{focusedAgent.roleLabel}</span>
+                      <span>·</span>
+                      <span className="inline-flex items-center gap-0.5">
+                        <Cpu className="h-2.5 w-2.5" />
+                        {focusedAgent.model}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onMentionAgent(`@${focusedAgent.name} `)}
+                    className="calm-ctl inline-flex cursor-pointer items-center gap-1 rounded-[7px] border px-2 py-1 text-[11px] font-medium"
+                    style={{
+                      background: "var(--accent-tint)",
+                      borderColor: "var(--border-active)",
+                      color: "var(--accent-ink)",
+                    }}
+                  >
+                    <AtSign className="h-3 w-3" />
+                    <span>{lang === "zh-CN" ? "指派 @" : "Mention"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExpandedContext((v) => !v)}
+                    title={
+                      expandedContext
+                        ? lang === "zh-CN"
+                          ? "收起为分屏视图"
+                          : "Restore split view"
+                        : lang === "zh-CN"
+                          ? "全高展开 Sub-Agent 运行上下文"
+                          : "Expand Sub-Agent Working Context"
+                    }
+                    className="calm-ctl flex h-7 w-7 cursor-pointer items-center justify-center rounded-[7px] border"
+                    style={{
+                      background: "var(--bg-card-soft)",
+                      borderColor: "var(--border)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    {expandedContext ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              </div>
+
+              {/* WittyCode-style compact token breakdown + task brief */}
+              <div
+                className="font-code flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 rounded-[7px] border px-2.5 py-1 text-[10px] tabular-nums"
+                style={{ background: "var(--bg-card-soft)", borderColor: "var(--border)", color: "var(--text-secondary)" }}
+              >
+                <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                  {lang === "zh-CN" ? "合计" : "Total"} {formatCompactTokens(totalTok)}
+                </span>
+                <span>In {formatCompactTokens(inTok)}</span>
+                <span>Out {formatCompactTokens(outTok)}</span>
+                <span>Cache {formatCompactTokens(cacheTok)}</span>
+              </div>
+
+              <div
+                className="rounded-[7px] border px-2.5 py-1.5 text-[11px] leading-snug"
+                style={{ background: "var(--bg-card-soft)", borderColor: "var(--border)", color: "var(--text-secondary)" }}
+              >
+                <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                  {lang === "zh-CN" ? "任务：" : "Task: "}
+                </span>
+                {workingCtx.brief}
+              </div>
+            </div>
+
+            {/* Scrollable Live Working Context Transcript */}
+            <div className="relative z-10 mt-2.5 flex min-h-0 flex-1 flex-col overflow-hidden">
+              <div className="mb-1.5 flex shrink-0 items-center justify-between text-[10px] font-semibold uppercase tracking-[0.05em]" style={{ color: "var(--text-faint)" }}>
+                <span className="inline-flex items-center gap-1">
+                  <Terminal className="h-3 w-3" />
+                  <span>{lang === "zh-CN" ? "Working 上下文实况" : "Working Context Trace"}</span>
+                </span>
+                <span className="font-code" style={{ color: focusedStatusMeta.color }}>
+                  {focusedAgent.activity}
+                </span>
+              </div>
+
+              <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-0.5">
+                {workingCtx.steps.map((step) => {
+                  const accent =
+                    step.kind === "error"
+                      ? "#D13B4B"
+                      : step.kind === "asking"
+                        ? "#D97706"
+                        : step.kind === "tool"
+                          ? "var(--accent)"
+                          : step.kind === "output"
+                            ? "var(--status-ok)"
+                            : "var(--text-secondary)";
+                  return (
+                    <div
+                      key={step.id}
+                      className="rounded-[7px] border px-2.5 py-1.5"
+                      style={{
+                        background:
+                          step.kind === "error"
+                            ? "var(--status-err-bg)"
+                            : step.kind === "asking"
+                              ? resolvedTheme === "dark"
+                                ? "rgba(245, 158, 11, 0.12)"
+                                : "rgba(255, 251, 235, 0.90)"
+                              : "var(--bg-card-soft)",
+                        borderColor:
+                          step.kind === "error"
+                            ? "rgba(209, 59, 75, 0.35)"
+                            : step.kind === "asking"
+                              ? "rgba(245, 158, 11, 0.35)"
+                              : "var(--border)",
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                        <span className="font-code truncate font-semibold" style={{ color: accent }}>
+                          {step.label}
+                        </span>
+                        <span className="font-code shrink-0 text-[9.5px]" style={{ color: "var(--text-faint)" }}>
+                          {step.time}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 text-[11px] leading-snug" style={{ color: "var(--text-secondary)" }}>
+                        {step.detail}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Footer */}
+            <div className="relative z-10 mt-2 flex shrink-0 items-center justify-between gap-2 border-t pt-2 text-[10.5px]" style={{ borderColor: "var(--border)" }}>
+              <span className="truncate" style={{ color: "var(--text-faint)" }}>
+                {lang === "zh-CN"
+                  ? "Iris 全局伴侣由独立 AAF 桌宠承载（待 Wails 接入）"
+                  : "Global Iris companion runs via external AAF (Wails pending)"}
+              </span>
+              {workspaceMode === "standard" && (
+                <button
+                  type="button"
+                  onClick={() => onChangeTab(session.plan ? "plan" : "review")}
+                  className="calm-ctl font-code shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[10px] font-medium"
+                  style={{
+                    background: "var(--bg-card-soft)",
+                    borderColor: "var(--border)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {session.plan
+                    ? lang === "zh-CN"
+                      ? "查看 Plan →"
+                      : "Plan →"
+                    : lang === "zh-CN"
+                      ? "审核 Diff →"
+                      : "Review →"}
+                </button>
+              )}
+            </div>
           </div>
-        )}
+        </div>
+        );
+      })()}
 
         {/* BODY: PLAN MODE LIST (#38 right-panel structured Plan checklist!) */}
         {activeTab === "plan" && (
@@ -1563,22 +1122,13 @@ export function RightPanel({
                 ))}
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
-                <select
+                <SelectField
                   value={activeFile.path}
-                  onChange={(e) => onSelectFile(e.target.value)}
-                  className="font-code max-w-[140px] cursor-pointer rounded border px-2 py-1 text-[11px]"
-                  style={{
-                    background: "var(--bg-card)",
-                    borderColor: "var(--border-strong)",
-                    color: "var(--text-primary)",
-                  }}
-                >
-                  {files.map((f) => (
-                    <option key={f.path} value={f.path}>
-                      {f.path}
-                    </option>
-                  ))}
-                </select>
+                  onChange={onSelectFile}
+                  options={files.map((f) => ({ value: f.path, label: f.path }))}
+                  className="font-code h-7 w-[144px] text-[11px]"
+                  style={{ background: "var(--bg-card)" }}
+                />
                 <button
                   type="button"
                   onClick={() => {
@@ -1700,7 +1250,7 @@ export function RightPanel({
                           {diff.approved ? "Approved ✓" : "Approve Patch"}
                         </button>
                       </div>
-                      <div className="font-code overflow-x-auto text-[11.5px] leading-[1.6]">
+                      <div className="font-code overflow-x-auto text-[11.5px] leading-[1.6] select-text">
                         {diff.lines.map((ln, idx) => (
                           <div
                             key={`${diff.id}-${idx}`}
@@ -1910,297 +1460,8 @@ export function RightPanel({
             />
           </div>
         )}
-      </aside>
-
-      <audio ref={audioRef} src={focusedAgent.pack.voiceUrl} className="hidden" />
-
-      {/* SWAP AAF AVATAR PACK MODAL */}
-      <AnimatePresence>
-        {swapModalOpen && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
-            onClick={() => setSwapModalOpen(false)}
-          >
-            <motion.div
-              initial={{ opacity: 0, scale: 0.96, y: 8 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.96, y: 8 }}
-              transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-              onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-md rounded-xl border p-5"
-              style={{
-                background: "var(--bg-card)",
-                borderColor: "var(--border-strong)",
-                boxShadow: "var(--shadow-float)",
-              }}
-            >
-              <div className="flex items-center justify-between pb-2">
-                <h3 className="text-[14px] font-semibold" style={{ color: "var(--text-primary)" }}>
-                  {t(lang, "aaf.modal.title", { name: focusedAgent.name })}
-                </h3>
-                <button
-                  type="button"
-                  onClick={() => setSwapModalOpen(false)}
-                  className="calm-ctl flex h-7 w-7 cursor-pointer items-center justify-center rounded-md"
-                  style={{ color: "var(--text-secondary)" }}
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              <p className="mb-4 text-[12.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                {t(lang, "aaf.modal.desc")}
-              </p>
-
-              <div className="space-y-2.5 text-[12.5px]">
-                <button
-                  type="button"
-                  onClick={() => stageFileRef.current?.click()}
-                  className="calm-ctl flex w-full cursor-pointer items-center justify-between rounded-lg border px-3.5 py-2.5"
-                  style={{ background: "var(--bg-card-soft)", borderColor: "var(--border)" }}
-                >
-                  <span className="flex items-center gap-2 font-medium" style={{ color: "var(--text-primary)" }}>
-                    <Upload className="h-4 w-4" style={{ color: "var(--accent)" }} />
-                    {t(lang, "aaf.modal.image_video")}
-                  </span>
-                  <span className="font-code text-[11px]" style={{ color: "var(--text-faint)" }}>
-                    {focusedAgent.pack.motionLabel}
-                  </span>
-                </button>
-                <input
-                  ref={stageFileRef}
-                  type="file"
-                  accept="image/*,video/webm,video/mp4"
-                  className="hidden"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) handleMediaDropOrPick(f, "stage");
-                  }}
-                />
-
-                <button
-                  type="button"
-                  onClick={() => avatarFileRef.current?.click()}
-                  className="calm-ctl flex w-full cursor-pointer items-center justify-between rounded-lg border px-3.5 py-2.5"
-                  style={{ background: "var(--bg-card-soft)", borderColor: "var(--border)" }}
-                >
-                  <span className="flex items-center gap-2 font-medium" style={{ color: "var(--text-primary)" }}>
-                    <Upload className="h-4 w-4" style={{ color: "var(--accent)" }} />
-                    {t(lang, "aaf.modal.avatar")}
-                  </span>
-                  <span className="font-code text-[11px]" style={{ color: "var(--text-faint)" }}>
-                    avatar.gif
-                  </span>
-                </button>
-                <input
-                  ref={avatarFileRef}
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) handleMediaDropOrPick(f, "avatar");
-                  }}
-                />
-
-                <label
-                  className="flex cursor-pointer items-center justify-between rounded-lg border px-3.5 py-2.5"
-                  style={{ background: "var(--bg-card-soft)", borderColor: "var(--border)" }}
-                >
-                  <div>
-                    <div className="font-medium" style={{ color: "var(--text-primary)" }}>
-                      Green-Screen Chroma Key (AAF `green_*.mp4`)
-                    </div>
-                    <div className="text-[11px]" style={{ color: "var(--text-faint)" }}>
-                      Key out `#00FF00` background live over the Starlight stage
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={chromaKeyOn}
-                    onChange={(e) => setChromaKeyOn(e.target.checked)}
-                    className="h-4 w-4 cursor-pointer accent-[var(--accent)]"
-                  />
-                </label>
-
-                <div
-                  className="flex items-center justify-between rounded-lg border px-3.5 py-2"
-                  style={{ background: "var(--bg-card-soft)", borderColor: "var(--border)" }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => voiceFileRef.current?.click()}
-                    className="flex flex-1 cursor-pointer items-center gap-2 text-left font-medium"
-                    style={{ color: "var(--text-primary)" }}
-                  >
-                    <Upload className="h-4 w-4" style={{ color: "var(--accent)" }} />
-                    <span>{t(lang, "aaf.modal.voice")}</span>
-                  </button>
-                  {focusedAgent.pack.voiceUrl && (
-                    <button
-                      type="button"
-                      onClick={playVoice}
-                      className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium"
-                      style={{ background: "var(--accent-tint)", color: "var(--accent-ink)" }}
-                    >
-                      <Play className="h-3 w-3" />
-                      {t(lang, "aaf.modal.test_voice")}
-                    </button>
-                  )}
-                  <input
-                    ref={voiceFileRef}
-                    type="file"
-                    accept="audio/*"
-                    className="hidden"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) handleMediaDropOrPick(f, "voice");
-                    }}
-                  />
-                </div>
-              </div>
-
-              <div className="mt-5 flex items-center justify-between">
-                <button
-                  type="button"
-                  onClick={() => onResetAgentPack(focusedAgent.id)}
-                  className="calm-ctl inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-3 py-1.5 text-[12px]"
-                  style={{ borderColor: "var(--border)", color: "var(--text-secondary)" }}
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  {t(lang, "aaf.modal.reset")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSwapModalOpen(false)}
-                  className="cursor-pointer rounded-md px-4 py-1.5 text-[12px] font-semibold"
-                  style={{ background: "var(--accent)", color: "var(--accent-text)" }}
-                >
-                  {t(lang, "aaf.modal.close")}
-                </button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
+        </motion.div>
       </AnimatePresence>
-
-      {/* EXPANDED FULL-HEIGHT AAF STAGE OVERLAY */}
-      <AnimatePresence>
-        {expandedStage && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-6 backdrop-blur-sm"
-            onClick={() => setExpandedStage(false)}
-          >
-            <motion.div
-              initial={{ opacity: 0, scale: 0.96 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.96 }}
-              transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
-              onClick={(e) => e.stopPropagation()}
-              className="flex h-[84vh] w-full max-w-3xl flex-col rounded-2xl border p-5"
-              style={{
-                background: "var(--bg-rail)",
-                borderColor: "var(--border-strong)",
-                boxShadow: "var(--shadow-float)",
-              }}
-            >
-              <div className="mb-3 flex items-center justify-between">
-                <span className="text-[14px] font-semibold" style={{ color: "var(--text-primary)" }}>
-                  {focusedAgent.name} · {focusedAgent.roleLabel}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setExpandedStage(false)}
-                  className="calm-ctl flex h-7 w-7 cursor-pointer items-center justify-center rounded-md"
-                  style={{ color: "var(--text-secondary)" }}
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              {renderStageFigure(true)}
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* #1 AAF Stage Right-Click Perch & Companion Context Menu (via Portal z-[120]) */}
-      {stageMenu &&
-        createPortal(
-          <div
-            ref={stageMenuRef}
-            className="fixed z-[120] w-48 rounded-[9px] border p-1 shadow-lg select-none"
-            style={{
-              left: Math.min(stageMenu.x, (typeof window !== "undefined" ? window.innerWidth : 1600) - 208),
-              top: Math.min(stageMenu.y, (typeof window !== "undefined" ? window.innerHeight : 900) - 230),
-              background: "var(--bg-card)",
-              borderColor: "var(--border-strong)",
-              boxShadow: "var(--shadow-float)",
-              backdropFilter: "blur(16px)",
-            }}
-          >
-            <div
-              className="font-code border-b px-2.5 py-1 text-[10px] font-semibold uppercase"
-              style={{ borderColor: "var(--border)", color: "var(--text-faint)" }}
-            >
-              {lang === "zh-CN" ? "AAF 贴边位置" : "AAF Stage Perch"}
-            </div>
-            {(
-              [
-                { id: "none", zh: "居中展示 (Center)", en: "Center Stage" },
-                { id: "left", zh: "左侧贴边 (Left)", en: "Left Edge Perch" },
-                { id: "right", zh: "右侧贴边 (Right)", en: "Right Edge Perch" },
-                { id: "bottom", zh: "底部趴边 (Bottom)", en: "Bottom Perch" },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => {
-                  setPeekMode(opt.id);
-                  setStageMenu(null);
-                }}
-                className="calm-ctl mt-0.5 flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[12px]"
-                style={{
-                  background: peekMode === opt.id ? "var(--accent-tint)" : "transparent",
-                  color: peekMode === opt.id ? "var(--accent-ink)" : "var(--text-primary)",
-                  fontWeight: peekMode === opt.id ? 600 : 450,
-                }}
-              >
-                <span>{lang === "zh-CN" ? opt.zh : opt.en}</span>
-                {peekMode === opt.id && <Check className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />}
-              </button>
-            ))}
-            <div className="my-1 border-t" style={{ borderColor: "var(--border)" }} />
-            <button
-              type="button"
-              onClick={() => {
-                setStarfieldOn((v) => !v);
-                setStageMenu(null);
-              }}
-              className="calm-ctl flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[12px]"
-              style={{ color: "var(--text-primary)" }}
-            >
-              <span>{starfieldOn ? t(lang, "aaf.starlight_on") : t(lang, "aaf.starlight_off")}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setSwapModalOpen(true);
-                setStageMenu(null);
-              }}
-              className="calm-ctl flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[12px]"
-              style={{ color: "var(--accent-ink)" }}
-            >
-              <span>{t(lang, "aaf.swap")}</span>
-            </button>
-          </div>,
-          document.body,
-        )}
-    </>
+    </aside>
   );
 }

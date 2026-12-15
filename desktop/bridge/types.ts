@@ -160,7 +160,7 @@ export interface AAFPack {
 
 export interface AgentSeat {
   id: string;
-  group: "main" | "coders" | "verifiers";
+  group: "main" | "coders" | "runners" | "quality-samplers" | "observers" | "verifiers" | (string & {});
   name: string;
   shortCode: string;
   roleLabel: string;
@@ -314,6 +314,9 @@ export interface RuntimePreferences {
   devinMode: "auto" | "custom";
   devinFound: string;
   devinPath: string;
+  aafMode: "auto" | "custom";
+  aafFound: string;
+  aafPath: string;
   antigravityMode: "auto" | "custom";
   antigravityFound: string;
   antigravityPath: string;

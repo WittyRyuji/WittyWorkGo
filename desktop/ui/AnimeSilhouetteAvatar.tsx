@@ -24,7 +24,7 @@ export function SubAgentAvatar({
         width={size}
         height={size}
         draggable={false}
-        className={`shrink-0 rounded-full border object-cover object-[50%_15%] ${className}`}
+        className={`shrink-0 rounded-full border object-cover object-center ${className}`}
         style={{
           width: size,
           height: size,
@@ -42,7 +42,9 @@ export function SubAgentAvatar({
       style={{
         width: size,
         height: size,
-        background: "linear-gradient(150deg, var(--accent-tint) 0%, var(--bg-hover) 100%)",
+        background: active
+          ? "linear-gradient(155deg, rgba(108, 142, 232, 0.16) 0%, var(--bg-card) 100%)"
+          : "linear-gradient(155deg, rgba(148, 163, 184, 0.12) 0%, var(--bg-card) 100%)",
         borderColor: borderColor ?? (active ? "var(--border-active)" : "var(--border-strong)"),
       }}
     >
@@ -52,7 +54,11 @@ export function SubAgentAvatar({
         width={size}
         height={size}
         draggable={false}
-        className="h-full w-full object-cover object-[48%_22%] opacity-90 select-none"
+        className="h-full w-full object-contain object-bottom opacity-95 select-none"
+        style={{
+          transform: "scale(1.22) translateY(7%)",
+          transformOrigin: "50% 60%",
+        }}
       />
     </span>
   );

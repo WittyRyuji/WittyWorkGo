@@ -1,4 +1,4 @@
-import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
 import {
@@ -7,7 +7,6 @@ import {
   Brush,
   Check,
   CheckCheck,
-  ChevronDown,
   ChevronRight,
   Cpu,
   ExternalLink,
@@ -46,6 +45,7 @@ import type {
 } from "../bridge/types";
 import { t } from "../bridge/locale";
 import { MemoryStarMap } from "./MemoryStarMap";
+import { SelectField } from "./SelectField";
 
 interface SettingsModalProps {
   open: boolean;
@@ -136,131 +136,6 @@ function SettingRow({
       </div>
       <div className="shrink-0">{children}</div>
     </div>
-  );
-}
-
-function SelectField({
-  value,
-  options,
-  onChange,
-  disabled = false,
-  className = "",
-  style,
-}: {
-  value: string;
-  options: Array<{ value: string; label: string }>;
-  onChange: (next: string) => void;
-  disabled?: boolean;
-  className?: string;
-  style?: CSSProperties;
-}) {
-  const [open, setOpen] = useState(false);
-  const [coords, setCoords] = useState<{ left: number; top: number; width: number }>({
-    left: 0,
-    top: 0,
-    width: 120,
-  });
-  const btnRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const updatePos = () => {
-      const r = btnRef.current?.getBoundingClientRect();
-      if (!r) return;
-      const estHeight = Math.min(220, options.length * 32 + 12);
-      const flipUp = r.bottom + estHeight > window.innerHeight - 16;
-      setCoords({
-        left: Math.min(r.left, window.innerWidth - Math.max(r.width, 136) - 12),
-        top: flipUp ? Math.max(12, r.top - estHeight - 4) : r.bottom + 4,
-        width: Math.max(r.width, 96),
-      });
-    };
-    updatePos();
-    const onDown = (e: MouseEvent) => {
-      if (
-        btnRef.current?.contains(e.target as Node) ||
-        menuRef.current?.contains(e.target as Node)
-      ) {
-        return;
-      }
-      setOpen(false);
-    };
-    const onEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onEsc);
-    window.addEventListener("scroll", updatePos, true);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onEsc);
-      window.removeEventListener("scroll", updatePos, true);
-    };
-  }, [open, options.length]);
-
-  const currentLabel = options.find((o) => o.value === value)?.label ?? value;
-
-  return (
-    <>
-      <button
-        ref={btnRef}
-        type="button"
-        disabled={disabled}
-        aria-expanded={open}
-        onClick={() => !disabled && setOpen((v) => !v)}
-        className={`calm-ctl inline-flex cursor-pointer items-center justify-between gap-1.5 rounded-[6px] border px-2.5 text-[12px] select-none disabled:cursor-not-allowed disabled:opacity-45 ${className}`}
-        style={{
-          background: "var(--bg-card-soft)",
-          borderColor: open ? "var(--border-active)" : "var(--border-strong)",
-          color: "var(--text-primary)",
-          ...style,
-        }}
-      >
-        <span className="truncate leading-normal">{currentLabel}</span>
-        <ChevronDown className="h-3 w-3 shrink-0 opacity-65" />
-      </button>
-      {open &&
-        createPortal(
-          <div
-            ref={menuRef}
-            className="fixed z-[160] max-h-[220px] overflow-y-auto rounded-[8px] border p-1 select-none"
-            style={{
-              left: coords.left,
-              top: coords.top,
-              minWidth: coords.width,
-              background: "var(--bg-card)",
-              borderColor: "var(--border-strong)",
-              boxShadow: "var(--shadow-float)",
-              backdropFilter: "blur(16px)",
-            }}
-          >
-            {options.map((opt) => {
-              const selected = opt.value === value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => {
-                    onChange(opt.value);
-                    setOpen(false);
-                  }}
-                  className="calm-ctl flex w-full cursor-pointer items-center justify-between gap-2 rounded-[5px] px-2.5 py-1.5 text-left text-[12px]"
-                  style={{
-                    background: selected ? "var(--accent-tint)" : "transparent",
-                    color: selected ? "var(--accent-ink)" : "var(--text-primary)",
-                    fontWeight: selected ? 600 : 450,
-                  }}
-                >
-                  <span className="truncate leading-normal">{opt.label}</span>
-                  {selected && <Check className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />}
-                </button>
-              );
-            })}
-          </div>,
-          document.body,
-        )}
-    </>
   );
 }
 
@@ -936,49 +811,49 @@ export function SettingsModal({
                     <SectionHeading>{t(lang, "appearance.typography")}</SectionHeading>
 
                     <SettingRow label={t(lang, "appearance.font_ui")}>
-                      <select
+                      <SelectField
                         value={settings.fontFamily}
-                        onChange={(e) => onChangeInterface({ fontFamily: e.target.value })}
-                        className="rounded-[7px] border px-2.5 py-1.5 text-[12px] outline-none"
-                        style={{
-                          background: "var(--bg-card)",
-                          borderColor: "var(--border-strong)",
-                          color: "var(--text-primary)",
-                        }}
-                      >
-                        <option value='"Segoe UI Variable Text", "Inter", "Segoe UI", system-ui, sans-serif'>
-                          Segoe UI Variable / Inter
-                        </option>
-                        <option value='"Microsoft YaHei UI", "PingFang SC", "Segoe UI", sans-serif'>
-                          Microsoft YaHei UI / PingFang
-                        </option>
-                        <option value='system-ui, -apple-system, BlinkMacSystemFont, sans-serif'>
-                          System Default
-                        </option>
-                      </select>
+                        onChange={(fontFamily) => onChangeInterface({ fontFamily })}
+                        options={[
+                          {
+                            value: '"Segoe UI Variable Text", "Inter", "Segoe UI", system-ui, sans-serif',
+                            label: "Segoe UI Variable / Inter",
+                          },
+                          {
+                            value: '"Microsoft YaHei UI", "PingFang SC", "Segoe UI", sans-serif',
+                            label: "Microsoft YaHei UI / PingFang",
+                          },
+                          {
+                            value: "system-ui, -apple-system, BlinkMacSystemFont, sans-serif",
+                            label: "System Default",
+                          },
+                        ]}
+                        className="h-[32px] min-w-[220px] rounded-[7px]"
+                        style={{ background: "var(--bg-card)" }}
+                      />
                     </SettingRow>
 
                     <SettingRow label={t(lang, "appearance.font_mono")}>
-                      <select
+                      <SelectField
                         value={settings.monoFontFamily}
-                        onChange={(e) => onChangeInterface({ monoFontFamily: e.target.value })}
-                        className="font-code rounded-[7px] border px-2.5 py-1.5 text-[12px] outline-none"
-                        style={{
-                          background: "var(--bg-card)",
-                          borderColor: "var(--border-strong)",
-                          color: "var(--text-primary)",
-                        }}
-                      >
-                        <option value='"JetBrains Mono", "Cascadia Mono", "Consolas", monospace'>
-                          JetBrains Mono / Cascadia
-                        </option>
-                        <option value='"Cascadia Code", "Consolas", monospace'>
-                          Cascadia Code
-                        </option>
-                        <option value='"Consolas", "Courier New", monospace'>
-                          Consolas
-                        </option>
-                      </select>
+                        onChange={(monoFontFamily) => onChangeInterface({ monoFontFamily })}
+                        options={[
+                          {
+                            value: '"JetBrains Mono", "Cascadia Mono", "Consolas", monospace',
+                            label: "JetBrains Mono / Cascadia",
+                          },
+                          {
+                            value: '"Cascadia Code", "Consolas", monospace',
+                            label: "Cascadia Code",
+                          },
+                          {
+                            value: '"Consolas", "Courier New", monospace',
+                            label: "Consolas",
+                          },
+                        ]}
+                        className="font-code h-[32px] min-w-[220px] rounded-[7px]"
+                        style={{ background: "var(--bg-card)" }}
+                      />
                     </SettingRow>
 
                     <SettingRow label={t(lang, "appearance.font_size")}>
@@ -1191,21 +1066,22 @@ export function SettingsModal({
                             <label className="mb-1 block text-[10.5px] font-medium" style={{ color: "var(--text-secondary)" }}>
                               {lang === "zh-CN" ? "API 协议标准" : "API Protocol"}
                             </label>
-                            <select
+                            <SelectField
                               value={byokProtocol}
-                              onChange={(e) =>
+                              onChange={(next) =>
                                 setByokProtocol(
-                                  e.target.value as "openai-responses" | "openai-chat" | "anthropic" | "gemini",
+                                  next as "openai-responses" | "openai-chat" | "anthropic" | "gemini",
                                 )
                               }
-                              className="h-[32px] w-full rounded-[6px] border px-2 py-0 text-[12px] leading-none"
-                              style={{ background: "var(--bg-card)", borderColor: "var(--border-strong)", color: "var(--text-primary)" }}
-                            >
-                              <option value="openai-responses">OpenAI Responses</option>
-                              <option value="openai-chat">OpenAI Chat Completions</option>
-                              <option value="anthropic">Anthropic Messages</option>
-                              <option value="gemini">Google Gemini REST</option>
-                            </select>
+                              options={[
+                                { value: "openai-responses", label: "OpenAI Responses" },
+                                { value: "openai-chat", label: "OpenAI Chat Completions" },
+                                { value: "anthropic", label: "Anthropic Messages" },
+                                { value: "gemini", label: "Google Gemini REST" },
+                              ]}
+                              className="h-[32px] w-full"
+                              style={{ background: "var(--bg-card)" }}
+                            />
                           </div>
                           <div>
                             <label className="mb-1 block text-[10.5px] font-medium" style={{ color: "var(--text-secondary)" }}>
@@ -1228,16 +1104,26 @@ export function SettingsModal({
                             <label className="mb-1 block text-[10.5px] font-medium" style={{ color: "var(--text-secondary)" }}>
                               {lang === "zh-CN" ? "密钥托管模式" : "Key Mode"}
                             </label>
-                            <select
+                            <SelectField
                               value={byokKeyMode}
-                              onChange={(e) => setByokKeyMode(e.target.value as "env" | "protected" | "none")}
-                              className="h-[32px] w-full rounded-[6px] border px-2 py-0 text-[12px] leading-none"
-                              style={{ background: "var(--bg-card)", borderColor: "var(--border-strong)", color: "var(--text-primary)" }}
-                            >
-                              <option value="env">{lang === "zh-CN" ? "环境变量名 (Env Var)" : "Environment Variable"}</option>
-                              <option value="protected">{lang === "zh-CN" ? "直接填入密钥 (OS SecretBox 加密)" : "Direct Key (SecretBox)"}</option>
-                              <option value="none">{lang === "zh-CN" ? "无需密钥 (本地服务)" : "No Key (Local Server)"}</option>
-                            </select>
+                              onChange={(next) => setByokKeyMode(next as "env" | "protected" | "none")}
+                              options={[
+                                {
+                                  value: "env",
+                                  label: lang === "zh-CN" ? "环境变量名 (Env Var)" : "Environment Variable",
+                                },
+                                {
+                                  value: "protected",
+                                  label: lang === "zh-CN" ? "直接填入密钥 (OS SecretBox 加密)" : "Direct Key (SecretBox)",
+                                },
+                                {
+                                  value: "none",
+                                  label: lang === "zh-CN" ? "无需密钥 (本地服务)" : "No Key (Local Server)",
+                                },
+                              ]}
+                              className="h-[32px] w-full"
+                              style={{ background: "var(--bg-card)" }}
+                            />
                           </div>
                           {byokKeyMode !== "none" && (
                             <div>
@@ -1409,21 +1295,25 @@ export function SettingsModal({
                                   className="font-code rounded border px-1.5 py-1 text-right text-[11px] outline-none"
                                   style={{ background: "var(--bg-card-soft)", borderColor: "var(--border)", color: "var(--text-primary)" }}
                                 />
-                                <select
+                                <SelectField
                                   value={mc.defaultReasoning ?? "Medium"}
-                                  onChange={(e) => {
-                                    const next = [...byokModelConfigs];
-                                    next[mIdx] = { ...mc, defaultReasoning: e.target.value as ProviderModelConfig["defaultReasoning"] };
-                                    setByokModelConfigs(next);
+                                  onChange={(next) => {
+                                    const nextArr = [...byokModelConfigs];
+                                    nextArr[mIdx] = {
+                                      ...mc,
+                                      defaultReasoning: next as ProviderModelConfig["defaultReasoning"],
+                                    };
+                                    setByokModelConfigs(nextArr);
                                   }}
-                                  className="h-[26px] rounded border px-1 py-0 text-[11px] leading-none"
-                                  style={{ background: "var(--bg-card-soft)", borderColor: "var(--border)", color: "var(--text-primary)" }}
-                                >
-                                  <option value="">Default</option>
-                                  <option value="Low">Low</option>
-                                  <option value="Medium">Medium</option>
-                                  <option value="High">High</option>
-                                </select>
+                                  options={[
+                                    { value: "", label: "Default" },
+                                    { value: "Low", label: "Low" },
+                                    { value: "Medium", label: "Medium" },
+                                    { value: "High", label: "High" },
+                                  ]}
+                                  className="h-[26px] w-full rounded px-1.5 text-[11px]"
+                                  style={{ background: "var(--bg-card-soft)", borderColor: "var(--border)" }}
+                                />
                                 <label className="flex cursor-pointer justify-center">
                                   <input
                                     type="checkbox"
@@ -1709,22 +1599,12 @@ export function SettingsModal({
                     </SectionHeading>
 
                     <SettingRow label={lang === "zh-CN" ? "默认模型" : "Default Model"}>
-                      <select
+                      <SelectField
                         value={prefs.defaultModel}
-                        onChange={(e) => onChangePrefs({ defaultModel: e.target.value })}
-                        className="rounded-[7px] border px-2.5 py-1.5 text-[12px]"
-                        style={{
-                          background: "var(--bg-card-soft)",
-                          borderColor: "var(--border-strong)",
-                          color: "var(--text-primary)",
-                        }}
-                      >
-                        {ALL_MODELS.map((m) => (
-                          <option key={m} value={m}>
-                            {m}
-                          </option>
-                        ))}
-                      </select>
+                        onChange={(defaultModel) => onChangePrefs({ defaultModel })}
+                        options={ALL_MODELS.map((m) => ({ value: m, label: m }))}
+                        className="h-[32px] min-w-[168px] rounded-[7px]"
+                      />
                     </SettingRow>
 
                     <SettingRow label={lang === "zh-CN" ? "默认推理档位" : "Default Reasoning Effort"}>
@@ -2487,25 +2367,19 @@ export function SettingsModal({
 
                     <SectionHeading>AGENTS.md</SectionHeading>
                     <div className="mb-2 flex items-center justify-between gap-2">
-                      <select
+                      <SelectField
                         value={ruleScope}
-                        onChange={(e) => setRuleScope(e.target.value)}
-                        className="rounded-[7px] border px-2.5 py-1.5 text-[12px]"
-                        style={{
-                          background: "var(--bg-card)",
-                          borderColor: "var(--border-strong)",
-                          color: "var(--text-primary)",
-                        }}
-                      >
-                        <option value="__global__">
-                          {lang === "zh-CN" ? "WittyWorkGo 全局规则" : "WittyWorkGo Global"}
-                        </option>
-                        {prefs.projects.map((p) => (
-                          <option key={p.id} value={p.name}>
-                            {p.name}
-                          </option>
-                        ))}
-                      </select>
+                        onChange={setRuleScope}
+                        options={[
+                          {
+                            value: "__global__",
+                            label: lang === "zh-CN" ? "WittyWorkGo 全局规则" : "WittyWorkGo Global",
+                          },
+                          ...prefs.projects.map((p) => ({ value: p.name, label: p.name })),
+                        ]}
+                        className="h-[32px] min-w-[200px] rounded-[7px]"
+                        style={{ background: "var(--bg-card)" }}
+                      />
                       <span className="font-code text-[11px]" style={{ color: "var(--text-faint)" }}>
                         {new Blob([currentRuleText]).size.toLocaleString()} / 32,768 bytes
                       </span>
@@ -2786,28 +2660,48 @@ export function SettingsModal({
                   <div className="space-y-3">
                     <p className="text-[12px]" style={{ color: "var(--text-secondary)" }}>
                       {lang === "zh-CN"
-                        ? "WittyWorkGo 内置原生引擎不依赖外部程序；下方用于可选 ACP 外部运行时路径配置。"
-                        : "Built-in WittyWorkGo providers require zero external CLIs. Configure optional ACP runtimes below."}
+                        ? "WittyWorkGo 内置原生引擎不依赖外部程序；下方用于管理 AAF 桌面伴侣自动识别及可选 ACP 外部运行时路径。"
+                        : "Built-in WittyWorkGo providers require zero external CLIs. Manage AAF Companion auto-discovery and optional ACP runtimes below."}
                     </p>
                     {(
                       [
                         {
+                          label:
+                            lang === "zh-CN"
+                              ? "Agent Avatar Framework (AAF · Iris 伴侣)"
+                              : "Agent Avatar Framework (AAF · Iris Companion)",
+                          hint:
+                            lang === "zh-CN"
+                              ? "默认经 DataLocal/aaf/runtime.json 自动解析并直连，无需手动配置端口"
+                              : "Auto-discovered via DataLocal/aaf/runtime.json; switch to Custom Path only to override binary/manifest",
+                          modeKey: "aafMode",
+                          foundKey: "aafFound",
+                          pathKey: "aafPath",
+                          placeholder: "C:\\Path\\To\\aaf-companion.exe",
+                        },
+                        {
                           label: "Antigravity CLI (agy)",
+                          hint: undefined,
                           modeKey: "antigravityMode",
                           foundKey: "antigravityFound",
                           pathKey: "antigravityPath",
+                          placeholder: "C:\\Path\\To\\agy.exe",
                         },
                         {
                           label: "Devin CLI (devin)",
+                          hint: undefined,
                           modeKey: "devinMode",
                           foundKey: "devinFound",
                           pathKey: "devinPath",
+                          placeholder: "C:\\Path\\To\\devin.exe",
                         },
                         {
                           label: "Factory CLI (droid)",
+                          hint: undefined,
                           modeKey: "factoryMode",
                           foundKey: "factoryFound",
                           pathKey: "factoryPath",
+                          placeholder: "C:\\Path\\To\\droid.exe",
                         },
                       ] as const
                     ).map((prog) => {
@@ -2816,14 +2710,21 @@ export function SettingsModal({
                       const customPath = prefs[prog.pathKey];
                       return (
                         <div
-                          key={prog.label}
+                          key={prog.modeKey}
                           className="rounded-[10px] border p-4"
                           style={{ background: "var(--bg-card)", borderColor: "var(--border)" }}
                         >
                           <div className="mb-2 flex items-center justify-between gap-3">
-                            <span className="text-[13px] font-semibold" style={{ color: "var(--text-primary)" }}>
-                              {prog.label}
-                            </span>
+                            <div className="min-w-0">
+                              <span className="block text-[13px] font-semibold" style={{ color: "var(--text-primary)" }}>
+                                {prog.label}
+                              </span>
+                              {prog.hint && (
+                                <span className="mt-0.5 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                                  {prog.hint}
+                                </span>
+                              )}
+                            </div>
                             <SegControl
                               value={mode}
                               onChange={(v) => onChangePrefs({ [prog.modeKey]: v })}
@@ -2835,7 +2736,7 @@ export function SettingsModal({
                           </div>
                           {mode === "auto" ? (
                             <div
-                              className="font-code rounded-[6px] border px-3 py-1.5 text-[11.5px]"
+                              className="font-code rounded-[6px] border px-3 py-1.5 text-[11.5px] select-text"
                               style={{
                                 background: "var(--bg-card-soft)",
                                 borderColor: "var(--border)",
@@ -2849,7 +2750,7 @@ export function SettingsModal({
                               type="text"
                               value={customPath}
                               onChange={(e) => onChangePrefs({ [prog.pathKey]: e.target.value })}
-                              placeholder="C:\\Path\\To\\binary.exe"
+                              placeholder={prog.placeholder}
                               className="font-code w-full rounded-[6px] border px-3 py-1.5 text-[12px] outline-none"
                               style={{
                                 background: "var(--bg-card-soft)",

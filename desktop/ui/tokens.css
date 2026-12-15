@@ -27,6 +27,7 @@
   --main-rgb: 255, 255, 255;
   --card-rgb: 255, 255, 255;
   --bg-rail: rgba(var(--rail-rgb), var(--density));
+  --bg-titlebar-solid: #ebeff6;
   --bg-titlebar: rgba(235, 239, 246, var(--density));
   --bg-settings-rail: #eceff5;
   --bg-main: rgba(var(--main-rgb), var(--density-main));
@@ -71,6 +72,31 @@
   --orbit-ring-2: rgba(19, 138, 91, 0.28);
   --petal-color: rgba(255, 255, 255, 0.94);
   --scrim: rgba(255, 255, 255, 0.72);
+  /* Iris Companion titlebar silhouette status palette (Scheme A: Warm Vermilion Error) */
+  --iris-err-grad: linear-gradient(155deg, #d9483b 0%, #9e261e 100%);
+  --iris-err-border: rgba(185, 56, 44, 0.42);
+  --iris-err-bg: rgba(255, 255, 255, 0.82);
+  --iris-err-badge-bg: rgba(217, 72, 59, 0.12);
+  --iris-err-badge-ink: #b9382c;
+  --iris-ask-grad: linear-gradient(155deg, #f59e0b 0%, #b45309 100%);
+  --iris-ask-border: rgba(217, 119, 6, 0.46);
+  --iris-ask-bg: rgba(245, 158, 11, 0.10);
+  --iris-ask-badge-ink: #b45309;
+  --iris-work-grad: linear-gradient(155deg, #3b82f6 0%, #1d4ed8 100%);
+  --iris-work-border: rgba(26, 115, 232, 0.45);
+  --iris-work-bg: var(--accent-tint);
+  --iris-work-badge-ink: #1d4ed8;
+  --iris-ok-grad: linear-gradient(155deg, #10b981 0%, #047857 100%);
+  --iris-ok-border: rgba(16, 185, 129, 0.42);
+  --iris-ok-bg: rgba(16, 185, 129, 0.10);
+  --iris-ok-badge-ink: #047857;
+  --iris-idle-grad: linear-gradient(155deg, #64748b 0%, #334155 100%);
+  --iris-idle-border: var(--border-strong);
+  --iris-idle-bg: var(--bg-card-soft);
+  --iris-idle-badge-ink: #475569;
+  --iris-svc-ok: #10b981;
+  --iris-svc-off: #94a3b8;
+  --iris-svc-err: #d9483b;
 }
 
 :root[data-theme="dark"] {
@@ -79,6 +105,7 @@
   --main-rgb: 24, 26, 31;
   --card-rgb: 32, 34, 41;
   --bg-rail: rgba(var(--rail-rgb), var(--density));
+  --bg-titlebar-solid: #0b0c0f;
   --bg-titlebar: rgba(11, 12, 15, var(--density));
   --bg-settings-rail: #0d0e11;
   --bg-main: rgba(var(--main-rgb), var(--density-main));
@@ -123,6 +150,31 @@
   --orbit-ring-2: rgba(71, 184, 129, 0.32);
   --petal-color: rgba(238, 234, 255, 0.72);
   --scrim: rgba(10, 10, 12, 0.62);
+  /* Iris Companion titlebar silhouette status palette (Scheme A: Warm Vermilion Error) */
+  --iris-err-grad: linear-gradient(155deg, #ea6654 0%, #b83529 100%);
+  --iris-err-border: rgba(234, 102, 84, 0.46);
+  --iris-err-bg: rgba(234, 102, 84, 0.12);
+  --iris-err-badge-bg: rgba(234, 102, 84, 0.16);
+  --iris-err-badge-ink: #f38879;
+  --iris-ask-grad: linear-gradient(155deg, #fbbf24 0%, #d97706 100%);
+  --iris-ask-border: rgba(251, 191, 36, 0.46);
+  --iris-ask-bg: rgba(245, 158, 11, 0.13);
+  --iris-ask-badge-ink: #fbbf24;
+  --iris-work-grad: linear-gradient(155deg, #7da4f5 0%, #3b6ce0 100%);
+  --iris-work-border: rgba(108, 142, 232, 0.48);
+  --iris-work-bg: var(--accent-tint);
+  --iris-work-badge-ink: #8fb0f7;
+  --iris-ok-grad: linear-gradient(155deg, #34d399 0%, #059669 100%);
+  --iris-ok-border: rgba(52, 211, 153, 0.44);
+  --iris-ok-bg: rgba(16, 185, 129, 0.14);
+  --iris-ok-badge-ink: #34d399;
+  --iris-idle-grad: linear-gradient(155deg, #94a3b8 0%, #475569 100%);
+  --iris-idle-border: var(--border-strong);
+  --iris-idle-bg: var(--bg-card-soft);
+  --iris-idle-badge-ink: #94a3b8;
+  --iris-svc-ok: #34d399;
+  --iris-svc-off: #64748b;
+  --iris-svc-err: #ea6654;
 }
 
 * {
@@ -142,6 +194,30 @@ body,
   font-family: var(--font-ui);
   font-size: var(--font-size-base);
   -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Native desktop text-selection contract: UI chrome stays unselectable; inputs, editors, docs & copyable messages opt in */
+input,
+textarea,
+[contenteditable="true"],
+.cm-editor,
+.cm-editor *,
+.select-text,
+.select-text *,
+.doc-prose,
+.doc-prose *,
+pre,
+pre * {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* Defensive baseline alignment for any fallback native select control */
+select {
+  line-height: 1.25;
+  vertical-align: middle;
 }
 
 .font-code {
@@ -265,121 +341,112 @@ body,
   animation: wwOrbitalWrap 1310ms var(--silk) forwards;
 }
 
-/* Continuous ambient running border glow on active/running/asking/error verifier/coder cards (#4) */
+/* Continuous silk-thin orbital hairline on running/asking/error cards — zero inner shadow smear */
 .running-border,
 .running-border-blue,
+.running-border-violet,
 .running-border-asking,
 .running-border-error {
   position: relative;
   isolation: isolate;
 }
 .select-sweep.running-border::before,
-.running-border::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  padding: 2px;
-  pointer-events: none;
-  opacity: 1 !important;
-  background: conic-gradient(
-    from var(--orb-angle),
-    transparent 0deg,
-    transparent 165deg,
-    rgba(16, 185, 129, 0.52) 225deg,
-    #10b981 285deg,
-    #ffffff 322deg,
-    #10b981 350deg,
-    transparent 360deg
-  );
-  filter: drop-shadow(0 0 6px rgba(16, 185, 129, 0.72));
-  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-  -webkit-mask-composite: xor;
-  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-  mask-composite: exclude;
-  animation: wwOrbitalLoop 2.1s linear infinite !important;
-  z-index: 3;
-}
+.running-border::before,
 .select-sweep.running-border-blue::before,
-.running-border-blue::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  padding: 2px;
-  pointer-events: none;
-  opacity: 1 !important;
-  background: conic-gradient(
-    from var(--orb-angle),
-    transparent 0deg,
-    transparent 165deg,
-    rgba(26, 115, 232, 0.55) 225deg,
-    #1a73e8 285deg,
-    #ffffff 322deg,
-    #1a73e8 350deg,
-    transparent 360deg
-  );
-  filter: drop-shadow(0 0 6px rgba(26, 115, 232, 0.72));
-  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-  -webkit-mask-composite: xor;
-  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-  mask-composite: exclude;
-  animation: wwOrbitalLoop 2.1s linear infinite !important;
-  z-index: 3;
-}
+.running-border-blue::before,
+.select-sweep.running-border-violet::before,
+.running-border-violet::before,
 .select-sweep.running-border-asking::before,
-.running-border-asking::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  padding: 2px;
-  pointer-events: none;
-  opacity: 1 !important;
-  background: conic-gradient(
-    from var(--orb-angle),
-    transparent 0deg,
-    transparent 165deg,
-    rgba(245, 158, 11, 0.55) 225deg,
-    #f59e0b 285deg,
-    #fde68a 322deg,
-    #f59e0b 350deg,
-    transparent 360deg
-  );
-  filter: drop-shadow(0 0 6px rgba(245, 158, 11, 0.72));
-  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-  -webkit-mask-composite: xor;
-  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-  mask-composite: exclude;
-  animation: wwOrbitalLoop 2.2s linear infinite !important;
-  z-index: 3;
-}
+.running-border-asking::before,
 .select-sweep.running-border-error::before,
 .running-border-error::before {
   content: "";
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  padding: 2px;
+  padding: 1.25px;
   pointer-events: none;
   opacity: 1 !important;
-  background: conic-gradient(
-    from var(--orb-angle),
-    transparent 0deg,
-    transparent 165deg,
-    rgba(209, 59, 75, 0.55) 225deg,
-    #d13b4b 285deg,
-    #fca5a5 322deg,
-    #d13b4b 350deg,
-    transparent 360deg
-  );
-  filter: drop-shadow(0 0 6px rgba(209, 59, 75, 0.72));
+  background-size: 240px 240px;
+  background-position: center;
+  background-repeat: no-repeat;
   -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
   -webkit-mask-composite: xor;
   mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
   mask-composite: exclude;
-  animation: wwOrbitalLoop 1.8s linear infinite !important;
+  animation: wwOrbitalLoop 2.4s linear infinite !important;
   z-index: 3;
+}
+.select-sweep.running-border::before,
+.running-border::before {
+  background-image: conic-gradient(
+    from var(--orb-angle),
+    transparent 0deg,
+    transparent 215deg,
+    rgba(16, 185, 129, 0.14) 248deg,
+    rgba(16, 185, 129, 0.55) 288deg,
+    #10b981 318deg,
+    rgba(52, 211, 153, 0.92) 334deg,
+    rgba(16, 185, 129, 0.32) 348deg,
+    transparent 360deg
+  );
+}
+.select-sweep.running-border-blue::before,
+.running-border-blue::before {
+  background-image: conic-gradient(
+    from var(--orb-angle),
+    transparent 0deg,
+    transparent 215deg,
+    rgba(26, 115, 232, 0.14) 248deg,
+    rgba(26, 115, 232, 0.55) 288deg,
+    #1a73e8 318deg,
+    rgba(96, 165, 250, 0.95) 334deg,
+    rgba(26, 115, 232, 0.32) 348deg,
+    transparent 360deg
+  );
+}
+.select-sweep.running-border-violet::before,
+.running-border-violet::before {
+  background-image: conic-gradient(
+    from var(--orb-angle),
+    transparent 0deg,
+    transparent 215deg,
+    rgba(124, 58, 237, 0.14) 248deg,
+    rgba(124, 58, 237, 0.55) 288deg,
+    #7c3aed 318deg,
+    rgba(167, 139, 250, 0.95) 334deg,
+    rgba(124, 58, 237, 0.32) 348deg,
+    transparent 360deg
+  );
+}
+.select-sweep.running-border-asking::before,
+.running-border-asking::before {
+  background-image: conic-gradient(
+    from var(--orb-angle),
+    transparent 0deg,
+    transparent 215deg,
+    rgba(245, 158, 11, 0.14) 248deg,
+    rgba(245, 158, 11, 0.55) 288deg,
+    #f59e0b 318deg,
+    rgba(251, 191, 36, 0.95) 334deg,
+    rgba(245, 158, 11, 0.32) 348deg,
+    transparent 360deg
+  );
+}
+.select-sweep.running-border-error::before,
+.running-border-error::before {
+  background-image: conic-gradient(
+    from var(--orb-angle),
+    transparent 0deg,
+    transparent 215deg,
+    rgba(209, 59, 75, 0.16) 248deg,
+    rgba(209, 59, 75, 0.58) 288deg,
+    #d13b4b 318deg,
+    rgba(248, 113, 113, 0.95) 334deg,
+    rgba(209, 59, 75, 0.34) 348deg,
+    transparent 360deg
+  );
+  animation-duration: 1.9s !important;
 }
 @keyframes wwOrbitalLoop {
   0% { --orb-angle: 0deg; }
@@ -547,34 +614,21 @@ body,
   100% { transform: translateY(290px) translateX(22px) scale(1.05); opacity: 0; }
 }
 
-/* Continuous flowing conduction pulse on active/running circuit path (#4) */
+/* Subtle trigger pulse class kept only for one-shot click scan; continuous flow uses tapered SVG linearGradient */
 .mindmap-pulse {
-  stroke-dasharray: 26 100;
-  stroke-dashoffset: 126;
   opacity: 0;
 }
 .mindmap-pulse.firing {
-  animation: wwMindmapFlow 1.05s var(--silk) forwards;
+  animation: wwMindmapFade 1.05s var(--silk) forwards;
 }
-.mindmap-pulse.streaming {
-  stroke-dasharray: 28 72;
-  opacity: 1;
-  filter: drop-shadow(0 0 4px currentColor);
-  animation: wwMindmapStream 1.85s linear infinite;
-}
-@keyframes wwMindmapStream {
-  0% { stroke-dashoffset: 100; }
-  100% { stroke-dashoffset: 0; }
-}
-@keyframes wwMindmapFlow {
-  0% { stroke-dashoffset: 126; opacity: 0; }
-  14% { opacity: 1; }
-  86% { opacity: 1; }
-  100% { stroke-dashoffset: -26; opacity: 0; }
+@keyframes wwMindmapFade {
+  0% { opacity: 0; }
+  20% { opacity: 0.92; }
+  100% { opacity: 0; }
 }
 
 .lightbar-h {
-  height: 2px;
+  height: 1.5px;
   width: 100%;
   border-radius: 99px;
   position: relative;
@@ -592,23 +646,22 @@ body,
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 48%;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.94), transparent);
-  box-shadow: 0 0 6px currentColor;
-  animation: wwLightbarScan 1.95s linear infinite;
+  width: 42%;
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.72) 50%, transparent 100%);
+  animation: wwLightbarScan 2.2s linear infinite;
 }
 @keyframes wwLightbarScan {
-  0% { left: -48%; opacity: 0.85; }
-  50% { opacity: 1; }
-  100% { left: 108%; opacity: 0.85; }
+  0% { left: -42%; opacity: 0.75; }
+  50% { opacity: 0.95; }
+  100% { left: 104%; opacity: 0.75; }
 }
 .lightbar-h-scan::after {
   content: "";
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 46%;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.9), transparent);
+  width: 40%;
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.75) 50%, transparent 100%);
   animation: wwHScan 1.15s var(--silk) forwards;
 }
 @keyframes wwHScan {
@@ -673,7 +726,139 @@ body,
   border: 1px solid var(--border);
 }
 
+/* WittyCode-style AgentFlow orthogonal electrical spark signals (no gray hover rectangle behind circular nodes) */
+.agent-flow-asking-wire {
+  animation: wwAgentWirePulse 2.4s ease-in-out infinite;
+}
+@keyframes wwAgentWirePulse {
+  0%, 100% { opacity: 0.48; }
+  50% { opacity: 0.95; }
+}
+.agent-flow-signal {
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.agent-flow-signal path {
+  --spark-lag: 0px;
+  stroke-dasharray: 0 var(--flow-spark-spacing, 57px);
+  animation: wwAgentFlowCurrent var(--flow-spark-period, 540ms) linear infinite;
+}
+.agent-flow-signal .agent-flow-trail {
+  --spark-lag: 8px;
+  stroke-width: 2px;
+  opacity: 0.42;
+  stroke-dasharray: 5px calc(var(--flow-spark-spacing, 57px) - 5px);
+}
+.agent-flow-signal .agent-flow-particle-core {
+  stroke-width: 2.2px;
+  animation-name: wwAgentFlowCurrent, wwAgentFlowGlint;
+  animation-duration: var(--flow-spark-period, 540ms);
+  animation-timing-function: linear, ease-in-out;
+  animation-iteration-count: infinite, infinite;
+}
+.agent-flow-arrival {
+  fill: none;
+  stroke-width: 1.1px;
+  opacity: 0;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: wwAgentFlowArrival var(--flow-spark-period, 540ms) ease-out infinite;
+}
+@keyframes wwAgentFlowCurrent {
+  from { stroke-dashoffset: calc(var(--spark-phase, 0px) + var(--spark-lag, 0px)); }
+  to { stroke-dashoffset: calc(var(--spark-phase, 0px) + var(--spark-lag, 0px) - var(--flow-spark-spacing, 57px)); }
+}
+@keyframes wwAgentFlowGlint {
+  0%, 20%, 40%, 100% { stroke-width: 2px; opacity: 0.52; }
+  26% { stroke-width: 3px; opacity: 1; }
+}
+@keyframes wwAgentFlowArrival {
+  0% { opacity: 0.72; transform: scale(0.95); }
+  36%, 100% { opacity: 0; transform: scale(1.65); }
+}
+
+/* Crisp, unmistakably visible luminous outer light-sweep ring for active Team avatar borders */
+.avatar-orbit-ring {
+  position: absolute;
+  inset: calc(var(--ring-w, 1.8px) * -1);
+  border-radius: 9999px;
+  padding: var(--ring-w, 1.8px);
+  pointer-events: none;
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg,
+    transparent 160deg,
+    color-mix(in srgb, var(--ring-c, #1a73e8) 38%, transparent) 220deg,
+    color-mix(in srgb, var(--ring-c, #1a73e8) 85%, var(--ring-peak, #93c5fd)) 288deg,
+    color-mix(in srgb, #ffffff 55%, var(--ring-peak, #93c5fd)) 332deg,
+    color-mix(in srgb, var(--ring-c, #1a73e8) 65%, var(--ring-peak, #93c5fd)) 348deg,
+    transparent 360deg
+  );
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--ring-c, #1a73e8) 58%, transparent));
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  animation: wwAvatarOrbit var(--ring-dur, 2.5s) linear infinite;
+  z-index: 18;
+}
+.avatar-orbit-ring.asking {
+  animation:
+    wwAvatarOrbit 3.1s linear infinite,
+    wwAvatarBreath 2.4s ease-in-out infinite;
+}
+.avatar-orbit-ring.error {
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg,
+    transparent 50deg,
+    color-mix(in srgb, var(--ring-c, #d13b4b) 80%, var(--ring-peak, #fda4af)) 112deg,
+    color-mix(in srgb, #ffffff 52%, var(--ring-peak, #fda4af)) 145deg,
+    transparent 175deg,
+    transparent 230deg,
+    color-mix(in srgb, var(--ring-c, #d13b4b) 80%, var(--ring-peak, #fda4af)) 292deg,
+    color-mix(in srgb, #ffffff 52%, var(--ring-peak, #fda4af)) 325deg,
+    transparent 355deg
+  );
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--ring-c, #d13b4b) 60%, transparent));
+  animation: wwAvatarOrbit 1.85s linear infinite;
+}
+@keyframes wwAvatarOrbit {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@keyframes wwAvatarBreath {
+  0%, 100% { opacity: 0.65; }
+  50% { opacity: 1; }
+}
+
+/* GPU-rotated tapered SVG light-sweep group on AvatarLightRing */
+.avatar-light-sweep {
+  animation: wwAvatarOrbit var(--ring-dur, 2.7s) linear infinite;
+}
+.avatar-light-sweep.asking {
+  animation:
+    wwAvatarOrbit 3.1s linear infinite,
+    wwAvatarBreath 2.4s ease-in-out infinite;
+}
+
+/* Calm, slow breathing cadence for the circular Iris companion status silhouette in Titlebar */
+.iris-companion-breath {
+  animation: wwIrisCompanionBreath 4.6s ease-in-out infinite;
+}
+@keyframes wwIrisCompanionBreath {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.62; }
+}
+
 /* Reduced motion accessibility override */
+:root[data-reduced-motion="true"] .iris-companion-breath,
+:root[data-reduced-motion="true"] .avatar-light-sweep,
+:root[data-reduced-motion="true"] .avatar-orbit-ring,
+:root[data-reduced-motion="true"] .agent-flow-signal path,
+:root[data-reduced-motion="true"] .agent-flow-arrival,
+:root[data-reduced-motion="true"] .agent-flow-asking-wire,
 :root[data-reduced-motion="true"] .select-sweep::before,
 :root[data-reduced-motion="true"] .select-sweep::after,
 :root[data-reduced-motion="true"] .satin-ink,
@@ -693,6 +878,12 @@ body,
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .iris-companion-breath,
+  .avatar-light-sweep,
+  .avatar-orbit-ring,
+  .agent-flow-signal path,
+  .agent-flow-arrival,
+  .agent-flow-asking-wire,
   .select-sweep::before,
   .select-sweep::after,
   .satin-ink,
