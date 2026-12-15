@@ -241,14 +241,33 @@ export interface ProjectFolderItem {
   branch: string;
 }
 
+/**
+ * Pre-defined frontend <-> Go backend contract for Phase 7 `core/fusion` Team Groups.
+ * Mirrors planned Go struct `fusion.GroupSpec` (strictly typed, zero `map[string]any`).
+ */
+export interface FusionGroupSpec {
+  groupId: string;
+  name: string;
+  accent: string;
+  builtin?: boolean;
+}
+
+/**
+ * Pre-defined frontend <-> Go backend contract for Phase 7 `core/fusion` Sub-Agent Identities.
+ * Mirrors planned Go struct `fusion.IdentitySpec`.
+ */
 export interface FusionRoleBinding {
-  roleId: "coder" | "runner" | "quality-sampler" | "observer";
+  roleId: string;
+  groupId: string;
   label: string;
   zhLabel: string;
+  description?: string;
+  systemPrompt?: string;
   tier: "L2" | "L3";
   mode: "pool" | "pinned";
   pinnedModel: string;
   effort: string;
+  builtin?: boolean;
 }
 
 export interface ConnectionItem {
@@ -282,10 +301,11 @@ export interface RuntimePreferences {
   soundQuestion: string;
   soundComplete: string;
   soundError: string;
-  // Fusion (L1 Main, L2 Worker Pool, L3 Light Pool, Identity Role Bindings)
+  // Fusion (L1 Main, L2 Worker Pool, L3 Light Pool, Team Groups & Identity Bindings)
   fusionMain: FusionModelSlot;
   fusionWorkers: FusionModelSlot[];
   fusionLights: FusionModelSlot[];
+  fusionGroups: FusionGroupSpec[];
   fusionRoleBindings: FusionRoleBinding[];
   fusionPreference: number; // 0 (Cost) .. 100 (Quality)
   fusionMaxSeconds: number;

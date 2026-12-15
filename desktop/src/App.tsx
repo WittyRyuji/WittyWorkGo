@@ -60,8 +60,48 @@ export function App() {
   const [files, setFiles] = useState<WorkspaceFile[]>(INITIAL_FILES);
   const [activeFilePath, setActiveFilePath] = useState<string>(INITIAL_FILES[0].path);
 
-  const [agents] = useState<AgentSeat[]>(INITIAL_AGENTS);
+  const [baseAgents] = useState<AgentSeat[]>(INITIAL_AGENTS);
   const [focusedAgentId, setFocusedAgentId] = useState<string>("main");
+
+  // Merge user-defined Fusion identities into the live Team roster & @mention menu
+  const agents = useMemo<AgentSeat[]>(() => {
+    const groupAccentMap = new Map(prefs.fusionGroups.map((g) => [g.groupId, g.accent]));
+    const customSeats: AgentSeat[] = prefs.fusionRoleBindings
+      .filter((role) => !role.builtin)
+      .map((role) => {
+        const resolvedModel =
+          role.mode === "pinned"
+            ? role.pinnedModel
+            : role.tier === "L3"
+              ? prefs.fusionLights[0]?.model ?? role.pinnedModel
+              : prefs.fusionWorkers[0]?.model ?? role.pinnedModel;
+        const accent = groupAccentMap.get(role.groupId) ?? "#6C8EE8";
+        return {
+          id: `fusion-${role.roleId}`,
+          group: role.groupId,
+          name: role.label,
+          shortCode: role.label.slice(0, 2).toUpperCase(),
+          roleLabel: role.description || role.label,
+          status: "idle",
+          activity: role.description || `${role.tier} · ${role.mode === "pinned" ? resolvedModel : "Pool"}`,
+          model: resolvedModel,
+          tokensUsed: 0,
+          pack: {
+            id: `pack-${role.roleId}`,
+            name: role.label,
+            author: "Custom Fusion",
+            accent,
+            framing: "half-body",
+            alphaBackground: true,
+            avatarUrl: "",
+            stageUrl: "",
+            stageKind: "image",
+            motionLabel: "Standby",
+          },
+        };
+      });
+    return [...baseAgents, ...customSeats];
+  }, [baseAgents, prefs.fusionGroups, prefs.fusionRoleBindings, prefs.fusionWorkers, prefs.fusionLights]);
 
   const [rightOpen, setRightOpen] = useState<boolean>(true);
   const [rightTab, setRightTab] = useState<RightPanelTab>("team");
@@ -674,6 +714,7 @@ export function App() {
                 workspaceMode={settings.workspaceMode}
                 activeTab={rightTab}
                 agents={agents}
+                fusionGroups={prefs.fusionGroups}
                 focusedAgentId={focusedAgentId}
                 activeFile={activeFile}
                 files={files}

@@ -25,6 +25,7 @@ import { marked } from "marked";
 import type {
   AgentSeat,
   DiffAttachment,
+  FusionGroupSpec,
   LanguageCode,
   PermissionMode,
   ProviderSummary,
@@ -101,21 +102,38 @@ const GROUP_THEME_TABLE: Record<string, GroupThemeSpec> = {
 
 const DEFAULT_GROUP_ORDER = ["coders", "runners", "quality-samplers", "observers", "verifiers"];
 
-function resolveGroupTheme(groupId: string): GroupThemeSpec {
-  return (
-    GROUP_THEME_TABLE[groupId] ?? {
-      fallbackLabel: groupId
+function resolveGroupTheme(groupId: string, customGroups?: FusionGroupSpec[]): GroupThemeSpec {
+  const custom = customGroups?.find((g) => g.groupId === groupId);
+  if (custom && !custom.builtin) {
+    return {
+      fallbackLabel: custom.name,
+      accent: custom.accent || "#6C8EE8",
+      peak: custom.accent || "#93C5FD",
+      tint: "var(--accent-tint)",
+      borderAlpha: "rgba(108, 142, 232, 0.26)",
+      runningClass: "running-border-blue",
+    };
+  }
+  const builtinSpec = GROUP_THEME_TABLE[groupId];
+  if (builtinSpec) {
+    return custom
+      ? { ...builtinSpec, fallbackLabel: custom.name, accent: custom.accent || builtinSpec.accent }
+      : builtinSpec;
+  }
+  return {
+    fallbackLabel:
+      custom?.name ||
+      groupId
         .split(/[-_\s]+/)
         .filter(Boolean)
         .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
         .join(" "),
-      accent: "#6C8EE8",
-      peak: "#93C5FD",
-      tint: "var(--accent-tint)",
-      borderAlpha: "rgba(108, 142, 232, 0.26)",
-      runningClass: "running-border-blue",
-    }
-  );
+    accent: custom?.accent || "#6C8EE8",
+    peak: custom?.accent || "#93C5FD",
+    tint: "var(--accent-tint)",
+    borderAlpha: "rgba(108, 142, 232, 0.26)",
+    runningClass: "running-border-blue",
+  };
 }
 
 interface SubAgentTraceStep {
@@ -306,6 +324,7 @@ interface RightPanelProps {
   workspaceMode: WorkspaceMode;
   activeTab: RightPanelTab;
   agents: AgentSeat[];
+  fusionGroups?: FusionGroupSpec[];
   focusedAgentId: string;
   activeFile: WorkspaceFile;
   files: WorkspaceFile[];
@@ -338,6 +357,7 @@ export function RightPanel({
   workspaceMode,
   activeTab,
   agents,
+  fusionGroups,
   focusedAgentId,
   activeFile,
   files,
@@ -410,7 +430,7 @@ export function RightPanel({
 
   const teamGroups: TeamGroupBucket[] = discoveredGroups.map((groupId) => {
     const members = scopedSubAgents.filter((a) => a.group === groupId);
-    const spec = resolveGroupTheme(groupId);
+    const spec = resolveGroupTheme(groupId, fusionGroups);
     const hasError = members.some((a) => a.status === "error");
     const hasAsking = members.some((a) => a.status === "asking");
     const hasRunning = members.some((a) => a.status === "running");

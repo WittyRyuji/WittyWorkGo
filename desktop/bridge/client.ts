@@ -843,11 +843,65 @@ export const DEFAULT_RUNTIME_PREFS: RuntimePreferences = {
     { model: "GPT-5", effort: "Medium" },
   ],
   fusionLights: [{ model: "Gemini 4 Flash", effort: "Low" }],
+  fusionGroups: [
+    { groupId: "coders", name: "Coders", accent: "#1A73E8", builtin: true },
+    { groupId: "runners", name: "Runners", accent: "#10A37F", builtin: true },
+    { groupId: "quality-samplers", name: "QualitySamplers", accent: "#7C3AED", builtin: true },
+    { groupId: "observers", name: "Observers", accent: "#0E7C7B", builtin: true },
+  ],
   fusionRoleBindings: [
-    { roleId: "coder", label: "Coder · Implementation", zhLabel: "Coder · 编码实现", tier: "L2", mode: "pool", pinnedModel: "Claude 4.5", effort: "High" },
-    { roleId: "runner", label: "Runner · Command & Test", zhLabel: "Runner · 验证执行", tier: "L2", mode: "pinned", pinnedModel: "GPT-5", effort: "Medium" },
-    { roleId: "quality-sampler", label: "QualitySampler · Review", zhLabel: "QualitySampler · 独立审阅", tier: "L2", mode: "pool", pinnedModel: "Gemini 4", effort: "High" },
-    { roleId: "observer", label: "Observer · Telemetry Watch", zhLabel: "Observer · 运行观察", tier: "L3", mode: "pool", pinnedModel: "Gemini 4 Flash", effort: "Low" },
+    {
+      roleId: "coder",
+      groupId: "coders",
+      label: "Coder",
+      zhLabel: "Coder",
+      description: "Implementation & surgical refactoring",
+      systemPrompt: "Implement focused, idiomatic changes adhering strictly to project engineering guidelines.",
+      tier: "L2",
+      mode: "pool",
+      pinnedModel: "Claude 4.5",
+      effort: "High",
+      builtin: true,
+    },
+    {
+      roleId: "runner",
+      groupId: "runners",
+      label: "Runner",
+      zhLabel: "Runner",
+      description: "Build, test & runtime verification",
+      systemPrompt: "Execute build, test, and runtime checks faithfully and report exact command evidence.",
+      tier: "L2",
+      mode: "pinned",
+      pinnedModel: "GPT-5",
+      effort: "Medium",
+      builtin: true,
+    },
+    {
+      roleId: "quality-sampler",
+      groupId: "quality-samplers",
+      label: "QualitySampler",
+      zhLabel: "QualitySampler",
+      description: "Independent diff & contract audit",
+      systemPrompt: "Audit diffs independently for edge cases, regressions, and boundary contract violations.",
+      tier: "L2",
+      mode: "pool",
+      pinnedModel: "Gemini 4",
+      effort: "High",
+      builtin: true,
+    },
+    {
+      roleId: "observer",
+      groupId: "observers",
+      label: "Observer",
+      zhLabel: "Observer",
+      description: "Telemetry watch & lightweight lookup",
+      systemPrompt: "Monitor long-running logs, gather read-only context, and distill concise status updates.",
+      tier: "L3",
+      mode: "pool",
+      pinnedModel: "Gemini 4 Flash",
+      effort: "Low",
+      builtin: true,
+    },
   ],
   fusionPreference: 65,
   fusionMaxSeconds: 600,
@@ -1043,12 +1097,35 @@ export function loadRuntimePrefs(): RuntimePreferences {
     const raw = localStorage.getItem(RUNTIME_STORAGE_KEY);
     if (!raw) return DEFAULT_RUNTIME_PREFS;
     const parsed = JSON.parse(raw) as Partial<RuntimePreferences>;
+    const defaultGroupByRole: Record<string, string> = {
+      coder: "coders",
+      runner: "runners",
+      "quality-sampler": "quality-samplers",
+      observer: "observers",
+    };
+    const mergedGroups = parsed.fusionGroups?.length
+      ? parsed.fusionGroups
+      : DEFAULT_RUNTIME_PREFS.fusionGroups;
+    const mergedRoleBindings = parsed.fusionRoleBindings?.length
+      ? parsed.fusionRoleBindings.map((r) => {
+          const def = DEFAULT_RUNTIME_PREFS.fusionRoleBindings.find((d) => d.roleId === r.roleId);
+          return {
+            ...def,
+            ...r,
+            groupId: r.groupId || defaultGroupByRole[r.roleId] || "coders",
+            label: def?.builtin ? def.label : r.label,
+            zhLabel: def?.builtin ? def.zhLabel : r.zhLabel || r.label,
+            description: r.description ?? def?.description ?? "",
+            systemPrompt: r.systemPrompt ?? def?.systemPrompt ?? "",
+            builtin: r.builtin ?? Boolean(def?.builtin),
+          };
+        })
+      : DEFAULT_RUNTIME_PREFS.fusionRoleBindings;
     return {
       ...DEFAULT_RUNTIME_PREFS,
       ...parsed,
-      fusionRoleBindings: parsed.fusionRoleBindings?.length
-        ? parsed.fusionRoleBindings
-        : DEFAULT_RUNTIME_PREFS.fusionRoleBindings,
+      fusionGroups: mergedGroups,
+      fusionRoleBindings: mergedRoleBindings,
       connections: parsed.connections?.length
         ? parsed.connections
         : DEFAULT_RUNTIME_PREFS.connections,
