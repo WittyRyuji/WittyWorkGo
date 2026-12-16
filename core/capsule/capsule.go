@@ -8,7 +8,7 @@
 	GitHub	: ryuji@wittyloong.com
 	Version	: 0.0.1 alpha
 	Update	: 2026/12/14 - 12:20
-	Note	: Encapsulates per-session sharded JSONL transcripts, SQLite FTS5 pointers, 3-turn UI cache, compaction, and recall.
+	Note	: Encapsulates per-session sharded JSONL transcripts, SQLite FTS5 pointers, 3-turn UI cache, compaction, and history search.
 */
 
 package capsule
@@ -275,8 +275,8 @@ type SessionHeader struct {
 	DeletedAt       int64            `json:"deletedAt"`
 }
 
-// Capsule owns context persistence, sharding, FTS5 indexing, compaction, and recall for one session.
-// Capsule 管辖单个会话的上下文快照、分片读写、FTS5 索引、压缩与按需回溯。
+// Capsule owns context persistence, sharding, FTS5 indexing, compaction, and cold-shard history search for one session.
+// Capsule 管辖单个会话的上下文快照、分片读写、FTS5 索引、压缩与冷分片历史检索。
 type Capsule struct {
 	mu     sync.Mutex
 	cfg    Config

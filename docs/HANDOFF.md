@@ -1,8 +1,8 @@
 # WittyWorkGo — Cross-Machine Handoff & Status
 
-Last Updated: 2026-12-14  
+Last Updated: 2026-12-17  
 Active Branch: `dev` (`git@github.com:WittyRyuji/WittyWorkGo.git`)  
-Go Version: `1.27` (`CGO_ENABLED=0`, zero external dependencies)
+Go Version: `1.27.5` (`CGO_ENABLED=0`, pure-Go deps: `modernc.org/sqlite`, `github.com/wailsapp/wails/v3 v3.1.0`)
 
 ---
 
@@ -12,13 +12,35 @@ Go Version: `1.27` (`CGO_ENABLED=0`, zero external dependencies)
 
 All 9 Phase 1 Go packages (`main`, `core/locale`, `core/provider`, `wire`, `api`, `gpt`, `grok`, `acp`, `temp`) are implemented, tested, bilingual-comment audited, and verified end-to-end with the real Electron UI + legacy Python sidecar.
 
+### Phase 3 — Native Wails v3 Windows Desktop Shell & Live Go Backend Bridge (`docs/desktop_design.md`)
+- **`desktop/aaf`** (`aaf.go`, `discovery.go`, `aaf_test.go`):
+  - Dedicated external **AAF (Agent Avatar Framework)** companion package reading `%LOCALAPPDATA%\AAF\runtime.json` (`protocolVersion`, `addr`, `token`, `pid`, `activePack`), strictly rejecting non-loopback SSRF addresses, redacting Bearer tokens from UI `Status`, emitting session states (`idle`/`working`/`asking`/`error`/`done`), and running lightweight 10s heartbeats.
+- **`desktop/service`** (`service.go`, `window.go`, `settings.go`, `provider.go`, `session.go`, `workspace.go`, `proc_windows.go`, `proc_other.go`, `service_test.go`):
+  - 5 pure-Go strongly-typed desktop services (zero Wails imports, zero `map[string]any` across IPC):
+    - `Window`: frameless controls, Win32 `WM_NCLBUTTONDOWN` edge resize, Windows PE icon embedding (`scripts/gen_winres.go`) + native `ITaskbarList3` red numeric taskbar badge for sessions awaiting attention, multi-monitor-safe window position/size/maximized persistence (`windowGeometryTracker`), docked `WS_CHILD` in-pane WebView2 browser (`SyncEmbeddedBrowser`/`EmbeddedBrowserNav`), native file/dir pickers, allowlisted `RevealPath`, `http/https`-only `OpenExternalURL`, and reusable-client `ProbeEmbedURL`.
+    - `Settings`: 1-RPC cold-start `Bootstrap`, `core/locale` (`SurfaceDesktop=1`) hot catalog delivery (100% key parity), desktop-only prefs stored under `settings.json["desktop"]` (keeping `core/settings.go` lean via `LoadSettingsSection`/`SaveSettingsSection`), `>= 90%` panel density floor, persisted `leftWidth`/`rightWidth`/`rightOpen` layout state & `WindowBoundsDTO`, Coding settings (`CodingPrefsDTO`: Pro editor autocomplete, 9 community highlight styles, custom multi-extension languages), independent wallpaper/avatar caching (`CacheWallpaperDir`/`CacheAvatarDir`), Skill Market confined under `CacheSkillDir()`, diff-gated AAF sync + `SaveAAFPrefs`, and exact non-overlapping `StorageStats`.
+    - `Provider`: BFF over `api`/`gpt`/`grok`/`acp` with `SecretBox` redaction (preserving existing sealed keys on BYOK edit & edit-mode `DiscoverModels`), non-blocking `<1ms` cold-start cache (`CacheProviderModelsFile()` + ACP memory warmup) + live background reachability probing (`RefreshProviders` / offline red-`!` & send-block guards + Fusion auto-fallback), BYOK click-to-add model discovery & per-model genuine multi-select `reasoningEfforts`, `OAuth -> ACP -> BYOK` ordering, OAuth PKCE/Device sign-in, and `auth/acp.json` CLI config persistence.
+    - `Session`: facade over `core/session` with 3-turn instant hydration, lazy `A -> B` model switch + UI selection overlay, atomic TOCTOU-safe single-slot `Send`, timer-backed **24ms `deltaCoalescer`** for `DataWitty` streaming, `ResolveInteraction` wakeup, and `CompanionNotifier` mirroring into `desktop/aaf`.
+    - `Workspace`: logical workspaces + mounted projects (`workspace.json` + `project/<pid>/meta.json`), symlink-confined file IO, Git HEAD diff baseline (`HideWindow: true` via `proc_windows.go`), `os.CreateTemp` atomic PRO saves, and pure-Go `FormatContent` (`gofmt`, JSON, whitespace).
+- **`desktop/` Shell & Entry (`desktop.go`, `assets.go`, `launch_windows.go`, `launch_stub.go`, `desktop_test.go`, `main.go`)**:
+  - `desktop/launch_windows.go` (`//go:build windows && desktop`) is the ONLY file importing Wails v3.1.0 & `//go:embed all:ui/dist` (keeping headless Linux/macOS/Windows CI green without `desktop/ui/dist`).
+  - `desktop/assets.go` serves `/wallpaper/*` and `/avatar/*` with `X-Content-Type-Options: nosniff` and strict single-segment path validation.
+- **`desktop/devapi/` (`devapi.go`, `devapi_test.go`)**:
+  - Isolated opt-in loopback-only `--desktop-api` JSON-RPC (`POST /api/call`) + SSE (`GET /api/events`) server with strict `url.Parse` loopback CORS for Vite HMR live Go debugging.
+- **`desktop/ui/` Self-Contained Frontend & Asset Tree (`asset/{icon,image,sound}/`, `bridge/`, `component/`, `src/`)**:
+  - All React/Vite/TS sources, configs, `node_modules/`, and categorized media (`asset/icon/`, `asset/image/`, `asset/sound/`) live cleanly inside `desktop/ui/` (dead `iris_alpha.png` & `iris_avatar.jpg` removed; zero legacy `assets/sound/` or root-path compat shims).
+  - Zero-dependency dual-transport bridge auto-detecting native Wails v3.1.0 (`/wails/runtime.js`), `--desktop-api` loopback HTTP/SSE, or standalone browser Mock fallback.
+- **Automated Strict Gates & Auto-Clean Build (`scripts/verify_gates.ps1`, `scripts/build_desktop.ps1`, `scripts/audit_repo.go`)**:
+  - `scripts/verify_gates.ps1` enforces 7 strict checks: `gofmt`, `go vet`, AST bilingual comments + Layer DAG + Wails isolation + zero legacy shims/paths + asset taxonomy + no stale `ui/dist` + 100% locale parity, frozen `temp/`, frontend `tsc`, full 16-package `go test`, and 6-OS cross-compile.
+  - `scripts/build_desktop.ps1` runs gates, builds temporary `desktop/ui/dist/`, runs `go vet -tags desktop`, compiles the Windows exe, and unconditionally deletes `desktop/ui/dist/` in `finally`.
+
 ### Phase 2 — Kernel (`core`), Context Engine (`core/capsule`), and Session Runtime (`core/session`) (`docs/session_design.md`)
 - **`core`** (`core.go`, `id_codec.go`, `data_witty.go`, `data_local.go`, `settings.go`, `core_test.go`):
   - Pure stdlib Layer 0 kernel: `WittyDomain` (`0..8`, `64=Plan`), `WittyKind` (1,000 slots/domain), `DataWitty` + atomic `DataSequence`, strongly typed Base36/Base62 IDs (`SessionID`, `ProjectID`, `WorkspaceID`, `MemoryID`, `UserID`) + `YYMMDD`/`YYYYMMDD` validators, sole `DataLocal` path resolver (44-char worst-case relative path), and atomic `Settings` (`InterfaceSettings` default `en-US`) / `WorkspaceDocument` / `ProjectMeta` IO.
-- **`core/capsule`** (`capsule.go`, `shard.go`, `index.go`, `window.go`, `compact.go`, `recall.go`, `capsule_test.go`):
-  - 0-based `context.XXXX.jsonl` shards (**8 MiB target / 90% roll / 15.9 MiB hard cap / 16 MiB read gate**), **4 MiB** UTF-8-safe tool output cap, receipt-preserving `PruneToolOutputs`, PGV-compatible `session_self.db` (`session_header`, `records` with `shard_no`/`byte_offset`/`byte_len`/`content_hash`, FTS5 `trigram` + short-query fallback, `RebuildIndex`), `current_context.jsonl` + 3-turn `current_window.jsonl` + lazy pagination, `MaskOldToolResults` + injectable `Summarizer` `Compact`, and budget-gated `Recall`.
-- **`core/session`** (`session.go`, `index.go`, `sse.go`, `switch.go`, `sync.go`, `session_test.go`):
-  - `Manager` + single-slot `Session` runtime state machine, cross-model cumulative `TokenLedger`, PGV-compatible global sidebar `session/index.db` + `RebuildCatalog`, single-stream `DataWitty` SSE (`StreamBridge` + `EncodeSSE`), lazy same-session `A → B` switching (sanitized direct send or Model-B normal-quality compaction; never forces `EffortOff`, never calls dead A), and optional 5-hook `SyncDriver` (`NopSyncDriver` locally; Phase 8 `core/cloud` ready).
+- **`core/capsule`** (`capsule.go`, `shard.go`, `index.go`, `window.go`, `history.go`, `capsule_test.go`):
+  - 0-based `context.XXXX.jsonl` shards (**8 MiB target / 90% roll / 15.9 MiB hard cap / 16 MiB read gate**), **4 MiB** UTF-8-safe tool output cap, receipt-preserving `PruneToolOutputs`, PGV-compatible `session_self.db` (`session_header`, `records` with `shard_no`/`byte_offset`/`byte_len`/`content_hash`, FTS5 `trigram` + short-query fallback, `RebuildIndex`), `current_context.jsonl` + 3-turn `current_window.jsonl` + lazy pagination, and unified `history.go` (`MaskOldToolResults`, injectable `Summarizer` `Compact`, and budget-gated `SearchHistory`).
+- **`core/session`** (`session.go`, `index.go`, `stream.go`, `switch.go`, `sync.go`, `session_test.go`):
+  - `Manager` + single-slot `Session` runtime state machine, cross-model cumulative `TokenLedger`, PGV-compatible global sidebar `session/index.db` + `RebuildCatalog`, single-stream `DataWitty` SSE (`StreamBridge` + `EncodeSSE` in `stream.go`), lazy same-session `A → B` switching (sanitized direct send or Model-B normal-quality compaction; never forces `EffortOff`, never calls dead A), and optional 5-hook `SyncDriver` (`OnHistoryMiss` / `NopSyncDriver` locally; Phase 8 `core/cloud` ready).
 
 ### `core/locale` Multi-Surface Localization Router (`core/locale/`)
 - Standalone Layer 0 stdlib-only package (`locale.go`, `router.go`, `locale_test.go`, `cli/*.md`, `desktop/*.md`).
@@ -27,13 +49,13 @@ All 9 Phase 1 Go packages (`main`, `core/locale`, `core/provider`, `wire`, `api`
 - Structured `*locale.Error` preserves stable `en-US` diagnostic text in `Error()` for logs while `Router.FormatError(err)` renders user-facing output in the active language.
 
 ### `core/provider` Architecture (`docs/provider_design.md`)
-- **`core/provider`** (`provider.go`, `decode.go`, `discovery.go`, `error.go`, `handoff.go`, `http.go`, `jsonrpc.go`, `secret.go`, `sse.go`, `model_specs.json`):
+- **`core/provider`** (`provider.go`, `decode.go`, `discovery.go`, `error.go`, `http.go`, `jsonrpc.go`, `message.go`, `secret.go`, `model_specs.json`):
   - Unified `ModelData` stream protocol (`StreamEmitter`), `Switcher` (`StreamBackend` + `AgentBackend`), normalized `provider.Error`.
   - `SecretBox`: AES-256-GCM + HKDF-SHA256 + machine/user-derived key + AAD purpose binding.
   - `Discovery` + Online Public Spec Sync: `LoadSpecCache` & `SyncRemoteSpecs` fetch unauthenticated `https://openrouter.ai/api/v1/models` (24h TTL, atomic write to `<profile>/model-specs-cache.json`), skipping `:batch`/`:free` and `openrouter/*` meta-routers.
   - `LookupBuiltinSpec`: checks online cache first, then embedded `model_specs.json`; handles vendor prefixes, date suffixes, `-latest`, `-fast`/`-ultrafast`, dot/hyphen aliases (`4-6` <-> `4.6`), and conservative consensus prefix fallback (`qwen3.8-max` -> `qwen3.8-max-0902`, `mistral-large-4` -> `mistral-large-4-0`).
   - Distinct `EffortMax` vs `EffortXHigh`, `ClampEffort`, `ParseRawEfforts` (object + string array tolerant).
-- **`core/provider/wire`** (`wire.go`, `responses.go`, `chat.go`, `anthropic.go`, `bedrock.go`, `gemini.go`):
+- **`core/provider/wire`** (`wire.go`, `sse.go`, `responses.go`, `chat.go`, `anthropic.go`, `bedrock.go`, `gemini.go`):
   - Pure stdlib SSE / AWS EventStream decoders for OpenAI Responses, OpenAI Chat Completions, Anthropic Messages, AWS Bedrock Converse (SigV4), and native Gemini Developer / Vertex Express API.
   - `gemini.go`: Gemini 3/4/Gemma 4 `thinkingLevel` vs Gemini 2.5 `thinkingBudget`; recursive `sanitizeGeminiSchema` (strips `additionalProperties`/unsupported JSON Schema keys, converts numeric/boolean `enum` like Fusion's `[-1, 0, 1]` to typed bounds + notes, collapses nullable unions, adds default array `items`); omits outgoing `id` on `functionCall`/`functionResponse`; backfills `FunctionResponse.Name`; uses `"skip_thought_signature_validator"` fallback for unsigned cross-model tool calls.
 - **`core/provider/api`** (`api.go`, `store.go`):
@@ -65,16 +87,24 @@ All 9 Phase 1 Go packages (`main`, `core/locale`, `core/provider`, `wire`, `api`
 
 - Legacy checkout path: `--legacy-root` or `WITTYCODE_LEGACY_ROOT` (auto-discovers sibling `../WittyCode`).
 - System proxy on Windows is read automatically via `temp.SystemProxyFunc()` (env vars first, then Windows Internet Settings registry; loopback always bypassed).
-- Build & run locally on Windows:
+- Build & verify locally on Windows:
   ```powershell
-  $env:CGO_ENABLED = "0"
-  go build -o "$env:TEMP\wittycode-latest.exe" .
-  & "$env:TEMP\wittycode-latest.exe"
+  # 1. Run all 7 strict repository gates
+  powershell -ExecutionPolicy Bypass -File scripts/verify_gates.ps1
+
+  # 2. Build native Wails v3 Windows desktop executable (CGO_ENABLED=0, auto-cleans desktop/ui/dist/)
+  powershell -ExecutionPolicy Bypass -File scripts/build_desktop.ps1 -Out "$env:TEMP\wittyworkgo-p3.exe"
+  & "$env:TEMP\wittyworkgo-p3.exe"
+
+  # 3. Optional dev mode with Vite HMR + live Go backend
+  go run . --desktop-api 127.0.0.1:18473
+  # in a second terminal: Set-Location desktop\ui; npm run dev
+  # then open http://127.0.0.1:5173/?api=http://127.0.0.1:18473
   ```
 
 ---
 
-## 3. Master 8-Phase Deployment Roadmap (Start at Phase 3)
+## 3. Master 8-Phase Deployment Roadmap (Start at Phase 4)
 
 Follow Phase 1 discipline for every phase: **architecture mindmap + package/file spec approved first -> implement with bilingual comments & consolidated `<pkg>_test.go` -> verify natively (pure Go tests in Phase 2; native Wails v3 UI from Phase 3 onward) -> push green CI**.
 
@@ -82,8 +112,8 @@ Follow Phase 1 discipline for every phase: **architecture mindmap + package/file
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | `core/provider` + `core/locale` | Unified `ModelData`, `Switcher`, `SecretBox`, `wire` (5 codecs), `api`, `gpt`, `grok`, stateless `acp`, multi-surface `core/locale` (`en-US` default) + frozen `temp/` bridge | **DONE** |
 | **Phase 2** | **Kernel, Session & Capsule** (`core` + `core/capsule` + `core/session`) | `core` (`core.go`, `data_local.go`, `data_witty.go`, `id_codec.go`, `settings.go`); `core/capsule` (PGV-compatible `session_self.db` pointers+FTS5, 0-based 8MB/90% shards w/ inline `>4K` tool outputs & 4MB cap, `current_window.jsonl`, Mask/Compact, Recall); `core/session` (lifecycle, single-stream `DataWitty` SSE, PGV-compatible `session/index.db`, 3-turn instant window + lazy pagination, lazy `A→B` switch, `SyncDriver` hook) | **DONE** |
-| **Phase 3** | **Desktop UI Base (`desktop/` Wails v3)** | Native Wails v3 desktop shell (`desktop/desktop.go`, `desktop/ui/`, `desktop/src/`, optional `desktop/bridge/`), full `core/locale` (`en-US` default), complete **Interface Settings** (language, light/dark/system theme, UI & mono fonts, font size, zoom), Providers/ACP management, session sidebar, and `DataWitty` streaming chat (usable native WittyChat) | **NEXT** |
-| **Phase 4** | **Harness & Basic Tool** (`core/harness` + `core/tool` base) | Single-model Agent Engine (Router, Basic Tool Use on `Full` mode + `PermissionRouter` struct `AlwaysAsk/Automatic/Full` + 4MB tool output cap, Loop Control, Asking, Fallback, Plan/Goal, Self-Pushing) + native tool/approval UI in `desktop/` | Planned |
+| **Phase 3** | **Desktop UI Base (`desktop/` Wails v3)** | Native Windows `CGO_ENABLED=0` Wails v3.1.0 shell (`desktop/`, `desktop/service`, `desktop/aaf`, `desktop/bridge`), frameless WebView2 UI, `core/locale` (`en-US` default), complete 12-page Settings, Providers/ACP/AAF companion integration, PRO CodeMirror 6 + `gofmt`, and `DataWitty` streaming chat | **DONE** |
+| **Phase 4** | **Harness & Basic Tool** (`core/harness` + `core/tool` base) | Single-model Agent Engine (Router, Basic Tool Use on `Full` mode + `PermissionRouter` struct `AlwaysAsk/Automatic/Full` + 4MB tool output cap, Loop Control, Asking, Fallback, Plan/Goal, Self-Pushing) + native tool/approval UI in `desktop/` | **NEXT** |
 | **Phase 5** | **Sandbox & Tool** (`core/sandbox` + `core/tool`: `browser/`, `screen/`) | Standalone OS Sandbox Control & System Memory Safe (`core/sandbox`), Computer Use, Off-Screen Testing, Off-Screen Web-Browsers, Permission Control (wired into Phase 4 `PermissionRouter`) + native preview/approval UI in `desktop/` | Planned |
 | **Phase 6** | **Local Memory Sharing** (`core/memory`) | Cross-provider 100% self-contained local shared memory (`memory/index.db` L0 + FTS5, `journal.jsonl`, `YYMMDD/mem.xxxx.md` L1 + `YYMMDD/asset/`) across all native / BYOK / ACP providers + native memory UI in `desktop/` | Planned |
 | **Phase 7** | **Fusion & Local Fusion Drive** (`core/fusion`) | Multi-model seat orchestration (on top of `core/harness`), cross-model handoff, and local Fusion Drive + native Fusion UI in `desktop/`. **100% pure-local parity complete — cleanly DELETE `package temp`** | Planned |

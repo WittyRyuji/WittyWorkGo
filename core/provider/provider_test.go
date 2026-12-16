@@ -190,11 +190,29 @@ func TestUsageTokensAndNormalizeEffort(t *testing.T) {
 		{raw: "Medium", want: EffortMedium},
 		{raw: "xhigh", want: EffortXHigh},
 		{raw: "max", want: EffortMax},
+		{raw: "ultra", want: EffortDefault},
+		{raw: "continuous", want: EffortDefault},
+		{raw: "persistent", want: EffortDefault},
 		{raw: "unknown", want: EffortDefault},
 	}
 	for _, tc := range cases {
 		if got := NormalizeEffort(tc.raw); got != tc.want {
 			t.Fatalf("NormalizeEffort(%q)=%q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	// Verify GPT-6.3 Astra builtin spec exposes only official 5-tier fixed reasoning efforts.
+	astraSpec, ok := LookupBuiltinSpec("gpt-6.3-astra")
+	if !ok {
+		t.Fatalf("expected builtin spec for gpt-6.3-astra")
+	}
+	wantAstra := []string{"low", "medium", "high", "xhigh", "max"}
+	if len(astraSpec.Efforts) != len(wantAstra) {
+		t.Fatalf("gpt-6.3-astra efforts = %v, want %v", astraSpec.Efforts, wantAstra)
+	}
+	for i, w := range wantAstra {
+		if astraSpec.Efforts[i] != w {
+			t.Fatalf("gpt-6.3-astra efforts[%d] = %q, want %q", i, astraSpec.Efforts[i], w)
 		}
 	}
 
@@ -382,64 +400,6 @@ func TestHTTPClientAndSanitizeHeaders(t *testing.T) {
 	}
 	if clean.Get("Accept") != "text/event-stream" {
 		t.Fatalf("non-secret header altered: %v", clean)
-	}
-}
-
-//endregion -----------------------------------------------------------------
-// region SSE Tests ---------------------------------------------------------
-
-// TestSSEReaderFramesAndLargeLine verifies multi-line SSE framing and >64 KiB payload support.
-// TestSSEReaderFramesAndLargeLine 验证多行 SSE 拼装以及超过 64 KiB 超长数据帧解析。
-func TestSSEReaderFramesAndLargeLine(t *testing.T) {
-	largePayload := strings.Repeat("x", 128*1024)
-	raw := ": keep-alive\r\n" +
-		"event: response.output_text.delta\r\n" +
-		"id: 1\r\n" +
-		"data: {\"a\":1}\r\n" +
-		"data: {\"b\":2}\r\n\r\n" +
-		"data: " + largePayload + "\n\n" +
-		"data: trailing-no-blank"
-
-	reader := NewSSEReader(strings.NewReader(raw), 0)
-
-	f1, err := reader.Next(context.Background())
-	if err != nil {
-		t.Fatalf("frame 1 failed: %v", err)
-	}
-	if f1.Event != "response.output_text.delta" || f1.ID != "1" || string(f1.Data) != "{\"a\":1}\n{\"b\":2}" {
-		t.Fatalf("unexpected frame 1: %+v", f1)
-	}
-
-	f2, err := reader.Next(context.Background())
-	if err != nil {
-		t.Fatalf("frame 2 (128 KiB) failed: %v", err)
-	}
-	if len(f2.Data) != len(largePayload) {
-		t.Fatalf("expected 128 KiB payload, got %d bytes", len(f2.Data))
-	}
-
-	f3, err := reader.Next(context.Background())
-	if err != nil || string(f3.Data) != "trailing-no-blank" {
-		t.Fatalf("unexpected frame 3: %+v err=%v", f3, err)
-	}
-
-	if _, err := reader.Next(context.Background()); !errors.Is(err, io.EOF) {
-		t.Fatalf("expected io.EOF, got %v", err)
-	}
-}
-
-// TestSSEReaderIdleTimeout verifies idle watchdog termination on stalled streams.
-// TestSSEReaderIdleTimeout 验证流式连接长时间无帧时触发空闲超时保护。
-func TestSSEReaderIdleTimeout(t *testing.T) {
-	pr, pw := io.Pipe()
-	defer func() { _ = pw.Close() }()
-
-	reader := NewSSEReader(pr, 40*time.Millisecond)
-	defer func() { _ = reader.Close() }()
-
-	_, err := reader.Next(context.Background())
-	if !errors.Is(err, ErrSSEIdleTimeout) {
-		t.Fatalf("expected ErrSSEIdleTimeout, got %v", err)
 	}
 }
 

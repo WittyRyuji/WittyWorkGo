@@ -29,7 +29,7 @@
 ### 2.2 文件命名与跨平台隔离
 - **一律全小写 `snake_case.go`（子模块前缀在前、严禁重复包名）**：
   - 每个包固定以 **`<packageName>.go`** 作为类似 `.h` 的清爽总契约入口（放核心对外接口、领域常量注册表、包级哨兵错误），紧跟唯一的聚合单测 **`<packageName>_test.go`**。
-  - 包内其余业务文件直接按职责命名（如 `index.go`、`shard.go`、`compact.go`、`sse.go`），**严禁重复所在包名作前缀**（例如 `capsule/` 下写 `shard.go` 而非 `capsule_shard.go`）。只有当包内同一子模块有多个关联文件时，才按 **`<submodule>_<role>.go`** 聚簇排序（如 `core/` 下的 `data_local.go`、`data_witty.go`、`id_codec.go`，或 `acp/` 下的 `locate_windows.go`、`locate_unix.go`）。禁止大写文件名（避免 Windows/macOS 与 Rocky Linux 文件系统大小写敏感度不一致引发 Git 冲突）。
+  - 包内其余业务文件直接按职责命名（如 `index.go`、`shard.go`、`history.go`、`stream.go`），**严禁重复所在包名作前缀**（例如 `capsule/` 下写 `shard.go` 而非 `capsule_shard.go`）。只有当包内同一子模块有多个关联文件时，才按 **`<submodule>_<role>.go`** 聚簇排序（如 `core/` 下的 `data_local.go`、`data_witty.go`、`id_codec.go`，或 `acp/` 下的 `locate_windows.go`、`locate_unix.go`）。禁止大写文件名（避免 Windows/macOS 与 Rocky Linux 文件系统大小写敏感度不一致引发 Git 冲突）。
 - **编译期平台隔离**：核心层保持 `CGO_ENABLED=0`。涉及操作系统底层差异时，**严禁**在通用业务代码中散落运行时系统判断，统一使用编译器保留后缀隔离：
   - `xxx_windows.go`（Windows 10/11）
   - `xxx_darwin.go`（macOS）

@@ -42,8 +42,7 @@
 | `discovery.go` | 通用模型发现与规格补全（配 `//go:embed model_specs.json`）：`DiscoverOpenAIModels`、`DiscoverGeminiModels`、`LookupBuiltinSpec`、`EnrichModelInfo`、`NormalizeEffort`、`CatalogCache` |
 | `error.go` | 统一错误体系：`Error`、`ErrorKind`、`ClassifyHTTPStatus`、`IsRetryable` |
 | `http.go` | 统一流式 HTTP 客户端：`HTTPClient`、`DoJSON`、`DoStream`、`SanitizeHeaders` |
-| `sse.go` | 流式 SSE 解码器：`SSEReader`、`SSEFrame`、`Next(ctx)` |
-| `handoff.go` | 跨源历史清洗：`SanitizeHistory`（按 `Origin` 与能力裁剪/保留原厂签名与附件）、`ParseDataURL` |
+| `message.go` | 跨源消息历史清洗：`SanitizeHistory`（按 `Origin` 与能力裁剪/保留原厂签名与附件）、`NormalizeOrigin`、`ParseDataURL` |
 | `secret.go` | 单一跨平台纯 Go 密盒 `SecretBox`：`AES-256-GCM` + `HKDF-SHA256`（`crypto/rand` 生成 32B 随机主密钥，经本机用户 SID/主机指纹包装落盘 `0600`） |
 | `jsonrpc.go` | 有序 stdio JSON-RPC 2.0 传输引擎：`RPCClient`（供 `acp` 及后续 MCP 复用） |
 | `provider_test.go` | 父包唯一汇总单测（`// region` 分区） |
@@ -52,6 +51,7 @@
 | 文件 | 职责 |
 | :--- | :--- |
 | `wire.go` | 核心选项 `Route`、`StreamOptions`、公共编解码辅助 |
+| `sse.go` | 流式 SSE 帧解码器：`SSEReader`、`SSEFrame`、`NewSSEReader`、`Next(ctx)`（突破 64 KiB 行长上限与空闲超时守护） |
 | `responses.go` | OpenAI **Responses** 协议编解码（供 `api/openai`、BYOK xAI、`gpt`、`grok` 共用） |
 | `chat.go` | Generic **Chat Completions** 协议编解码（DeepSeek / Qwen / OpenRouter / Ollama） |
 | `anthropic.go` | **Anthropic Messages** 协议编解码（Prompt Cache 断点 + Extended Thinking `signature`） |

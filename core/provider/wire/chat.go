@@ -167,7 +167,7 @@ func StreamChat(
 	defer func() { _ = resp.Body.Close() }()
 
 	origin := resolveOrigin(opts.Origin, opts.BaseURL)
-	sseReader := provider.NewSSEReader(resp.Body, client.IdleTimeout())
+	sseReader := NewSSEReader(resp.Body, client.IdleTimeout())
 	defer func() { _ = sseReader.Close() }()
 
 	return DecodeChatSSE(ctx, sseReader, providerName, origin, emit)
@@ -234,7 +234,7 @@ func EncodeChatRequest(opts Options, req provider.Request) ([]byte, error) {
 // DecodeChatSSE 消费 Chat Completions SSE 块并通过 StreamEmitter 发射统一 ModelData。
 func DecodeChatSSE(
 	ctx context.Context,
-	reader *provider.SSEReader,
+	reader *SSEReader,
 	providerName string,
 	origin string,
 	emit provider.EmitFunc,

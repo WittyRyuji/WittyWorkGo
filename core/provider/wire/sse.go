@@ -1,17 +1,17 @@
 /*
     WITTYCODE APPLICATION
 
-	Streaming Server-Sent Events (SSE) frame reader
+	Streaming Server-Sent Events (SSE) frame reader for HTTP wire codecs
 
-    File    : core/provider/sse.go
+    File    : core/provider/wire/sse.go
 	Author	: Ryuji
 	GitHub	: ryuji@wittyloong.com
 	Version	: 0.0.1 alpha
-	Update	: 2026/12/11 - 14:44
+	Update	: 2026/12/16 - 11:40
 	Note	: Uses bufio.Reader instead of bufio.Scanner so large encrypted reasoning or tool frames never fail the 64 KiB token limit.
 */
 
-package provider
+package wire
 
 import (
 	"bufio"

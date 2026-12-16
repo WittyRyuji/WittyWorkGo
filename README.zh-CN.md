@@ -8,13 +8,16 @@
 
 **WittyWorkGo** 是 **WittyCode** 的纯 Go 重构版，旨在将 `WittyCode`（编程代理与多模型 Fusion 协同）与 `WittyChat`（日常多模型对话）收口为单一跨平台纯 Go 内核与原生 Wails v3 桌面应用（支持 `Windows`、`macOS`、`Linux`）。
 
-> **当前状态**：Alpha 活跃开发阶段（主开发分支 `dev`）。Phase 1–2（`core/provider`、`core/locale`、`core`、`core/capsule`、`core/session`）已完成落地，并通过 6 平台交叉编译与竞态检测 CI 门禁。
+> **当前状态**：Alpha 活跃开发阶段（主开发分支 `dev`）。Phase 1–3（`core/provider`、`core/locale`、`core`、`core/capsule`、`core/session` 以及原生 Wails v3 `desktop/` 桌面壳与 UI 底座）已完成落地，并通过 7 项严格仓库门禁与 6 平台交叉编译校验。
 
 ---
 
 ## 核心架构特性
 
-- **纯 Go 静态编译（`CGO_ENABLED=0`）**：零 C 工具链依赖，原生交叉编译 `windows/{amd64,arm64}`、`darwin/{amd64,arm64}`、`linux/{amd64,arm64}`；全仓仅引入唯一批准的纯 Go 第三方依赖 `modernc.org/sqlite`（提供原生 SQLite FTS5 `trigram` 倒排索引）。
+- **纯 Go 静态编译（`CGO_ENABLED=0`）**：零 C 工具链依赖，原生交叉编译 `windows/{amd64,arm64}`、`darwin/{amd64,arm64}`、`linux/{amd64,arm64}`；严格控制纯 Go 依赖边界（`modernc.org/sqlite` 提供原生 SQLite FTS5 `trigram`，`github.com/wailsapp/wails/v3 v3.1.0` 仅隔离于单文件 `desktop/launch_windows.go`）。
+- **原生 Wails v3 桌面壳与 5 大业务服务（`desktop/`）**：
+  - 5 个强类型纯 Go 服务（`Window`、`Settings`、`Provider`、`Session`、`Workspace`）+ 独立外置 **AAF（Agent Avatar Framework）** 伴侣桥接（`desktop/aaf`），并内置仅环回可访问的 `--desktop-api` 调试服务（`desktop/devapi`）用于 Vite HMR 实时联调。
+  - 自包含 React 19 + TypeScript + Tailwind + CodeMirror 6 前端（完整收纳于 `desktop/ui/`）：支持标准/Pro 双工作区、基础代码补全、9 套社区代码高亮主题与多后缀自定义语言（`Coding` 设置页）、13 页设置中心、后台实时连通性探测与离线拦截/Fusion 自动回退、BYOK 点选式拉取模型与原位编辑、真实多选思考档位、内嵌 Windows PE 图标与 `ITaskbarList3` 任务栏红点数字角标、以及多屏安全的窗口位置/尺寸/最大化与左右栏宽/收起状态持久化。
 - **统一多模型与协议引擎（`core/provider`）**：
   - 5 条纯标准库流式协议线：**OpenAI Responses**、**Generic Chat Completions**、**Anthropic Messages**、**AWS Bedrock Converse（SigV4 + EventStream）**、**Google Gemini 原生 REST/SSE**。
   - 统一后端体系：BYOK API（`api`）、ChatGPT Plan OAuth PKCE（`gpt`）、xAI Grok 设备码 OAuth（`grok`）以及无状态标准 ACP CLI 宿主（`acp`，支持 Antigravity / Devin / Factory）。
@@ -35,8 +38,8 @@
 | :---: | :--- | :--- | :---: |
 | **Phase 1** | `core/provider` + `core/locale` | 5 协议编码、BYOK/GPT/Grok/ACP、`SecretBox`、多端本地化路由（默认 `en-US`）与已冻结的 `temp/` 临时桥接 | **DONE** |
 | **Phase 2** | `core` + `core/capsule` + `core/session` | 内核（`DataLocal`、`DataWitty`、Base36/62 ID、`Settings`）、8 MiB 分片、PGV 兼容 SQLite FTS5、3 轮窗口、懒切换 `A→B` 与 `SyncDriver` 钩子 | **DONE** |
-| **Phase 3** | `desktop/`（Wails v3 原生底座） | 原生 Wails v3 桌面壳、全量 `core/locale`、完整界面设置（语言/明暗/字体/字号/缩放）、Providers/ACP 管理、侧栏与流式对话 | **NEXT** |
-| **Phase 4** | `core/harness` + `core/tool` | 单模型 Agent 引擎、基础读写/终端工具（4 MiB 上限）、`PermissionRouter`、Plan/Goal + 原生工具与审批 UI | Planned |
+| **Phase 3** | `desktop/`（Wails v3 原生底座） | 原生 `CGO_ENABLED=0` Wails v3.1.0 桌面壳（`desktop/`、`desktop/service`、`desktop/aaf`、`desktop/ui`）、全量 `core/locale`、13 页设置中心（含 `Coding`）、实时 Providers/BYOK/ACP/AAF、Pro CodeMirror 6 + `gofmt`、窗口与布局持久化及 `DataWitty` 流式对话 | **DONE** |
+| **Phase 4** | `core/harness` + `core/tool` | 单模型 Agent 引擎、基础读写/终端工具（4 MiB 上限）、`PermissionRouter`、Plan/Goal + 原生工具与审批 UI | **NEXT** |
 | **Phase 5** | `core/sandbox` + `browser/` `screen/` | OS 级沙箱隔离、内存安全守卫、离屏浏览器与计算机操作 + 原生 UI | Planned |
 | **Phase 6** | `core/memory` | 跨 Provider 100% 自包含本地共享记忆（L0 索引 + L1 每日 Markdown 与 `asset/`）+ 原生 UI | Planned |
 | **Phase 7** | `core/fusion` | 多模型席位编排、跨模型交接、本地 Fusion Drive + 原生 UI（纯本地完全体达成，**彻底删除 `package temp`**） | Planned |
@@ -46,21 +49,22 @@
 
 ## 本地构建与测试
 
-**环境要求**：Go **1.27+**（无需 C 编译器，全程 `CGO_ENABLED=0`）。
+**环境要求**：Go **1.27+**（无需 C 编译器，全程 `CGO_ENABLED=0`）与 Node.js **20+**（仅用于编译内嵌的 `desktop/ui/` 前端资源）。
 
 ```powershell
 git clone https://github.com/WittyRyuji/WittyWorkGo.git
 cd WittyWorkGo
 git switch dev
 
-# 格式化检查、静态检查与全量离线单测
-$env:CGO_ENABLED = "0"
-$env:WITTYCODE_OFFLINE = "1"
-gofmt -l .
-go vet ./...
-go test -cover -count=1 ./...
+# 运行全套 7 项严格校验门禁（gofmt、go vet、AST 双语/DAG/隔离审计、temp/ 冻结检查、tsc、全量单测、6 平台交叉编译）
+powershell -ExecutionPolicy Bypass -File scripts/verify_gates.ps1
 
-# 编译单文件二进制
+# 编译 Windows 原生 Wails v3 桌面可执行文件（自动打包并清理临时 desktop/ui/dist/ 与 .syso）
+powershell -ExecutionPolicy Bypass -File scripts/build_desktop.ps1 -Out "$env:TEMP\wittyworkgo.exe"
+& "$env:TEMP\wittyworkgo.exe"
+
+# 可选：仅编译无头 CLI 二进制
+$env:CGO_ENABLED = "0"
 go build -trimpath -o wittycode.exe .
 ```
 
@@ -79,12 +83,18 @@ CGO_ENABLED=0 go build -trimpath -o wittycode .
 
 ```text
 WittyWorkGo/
-├── main.go                 # 单一可执行入口（CLI / stdio 宿主 / 模式分发）
+├── main.go                 # 单一可执行入口（桌面主壳 / --desktop-api / CLI / stdio 分发）
 ├── core/                   # Layer 0 纯标准库内核：core.go, data_local.go, data_witty.go, id_codec.go, settings.go
 │   ├── locale/             # Layer 0 多端本地化路由（cli/*.md, desktop/*.md）
 │   ├── provider/           # Layer 0 厂商中立 Switcher、ModelData、SecretBox 与 wire/api/gpt/grok/acp
-│   ├── capsule/            # Layer 1 上下文工程（分片、FTS5、3 轮窗口、压缩、回溯）
+│   ├── capsule/            # Layer 1 上下文工程（分片、FTS5、3 轮窗口、history 压缩与回溯）
 │   └── session/            # Layer 2 会话运行时、侧栏目录、单流 SSE、懒切换 A->B
+├── desktop/                # Layer 4 原生 Wails v3 桌面壳（launch_windows.go 单文件隔离、assets.go）
+│   ├── service/            # 5 大强类型纯 Go 服务：Window、Settings、Provider、Session、Workspace
+│   ├── aaf/                # 独立外置 Agent Avatar Framework（AAF）伴侣桥接
+│   ├── devapi/             # 开发期环回专用 --desktop-api RPC/SSE 调试服务
+│   └── ui/                 # 自包含 React 19 + TS + CodeMirror 6 前端与分类媒体资源 asset/
+├── scripts/                # 7 项门禁校验（verify_gates.ps1、audit_repo.go）、桌面打包与 PE 图标生成
 ├── temp/                   # 已冻结的旧版 Electron/Python 桥接（Phase 7 收口删除）
 └── docs/                   # 锁定工程规范与分阶段架构设计文档
 ```
@@ -95,6 +105,7 @@ WittyWorkGo/
 - [docs/go_style_guide.md](docs/go_style_guide.md) — Go 风格指南、命名约定、错误处理与单测规范
 - [docs/provider_design.md](docs/provider_design.md) — Phase 1 `core/provider` 架构设计
 - [docs/session_design.md](docs/session_design.md) — Phase 2 `core`、`core/capsule`、`core/session` 与 PGV 兼容 SQL 设计
+- [docs/desktop_design.md](docs/desktop_design.md) — Phase 3 原生 Wails v3 桌面架构、5 大业务服务与 AAF 伴侣设计
 - [docs/HANDOFF.md](docs/HANDOFF.md) — 当前里程碑进度与跨机交接状态
 
 ---

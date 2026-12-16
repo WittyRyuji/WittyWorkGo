@@ -8,7 +8,7 @@
 	GitHub	: ryuji@wittyloong.com
 	Version	: 0.0.1 alpha
 	Update	: 2026/12/14 - 12:20
-	Note	: Verifies 8MB/90%/15.9MB/16MB shard rules, 4MB tool cap, receipt-preserving prune, 3-turn window, compact, FTS5 recall, and rebuild.
+	Note	: Verifies 8MB/90%/15.9MB/16MB shard rules, 4MB tool cap, receipt-preserving prune, 3-turn window, compact, FTS5 history search, and rebuild.
 */
 
 package capsule
@@ -281,11 +281,11 @@ func TestWindowPaginationAndIndexRebuild(t *testing.T) {
 }
 
 //endregion -----------------------------------------------------------------
-// region Masking, Compaction & Budget-Gated FTS5 Recall --------------------
+// region Masking, Compaction & Budget-Gated FTS5 History Search ------------
 
-// TestMaskCompactAndFTS5Recall verifies tool masking, normal-quality compaction, and Chinese/English recall with budgets.
-// TestMaskCompactAndFTS5Recall 验证旧工具掩码、正常质量压缩提交以及中英文 FTS5 trigram/短词预算受控回溯。
-func TestMaskCompactAndFTS5Recall(t *testing.T) {
+// TestMaskCompactAndFTS5HistorySearch verifies tool masking, normal-quality compaction, and Chinese/English history search with budgets.
+// TestMaskCompactAndFTS5HistorySearch 验证旧工具掩码、正常质量压缩提交以及中英文 FTS5 trigram/短词预算受控历史检索。
+func TestMaskCompactAndFTS5HistorySearch(t *testing.T) {
 	capInst, _, _ := newTestCapsule(t, nil)
 	ctx := context.Background()
 
@@ -347,43 +347,43 @@ func TestMaskCompactAndFTS5Recall(t *testing.T) {
 		t.Fatalf("unexpected active messages after compact: len=%d err=%v", len(activeMsgs), err)
 	}
 
-	// 3. FTS5 trigram recall finds Chinese (>=3 runes) AND short 2-char Chinese ("暗号") AND deduplicates delivered seqs.
+	// 3. FTS5 trigram history search finds Chinese (>=3 runes) AND short 2-char Chinese ("暗号") AND deduplicates delivered seqs.
 	delivered := make(map[uint64]struct{})
-	recZH, err := capInst.Recall(ctx, RecallRequest{
+	recZH, err := capInst.SearchHistory(ctx, HistoryQuery{
 		Query:         "紫鸢尾架构",
 		BudgetTokens:  1000,
 		DeliveredSeqs: delivered,
 	})
 	if err != nil || len(recZH.Excerpts) == 0 || !strings.Contains(recZH.Excerpts[0].Text, "紫鸢尾架构") {
-		t.Fatalf("Recall trigram Chinese = (%+v, %v)", recZH, err)
+		t.Fatalf("SearchHistory trigram Chinese = (%+v, %v)", recZH, err)
 	}
 
 	// Re-querying with the same DeliveredSeqs returns 0 duplicate excerpts.
-	recDup, err := capInst.Recall(ctx, RecallRequest{
+	recDup, err := capInst.SearchHistory(ctx, HistoryQuery{
 		Query:         "紫鸢尾架构",
 		BudgetTokens:  1000,
 		DeliveredSeqs: delivered,
 	})
 	if err != nil || len(recDup.Excerpts) != 0 {
-		t.Fatalf("Recall duplicate should skip delivered seqs, got %+v", recDup)
+		t.Fatalf("SearchHistory duplicate should skip delivered seqs, got %+v", recDup)
 	}
 
 	// Short 2-char Chinese fallback works cleanly.
-	recShort, err := capInst.Recall(ctx, RecallRequest{
+	recShort, err := capInst.SearchHistory(ctx, HistoryQuery{
 		Query:        "暗号",
 		BudgetTokens: 1000,
 	})
 	if err != nil || len(recShort.Excerpts) == 0 || !strings.Contains(recShort.Excerpts[0].Text, "暗号") {
-		t.Fatalf("Recall 2-char Chinese = (%+v, %v)", recShort, err)
+		t.Fatalf("SearchHistory 2-char Chinese = (%+v, %v)", recShort, err)
 	}
 
 	// Tight budget stops delivery cleanly and marks BudgetExhausted=true.
-	recTight, err := capInst.Recall(ctx, RecallRequest{
+	recTight, err := capInst.SearchHistory(ctx, HistoryQuery{
 		Query:        "pgvector",
 		BudgetTokens: 1,
 	})
 	if err != nil || !recTight.BudgetExhausted || len(recTight.Excerpts) != 0 {
-		t.Fatalf("Recall tight budget = (%+v, %v), want BudgetExhausted=true", recTight, err)
+		t.Fatalf("SearchHistory tight budget = (%+v, %v), want BudgetExhausted=true", recTight, err)
 	}
 }
 

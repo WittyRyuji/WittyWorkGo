@@ -104,9 +104,9 @@ func (s *spySyncDriver) OnTurnCommitted(_ context.Context, sid core.SessionID, _
 // OnScrollMiss 满足 SyncDriver 接口。
 func (s *spySyncDriver) OnScrollMiss(context.Context, core.SessionID, uint32) error { return nil }
 
-// OnRecallMiss satisfies SyncDriver.
-// OnRecallMiss 满足 SyncDriver 接口。
-func (s *spySyncDriver) OnRecallMiss(context.Context, core.SessionID, uint32) error { return nil }
+// OnHistoryMiss satisfies SyncDriver.
+// OnHistoryMiss 满足 SyncDriver 接口。
+func (s *spySyncDriver) OnHistoryMiss(context.Context, core.SessionID, uint32) error { return nil }
 
 // OnCatalogChanged records catalog mutations.
 // OnCatalogChanged 记录侧栏目录变更。
@@ -532,6 +532,104 @@ func TestSingleSlotConcurrencyCancelAndACP(t *testing.T) {
 	acpAgent.mu.Unlock()
 	if dec.Action != provider.ActionApprove || dec.OptionID != "perm-1" {
 		t.Fatalf("ACP interact decision = %+v, want approve/perm-1", dec)
+	}
+}
+
+func TestAutoTitlePlaceholderStrippingAndEvent(t *testing.T) {
+	ctx := context.Background()
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDataLocal: %v", err)
+	}
+	sw := provider.NewSwitcher()
+	sw.RegisterStream("gpt", &fakeStreamBackend{})
+
+	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	// Creating with placeholder "New Session" must still auto-title on first Send and emit KindSessionTitled.
+	sess, err := mgr.Create(ctx, CreateOptions{Title: "New Session", ModelID: "gpt:gpt-6.3-astra"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	var titled string
+	emitter := core.DataEmitterFunc(func(_ context.Context, env core.DataWitty) error {
+		if env.Kind == core.KindSessionTitled {
+			if tp, ok := env.Payload.(TitlePayload); ok {
+				titled = tp.Title
+			}
+		}
+		return nil
+	})
+	if err := sess.Send(ctx, SendRequest{Text: "[Ref core/session/session.go:L10-20]\n\n/goal 修复侧栏会话自动标题"}, emitter); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if titled != "修复侧栏会话自动标题" {
+		t.Fatalf("KindSessionTitled = %q, want %q", titled, "修复侧栏会话自动标题")
+	}
+	hdr, err := sess.Header()
+	if err != nil || hdr.Title != "修复侧栏会话自动标题" {
+		t.Fatalf("header = (%+v, %v), want stripped auto-title", hdr, err)
+	}
+}
+
+func TestSessionSetProjectAndForkBranch(t *testing.T) {
+	ctx := context.Background()
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDataLocal: %v", err)
+	}
+	sw := provider.NewSwitcher()
+	sw.RegisterStream("gpt", &fakeStreamBackend{})
+
+	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	sess, err := mgr.Create(ctx, CreateOptions{Title: "Original", ModelID: "gpt:gpt-6.3-astra"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	for i := 1; i <= 3; i++ {
+		if err := sess.Send(ctx, SendRequest{Text: fmt.Sprintf("Turn %d prompt", i)}, nil); err != nil {
+			t.Fatalf("Send %d: %v", i, err)
+		}
+	}
+
+	// Reassign project binding and verify both session header and catalog reflect it.
+	wid, _ := core.NewWorkspaceID()
+	pid, _ := core.NewProjectID()
+	if err := mgr.SetProject(ctx, sess.ID(), wid, pid); err != nil {
+		t.Fatalf("SetProject: %v", err)
+	}
+	hdr, err := sess.Header()
+	if err != nil || hdr.WorkspaceID != wid || hdr.ProjectID != pid {
+		t.Fatalf("header after SetProject = (%+v, %v)", hdr, err)
+	}
+
+	// Full Fork copies all 3 turns into a brand-new independent session.
+	forked, err := mgr.Fork(ctx, sess.ID(), 0, "")
+	if err != nil {
+		t.Fatalf("Fork full: %v", err)
+	}
+	fHdr, _ := forked.Header()
+	if forked.ID() == sess.ID() || fHdr.TurnCount != 3 || fHdr.ProjectID != pid || fHdr.Title != "Original (Fork)" {
+		t.Fatalf("full fork header = %+v", fHdr)
+	}
+
+	// Turn-anchored Branch copies strictly turns 1..2.
+	branched, err := mgr.Fork(ctx, sess.ID(), 2, "")
+	if err != nil {
+		t.Fatalf("Fork branch: %v", err)
+	}
+	bHdr, _ := branched.Header()
+	if bHdr.TurnCount != 2 || bHdr.Title != "Original (Branch #2)" {
+		t.Fatalf("branch header = %+v", bHdr)
 	}
 }
 

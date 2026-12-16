@@ -231,7 +231,7 @@ func StreamAnthropic(
 	defer func() { _ = resp.Body.Close() }()
 
 	origin := resolveOrigin(opts.Origin, opts.BaseURL)
-	sseReader := provider.NewSSEReader(resp.Body, client.IdleTimeout())
+	sseReader := NewSSEReader(resp.Body, client.IdleTimeout())
 	defer func() { _ = sseReader.Close() }()
 
 	return DecodeAnthropicSSE(ctx, sseReader, providerName, origin, emit)
@@ -302,7 +302,7 @@ func EncodeAnthropicRequest(opts Options, req provider.Request) ([]byte, error) 
 // DecodeAnthropicSSE 解码 Anthropic Messages SSE 流并输出统一 ModelData。
 func DecodeAnthropicSSE(
 	ctx context.Context,
-	reader *provider.SSEReader,
+	reader *SSEReader,
 	providerName string,
 	origin string,
 	emit provider.EmitFunc,

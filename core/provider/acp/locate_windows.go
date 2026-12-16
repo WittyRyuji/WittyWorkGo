@@ -196,6 +196,13 @@ func windowsBinaryCandidates(bin, localAppData, appData, homeDir string) []strin
 	case "agy":
 		if localAppData != "" {
 			list = append(list,
+				filepath.Join(localAppData, "agy", "bin", "agy.exe"),
+				filepath.Join(localAppData, "agy", "bin", "agy.cmd"),
+				filepath.Join(localAppData, "agy", "agy.exe"),
+				filepath.Join(localAppData, "antigravity", "bin", "agy.exe"),
+				filepath.Join(localAppData, "antigravity", "bin", "agy.cmd"),
+				filepath.Join(localAppData, "Antigravity", "bin", "agy.exe"),
+				filepath.Join(localAppData, "Antigravity", "bin", "agy.cmd"),
 				filepath.Join(localAppData, "Programs", "Antigravity", "bin", "agy.exe"),
 				filepath.Join(localAppData, "Programs", "Antigravity", "bin", "agy.cmd"),
 				filepath.Join(localAppData, "Programs", "antigravity", "bin", "agy.exe"),
@@ -206,6 +213,20 @@ func windowsBinaryCandidates(bin, localAppData, appData, homeDir string) []strin
 			list = append(list,
 				filepath.Join(appData, "Antigravity", "bin", "agy.exe"),
 				filepath.Join(appData, "Antigravity", "bin", "agy.cmd"),
+			)
+		}
+		if homeDir != "" {
+			list = append(list,
+				filepath.Join(homeDir, ".antigravity", "bin", "agy.exe"),
+				filepath.Join(homeDir, ".antigravity", "bin", "agy.cmd"),
+				filepath.Join(homeDir, ".gemini", "antigravity", "bin", "agy.exe"),
+				filepath.Join(homeDir, ".gemini", "antigravity", "bin", "agy.cmd"),
+			)
+		}
+		if progFiles := strings.TrimSpace(os.Getenv("ProgramFiles")); progFiles != "" {
+			list = append(list,
+				filepath.Join(progFiles, "Antigravity", "bin", "agy.exe"),
+				filepath.Join(progFiles, "Antigravity", "bin", "agy.cmd"),
 			)
 		}
 	}

@@ -314,13 +314,15 @@ type ToolProgress struct {
 }
 
 // Usage captures raw provider token metrics for one inference call.
-// Usage 记录单次推理调用的原始 Token 计量数据。
+// Usage 记录单次推理调用的原始 Token 计量与可选实时上下文窗口指标。
 type Usage struct {
 	InputTokens      int
 	CachedTokens     int
 	OutputTokens     int
 	ReasoningTokens  int
 	CacheWriteTokens *int
+	ContextUsed      int `json:",omitempty"`
+	ContextWindow    int `json:",omitempty"`
 }
 
 // Tokens represents disjoint UI-facing counters: plain input, output, cache write, and cache read.
@@ -586,8 +588,11 @@ func (u Usage) Tokens() Tokens {
 }
 
 // ContextSize returns the estimated context size carried into the next request.
-// ContextSize 返回预计带入下一轮请求的上下文总 Token 数。
+// ContextSize 返回预计带入下一轮请求的上下文总 Token 数（优先采用 ACP 代理直接上报的 ContextUsed）。
 func (u Usage) ContextSize() int {
+	if u.ContextUsed > 0 {
+		return u.ContextUsed
+	}
 	return maxInt(u.InputTokens, 0) + maxInt(u.OutputTokens, 0)
 }
 
@@ -636,7 +641,7 @@ func NormalizeEffort(raw string) Effort {
 		return EffortMedium
 	case "high":
 		return EffortHigh
-	case "xhigh":
+	case "xhigh", "x-high", "extra_high", "extra-high":
 		return EffortXHigh
 	case "max":
 		return EffortMax

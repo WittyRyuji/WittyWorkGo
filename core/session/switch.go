@@ -30,9 +30,12 @@ const (
 	// defaultContextWindow 在外部与内置规格表均未提供窗口上限时使用的保守默认上下文窗口。
 	defaultContextWindow = 128_000
 
-	// usableWindowNumerator / usableWindowDenominator reserve 15% headroom for system prompt and reply output.
-	// usableWindowNumerator / usableWindowDenominator 为系统提示与模型输出预留 15% 上下文余量（85% 触发压缩）。
-	usableWindowNumerator   = 85
+	// usableWindowNumerator reserves 15% headroom for system prompt and reply output (85% trigger threshold).
+	// usableWindowNumerator 为系统提示与模型输出预留 15% 上下文余量（85% 触发压缩分子）。
+	usableWindowNumerator = 85
+
+	// usableWindowDenominator is the percentage denominator paired with usableWindowNumerator.
+	// usableWindowDenominator 是与 usableWindowNumerator 配套的百分比分母（100）。
 	usableWindowDenominator = 100
 )
 

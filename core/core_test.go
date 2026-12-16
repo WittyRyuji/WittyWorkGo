@@ -342,6 +342,37 @@ func TestSettingsWorkspaceAndProjectMetaIO(t *testing.T) {
 		t.Fatalf("SaveSettings dropped unknown legacy key: %s", string(rawSettings))
 	}
 
+	// Generic section IO (e.g. desktop / fusion) preserves sibling core settings and legacy keys.
+	type sampleSection struct {
+		Density float64 `json:"density"`
+		Mode    string  `json:"mode"`
+	}
+	var secOut sampleSection
+	if found, err := LoadSettingsSection(dl.SettingsFile(), "desktop", &secOut); err != nil || found {
+		t.Fatalf("LoadSettingsSection missing = (%v, %v)", found, err)
+	}
+	if err := SaveSettingsSection(dl.SettingsFile(), "desktop", sampleSection{Density: 0.92, Mode: "standard"}); err != nil {
+		t.Fatalf("SaveSettingsSection: %v", err)
+	}
+	if found, err := LoadSettingsSection(dl.SettingsFile(), "desktop", &secOut); err != nil || !found || secOut.Density != 0.92 || secOut.Mode != "standard" {
+		t.Fatalf("LoadSettingsSection roundtrip = (%v, %+v, %v)", found, secOut, err)
+	}
+	if afterSec, err := LoadSettings(dl.SettingsFile()); err != nil || afterSec.Interface.Theme != "dark" {
+		t.Fatalf("LoadSettings after section write = (%+v, %v)", afterSec, err)
+	}
+	if !strings.HasSuffix(filepath.ToSlash(dl.CacheWallpaperDir()), "/cache/wallpaper") {
+		t.Fatalf("unexpected CacheWallpaperDir: %s", dl.CacheWallpaperDir())
+	}
+	if !strings.HasSuffix(filepath.ToSlash(dl.CacheAvatarDir()), "/cache/avatar") {
+		t.Fatalf("unexpected CacheAvatarDir: %s", dl.CacheAvatarDir())
+	}
+	if !strings.HasSuffix(filepath.ToSlash(dl.CacheSkillDir()), "/cache/skill") {
+		t.Fatalf("unexpected CacheSkillDir: %s", dl.CacheSkillDir())
+	}
+	if !strings.HasSuffix(filepath.ToSlash(dl.CacheProviderModelsFile()), "/cache/provider_models.json") {
+		t.Fatalf("unexpected CacheProviderModelsFile: %s", dl.CacheProviderModelsFile())
+	}
+
 	// Workspaces & ProjectMeta roundtrip.
 	wid, _ := NewWorkspaceID()
 	pid, _ := NewProjectID()

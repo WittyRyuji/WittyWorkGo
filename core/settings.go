@@ -37,16 +37,25 @@ const (
 	// DefaultFontSize 是默认基础正文与界面字号（15px）。
 	DefaultFontSize = 15
 
-	// MinFontSize and MaxFontSize bound interface font size configuration.
-	// MinFontSize 与 MaxFontSize 约束界面字号允许设置的合法范围。
+	// MinFontSize is the lower bound of interface font size configuration.
+	// MinFontSize 是界面字号允许设置的合法下界。
 	MinFontSize = 12
+
+	// MaxFontSize is the upper bound of interface font size configuration.
+	// MaxFontSize 是界面字号允许设置的合法上界。
 	MaxFontSize = 22
 
-	// DefaultZoom, MinZoom, and MaxZoom bound overall interface magnification.
-	// DefaultZoom、MinZoom 与 MaxZoom 约束界面缩放比例的默认与合法上下界。
+	// DefaultZoom is the canonical 100% interface magnification factor.
+	// DefaultZoom 是界面缩放比例的默认值（100%）。
 	DefaultZoom = 1.0
-	MinZoom     = 0.80
-	MaxZoom     = 1.50
+
+	// MinZoom is the minimum permitted interface magnification factor.
+	// MinZoom 是界面缩放比例允许设置的最小下界。
+	MinZoom = 0.80
+
+	// MaxZoom is the maximum permitted interface magnification factor.
+	// MaxZoom 是界面缩放比例允许设置的最大上界。
+	MaxZoom = 1.50
 )
 
 // InterfaceSettings stores UI language, theme, typography, font size, and zoom preferences.
@@ -240,6 +249,59 @@ func SaveSettings(path string, s Settings) error {
 		delete(doc, "defaults")
 	}
 
+	return writeJSONAtomic(path, doc)
+}
+
+// LoadSettingsSection decodes a single top-level JSON section key from settings.json into dst.
+// Returns (false, nil) when the file or section key does not exist.
+// LoadSettingsSection 从 settings.json 中读取单个顶层扩展分区 key 并反序列化到 dst（文件或键不存在时返回 false, nil）。
+func LoadSettingsSection(path, key string, dst any) (bool, error) {
+	secKey := strings.TrimSpace(key)
+	if secKey == "" {
+		return false, fmt.Errorf("%w: empty settings section key", ErrInvalidSettings)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read settings section %q: %w", secKey, err)
+	}
+	if strings.TrimSpace(string(raw)) == "" {
+		return false, nil
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return false, fmt.Errorf("%w: %v", ErrInvalidSettings, err)
+	}
+	sectionRaw, ok := doc[secKey]
+	if !ok || len(sectionRaw) == 0 || string(sectionRaw) == "null" {
+		return false, nil
+	}
+	if err := json.Unmarshal(sectionRaw, dst); err != nil {
+		return false, fmt.Errorf("%w: decode section %q: %v", ErrInvalidSettings, secKey, err)
+	}
+	return true, nil
+}
+
+// SaveSettingsSection atomically updates a single top-level JSON section key in settings.json while preserving all sibling keys.
+// SaveSettingsSection 原子更新 settings.json 中的单个顶层扩展分区 key，并完整保留文件中其余全部同级字段。
+func SaveSettingsSection(path, key string, value any) error {
+	secKey := strings.TrimSpace(key)
+	if secKey == "" {
+		return fmt.Errorf("%w: empty settings section key", ErrInvalidSettings)
+	}
+	doc := make(map[string]json.RawMessage)
+	if raw, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(raw)) != "" {
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidSettings, err)
+		}
+	}
+	if value == nil {
+		delete(doc, secKey)
+	} else if err := setJSONField(doc, secKey, value); err != nil {
+		return err
+	}
 	return writeJSONAtomic(path, doc)
 }
 

@@ -1,13 +1,13 @@
 /*
     WITTYCODE APPLICATION
 
-	Single-stream DataWitty SSE bridge and wire encoder
+	Single-stream DataWitty bridge and downstream SSE wire encoder
 
-    File    : core/session/sse.go
+    File    : core/session/stream.go
 	Author	: Ryuji
 	GitHub	: ryuji@wittyloong.com
 	Version	: 0.0.1 alpha
-	Update	: 2026/12/14 - 12:30
+	Update	: 2026/12/16 - 11:40
 	Note	: Translates provider.ModelData and session/capsule transitions into one strictly ordered DataWitty stream.
 */
 

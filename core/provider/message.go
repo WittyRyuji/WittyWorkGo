@@ -1,14 +1,14 @@
 /*
     WITTYCODE APPLICATION
 
-	Pure cross-provider history sanitization and data-URL parsing
+	Pure cross-provider message history sanitization and data-URL parsing
 
-    File    : core/provider/handoff.go
+    File    : core/provider/message.go
 	Author	: Ryuji
 	GitHub	: ryuji@wittyloong.com
 	Version	: 0.0.1 alpha
-	Update	: 2026/12/11 - 14:47
-	Note	: Strips foreign provider replay signatures and unsupported media cleanly during model switches.
+	Update	: 2026/12/16 - 11:40
+	Note	: Strips foreign provider replay signatures and unsupported media cleanly during cross-model turns.
 */
 
 package provider
@@ -21,7 +21,7 @@ import (
 
 // region Constants ---------------------------------------------------------
 
-// omittedImagePlaceholder replaces image parts when handing off to a text-only model.
+// omittedImagePlaceholder replaces image parts when routing history to a text-only model.
 // omittedImagePlaceholder 在切换到不支持图片的模型时替代原图片块的占位说明。
 const omittedImagePlaceholder = "[image omitted: target model does not support image input]"
 

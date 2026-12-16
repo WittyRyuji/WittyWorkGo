@@ -66,10 +66,11 @@ type Host struct {
 	clientVersion string
 	initTimeout   time.Duration
 
-	mu           sync.RWMutex
-	profiles     map[string]Profile
-	order        []string
-	cachedModels map[string][]provider.ModelInfo
+	mu             sync.RWMutex
+	profiles       map[string]Profile
+	order          []string
+	cachedModels   map[string][]provider.ModelInfo
+	effortVariants map[string]map[string]map[provider.Effort]string
 }
 
 //endregion -----------------------------------------------------------------
@@ -155,11 +156,12 @@ func New(cfg Config) *Host {
 	}
 
 	h := &Host{
-		clientName:    clientName,
-		clientVersion: clientVersion,
-		initTimeout:   initTimeout,
-		profiles:      make(map[string]Profile, len(profiles)),
-		cachedModels:  make(map[string][]provider.ModelInfo),
+		clientName:     clientName,
+		clientVersion:  clientVersion,
+		initTimeout:    initTimeout,
+		profiles:       make(map[string]Profile, len(profiles)),
+		cachedModels:   make(map[string][]provider.ModelInfo),
+		effortVariants: make(map[string]map[string]map[provider.Effort]string),
 	}
 	for _, p := range profiles {
 		h.RegisterProfile(p)
@@ -191,22 +193,28 @@ func (h *Host) RegisterProfile(p Profile) {
 	}
 	h.profiles[id] = p
 	delete(h.cachedModels, id)
+	delete(h.effortVariants, id)
 	h.mu.Unlock()
 }
 
-// SetProfilePath updates the explicit executable path for a registered profile and clears its cached models.
-// SetProfilePath 更新已注册 ACP 档案的显式可执行文件路径并清空对应模型缓存（传空串恢复自动检测）。
+// SetProfilePath updates the explicit executable path for a registered profile and clears its cached models only when the path actually changes.
+// SetProfilePath 更新已注册 ACP 档案的显式可执行文件路径；仅当路径实际变化时才清空模型缓存。
 func (h *Host) SetProfilePath(id, explicitPath string) bool {
 	norm := strings.ToLower(strings.TrimSpace(id))
+	cleanPath := strings.TrimSpace(explicitPath)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	p, ok := h.profiles[norm]
 	if !ok {
 		return false
 	}
-	p.ExplicitPath = strings.TrimSpace(explicitPath)
+	if p.ExplicitPath == cleanPath {
+		return true
+	}
+	p.ExplicitPath = cleanPath
 	h.profiles[norm] = p
 	delete(h.cachedModels, norm)
+	delete(h.effortVariants, norm)
 	return true
 }
 
@@ -249,9 +257,109 @@ func (h *Host) CachedProfileModels(profileID string) []provider.ModelInfo {
 	return []provider.ModelInfo{defaultProfileModelInfo(p)}
 }
 
+// DiscoveredProfileModels returns real discovered (or disk-seeded) models for profileID without falling back to the bare default placeholder.
+// DiscoveredProfileModels 仅返回已真实探测到或由磁盘缓存预热的模型列表，绝不返回仅有单个默认占位项的假列表。
+func (h *Host) DiscoveredProfileModels(profileID string) []provider.ModelInfo {
+	p, ok := h.lookupProfile(profileID)
+	if !ok {
+		return nil
+	}
+	h.mu.RLock()
+	cached := h.cachedModels[p.ID]
+	h.mu.RUnlock()
+	if isBareProfilePlaceholder(p.ID, cached) {
+		return nil
+	}
+	out := make([]provider.ModelInfo, len(cached))
+	copy(out, cached)
+	return out
+}
+
+// SeedCachedModels warms h.cachedModels from a persistent disk cache on startup when live probing has not populated profileID yet,
+// folding any effort-suffixed ACP model entries (such as AGY's "(Low)/(Medium)/(High)/(XHigh)" models) into canonical base models.
+// SeedCachedModels 在启动阶段用本地磁盘缓存预热 ACP 模型列表并折叠思考等级拆分项，返回归并后的规范模型列表。
+func (h *Host) SeedCachedModels(profileID string, models []provider.ModelInfo) []provider.ModelInfo {
+	p, ok := h.lookupProfile(profileID)
+	if !ok || isBareProfilePlaceholder(p.ID, models) {
+		return nil
+	}
+	folded, variants := FoldModelInfos(p.ID, models)
+	h.mu.Lock()
+	if isBareProfilePlaceholder(p.ID, h.cachedModels[p.ID]) {
+		cp := make([]provider.ModelInfo, len(folded))
+		copy(cp, folded)
+		h.cachedModels[p.ID] = cp
+	}
+	if len(variants) > 0 && len(h.effortVariants[p.ID]) == 0 {
+		h.effortVariants[p.ID] = variants
+	}
+	h.mu.Unlock()
+	return folded
+}
+
+// setEffortVariants stores the baseNativeID -> effort -> wireModelID mapping for profileID.
+// setEffortVariants 缓存指定 ACP 档案的基础模型 ID 与各思考等级对应底层模型 ID 的映射表。
+func (h *Host) setEffortVariants(profileID string, variants map[string]map[provider.Effort]string) {
+	if len(variants) == 0 {
+		return
+	}
+	norm := strings.ToLower(strings.TrimSpace(profileID))
+	h.mu.Lock()
+	if h.effortVariants == nil {
+		h.effortVariants = make(map[string]map[string]map[provider.Effort]string)
+	}
+	h.effortVariants[norm] = variants
+	h.mu.Unlock()
+}
+
+// resolveWireModel maps a canonical folded ACP modelOverride + requested effort back to the exact raw ACP modelId expected on the wire.
+// resolveWireModel 将归并后的逻辑模型名与思考等级反向解析为外部 ACP 代理实际识别的底层 modelId（并兼容非变体模型与旧后缀 ID）。
+func (h *Host) resolveWireModel(
+	profileID string,
+	modelOverride string,
+	requested provider.Effort,
+	liveVariants map[string]map[provider.Effort]string,
+) string {
+	trimmed := strings.TrimSpace(modelOverride)
+	if trimmed == "" {
+		return ""
+	}
+	variants := liveVariants
+	if len(variants) == 0 {
+		h.mu.RLock()
+		variants = h.effortVariants[strings.ToLower(strings.TrimSpace(profileID))]
+		h.mu.RUnlock()
+	}
+	if len(variants) == 0 {
+		return trimmed
+	}
+
+	reqEff := provider.NormalizeEffort(string(requested))
+	lookupKey := strings.ToLower(trimmed)
+	if effMap, ok := variants[lookupKey]; ok && len(effMap) > 0 {
+		return pickVariantForEffort(effMap, reqEff)
+	}
+	// If caller passed a legacy suffixed raw ID (e.g. from an older saved session), respect an explicit effort switch cleanly.
+	if baseNative, _, eff, _ := parseACPEffortVariant(trimmed, ""); eff != provider.EffortDefault && baseNative != "" {
+		if effMap, ok := variants[strings.ToLower(baseNative)]; ok && len(effMap) > 0 && reqEff != provider.EffortDefault {
+			return pickVariantForEffort(effMap, reqEff)
+		}
+	}
+	return trimmed
+}
+
+// isBareProfilePlaceholder reports whether models is empty or contains only the synthetic fallback entry "acp:<id>".
+// isBareProfilePlaceholder 判断模型切片是否为空或仅包含单个合成占位条目 "acp:<id>"。
+func isBareProfilePlaceholder(profileID string, models []provider.ModelInfo) bool {
+	if len(models) == 0 {
+		return true
+	}
+	return len(models) == 1 && strings.EqualFold(strings.TrimSpace(models[0].ID), "acp:"+profileID)
+}
+
 // ProbeModels discovers selectable models advertised by profileID via ACP initialize + session/new,
-// falling back to the default profile entry when the CLI omits an explicit model catalog.
-// ProbeModels 通过 ACP initialize + session/new 探测外部代理宣称的模型列表并缓存；若代理未上报模型列表则回退为默认代理条目。
+// preserving any existing real cached catalog if the live subprocess probe times out or fails.
+// ProbeModels 通过 ACP initialize + session/new 探测外部代理宣称的模型列表；若探测超时或失败，保留已有真实缓存绝不退化覆盖。
 func (h *Host) ProbeModels(ctx context.Context, profileID string, refresh bool) ([]provider.ModelInfo, error) {
 	p, ok := h.lookupProfile(profileID)
 	if !ok {
@@ -273,22 +381,28 @@ func (h *Host) ProbeModels(ctx context.Context, profileID string, refresh bool) 
 		h.mu.RLock()
 		cached := h.cachedModels[p.ID]
 		h.mu.RUnlock()
-		if len(cached) > 0 {
+		if !isBareProfilePlaceholder(p.ID, cached) {
 			out := make([]provider.ModelInfo, len(cached))
 			copy(out, cached)
 			return out, nil
 		}
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
 	discovered, probeErr := h.probeBinaryModels(probeCtx, p, binPath)
-	if probeErr != nil || len(discovered) == 0 {
-		discovered = []provider.ModelInfo{defaultProfileModelInfo(p)}
-	}
 	h.mu.Lock()
-	h.cachedModels[p.ID] = discovered
+	existing := h.cachedModels[p.ID]
+	if probeErr == nil && !isBareProfilePlaceholder(p.ID, discovered) {
+		h.cachedModels[p.ID] = discovered
+	} else if !isBareProfilePlaceholder(p.ID, existing) {
+		// Preserve previously discovered / disk-seeded models instead of overwriting with bare placeholder.
+		discovered = existing
+	} else {
+		discovered = []provider.ModelInfo{defaultProfileModelInfo(p)}
+		h.cachedModels[p.ID] = discovered
+	}
 	h.mu.Unlock()
 
 	out := make([]provider.ModelInfo, len(discovered))

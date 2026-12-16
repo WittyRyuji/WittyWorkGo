@@ -34,8 +34,8 @@ import (
 const (
 	DefaultIssuer        = "https://auth.openai.com"
 	DefaultBaseURL       = "https://api.openai.com/v1"
-	DefaultOriginator    = "wittycode"
-	DefaultAppName       = "WittyCode"
+	DefaultOriginator    = "wittywork"
+	DefaultAppName       = "WittyWork"
 	PlanScope            = "chatgpt.tokens.use.direct"
 	RegistrationClientID = "dynamic_agent_client"
 	CallbackHost         = "127.0.0.1"
@@ -215,6 +215,8 @@ type planModelRow struct {
 	SupportedLevels       json.RawMessage `json:"supported_reasoning_levels"`
 	SupportedEfforts      json.RawMessage `json:"supported_reasoning_efforts"`
 	SupportedEffortsCamel json.RawMessage `json:"supportedReasoningEfforts"`
+	ReasoningLevels       json.RawMessage `json:"reasoning_levels"`
+	ReasoningEfforts      json.RawMessage `json:"reasoning_efforts"`
 }
 
 //endregion -----------------------------------------------------------------
@@ -411,6 +413,43 @@ func (c *Client) Models(ctx context.Context) ([]provider.ModelInfo, error) {
 		return enrichedFallbacks(), nil
 	}
 	c.cache.Set(cacheKey, models)
+	return models, nil
+}
+
+// FetchLiveModels verifies the active OAuth token and queries GET /models directly without falling back to synthetic entries.
+// FetchLiveModels 绕过离线兜底清单，真实校验 OAuth 令牌并请求远端 GET /models；未登录、刷新失败或网络不可达时返回明确错误。
+func (c *Client) FetchLiveModels(ctx context.Context) ([]provider.ModelInfo, error) {
+	activeID := c.store.ActiveID()
+	if activeID == "" {
+		return nil, &provider.Error{
+			Kind:     provider.ErrAuth,
+			Provider: "gpt",
+			Message:  "not signed in",
+		}
+	}
+
+	token, err := c.store.AccessToken(ctx, activeID, "")
+	if err != nil {
+		return nil, err
+	}
+
+	headers := http.Header{"Authorization": []string{"Bearer " + token}}
+	endpoint := c.baseURL + "/models"
+
+	var env planModelsEnvelope
+	if err := c.httpClient.DoJSON(ctx, "gpt", http.MethodGet, endpoint, headers, nil, &env); err != nil {
+		return nil, err
+	}
+
+	models := parsePlanModels(env)
+	if len(models) == 0 {
+		return nil, &provider.Error{
+			Kind:     provider.ErrProvider,
+			Provider: "gpt",
+			Message:  "remote catalog returned no models",
+		}
+	}
+	c.cache.Set("gpt:"+activeID, models)
 	return models, nil
 }
 
@@ -667,6 +706,12 @@ func parsePlanModels(env planModelsEnvelope) []provider.ModelInfo {
 		}
 		if len(efforts) == 0 {
 			efforts = provider.ParseRawEfforts(row.SupportedEffortsCamel)
+		}
+		if len(efforts) == 0 {
+			efforts = provider.ParseRawEfforts(row.ReasoningLevels)
+		}
+		if len(efforts) == 0 {
+			efforts = provider.ParseRawEfforts(row.ReasoningEfforts)
 		}
 		defEffort := provider.ParseRawSingleEffort(row.DefaultEffort)
 		if defEffort == provider.EffortDefault {

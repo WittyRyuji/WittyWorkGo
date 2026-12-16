@@ -190,6 +190,46 @@ func (c *Client) Models(ctx context.Context) ([]provider.ModelInfo, error) {
 	return models, nil
 }
 
+// FetchLiveModels verifies the active Grok OAuth token and fetches GET /models directly, bypassing in-memory cache.
+// FetchLiveModels 绕过内存缓存真实校验 Grok OAuth 令牌并探测远端模型目录；未登录、刷新失败或网络不可达时返回真实错误。
+func (c *Client) FetchLiveModels(ctx context.Context) ([]provider.ModelInfo, error) {
+	c.mu.Lock()
+	signedIn := c.tokens != nil
+	c.mu.Unlock()
+	if !signedIn {
+		return nil, &provider.Error{
+			Kind:     provider.ErrAuth,
+			Provider: "grok",
+			Message:  "not signed in",
+		}
+	}
+
+	token, err := c.accessToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	models, err := c.fetchModels(ctx, token)
+	if err != nil {
+		return nil, err
+	}
+	if len(models) == 0 {
+		return nil, &provider.Error{
+			Kind:     provider.ErrProvider,
+			Provider: "grok",
+			Message:  "remote catalog returned no models",
+		}
+	}
+
+	c.mu.Lock()
+	c.models = models
+	tokCopy := c.tokens
+	c.mu.Unlock()
+	if tokCopy != nil {
+		_ = c.saveToDisk(*tokCopy, models)
+	}
+	return models, nil
+}
+
 // Stream sends a Grok subscription Responses request through WittyHarness via wire.StreamResponses.
 // Stream 附加 Grok 订阅代理头并清理 OpenAI 专有字段，经由 wire.StreamResponses 执行流式推理。
 func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider.EmitFunc) error {
@@ -266,7 +306,9 @@ func (c *Client) StartSignIn(ctx context.Context) (provider.SignInChallenge, err
 	c.lastError = ""
 	c.mu.Unlock()
 
-	challenge, err := c.requestDeviceCode(ctx)
+	reqCtx, reqCancel := context.WithTimeout(ctx, 12*time.Second)
+	challenge, err := c.requestDeviceCode(reqCtx)
+	reqCancel()
 	if err != nil {
 		return provider.SignInChallenge{}, err
 	}
@@ -292,7 +334,9 @@ func (c *Client) StartSignIn(ctx context.Context) (provider.SignInChallenge, err
 	c.mu.Unlock()
 
 	if opener != nil && verifyURL != "" {
-		_ = opener(verifyURL)
+		go func(u string) {
+			_ = opener(u)
+		}(verifyURL)
 	}
 
 	go c.completeDeviceSignIn(pollCtx, challenge, doneCh)

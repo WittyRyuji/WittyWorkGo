@@ -16,6 +16,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -103,6 +104,7 @@ type ModelEntry struct {
 	BearerAuth        bool
 	MaxContextLimit   int
 	MaxOutputTokens   int
+	Efforts           []provider.Effort
 	DefaultEffort     provider.Effort
 	SupportsImages    bool
 	EnableThinking    bool
@@ -192,7 +194,18 @@ func (c *Client) Models(_ context.Context) ([]provider.ModelInfo, error) {
 
 	out := make([]provider.ModelInfo, 0, len(entries))
 	for _, entry := range entries {
-		efforts, defEffort := ResolveModelEfforts(entry.Kind, entry.BaseURL, entry.NativeModel, entry.DefaultEffort, entry.EnableThinking)
+		var efforts []provider.Effort
+		var defEffort provider.Effort
+		if len(entry.Efforts) > 0 {
+			efforts = append([]provider.Effort(nil), entry.Efforts...)
+			if entry.DefaultEffort != provider.EffortDefault {
+				defEffort = provider.ClampEffort(entry.DefaultEffort, efforts)
+			} else {
+				defEffort = efforts[0]
+			}
+		} else {
+			efforts, defEffort = ResolveModelEfforts(entry.Kind, entry.BaseURL, entry.NativeModel, entry.DefaultEffort, entry.EnableThinking)
+		}
 		info := provider.EnrichModelInfo(provider.ModelInfo{
 			ID:           entry.ID,
 			NativeID:     entry.NativeModel,
@@ -252,7 +265,13 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 	if effectiveEffort == provider.EffortDefault {
 		effectiveEffort = entry.DefaultEffort
 	}
-	if effectiveEffort != provider.EffortDefault {
+	if len(entry.Efforts) > 0 {
+		if effectiveEffort == provider.EffortDefault {
+			effectiveEffort = entry.Efforts[0]
+		} else {
+			effectiveEffort = provider.ClampEffort(effectiveEffort, entry.Efforts)
+		}
+	} else if effectiveEffort != provider.EffortDefault {
 		_, effectiveEffort = ResolveModelEfforts(entry.Kind, entry.BaseURL, entry.NativeModel, effectiveEffort, entry.EnableThinking)
 	}
 	req.Effort = effectiveEffort
@@ -430,6 +449,52 @@ func (c *Client) TestConnection(
 		return 0, err
 	}
 	return time.Since(start), nil
+}
+
+// ProbeProvider validates stored credentials and runs a lightweight GET /models reachability check for one saved BYOK provider.
+// ProbeProvider 校验已保存 BYOK 提供商的本地凭据（环境变量或 SecretBox）并执行轻量连通性探测（404 视为端点可达）。
+func (c *Client) ProbeProvider(ctx context.Context, providerID string) (time.Duration, error) {
+	groups, err := c.Providers()
+	if err != nil {
+		return 0, err
+	}
+	targetID := strings.TrimSpace(providerID)
+	for _, g := range groups {
+		if g.ID != targetID {
+			continue
+		}
+		if len(g.Models) == 0 {
+			return 0, &provider.Error{
+				Kind:     provider.ErrProvider,
+				Provider: string(g.Kind),
+				Message:  "provider has no configured models",
+			}
+		}
+		first := g.Models[0]
+		if effectiveRoute(g.Kind, g.BaseURL) == RouteBedrock {
+			_, _, _, bErr := c.resolveBedrockAccess(first.Bedrock)
+			return 0, bErr
+		}
+		key, keyErr := c.resolveEntryKey(first)
+		if keyErr != nil {
+			return 0, keyErr
+		}
+		dur, testErr := c.TestConnection(ctx, g.Kind, g.BaseURL, key, first.ExtraHeaders)
+		if testErr != nil {
+			var pe *provider.Error
+			if errors.As(testErr, &pe) && pe.Kind == provider.ErrNotFound {
+				// Some custom OpenAI-compatible proxies omit /models while serving /chat/completions; HTTP 404 still proves reachability.
+				return dur, nil
+			}
+			return 0, testErr
+		}
+		return dur, nil
+	}
+	return 0, &provider.Error{
+		Kind:     provider.ErrNotFound,
+		Provider: "api",
+		Message:  "provider not found: " + targetID,
+	}
 }
 
 // LookupEnv resolves an environment variable using the Client's configured lookup function.

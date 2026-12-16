@@ -32,16 +32,21 @@ import (
 	"wittycode/core/provider/api"
 	"wittycode/core/provider/gpt"
 	"wittycode/core/provider/grok"
+	"wittycode/desktop"
+	"wittycode/desktop/devapi"
 	"wittycode/temp"
 )
 
 // region Structs -----------------------------------------------------------
 
-// cliOptions holds the parsed startup mode and temporary bridge configuration.
-// cliOptions 保存命令行解析后的运行模式与临时 Python 桥接配置。
+// cliOptions holds the parsed startup mode, native desktop flags, and legacy fallback configuration.
+// cliOptions 保存命令行解析后的启动模式、原生桌面壳参数及旧版回退配置。
 type cliOptions struct {
-	serviceMode bool
-	config      temp.Config
+	serviceMode   bool
+	legacyMode    bool
+	dataDir       string
+	desktopAPIURL string
+	config        temp.Config
 }
 
 // multiStringFlag collects repeatable CLI flags such as --project.
@@ -81,6 +86,11 @@ func parseArgs(args []string, stderr io.Writer) (cliOptions, error) {
 	// Electron invokes --python with "-B -m desktop.ui.service_entry ...".
 	fs.BoolVar(&pyNoCache, "B", false, "ignore Python bytecode flag (Electron compatibility)")
 	fs.StringVar(&pyModule, "m", "", "Python module entry (desktop.ui.service_entry activates service mode)")
+
+	// Native Phase 3 Wails v3 desktop and development loopback bridge flags.
+	fs.BoolVar(&opts.legacyMode, "legacy", false, "force launching the frozen legacy Electron + Python shell")
+	fs.StringVar(&opts.dataDir, "data-dir", "", "override DataLocal root directory for native desktop mode")
+	fs.StringVar(&opts.desktopAPIURL, "desktop-api", "", "run development-only loopback HTTP/SSE desktop bridge on host:port (e.g. 127.0.0.1:18473)")
 
 	// Native Go host and temporary Python bridge flags.
 	fs.BoolVar(&opts.serviceMode, "service", false, "run as Electron stdio frame service directly")
@@ -240,7 +250,55 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if opts.serviceMode {
 		return runService(ctx, opts.config, stdin, stdout, logger)
 	}
+	if strings.TrimSpace(opts.desktopAPIURL) != "" {
+		return runDesktopDevAPI(ctx, opts, logger, stderr)
+	}
+	if !opts.legacyMode && desktop.NativeSupported() {
+		return runNativeDesktop(ctx, opts, stderr)
+	}
 	return runLauncher(ctx, opts.config, router, stderr)
+}
+
+// runNativeDesktop starts the compiled Windows CGO_ENABLED=0 Wails v3 desktop application.
+// runNativeDesktop 启动编入 Windows CGO_ENABLED=0 原生 Wails v3 壳的桌面主程序。
+func runNativeDesktop(ctx context.Context, opts cliOptions, stderr io.Writer) int {
+	dataRoot := strings.TrimSpace(opts.dataDir)
+	if dataRoot == "" && strings.TrimSpace(opts.config.SettingsPath) != "" {
+		dataRoot = resolveProfileDir(opts.config.SettingsPath)
+	}
+	err := desktop.Launch(ctx, desktop.LaunchConfig{
+		DataRoot:   dataRoot,
+		AppVersion: "0.1.0-phase3",
+		Debug:      opts.config.Debug,
+		HTTPConfig: provider.HTTPConfig{Proxy: temp.SystemProxyFunc()},
+	})
+	if err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintf(stderr, "wittycode desktop: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// runDesktopDevAPI starts the development-only loopback JSON-RPC + SSE server for Vite HMR testing.
+// runDesktopDevAPI 启动开发期专用本机环回 JSON-RPC + SSE 服务供前端热更新联调。
+func runDesktopDevAPI(ctx context.Context, opts cliOptions, logger *log.Logger, stderr io.Writer) int {
+	dataRoot := strings.TrimSpace(opts.dataDir)
+	if dataRoot == "" && strings.TrimSpace(opts.config.SettingsPath) != "" {
+		dataRoot = resolveProfileDir(opts.config.SettingsPath)
+	}
+	err := devapi.Serve(ctx, opts.desktopAPIURL, desktop.LaunchConfig{
+		DataRoot:   dataRoot,
+		AppVersion: "0.1.0-phase3-dev",
+		Debug:      opts.config.Debug,
+		HTTPConfig: provider.HTTPConfig{Proxy: temp.SystemProxyFunc()},
+	}, func(boundAddr string) {
+		logger.Printf("desktop dev API listening on http://%s", boundAddr)
+	})
+	if err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintf(stderr, "wittycode desktop-api: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 // runService starts the Go stdio service host with core/provider mounted and proxies remaining RPCs to Python.

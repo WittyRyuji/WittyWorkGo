@@ -189,7 +189,7 @@ func StreamGemini(
 	if origin == "" {
 		origin = provider.NormalizeOrigin(DefaultGeminiBaseURL)
 	}
-	sseReader := provider.NewSSEReader(resp.Body, client.IdleTimeout())
+	sseReader := NewSSEReader(resp.Body, client.IdleTimeout())
 	defer func() { _ = sseReader.Close() }()
 
 	return DecodeGeminiSSE(ctx, sseReader, providerName, origin, emit)
@@ -247,7 +247,7 @@ func EncodeGeminiRequest(opts Options, req provider.Request) ([]byte, error) {
 // DecodeGeminiSSE 消费原生 Gemini alt=sse 事件流，提取思考签名、工具调用与用量并统一发射 ModelData。
 func DecodeGeminiSSE(
 	ctx context.Context,
-	reader *provider.SSEReader,
+	reader *SSEReader,
 	providerName string,
 	origin string,
 	emit provider.EmitFunc,

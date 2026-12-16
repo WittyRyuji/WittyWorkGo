@@ -26,7 +26,10 @@ Full rules live in `docs/go_style_guide.md` and `docs/layout_spec.md`:
 - **No `internal/`**: Packages live directly under `core/` (`core` base + `core/<domain>/...`), strictly obeying the Layer 0→4 unidirectional DAG (zero import cycles; `core/cloud` has zero dependency on `core/provider`, `core/fusion`, or `core/memory`).
 - **Single Lowercase Singular Names**: All Go packages (`core`, `locale`, `provider`, `capsule`, `session`, `harness`, `sandbox`, `tool`, `browser`, `screen`, `memory`, `cloud`, `fusion`, `desktop`) and `DataLocal` folders (`auth`, `cache`, `session`, `project`, `memory`, `log`, `asset`) use single lowercase singular English words. Plural folders exist only at repo root for non-build directories (`docs/`, `tests/`).
 - **`.h`-Style Header + Consolidated Test**: Keep `<packageName>.go` crisp for core interfaces, domain constants, and sentinel errors, paired with one consolidated `<packageName>_test.go` per package using `// region ...` / `//endregion` sections.
-- **No `<packageName>_` Stutter**: Name files concisely in `snake_case.go` without repeating the parent package name (`capsule/shard.go`, `session/sse.go`, `cloud/qos.go` — never `capsule_shard.go`). Use `<submodule>_<role>.go` when clustering multi-file sub-modules inside a package (`core/data_local.go`, `core/data_witty.go`, `core/id_codec.go`, `acp/locate_windows.go`, `acp/locate_unix.go`).
+- **No `<packageName>_` Stutter**: Name files concisely in `snake_case.go` without repeating the parent package name (`capsule/shard.go`, `capsule/history.go`, `session/stream.go`, `cloud/qos.go` — never `capsule_shard.go`). Use `<submodule>_<role>.go` when clustering multi-file sub-modules inside a package (`core/data_local.go`, `core/data_witty.go`, `core/id_codec.go`, `acp/locate_windows.go`, `acp/locate_unix.go`).
+- **Frontend & Asset Isolation (`desktop/ui/`)**: Keep ALL React/Vite/TypeScript sources, configs (`package.json`, `tsconfig.json`, `vite.config.ts`, `index.html`), dependencies (`node_modules/`), and categorized static media (`asset/{icon,image,sound}/`) strictly inside `desktop/ui/`. Never place `public/`, `dist/`, `node_modules/`, or loose assets at `desktop/` root.
+- **Zero Backward-Compat Shims & Clean Migration**: Never keep deprecated asset/config path shims (e.g. `assets/sound/`, root `./iris_*.png`, `DataLocal/skills`). Migrate cleanly in one pass and lock the retired paths into `scripts/audit_repo.go`.
+- **Auto-Clean Temporary Build Artifacts (`desktop/ui/dist/`)**: `desktop/ui/dist/` is strictly ephemeral for `//go:embed all:ui/dist`. Always build native desktop binaries via `scripts/build_desktop.ps1`, which unconditionally removes `desktop/ui/dist/` in `finally`. Leaving `desktop/ui/dist/` behind fails `scripts/verify_gates.ps1`.
 - **Constructors & Value-Type Operations**: Align primary structs with their file (`data_local.go` → `DataLocal`, `data_witty.go` → `DataWitty`), use `New<Type>` for constructors, and `<Type><Action>` for package-level validation/parsing/conversion helpers (`DataWittyValidate`, `SessionIDParse`, `SessionIDValidate`, `WittyKindToDomain`). All `*Validate` functions uniformly return `error`.
 - **Strong Typing**: Never pass `map[string]any` across core boundaries; decode external JSON into concrete structs immediately at the boundary.
 
@@ -34,8 +37,8 @@ Full rules live in `docs/go_style_guide.md` and `docs/layout_spec.md`:
 
 ## 4. Mandatory Bilingual Comments (English Above, Chinese Below)
 
-- Every `struct`, `interface`, `func`, method, package-level `var`, and `const` in `core/...`, `main.go`, and `temp/provider_bridge.go` must carry **English doc comments on top and Chinese doc comments directly below**.
-- Maintain **zero** missing or monolingual declarations across the codebase.
+- Every `struct`, `interface`, `func`, method, package-level `var`, and `const` in `core/...`, `desktop/...`, `main.go`, `scripts/audit_repo.go`, and `temp/provider_bridge.go` must carry **English doc comments on top and Chinese doc comments directly below**.
+- Maintain **zero** missing or monolingual declarations across the codebase (enforced automatically by `scripts/verify_gates.ps1` -> `scripts/audit_repo.go`).
 
 ---
 
@@ -64,9 +67,12 @@ Full rules live in `docs/go_style_guide.md` and `docs/layout_spec.md`:
 - **Branch & Worktree Workflow**:
   - Keep `main` clean and green; build new phases/features on `dev` or feature branches using `git worktree` when isolating edits, and remove/prune temporary worktrees once merged.
   - Never commit, push, or force-push without explicit confirmation from Ryuji.
-- **Required Checks Before Pushing**:
+- **Required Checks Before Pushing (Single Strict Gate Command)**:
   ```powershell
-  gofmt -w .
-  go vet ./...
-  $env:CGO_ENABLED="0"; $env:WITTYCODE_OFFLINE="1"; go test -cover -count=1 ./...
+  # Runs all 7 strict gates: gofmt, go vet, AST comments + DAG + Wails isolation + zero legacy shims
+  # + asset taxonomy + no stale ui/dist + locale parity, frozen temp/, tsc --noEmit, full tests, 6-OS cross-compile
+  powershell -ExecutionPolicy Bypass -File scripts/verify_gates.ps1
+
+  # Build native Windows Wails v3 exe (auto-runs gates, builds temporary ui/dist, auto-cleans ui/dist in finally)
+  powershell -ExecutionPolicy Bypass -File scripts/build_desktop.ps1 -Out "$env:TEMP\wittyworkgo.exe"
   ```
