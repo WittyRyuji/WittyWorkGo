@@ -8,13 +8,16 @@ English | [简体中文](README.zh-CN.md)
 
 **WittyWorkGo** is the pure-Go rebuild of **WittyCode**, converging `WittyCode` (coding agent & multi-model Fusion) and `WittyChat` (everyday multi-provider chat) into a single cross-platform binary (`Windows`, `macOS`, `Linux`) with a native Wails v3 desktop app.
 
-> **Status:** Active Alpha Development (`dev` branch). Phases 1–2 (`core/provider`, `core/locale`, `core`, `core/capsule`, `core/session`) are implemented and CI-verified across 6 build targets.
+> **Status:** Active Alpha Development (`dev` branch). Phases 1–3 (`core/provider`, `core/locale`, `core`, `core/capsule`, `core/session`, and native Wails v3 `desktop/` shell & UI base) are implemented and verified across all 7 strict gates and 6 build targets.
 
 ---
 
 ## Core Architecture Highlights
 
-- **Pure Go (`CGO_ENABLED=0`)**: Compiles statically for `windows/{amd64,arm64}`, `darwin/{amd64,arm64}`, and `linux/{amd64,arm64}` with only one approved third-party pure-Go dependency (`modernc.org/sqlite` for SQLite FTS5 `trigram` indexing).
+- **Pure Go (`CGO_ENABLED=0`)**: Compiles statically for `windows/{amd64,arm64}`, `darwin/{amd64,arm64}`, and `linux/{amd64,arm64}` with zero C compiler dependency; approved pure-Go dependencies are strictly scoped (`modernc.org/sqlite` for SQLite FTS5 `trigram`, and `github.com/wailsapp/wails/v3 v3.1.0` isolated exclusively to `desktop/launch_windows.go`).
+- **Native Wails v3 Desktop Shell & Live Services (`desktop/`)**:
+  - 5 strongly-typed pure-Go services (`Window`, `Settings`, `Provider`, `Session`, `Workspace`) + standalone external **AAF (Agent Avatar Framework)** companion (`desktop/aaf`), plus opt-in loopback `--desktop-api` bridge (`desktop/devapi`) for Vite HMR debugging.
+  - Self-contained React 19 + TypeScript + Tailwind + CodeMirror 6 frontend under `desktop/ui/` with Standard & Pro workspaces, basic code autocomplete, 9 community highlight styles, custom multi-extension language rules (`Coding` settings), 13-page Settings, live provider reachability probing & Fusion fallback, click-to-add BYOK model discovery with per-model multi-select `reasoningEfforts`, embedded Windows PE icon & `ITaskbarList3` red notification badge, and multi-monitor-safe window geometry + split-pane layout persistence.
 - **Unified Multi-Provider Engine (`core/provider`)**:
   - 5 pure-stdlib wire codecs: **OpenAI Responses**, **Generic Chat Completions**, **Anthropic Messages**, **AWS Bedrock Converse (SigV4 + EventStream)**, and **Google Gemini Native REST/SSE**.
   - Built-in backends: BYOK API (`api`), ChatGPT Plan OAuth PKCE (`gpt`), xAI Grok Device OAuth (`grok`), and stateless standard ACP CLI host (`acp` — Antigravity, Devin, Factory).
@@ -35,8 +38,8 @@ English | [简体中文](README.zh-CN.md)
 | :---: | :--- | :--- | :---: |
 | **Phase 1** | `core/provider` + `core/locale` | 5 wire codecs, BYOK/GPT/Grok/ACP, `SecretBox`, multi-surface localization (`en-US` default), frozen `temp/` Strangler-Fig bridge | **DONE** |
 | **Phase 2** | `core` + `core/capsule` + `core/session` | Kernel (`DataLocal`, `DataWitty`, Base36/62 IDs, `Settings`), 8 MiB shards, PGV-compatible SQLite FTS5, 3-turn window, lazy `A→B` switch, `SyncDriver` hook | **DONE** |
-| **Phase 3** | `desktop/` (Wails v3 Base) | Native Wails v3 desktop host, full `core/locale`, Interface Settings (language, theme, fonts, font size, zoom), Providers/ACP management, streaming chat | **NEXT** |
-| **Phase 4** | `core/harness` + `core/tool` | Single-model agent loop, basic IO/Shell tools (4 MiB cap), `PermissionRouter`, Plan/Goal + native tool/approval UI | Planned |
+| **Phase 3** | `desktop/` (Wails v3 Base) | Native `CGO_ENABLED=0` Wails v3.1.0 shell (`desktop/`, `desktop/service`, `desktop/aaf`, `desktop/ui`), full `core/locale`, 13-page Settings (incl. `Coding`), live Providers/BYOK/ACP/AAF, Pro CodeMirror 6 + `gofmt`, window & layout persistence, and `DataWitty` streaming chat | **DONE** |
+| **Phase 4** | `core/harness` + `core/tool` | Single-model agent loop, basic IO/Shell tools (4 MiB cap), `PermissionRouter`, Plan/Goal + native tool/approval UI | **NEXT** |
 | **Phase 5** | `core/sandbox` + `browser/` `screen/` | OS-level sandbox isolation, System Memory Safe guards, off-screen browser & computer use + native UI | Planned |
 | **Phase 6** | `core/memory` | Cross-provider 100% self-contained local shared memory (`L0` index + `L1` daily Markdown & `asset/`) + native UI | Planned |
 | **Phase 7** | `core/fusion` | Multi-model seat orchestration, cross-model handoff, local Fusion Drive + native UI (**delete `package temp`**) | Planned |
@@ -46,21 +49,22 @@ English | [简体中文](README.zh-CN.md)
 
 ## Quick Start (Development)
 
-**Requirements:** Go **1.27+** (no C compiler required; `CGO_ENABLED=0`).
+**Requirements:** Go **1.27+** (no C compiler required; `CGO_ENABLED=0`) and Node.js **20+** (for building the embedded `desktop/ui/` bundle).
 
 ```powershell
 git clone https://github.com/WittyRyuji/WittyWorkGo.git
 cd WittyWorkGo
 git switch dev
 
-# Format, vet, and run the full offline unit test suite
-$env:CGO_ENABLED = "0"
-$env:WITTYCODE_OFFLINE = "1"
-gofmt -l .
-go vet ./...
-go test -cover -count=1 ./...
+# Run all 7 strict verification gates (gofmt, go vet, AST audit, frozen temp/, tsc, full tests, 6-OS cross-compile)
+powershell -ExecutionPolicy Bypass -File scripts/verify_gates.ps1
 
-# Build binary
+# Build native Windows Wails v3 desktop executable (auto-builds & auto-cleans temporary desktop/ui/dist/)
+powershell -ExecutionPolicy Bypass -File scripts/build_desktop.ps1 -Out "$env:TEMP\wittyworkgo.exe"
+& "$env:TEMP\wittyworkgo.exe"
+
+# Optional: build headless CLI binary only
+$env:CGO_ENABLED = "0"
 go build -trimpath -o wittycode.exe .
 ```
 
@@ -79,12 +83,18 @@ CGO_ENABLED=0 go build -trimpath -o wittycode .
 
 ```text
 WittyWorkGo/
-├── main.go                 # Single executable entrypoint (CLI / stdio host / mode dispatch)
+├── main.go                 # Single executable entrypoint (desktop / --desktop-api / CLI / stdio dispatch)
 ├── core/                   # Layer 0 kernel: core.go, data_local.go, data_witty.go, id_codec.go, settings.go
 │   ├── locale/             # Layer 0 multi-surface localization router (cli/*.md, desktop/*.md)
 │   ├── provider/           # Layer 0 vendor-neutral Switcher, ModelData, SecretBox, wire/api/gpt/grok/acp
-│   ├── capsule/            # Layer 1 context engineering (shards, FTS5, 3-turn window, compact, recall)
+│   ├── capsule/            # Layer 1 context engineering (shards, FTS5, 3-turn window, history/compact/recall)
 │   └── session/            # Layer 2 session runtime, sidebar catalog, single-stream SSE, lazy A->B switch
+├── desktop/                # Layer 4 native Wails v3 shell (launch_windows.go isolation, assets.go)
+│   ├── service/            # 5 pure-Go typed services: Window, Settings, Provider, Session, Workspace
+│   ├── aaf/                # Standalone external Agent Avatar Framework (AAF) companion bridge
+│   ├── devapi/             # Opt-in loopback-only --desktop-api RPC/SSE server for Vite HMR dev
+│   └── ui/                 # Self-contained React 19 + TS + CodeMirror 6 frontend & categorized asset/
+├── scripts/                # 7-gate verifier (verify_gates.ps1, audit_repo.go), desktop builder & PE icon generator
 ├── temp/                   # Frozen Strangler-Fig Electron/Python bridge (deleted at end of Phase 7)
 └── docs/                   # Locked engineering specs and per-phase design documents
 ```
@@ -95,6 +105,7 @@ Key engineering documents:
 - [docs/go_style_guide.md](docs/go_style_guide.md) — Go idioms, naming conventions, error handling & test rules
 - [docs/provider_design.md](docs/provider_design.md) — Phase 1 `core/provider` specification
 - [docs/session_design.md](docs/session_design.md) — Phase 2 `core`, `core/capsule`, `core/session` & PGV-compatible SQL specification
+- [docs/desktop_design.md](docs/desktop_design.md) — Phase 3 native Wails v3 desktop architecture, 5 services & AAF companion spec
 - [docs/HANDOFF.md](docs/HANDOFF.md) — Active roadmap status & cross-machine handoff notes
 
 ---
