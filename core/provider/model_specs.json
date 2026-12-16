@@ -1,9 +1,13 @@
 {
   "models": {
-    "gpt-6.1-sol": { "contextWindow": 1050000, "longContextThreshold": 272000, "images": true, "efforts": ["low", "medium", "high", "xhigh"], "defaultEffort": "medium" },
-    "gpt-6.1-terra": { "contextWindow": 1050000, "longContextThreshold": 272000, "images": true, "efforts": ["low", "medium", "high", "xhigh"], "defaultEffort": "medium" },
-    "gpt-6-astra": { "contextWindow": 1050000, "longContextThreshold": 272000, "images": true, "efforts": ["low", "medium", "high", "xhigh"], "defaultEffort": "medium" },
-    "gpt-6-luna": { "contextWindow": 400000, "images": true, "efforts": ["low", "medium", "high"], "defaultEffort": "low" },
+    "gpt-6.3-astra": { "contextWindow": 1050000, "longContextThreshold": 272000, "images": true, "efforts": ["low", "medium", "high", "xhigh", "max"], "defaultEffort": "high" },
+    "gpt-6.2-astra": { "contextWindow": 1050000, "longContextThreshold": 272000, "images": true, "efforts": ["low", "medium", "high", "xhigh", "max"], "defaultEffort": "medium" },
+    "gpt-6.2-sol": { "contextWindow": 1050000, "longContextThreshold": 272000, "images": true, "efforts": ["low", "medium", "high", "xhigh", "max"], "defaultEffort": "medium" },
+    "gpt-6.1-sol": { "contextWindow": 1050000, "longContextThreshold": 272000, "images": true, "efforts": ["low", "medium", "high", "xhigh", "max"], "defaultEffort": "medium" },
+    "gpt-6.1-terra": { "contextWindow": 1050000, "longContextThreshold": 272000, "images": true, "efforts": ["off", "low", "medium", "high", "xhigh", "max"], "defaultEffort": "medium" },
+    "gpt-6-astra": { "contextWindow": 1050000, "longContextThreshold": 272000, "images": true, "efforts": ["low", "medium", "high", "xhigh", "max"], "defaultEffort": "medium" },
+    "gpt-6-sol": { "contextWindow": 1050000, "longContextThreshold": 272000, "images": true, "efforts": ["off", "low", "medium", "high", "xhigh", "max"], "defaultEffort": "medium" },
+    "gpt-6-luna": { "contextWindow": 1050000, "longContextThreshold": 272000, "images": true, "efforts": ["off", "low", "medium", "high", "xhigh", "max"], "defaultEffort": "medium" },
     "gpt-5.4": { "contextWindow": 1050000, "longContextThreshold": 272000, "images": true, "efforts": ["low", "medium", "high", "xhigh"], "defaultEffort": "medium" },
     "gpt-5.4-mini": { "contextWindow": 400000, "images": true, "efforts": ["low", "medium", "high"], "defaultEffort": "low" },
     "gpt-5.2": { "contextWindow": 400000, "images": true, "efforts": ["low", "medium", "high", "xhigh"], "defaultEffort": "medium" },

@@ -137,14 +137,14 @@ WittyWorkGo/
 │   ├── id_codec.go                     # [Phase 2 — DONE] SessionID / ProjectID / WorkspaceID / MemoryID / UserID + New*ID / *IDParse / *IDValidate + Day*
 │   ├── settings.go                     # [Phase 2 — DONE] Strongly-typed settings.json (InterfaceSettings default en-US), workspace.json & project meta.json IO
 │   ├── locale/                         # [Phase 1 — DONE] Layer 0 multi-surface localization router (locale.go, router.go, cli/*.md, desktop/*.md; SurfaceCLI=0, SurfaceDesktop=1; default en-US)
-│   ├── provider/                       # [Phase 1 — DONE] Switcher, ModelData, SecretBox, Discovery (stdlib only)
-│   │   ├── wire/                       # 5 streaming codecs (responses, chat, anthropic, bedrock, gemini)
+│   ├── provider/                       # [Phase 1 — DONE] Switcher, ModelData, SecretBox, Discovery, message.go (stdlib only)
+│   │   ├── wire/                       # 5 streaming codecs + shared SSE frame reader (responses, chat, anthropic, bedrock, gemini, sse)
 │   │   ├── api/                        # BYOK API backend & encrypted key store
 │   │   ├── gpt/                        # ChatGPT Plan OAuth PKCE multi-account backend
 │   │   ├── grok/                       # xAI Grok Build device-code OAuth backend
 │   │   └── acp/                        # Stateless ACP CLI host (Antigravity / Devin / Factory)
-│   ├── capsule/                        # [Phase 2 — DONE] Context engineering (capsule.go, index.go, shard.go, window.go, compact.go, recall.go)
-│   ├── session/                        # [Phase 2 — DONE] Session runtime & sync state machine (session.go, index.go, sse.go, switch.go, sync.go)
+│   ├── capsule/                        # [Phase 2 — DONE] Context engineering (capsule.go, index.go, shard.go, window.go, history.go)
+│   ├── session/                        # [Phase 2 — DONE] Session runtime & sync state machine (session.go, index.go, stream.go, switch.go, sync.go)
 │   ├── harness/                        # [Phase 4] Single-model Agent Engine (harness.go, router.go, loop.go, ask.go, fallback.go, plan.go)
 │   ├── sandbox/                        # [Phase 5] Standalone OS-level sandbox isolation & System Memory Safe guards (sandbox.go, policy.go, guard_*.go)
 │   ├── tool/                           # [Phase 4–5] PermissionRouter (AlwaysAsk/Automatic/Full; P4 runs Full), basic IO/Shell (4MB cap)
@@ -153,12 +153,21 @@ WittyWorkGo/
 │   ├── memory/                         # [Phase 6] Local cross-provider shared memory (memory.go, index.go, journal.go, asset.go)
 │   ├── fusion/                         # [Phase 7] Local multi-model seat orchestration (built ON TOP OF core/harness) & local Fusion Drive (fusion.go, seat.go, drive.go)
 │   └── cloud/                          # [Phase 8] Layer 1 cloud client driven by session runtime SyncDriver (cloud.go, auth.go, drive.go, meta.go, pgv.go, qos.go)
-├── desktop/                            # [Phase 3–8] Wails v3 desktop host + UX-Reborn (P3 native base: locale/Interface Settings/Providers/Chat -> P4–P8 vertical UI per domain)
-│   ├── desktop.go                      # Go Wails v3 application entry & service bindings
-│   ├── desktop_test.go
-│   ├── ui/                             # UI components, views & styling assets
-│   ├── src/                            # Frontend logic, state & application source
-│   └── bridge/                         # [Optional] Wails v3 frontend-backend protocol bridge & event adapters
+├── desktop/                            # [Phase 3–8] Wails v3 desktop host + UX-Reborn (P3 native base -> P4–P8 vertical UI per domain)
+│   ├── desktop.go                      # Go desktop shell assembly, AssetHandler, lifecycle Close()
+│   ├── assets.go                       # Safe /wallpaper/* & /avatar/* streaming + embedded SPA fallback
+│   ├── launch_windows.go               # Sole file importing Wails v3.1.0 & //go:embed all:ui/dist
+│   ├── launch_stub.go                  # Headless CI stub (non-desktop builds)
+│   ├── desktop_test.go                 # Consolidated desktop shell & asset security tests
+│   ├── aaf/                            # package aaf — external AAF companion bridge
+│   ├── devapi/                         # package devapi — opt-in loopback --desktop-api dev HTTP+SSE bridge
+│   ├── service/                        # package service — 5 pure-Go strongly-typed desktop services
+│   └── ui/                             # Self-contained React 19 + TS + Vite frontend root
+│       ├── asset/{icon,image,sound}/   # Categorized static media (zero uncategorized files or dead media)
+│       ├── bridge/                     # Dual-transport Go <-> Frontend bridge & locale mirror
+│       ├── component/                  # Locked ADE UI components & tokens.css
+│       └── src/                        # React application root (App.tsx, main.tsx)
+├── scripts/                            # Automated verification & auto-clean build scripts (verify_gates.ps1, build_desktop.ps1, audit_repo.go)
 ├── temp/                               # [Phase 1–7 TEMPORARY, frozen after Phase 1] Electron/Python Strangler-Fig fallback (DELETE ENTIRELY at end of Phase 7)
 └── tests/                              # [On-Demand] Cross-package E2E / eval suites (only *_test.go, non-library)
 ```
@@ -195,14 +204,14 @@ Naming convention across `package core` (and future value-type helpers):
 | **Layer 1** | `core/capsule`, `core/sandbox`, `core/tool` (`browser`, `screen`), `core/memory`, **`core/cloud`** | `core` (+ `core/provider` for `capsule` neutral `Message` only; `tool` may import `sandbox`; **`cloud` has ZERO dependency on `provider`**) |
 | **Layer 2** | `core/session`, `core/harness` | Layer 0–1 (`session` runtime state machine invokes `cloud`; `harness` may import `session`; `session` never imports `harness`) |
 | **Layer 3** | `core/fusion` | Layer 0–2 (`fusion` depends on `harness` + `session`; neither `harness` nor `cloud` imports `fusion`) |
-| **Layer 4** | `main.go`, `desktop/` (`ui/`, `src/`, `bridge/`), `temp/` | Layer 0–3 (Mode Dispatch branches directly to `harness` for single-model OR `fusion` for multi-model) |
+| **Layer 4** | `main.go`, `desktop/` (`aaf/`, `devapi/`, `service/`, `ui/`), `temp/` | Layer 0–3 (Mode Dispatch branches directly to `harness` for single-model OR `fusion` for multi-model) |
 
 ### 2.4 Per-Package Structural Rules (`docs/go_style_guide.md`)
 
 1. **No `internal/`** anywhere in the repository.
 2. **All Go package names** are single lowercase singular words (`core`, `locale`, `provider`, `capsule`, `session`, `harness`, `sandbox`, `tool`, `browser`, `screen`, `memory`, `cloud`, `fusion`, `desktop`, `temp`). Plural folders exist **only** for top-level non-build directories (`docs/`, `tests/`).
 3. **One `<packageName>.go`** per package as a `.h`-style crisp contract header, paired with **one `<packageName>_test.go`** consolidating white-box unit tests with `// region ...` / `//endregion` markers.
-4. **No `<packageName>_` stutter on package files**: name files concisely by role (`index.go`, `shard.go`, `sse.go`, `qos.go`), and use `<submodule>_<role>.go` (`snake_case.go`) only to cluster multi-file sub-modules inside a package (e.g. `core/data_local.go`, `core/data_witty.go`, `core/id_codec.go`, `acp/locate_windows.go`, `acp/locate_unix.go`).
+4. **No `<packageName>_` stutter on package files**: name files concisely by role (`index.go`, `shard.go`, `history.go`, `stream.go`, `qos.go`), and use `<submodule>_<role>.go` (`snake_case.go`) only to cluster multi-file sub-modules inside a package (e.g. `core/data_local.go`, `core/data_witty.go`, `core/id_codec.go`, `acp/locate_windows.go`, `acp/locate_unix.go`).
 5. **Mandatory bilingual comments** (English above, Chinese below) on every `struct`, `interface`, `func`, method, package-level `var`, and `const`.
 
 ---

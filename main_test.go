@@ -144,6 +144,13 @@ func TestParseArgs(t *testing.T) {
 			wantProjLen: 0,
 		},
 		{
+			name:        "native_desktop_flags",
+			args:        []string{"--legacy", "--data-dir", "/tmp/witty-data", "--desktop-api", "127.0.0.1:18473"},
+			wantService: false,
+			wantDebug:   false,
+			wantProjLen: 0,
+		},
+		{
 			name:    "unsupported_module",
 			args:    []string{"-m", "http.server"},
 			wantErr: true,
@@ -163,7 +170,19 @@ func TestParseArgs(t *testing.T) {
 			if opts.serviceMode != tc.wantService || opts.config.Debug != tc.wantDebug || len(opts.config.Projects) != tc.wantProjLen {
 				t.Fatalf("unexpected opts: %+v", opts)
 			}
+			if tc.name == "native_desktop_flags" && (!opts.legacyMode || opts.dataDir != "/tmp/witty-data" || opts.desktopAPIURL != "127.0.0.1:18473") {
+				t.Fatalf("unexpected desktop flags parsed: %+v", opts)
+			}
 		})
+	}
+
+	// Verify resolveProfileDir derives parent directory from explicit --settings path.
+	settingsFile := filepath.Join(t.TempDir(), "custom-profile", "settings.json")
+	if got := resolveProfileDir(settingsFile); got != filepath.Dir(settingsFile) {
+		t.Fatalf("resolveProfileDir(%q) = %q, want %q", settingsFile, got, filepath.Dir(settingsFile))
+	}
+	if got := resolveProfileDir(""); got == "" {
+		t.Fatalf("resolveProfileDir(\"\") returned empty default directory")
 	}
 }
 

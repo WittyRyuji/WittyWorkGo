@@ -186,6 +186,30 @@ func (d *DataLocal) CacheSyncCursorDB() string {
 	return filepath.Join(d.CacheDir(), "sync_cursor.db")
 }
 
+// CacheWallpaperDir returns <DataRoot>/cache/wallpaper for local-only imported desktop wallpapers.
+// CacheWallpaperDir 返回本机桌面自定义壁纸缓存目录 <DataRoot>/cache/wallpaper（永不同步）。
+func (d *DataLocal) CacheWallpaperDir() string {
+	return filepath.Join(d.CacheDir(), "wallpaper")
+}
+
+// CacheAvatarDir returns <DataRoot>/cache/avatar for local-only imported agent avatars and animated GIFs.
+// CacheAvatarDir 返回本机自定义默认代理头像缓存目录 <DataRoot>/cache/avatar（永不同步）。
+func (d *DataLocal) CacheAvatarDir() string {
+	return filepath.Join(d.CacheDir(), "avatar")
+}
+
+// CacheSkillDir returns <DataRoot>/cache/skill for local-only Skill Market bundles strictly within the 6-dir layout.
+// CacheSkillDir 返回技能商店本地安装目录 <DataRoot>/cache/skill（严格遵守单数命名与六大顶层目录规范）。
+func (d *DataLocal) CacheSkillDir() string {
+	return filepath.Join(d.CacheDir(), "skill")
+}
+
+// CacheProviderModelsFile returns <DataRoot>/cache/provider_models.json for non-sensitive cold-start model caching.
+// CacheProviderModelsFile 返回冷启动非敏感模型目录缓存文件路径 <DataRoot>/cache/provider_models.json。
+func (d *DataLocal) CacheProviderModelsFile() string {
+	return filepath.Join(d.CacheDir(), "provider_models.json")
+}
+
 //endregion -----------------------------------------------------------------
 // region Session & Project Paths -------------------------------------------
 

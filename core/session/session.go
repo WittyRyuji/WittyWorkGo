@@ -470,6 +470,89 @@ func (m *Manager) SetArchived(ctx context.Context, sid core.SessionID, archived 
 	})
 }
 
+// SetProject updates a session's workspace and project binding in both session_self.db and session/index.db.
+// SetProject 同时更新单会话头与全局侧栏目录中的工作区与项目归属绑定（允许传空值以解除项目关联）。
+func (m *Manager) SetProject(ctx context.Context, sid core.SessionID, wid core.WorkspaceID, pid core.ProjectID) error {
+	return m.mutateHeader(ctx, sid, func(h *capsule.SessionHeader) {
+		if wid != "" {
+			h.WorkspaceID = wid
+		}
+		h.ProjectID = pid
+	})
+}
+
+// Fork clones a persisted session into a brand-new independent Session, copying turns 1..uptoTurnSeq (0 copies all turns).
+// Fork 将已有会话克隆或从指定轮次分叉为全新的独立持久化会话（uptoTurnSeq 为 0 表示完整 Fork，>0 表示按轮次分叉）。
+func (m *Manager) Fork(ctx context.Context, srcSID core.SessionID, uptoTurnSeq uint32, newTitle string) (*Session, error) {
+	src, err := m.Open(ctx, srcSID)
+	if err != nil {
+		return nil, err
+	}
+	srcHdr, err := src.Header()
+	if err != nil {
+		return nil, err
+	}
+	turns, err := src.cap.ExportTurnsUpTo(uptoTurnSeq)
+	if err != nil {
+		return nil, err
+	}
+
+	title := strings.TrimSpace(newTitle)
+	if title == "" {
+		base := strings.TrimSpace(srcHdr.Title)
+		if base == "" {
+			base = "Session"
+		}
+		if uptoTurnSeq > 0 && uptoTurnSeq < srcHdr.LastTurnSeq {
+			title = fmt.Sprintf("%s (Branch #%d)", base, uptoTurnSeq)
+		} else {
+			title = fmt.Sprintf("%s (Fork)", base)
+		}
+	}
+
+	dst, err := m.Create(ctx, CreateOptions{
+		Title:       title,
+		WorkspaceID: srcHdr.WorkspaceID,
+		ProjectID:   srcHdr.ProjectID,
+		MetaID:      srcHdr.MetaID,
+		ModelID:     srcHdr.ModelID,
+		Effort:      srcHdr.Effort,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var ledger TokenLedger
+	for idx, tr := range turns {
+		cloned := tr
+		cloned.TurnSeq = uint32(idx + 1)
+		if _, _, err := dst.cap.AppendTurn(ctx, cloned); err != nil {
+			return nil, err
+		}
+		if cloned.Usage != nil {
+			ledger.RecordTurnUsage(*cloned.Usage)
+		}
+	}
+
+	rawLedger, _ := json.Marshal(ledger)
+	if err := dst.cap.UpdateHeader(func(h *capsule.SessionHeader) {
+		if len(rawLedger) > 0 {
+			h.UsageLedgerJSON = string(rawLedger)
+		}
+	}); err != nil {
+		return nil, err
+	}
+	dst.mu.Lock()
+	dst.ledger = ledger
+	dst.mu.Unlock()
+
+	if updatedHdr, hErr := dst.cap.Header(); hErr == nil {
+		_ = m.catalog.upsert(catalogEntryFromHeader(updatedHdr))
+	}
+	m.sync.OnCatalogChanged(ctx, dst.sid)
+	return dst, nil
+}
+
 // Delete soft-deletes a session with a DeletedAt tombstone (PGV Tier 0 sync safe) and closes any open handle.
 // Delete 使用软删除时间戳标记会话（兼容 PGV Tier 0 防复活同步）并关闭活跃句柄。
 func (m *Manager) Delete(ctx context.Context, sid core.SessionID) error {
@@ -534,7 +617,7 @@ func (s *Session) State() State {
 	return st
 }
 
-// Capsule returns the underlying Capsule for direct recall, pruning, or inspection.
+// Capsule returns the underlying Capsule for direct history search, pruning, or inspection.
 // Capsule 返回当前会话绑定的底层 Capsule 实例。
 func (s *Session) Capsule() *capsule.Capsule {
 	return s.cap
@@ -589,20 +672,20 @@ func (s *Session) LoadPageBefore(ctx context.Context, beforeTurnSeq uint32, page
 	return capsule.WindowPage{}, err
 }
 
-// Recall executes budget-gated on-demand verbatim recall from historical shards.
-// Recall 执行带预算门禁的历史分片按需原文回溯，缺分片时自动回调 SyncDriver.OnRecallMiss。
-func (s *Session) Recall(ctx context.Context, req capsule.RecallRequest) (capsule.RecallResult, error) {
-	res, err := s.cap.Recall(ctx, req)
+// SearchHistory executes budget-gated cold-shard verbatim search from historical shards.
+// SearchHistory 执行带预算门禁的历史分片原文检索，缺分片时自动回调 SyncDriver.OnHistoryMiss。
+func (s *Session) SearchHistory(ctx context.Context, req capsule.HistoryQuery) (capsule.HistoryResult, error) {
+	res, err := s.cap.SearchHistory(ctx, req)
 	if err == nil {
 		return res, nil
 	}
 	hdr, hErr := s.cap.Header()
 	if hErr == nil {
-		if syncErr := s.mgr.sync.OnRecallMiss(ctx, s.sid, hdr.ActiveShard); syncErr == nil {
-			return s.cap.Recall(ctx, req)
+		if syncErr := s.mgr.sync.OnHistoryMiss(ctx, s.sid, hdr.ActiveShard); syncErr == nil {
+			return s.cap.SearchHistory(ctx, req)
 		}
 	}
-	return capsule.RecallResult{}, err
+	return capsule.HistoryResult{}, err
 }
 
 // Cancel aborts any currently executing turn in this session immediately.
@@ -706,6 +789,22 @@ func (s *Session) Send(ctx context.Context, req SendRequest, emitter core.DataEm
 		ModelID: swOutcome.Target.ModelID,
 		Effort:  swOutcome.Target.Effort,
 	})
+
+	// Auto-title immediately on Turn 1 (or when still holding a placeholder title) so UI tabs/sidebar update without waiting for streaming to finish.
+	if IsPlaceholderTitle(hdr.Title) {
+		if immediateTitle := deriveSessionTitle(userParts); !IsPlaceholderTitle(immediateTitle) {
+			if uErr := s.cap.UpdateHeader(func(h *capsule.SessionHeader) {
+				if IsPlaceholderTitle(h.Title) {
+					h.Title = immediateTitle
+				}
+			}); uErr == nil {
+				if curHdr, hErr := s.cap.Header(); hErr == nil {
+					_ = s.mgr.catalog.upsert(catalogEntryFromHeader(curHdr))
+					_ = bridge.EmitEvent(core.KindSessionTitled, TitlePayload{Title: curHdr.Title})
+				}
+			}
+		}
+	}
 
 	// 2. Build vendor-neutral provider.Request from sanitized active context + new user message.
 	userMsg := provider.Message{Role: provider.RoleUser, Parts: userParts}
@@ -841,7 +940,7 @@ func (s *Session) Send(ctx context.Context, req SendRequest, emitter core.DataEm
 		if ledgerJSON != "" {
 			h.UsageLedgerJSON = ledgerJSON
 		}
-		if strings.TrimSpace(h.Title) == "" {
+		if IsPlaceholderTitle(h.Title) {
 			autoTitle = deriveSessionTitle(userParts)
 			h.Title = autoTitle
 		}
@@ -885,17 +984,63 @@ func buildUserParts(req SendRequest) []provider.Part {
 	return []provider.Part{{Kind: provider.PartText, Text: trimmed}}
 }
 
+// IsPlaceholderTitle reports whether title is empty or an un-named default placeholder that should be auto-titled.
+// IsPlaceholderTitle 判断会话标题是否为空或默认占位名（需要由首轮用户消息自动命名）。
+func IsPlaceholderTitle(title string) bool {
+	switch strings.ToLower(strings.TrimSpace(title)) {
+	case "", "new session", "new conversation", "untitled session", "untitled", "新对话", "新建会话":
+		return true
+	default:
+		return false
+	}
+}
+
+// DeriveTitleFromText produces a concise sidebar title from raw user prompt text, stripping context headers and command prefixes.
+// DeriveTitleFromText 从用户提示词文本中提取简洁侧栏标题，自动剥离代码引用头与 /goal 命令前缀。
+func DeriveTitleFromText(raw string) string {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return "New Session"
+	}
+	// Strip leading "[Ask ...]" / "[Ref ...]" context blocks prepended by desktop Pro editor chips.
+	for strings.HasPrefix(text, "[Ask ") || strings.HasPrefix(text, "[Ref ") {
+		if idx := strings.Index(text, "\n\n"); idx >= 0 {
+			text = strings.TrimSpace(text[idx+2:])
+		} else if idx := strings.IndexByte(text, '\n'); idx >= 0 {
+			text = strings.TrimSpace(text[idx+1:])
+		} else {
+			break
+		}
+	}
+	// Strip leading "/goal " command wrapper while preserving the actual goal statement.
+	if len(text) >= 5 && strings.EqualFold(text[:5], "/goal") && (len(text) == 5 || text[5] == ' ' || text[5] == '\t' || text[5] == '\n') {
+		text = strings.TrimSpace(text[5:])
+	}
+	// Take the first non-empty line, strip leading markdown heading/quote markers, and collapse whitespace.
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "#>*-\t "))
+		if trimmed != "" {
+			text = trimmed
+			break
+		}
+	}
+	collapsed := strings.Join(strings.Fields(text), " ")
+	if collapsed == "" {
+		return "New Session"
+	}
+	runes := []rune(collapsed)
+	if len(runes) > 36 {
+		return string(runes[:36]) + "…"
+	}
+	return collapsed
+}
+
 // deriveSessionTitle produces a concise default sidebar title from the first user message.
 // deriveSessionTitle 从首条用户消息中提取简洁的默认侧栏标题。
 func deriveSessionTitle(parts []provider.Part) string {
 	for _, p := range parts {
 		if p.Kind == provider.PartText && strings.TrimSpace(p.Text) != "" {
-			collapsed := strings.Join(strings.Fields(p.Text), " ")
-			runes := []rune(collapsed)
-			if len(runes) > 48 {
-				return string(runes[:48]) + "…"
-			}
-			return collapsed
+			return DeriveTitleFromText(p.Text)
 		}
 	}
 	return "New Session"

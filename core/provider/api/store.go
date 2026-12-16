@@ -70,6 +70,7 @@ type RawModelRecord struct {
 	MaxOutputTokens   int                        `json:"maxOutputTokens,omitempty"`
 	MaxContextLimit   int                        `json:"maxContextLimit,omitempty"`
 	ReasoningEffort   string                     `json:"reasoningEffort,omitempty"`
+	ReasoningEfforts  []string                   `json:"reasoningEfforts,omitempty"`
 	NoImageSupport    *bool                      `json:"noImageSupport,omitempty"`
 	EnableThinking    bool                       `json:"enableThinking,omitempty"`
 	ThinkingMaxTokens int                        `json:"thinkingMaxTokens,omitempty"`
@@ -425,6 +426,7 @@ func (c *Client) loadFromDisk() ([]ModelEntry, []ProviderEntry, error) {
 			BearerAuth:        strings.EqualFold(strings.TrimSpace(rec.AuthMode), "bearer"),
 			MaxContextLimit:   rec.MaxContextLimit,
 			MaxOutputTokens:   rec.MaxOutputTokens,
+			Efforts:           provider.ParseEfforts(rec.ReasoningEfforts),
 			DefaultEffort:     provider.NormalizeEffort(rec.ReasoningEffort),
 			SupportsImages:    supportsImages,
 			EnableThinking:    rec.EnableThinking,

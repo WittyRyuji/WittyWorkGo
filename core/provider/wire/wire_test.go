@@ -198,6 +198,35 @@ func TestResponsesEncodeAndStream(t *testing.T) {
 		t.Fatalf("expected effort=none and extraArgs merge: %s", bodyStr)
 	}
 
+	// Verify unsupported third-party effort modes (continuous/persistent/ultra) are never emitted onto Responses API payloads.
+	for _, bad := range []provider.Effort{"continuous", "persistent", "ultra"} {
+		rawBody, encErr := EncodeResponsesRequest(Options{
+			ProviderName: "gpt",
+			BaseURL:      "https://api.openai.com/v1",
+			NativeModel:  "gpt-6.3-astra",
+		}, provider.Request{
+			Effort:   bad,
+			Messages: []provider.Message{{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "ping"}}}},
+		})
+		if encErr != nil {
+			t.Fatalf("EncodeResponsesRequest(%q) error = %v", bad, encErr)
+		}
+		if strings.Contains(string(rawBody), string(bad)) {
+			t.Fatalf("unsupported effort %q leaked into Responses payload: %s", bad, string(rawBody))
+		}
+	}
+	maxBody, encErr := EncodeResponsesRequest(Options{
+		ProviderName: "gpt",
+		BaseURL:      "https://api.openai.com/v1",
+		NativeModel:  "gpt-6.3-astra",
+	}, provider.Request{
+		Effort:   provider.EffortMax,
+		Messages: []provider.Message{{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "ping"}}}},
+	})
+	if encErr != nil || !strings.Contains(string(maxBody), `"effort":"max"`) {
+		t.Fatalf("expected valid max effort preserved, err=%v body=%s", encErr, string(maxBody))
+	}
+
 	// Verify emitted normalized ModelData sequence.
 	var sawReasonSig, sawText, sawTool, sawUsage, sawFinish bool
 	for _, ev := range events {
@@ -742,6 +771,64 @@ func TestGeminiSchemaSanitizationAndToolReplay(t *testing.T) {
 		if _, hasEnum := props[nonStr]["enum"]; hasEnum {
 			t.Fatalf("property %q still carries non-string enum: %+v", nonStr, props[nonStr])
 		}
+	}
+}
+
+//endregion -----------------------------------------------------------------
+// region SSE Frame Reader Tests --------------------------------------------
+
+// TestSSEReaderFramesAndLargeLine verifies multi-line SSE framing and >64 KiB payload support.
+// TestSSEReaderFramesAndLargeLine 验证多行 SSE 拼装以及超过 64 KiB 超长数据帧解析。
+func TestSSEReaderFramesAndLargeLine(t *testing.T) {
+	largePayload := strings.Repeat("x", 128*1024)
+	raw := ": keep-alive\r\n" +
+		"event: response.output_text.delta\r\n" +
+		"id: 1\r\n" +
+		"data: {\"a\":1}\r\n" +
+		"data: {\"b\":2}\r\n\r\n" +
+		"data: " + largePayload + "\n\n" +
+		"data: trailing-no-blank"
+
+	reader := NewSSEReader(strings.NewReader(raw), 0)
+
+	f1, err := reader.Next(context.Background())
+	if err != nil {
+		t.Fatalf("frame 1 failed: %v", err)
+	}
+	if f1.Event != "response.output_text.delta" || f1.ID != "1" || string(f1.Data) != "{\"a\":1}\n{\"b\":2}" {
+		t.Fatalf("unexpected frame 1: %+v", f1)
+	}
+
+	f2, err := reader.Next(context.Background())
+	if err != nil {
+		t.Fatalf("frame 2 (128 KiB) failed: %v", err)
+	}
+	if len(f2.Data) != len(largePayload) {
+		t.Fatalf("expected 128 KiB payload, got %d bytes", len(f2.Data))
+	}
+
+	f3, err := reader.Next(context.Background())
+	if err != nil || string(f3.Data) != "trailing-no-blank" {
+		t.Fatalf("unexpected frame 3: %+v err=%v", f3, err)
+	}
+
+	if _, err := reader.Next(context.Background()); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected io.EOF, got %v", err)
+	}
+}
+
+// TestSSEReaderIdleTimeout verifies idle watchdog termination on stalled streams.
+// TestSSEReaderIdleTimeout 验证流式连接长时间无帧时触发空闲超时保护。
+func TestSSEReaderIdleTimeout(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer func() { _ = pw.Close() }()
+
+	reader := NewSSEReader(pr, 40*time.Millisecond)
+	defer func() { _ = reader.Close() }()
+
+	_, err := reader.Next(context.Background())
+	if !errors.Is(err, ErrSSEIdleTimeout) {
+		t.Fatalf("expected ErrSSEIdleTimeout, got %v", err)
 	}
 }
 

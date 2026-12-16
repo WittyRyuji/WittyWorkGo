@@ -189,7 +189,7 @@ func StreamResponses(
 	defer func() { _ = resp.Body.Close() }()
 
 	origin := resolveOrigin(opts.Origin, opts.BaseURL)
-	sseReader := provider.NewSSEReader(resp.Body, client.IdleTimeout())
+	sseReader := NewSSEReader(resp.Body, client.IdleTimeout())
 	defer func() { _ = sseReader.Close() }()
 
 	return DecodeResponsesSSE(ctx, sseReader, providerName, origin, emit)
@@ -231,21 +231,18 @@ func EncodeResponsesRequest(opts Options, req provider.Request) ([]byte, error) 
 	}
 
 	var reasoning responsesReasoningOpts
-	if req.Effort == provider.EffortOff && opts.SendNoneEffort {
-		reasoning.Effort = "none"
-	} else if req.Effort == provider.EffortMax {
-		reasoning.Effort = string(provider.EffortXHigh)
-	} else if req.Effort != provider.EffortDefault && req.Effort != provider.EffortOff {
-		reasoning.Effort = string(req.Effort)
+	normEffort := provider.NormalizeEffort(string(req.Effort))
+	if encoded := encodeResponsesEffort(normEffort, opts.SendNoneEffort); encoded != "" {
+		reasoning.Effort = encoded
 	}
-	if req.Shape.ReasoningSummary != "" && req.Effort != provider.EffortOff {
+	if req.Shape.ReasoningSummary != "" && normEffort != provider.EffortOff {
 		reasoning.Summary = req.Shape.ReasoningSummary
 	}
 	if reasoning.Effort != "" || reasoning.Summary != "" {
 		payload.Reasoning = &reasoning
 	}
 
-	if req.Shape.EncryptedReasoning && req.Effort != provider.EffortOff {
+	if req.Shape.EncryptedReasoning && normEffort != provider.EffortOff {
 		payload.Include = []string{"reasoning.encrypted_content"}
 	}
 	if !opts.StripCacheKey && req.Shape.CacheKey && req.SessionID != "" {
@@ -266,7 +263,7 @@ func EncodeResponsesRequest(opts Options, req provider.Request) ([]byte, error) 
 // DecodeResponsesSSE 消费 Responses SSE 事件流，并通过 StreamEmitter 发射统一 ModelData。
 func DecodeResponsesSSE(
 	ctx context.Context,
-	reader *provider.SSEReader,
+	reader *SSEReader,
 	providerName string,
 	origin string,
 	emit provider.EmitFunc,
@@ -505,6 +502,22 @@ func applyResponsesEvent(
 		}
 	}
 	return nil
+}
+
+// encodeResponsesEffort strictly allowlists valid OpenAI Responses reasoning.effort enum values, omitting unsupported modes.
+// encodeResponsesEffort 严格按白名单输出 OpenAI Responses API 合法的 reasoning.effort 枚举值，过滤不支持的持续/Ultra 等非标准模式以防上游 400。
+func encodeResponsesEffort(effort provider.Effort, sendNone bool) string {
+	switch effort {
+	case provider.EffortOff:
+		if sendNone {
+			return "none"
+		}
+		return ""
+	case provider.EffortMinimal, provider.EffortLow, provider.EffortMedium, provider.EffortHigh, provider.EffortXHigh, provider.EffortMax:
+		return string(effort)
+	default:
+		return ""
+	}
 }
 
 //endregion -----------------------------------------------------------------

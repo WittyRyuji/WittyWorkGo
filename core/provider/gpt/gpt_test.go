@@ -285,4 +285,73 @@ func TestConcurrentRefreshAnd401Retry(t *testing.T) {
 	}
 }
 
+// TestFetchLiveModelsErrorsOnUnreachableAndAuthFailure verifies FetchLiveModels surfaces live auth/network errors instead of returning synthetic fallbacks.
+// TestFetchLiveModelsErrorsOnUnreachableAndAuthFailure 验证 FetchLiveModels 在未登录、鉴权失败或网络不可达时返回真实错误而不静默回退占位模型。
+func TestFetchLiveModelsErrorsOnUnreachableAndAuthFailure(t *testing.T) {
+	var statusCode atomic.Int32
+	statusCode.Store(http.StatusUnauthorized)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			code := int(statusCode.Load())
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			if code == http.StatusOK {
+				_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3-Astra"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"error":{"message":"token revoked"}}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	dir := t.TempDir()
+	client := New(Config{
+		StoreDir:   dir,
+		BaseURL:    srv.URL + "/v1",
+		Endpoints:  EndpointsForIssuer(srv.URL, srv.URL+"/v1"),
+		HTTP:       provider.NewHTTPClient(provider.HTTPConfig{IdleTimeout: 5 * time.Second}),
+		CatalogTTL: time.Minute,
+		Now:        func() time.Time { return now },
+	})
+
+	// 1. Signed out must return an auth error.
+	if _, err := client.FetchLiveModels(context.Background()); err == nil {
+		t.Fatalf("expected FetchLiveModels error when signed out")
+	}
+
+	// 2. Signed in + HTTP 401 must return an error (NOT fallbackPlanModels).
+	if err := client.Store().SaveAndActivate(AccountRecord{
+		Email:        "tester@example.com",
+		ClientID:     "client_live_test",
+		AccessToken:  "acc_live",
+		RefreshToken: "ref_live",
+		TokenType:    "Bearer",
+		ExpiresIn:    3600,
+		Scopes:       DefaultScopes,
+		SavedAt:      float64(now.Unix()),
+	}); err != nil {
+		t.Fatalf("save account: %v", err)
+	}
+	if _, err := client.FetchLiveModels(context.Background()); err == nil {
+		t.Fatalf("expected FetchLiveModels error on HTTP 401")
+	}
+
+	// 3. HTTP 200 returns the real catalog.
+	statusCode.Store(http.StatusOK)
+	models, err := client.FetchLiveModels(context.Background())
+	if err != nil || len(models) != 1 || models[0].ID != "gpt:gpt-6.3-astra" {
+		t.Fatalf("FetchLiveModels(200) = (%+v, %v)", models, err)
+	}
+
+	// 4. Closed/unreachable server must return an error instead of cached/fallback models.
+	srv.Close()
+	if _, err := client.FetchLiveModels(context.Background()); err == nil {
+		t.Fatalf("expected FetchLiveModels error when server is unreachable")
+	}
+}
+
 //endregion -----------------------------------------------------------------

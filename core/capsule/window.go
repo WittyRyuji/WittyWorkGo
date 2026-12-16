@@ -169,6 +169,43 @@ func (c *Capsule) LoadPageBefore(beforeTurnSeq uint32, pageSize int) (WindowPage
 	return c.loadPageBeforeLocked(beforeTurnSeq, pageSize)
 }
 
+// ExportTurnsUpTo returns full TurnRecords in chronological order up to maxTurnSeq (0 exports all recorded turns).
+// ExportTurnsUpTo 按轮次正序导出直至 maxTurnSeq 的完整 TurnRecord 切片（传 0 时导出全部历史轮次，供 Fork 与分叉使用）。
+func (c *Capsule) ExportTurnsUpTo(maxTurnSeq uint32) ([]TurnRecord, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, ErrClosed
+	}
+	hdr, err := c.idx.loadHeader()
+	if err != nil {
+		return nil, err
+	}
+	if hdr.LastTurnSeq == 0 {
+		return nil, nil
+	}
+	cutoff := hdr.LastTurnSeq
+	if maxTurnSeq > 0 && maxTurnSeq < cutoff {
+		cutoff = maxTurnSeq
+	}
+	hits, err := c.idx.lookupTurnPointers(cutoff+1, int(cutoff)+64)
+	if err != nil {
+		return nil, err
+	}
+	turns := make([]TurnRecord, 0, len(hits))
+	for _, h := range hits {
+		rec, rErr := c.readRecordAtLocked(h.ptr)
+		if rErr != nil {
+			return nil, rErr
+		}
+		if rec.Turn != nil && rec.Turn.TurnSeq <= cutoff {
+			turns = append(turns, *rec.Turn)
+		}
+	}
+	slices.Reverse(turns)
+	return turns, nil
+}
+
 // loadPageBeforeLocked fetches pageSize+1 pointers to determine HasMore accurately, then seeks each turn from its shard.
 // loadPageBeforeLocked 多查一条指针精确判断 HasMore，再按字节偏移从分片读取并按时间正序返回。
 func (c *Capsule) loadPageBeforeLocked(beforeTurnSeq uint32, pageSize int) (WindowPage, error) {

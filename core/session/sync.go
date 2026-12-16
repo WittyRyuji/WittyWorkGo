@@ -37,9 +37,9 @@ type SyncDriver interface {
 	// OnScrollMiss 在用户上滑翻页命中本地缺失分片时触发，请求高优 QoS 突发下载该分片。
 	OnScrollMiss(ctx context.Context, sid core.SessionID, shardNo uint32) error
 
-	// OnRecallMiss requests Priority QoS burst download of shardNo when model recall hits a missing shard.
-	// OnRecallMiss 在模型按需回溯命中本地缺失分片时触发，请求高优 QoS 突发下载该分片。
-	OnRecallMiss(ctx context.Context, sid core.SessionID, shardNo uint32) error
+	// OnHistoryMiss requests Priority QoS burst download of shardNo when cold-shard history search hits a missing shard.
+	// OnHistoryMiss 在历史原文检索命中本地缺失分片时触发，请求高优 QoS 突发下载该分片。
+	OnHistoryMiss(ctx context.Context, sid core.SessionID, shardNo uint32) error
 
 	// OnCatalogChanged notifies Tier 0 sidebar metadata sync that sid metadata changed.
 	// OnCatalogChanged 在标题/置顶/归档/删除等侧栏元数据变更时触发 Tier 0 同步。
@@ -62,9 +62,9 @@ func (NopSyncDriver) OnTurnCommitted(context.Context, core.SessionID, uint32) {}
 // OnScrollMiss 在纯本地模式下直接返回 nil。
 func (NopSyncDriver) OnScrollMiss(context.Context, core.SessionID, uint32) error { return nil }
 
-// OnRecallMiss returns nil without network I/O in local-only mode.
-// OnRecallMiss 在纯本地模式下直接返回 nil。
-func (NopSyncDriver) OnRecallMiss(context.Context, core.SessionID, uint32) error { return nil }
+// OnHistoryMiss returns nil without network I/O in local-only mode.
+// OnHistoryMiss 在纯本地模式下直接返回 nil。
+func (NopSyncDriver) OnHistoryMiss(context.Context, core.SessionID, uint32) error { return nil }
 
 // OnCatalogChanged is a no-op in local-only mode.
 // OnCatalogChanged 在纯本地模式下为空操作。
