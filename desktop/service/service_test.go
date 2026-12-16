@@ -959,7 +959,7 @@ func TestFormatContentAndSelectModelOverlay(t *testing.T) {
 func TestSettingsStorageNoDoubleCountAvatarAndExtensions(t *testing.T) {
 	b, dl, _, _, _ := newTestBundle(t)
 
-	// 1. StorageStats must count session/index.db strictly once (never 2x).
+	// 1. StorageStats must count session/index.db strictly once (never 2x; allow small SQLite WAL/SHM sidecar overhead on Linux/macOS).
 	indexPayload := make([]byte, 1024*1024) // 1.00 MiB
 	if err := os.WriteFile(dl.SessionIndexDB(), indexPayload, 0o600); err != nil {
 		t.Fatalf("write synthetic index.db: %v", err)
@@ -968,7 +968,7 @@ func TestSettingsStorageNoDoubleCountAvatarAndExtensions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StorageStats: %v", err)
 	}
-	if stats.IndexMiB < 0.99 || stats.IndexMiB > 1.05 {
+	if stats.IndexMiB < 0.99 || stats.IndexMiB > 1.25 || stats.HistoryMiB > 0.05 {
 		t.Fatalf("expected IndexMiB ~1.00 (no double-counting index.db), got %+v", stats)
 	}
 
