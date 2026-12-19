@@ -4,7 +4,7 @@ export type ThemeMode = "light" | "dark" | "system";
 export type WorkspaceMode = "standard" | "pro";
 export type AccentMode = "fixed" | "aaf";
 export type RightPanelTab = string;
-export type PreviewFileKind = "code" | "markdown" | "word" | "sheet" | "slides" | "pdf" | "image";
+export type PreviewFileKind = "code" | "markdown" | "word" | "sheet" | "slides" | "pdf" | "image" | "video";
 
 export type RightPaneModule =
   | { id: "team"; kind: "team"; title: string; closable: false }
@@ -19,7 +19,10 @@ export type RightPaneModule =
       projectId?: string;
       relPath?: string;
       absPath?: string;
+      fromChatLink?: boolean;
+      highlightLines?: { start: number; end: number };
       fileKind: PreviewFileKind;
+      inlineAttachment?: ChatAttachment;
       closable: true;
     }
   | {
@@ -84,6 +87,9 @@ export interface SpecialMessageCard {
   options?: Array<{ id: string; label: string; hint?: string }>;
   selectedOptionId?: string;
   resolved?: "approved" | "denied" | "revised" | "retried";
+  hasAttachments?: boolean;
+  canRetryText?: boolean;
+  pendingTurn?: boolean;
 }
 
 export interface ComposerContextChip {
@@ -97,13 +103,66 @@ export interface ComposerContextChip {
   snippet: string;
 }
 
+export interface VideoFrameAttachment {
+  label: string;
+  dataUrl: string;
+}
+
+export interface ChatAttachment {
+  name: string;
+  sizeLabel: string;
+  mimeType?: string;
+  dataUrl?: string;
+  frames?: VideoFrameAttachment[];
+  previewUrl?: string;
+  rawBase64?: string;
+  textContent?: string;
+}
+
 export interface QueuedMessage {
   id: string;
   text: string;
   createdAt: string;
-  attachments?: Array<{ name: string; sizeLabel: string }>;
+  attachments?: ChatAttachment[];
   contextChips?: ComposerContextChip[];
 }
+
+export type ActivityCategory =
+  | "read"
+  | "edit"
+  | "command"
+  | "plan"
+  | "ask"
+  | "memory"
+  | "other";
+
+export interface ActivityStep {
+  id: string;
+  kind: "thinking" | "tool";
+  category?: ActivityCategory;
+  name?: string;
+  title: string;
+  status: "pending" | "running" | "done" | "error" | "cancelled" | "awaiting_permission";
+  startedAt?: number;
+  durationMs?: number;
+  text?: string;
+  input?: string;
+  output?: string;
+}
+
+export type ChatMessageBlock =
+  | {
+      id: string;
+      kind: "activity";
+      steps: ActivityStep[];
+      startedAt?: number;
+      durationMs?: number;
+    }
+  | {
+      id: string;
+      kind: "text";
+      content: string;
+    };
 
 export interface ChatMessage {
   id: string;
@@ -113,14 +172,19 @@ export interface ChatMessage {
   avatarUrl?: string;
   timestamp: string;
   deliveryState?: "sending" | "delivered" | "failed";
+  steeringPending?: boolean;
   backendConfirmed?: boolean;
   failed?: boolean;
   goalMode?: boolean;
   goalState?: "active" | "completed" | "failed";
   thoughtSummary?: string;
   thoughtTrace?: string[];
+  activitySteps?: ActivityStep[];
+  blocks?: ChatMessageBlock[];
   thoughtStartedAt?: number;
   thoughtDurationMs?: number;
+  stepIndex?: number;
+  stepToolCount?: number;
   content: string;
   diff?: DiffAttachment;
   specialCard?: SpecialMessageCard;
@@ -128,7 +192,7 @@ export interface ChatMessage {
   contextChips?: ComposerContextChip[];
   tokens?: number;
   tps?: number;
-  attachments?: Array<{ name: string; sizeLabel: string }>;
+  attachments?: ChatAttachment[];
   streaming?: boolean;
 }
 
@@ -188,6 +252,7 @@ export interface SessionRecord {
   usage: SessionUsage;
   speed: SessionSpeed;
   plan?: SessionPlan;
+  runtimeAgents?: AgentSeat[];
   activeGoal?: { text: string; updatedAt?: string } | null;
   queuedMessages?: QueuedMessage[];
   messages: ChatMessage[];
@@ -203,6 +268,11 @@ export interface WorkspaceFile {
   removed: number;
   content: string;
   originalContent: string;
+  hash?: string;
+  encoding?: string;
+  hasBom?: boolean;
+  readOnly?: boolean;
+  isBinary?: boolean;
 }
 
 export type AAFMotionState = "idle" | "thinking" | "speaking" | "delegating" | "working";
@@ -222,16 +292,28 @@ export interface AAFPack {
   voiceName?: string;
 }
 
+export interface AgentTraceStep {
+  id: string;
+  time: string;
+  kind: "thought" | "tool" | "output" | "error" | "asking";
+  label: string;
+  detail: string;
+}
+
 export interface AgentSeat {
   id: string;
   group: "main" | "coders" | "runners" | "quality-samplers" | "observers" | "verifiers" | (string & {});
   name: string;
+  mentionHandle?: string;
   shortCode: string;
   roleLabel: string;
   status: "active" | "running" | "asking" | "error" | "idle";
   activity: string;
   model: string;
   tokensUsed?: number;
+  brief?: string;
+  conversationId?: string;
+  steps?: AgentTraceStep[];
   pack: AAFPack;
 }
 
@@ -405,10 +487,12 @@ export interface RuntimePreferences {
   defaultAgentAvatar: string;
   defaultModel: string;
   defaultEffort: string;
-  defaultPermission: "workspace-write" | "read-only" | "full-access";
+  defaultPermission: "ask" | "auto" | "full";
   startupBehavior: "blank-new" | "restore-last";
   lastActiveSessionId: string;
   followUpMode: "queue" | "steer";
+  maxImageSide: number;
+  maxAttachmentMB: number; // 5..80 (default 20)
   compactAuto: boolean;
   compactAt: number; // 50..95
   maskAuto: boolean;
@@ -459,6 +543,7 @@ export interface RuntimePreferences {
   aafMode: "auto" | "custom";
   aafFound: string;
   aafPath: string;
+  ffmpegPath: string;
   antigravityMode: "auto" | "custom";
   antigravityFound: string;
   antigravityPath: string;
@@ -472,7 +557,8 @@ export interface RuntimePreferences {
   storageAlertAt: number;
   storageFullPolicy: "stop" | "autoclean";
   storageShares: { history: number; dump: number; cache: number; index: number };
-  storageAutoclean: string[];
+  cleanTempCache: boolean;
+  cleanRebuildableIndex: boolean;
   storageUsedMiB: { history: number; dump: number; cache: number; index: number };
   // Pro Coding & Autocomplete
   coding: CodingPrefs;

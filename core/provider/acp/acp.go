@@ -14,9 +14,14 @@
 package acp
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -53,24 +58,84 @@ type Profile struct {
 // Config configures an ACP Host managing one or more external CLI agent profiles.
 // Config 配置 ACP 宿主支持的代理档案列表、客户端元信息与握手超时。
 type Config struct {
-	Profiles      []Profile
-	ClientName    string
-	ClientVersion string
-	InitTimeout   time.Duration
+	Profiles          []Profile
+	ClientName        string
+	ClientVersion     string
+	InitTimeout       time.Duration
+	RemoteSessionFile string
+}
+
+// stderrRingBuffer captures up to 64 KiB of trailing ACP subprocess stderr bytes safely across goroutines without unbounded memory growth.
+// stderrRingBuffer 以 64 KiB 环形上限并发安全地捕获 ACP 子进程末尾 stderr 输出，用于异常退出排障同时防止内存无限膨胀。
+type stderrRingBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+// newStderrRingBuffer creates a bounded stderr capture buffer capped at maxBytes.
+// newStderrRingBuffer 创建上限为 maxBytes 字节的受限 stderr 环形捕获缓冲。
+func newStderrRingBuffer(maxBytes int) *stderrRingBuffer {
+	if maxBytes <= 0 {
+		maxBytes = 64 * 1024
+	}
+	return &stderrRingBuffer{max: maxBytes}
+}
+
+// Write appends p while discarding oldest bytes beyond max so subprocess stderr never blocks or OOMs.
+// Write 追加写入子进程 stderr 字节并丢弃超出上限的旧内容，确保持久不阻塞且不爆内存。
+func (b *stderrRingBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(p) >= b.max {
+		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
+		return len(p), nil
+	}
+	b.buf = append(b.buf, p...)
+	if len(b.buf) > b.max {
+		b.buf = append(b.buf[:0], b.buf[len(b.buf)-b.max:]...)
+	}
+	return len(p), nil
+}
+
+// Tail returns a compact sanitized trailing excerpt of captured stderr text (capped at maxChars).
+// Tail 返回截断并去除首尾空白的 stderr 末尾诊断片段。
+func (b *stderrRingBuffer) Tail(maxChars int) string {
+	b.mu.Lock()
+	raw := string(b.buf)
+	b.mu.Unlock()
+	trimmed := strings.TrimSpace(raw)
+	if maxChars > 0 && len(trimmed) > maxChars {
+		trimmed = trimmed[len(trimmed)-maxChars:]
+	}
+	return strings.TrimSpace(trimmed)
+}
+
+// acpRemoteSessionState maps one local WittyWorkGo SessionID to its active remote ACP session UUID and synced message count.
+// acpRemoteSessionState 绑定本地会话 ID 与远端 ACP 会话 UUID、所属代理档案、工作目录及已同步消息条数。
+type acpRemoteSessionState struct {
+	ProfileID     string `json:"profileId"`
+	RemoteID      string `json:"remoteId"`
+	CWD           string `json:"cwd"`
+	KnownMsgCount int    `json:"knownMsgCount"`
 }
 
 // Host implements provider.AgentBackend by launching stateless standard ACP subprocesses.
 // Host 实现 provider.AgentBackend，按需拉起外部标准 ACP 子进程并将事件翻译为统一 ModelData。
 type Host struct {
-	clientName    string
-	clientVersion string
-	initTimeout   time.Duration
+	clientName        string
+	clientVersion     string
+	initTimeout       time.Duration
+	remoteSessionFile string
 
 	mu             sync.RWMutex
+	persistMu      sync.Mutex
 	profiles       map[string]Profile
 	order          []string
 	cachedModels   map[string][]provider.ModelInfo
 	effortVariants map[string]map[string]map[provider.Effort]string
+	devinInProcess map[string]bool
+	remoteSessions map[string]acpRemoteSessionState
 }
 
 //endregion -----------------------------------------------------------------
@@ -156,17 +221,162 @@ func New(cfg Config) *Host {
 	}
 
 	h := &Host{
-		clientName:     clientName,
-		clientVersion:  clientVersion,
-		initTimeout:    initTimeout,
-		profiles:       make(map[string]Profile, len(profiles)),
-		cachedModels:   make(map[string][]provider.ModelInfo),
-		effortVariants: make(map[string]map[string]map[provider.Effort]string),
+		clientName:        clientName,
+		clientVersion:     clientVersion,
+		initTimeout:       initTimeout,
+		remoteSessionFile: strings.TrimSpace(cfg.RemoteSessionFile),
+		profiles:          make(map[string]Profile, len(profiles)),
+		cachedModels:      make(map[string][]provider.ModelInfo),
+		effortVariants:    make(map[string]map[string]map[provider.Effort]string),
+		devinInProcess:    make(map[string]bool),
+		remoteSessions:    make(map[string]acpRemoteSessionState),
 	}
 	for _, p := range profiles {
 		h.RegisterProfile(p)
 	}
+	h.loadRemoteSessionsFromDisk()
 	return h
+}
+
+// lookupRemoteSession returns a reusable remote ACP session UUID only when profileID, cwd, and prior message count match exactly.
+// lookupRemoteSession 仅当远端 ACP 档案、工作目录与前置消息条数完全一致时才返回可复用的远端会话 UUID，跨模型切换或插轮自动失效。
+func (h *Host) lookupRemoteSession(localSID, profileID, cwd string, priorMsgCount int) (string, bool) {
+	sid := strings.TrimSpace(localSID)
+	if sid == "" {
+		return "", false
+	}
+	h.mu.RLock()
+	st, ok := h.remoteSessions[sid]
+	h.mu.RUnlock()
+	if !ok || st.RemoteID == "" {
+		return "", false
+	}
+	if !strings.EqualFold(st.ProfileID, profileID) || !strings.EqualFold(st.CWD, cwd) {
+		return "", false
+	}
+	if st.KnownMsgCount != priorMsgCount {
+		return "", false
+	}
+	return st.RemoteID, true
+}
+
+// saveRemoteSession binds localSID to the active remote ACP session UUID and updated synced message count, persisting to RemoteSessionFile when configured.
+// saveRemoteSession 将本地会话 ID 绑定到远端 ACP 会话 UUID 及最新同步消息数，并原子落盘以支持重启后续接同一远端会话。
+func (h *Host) saveRemoteSession(localSID, profileID, cwd, remoteID string, knownMsgCount int) {
+	sid := strings.TrimSpace(localSID)
+	rid := strings.TrimSpace(remoteID)
+	if sid == "" || rid == "" {
+		return
+	}
+	h.persistMu.Lock()
+	defer h.persistMu.Unlock()
+	h.mu.Lock()
+	if h.remoteSessions == nil {
+		h.remoteSessions = make(map[string]acpRemoteSessionState)
+	}
+	h.remoteSessions[sid] = acpRemoteSessionState{
+		ProfileID:     profileID,
+		RemoteID:      rid,
+		CWD:           cwd,
+		KnownMsgCount: knownMsgCount,
+	}
+	snap := h.snapshotRemoteSessionsLocked()
+	path := h.remoteSessionFile
+	h.mu.Unlock()
+	persistRemoteSessionsAtomic(path, snap)
+}
+
+// clearRemoteSession drops any cached remote ACP session binding for localSID after a failed or cancelled turn.
+// clearRemoteSession 在回合失败或取消后清理本地会话的远端 ACP 绑定，确保重试从干净上下文重建。
+func (h *Host) clearRemoteSession(localSID string) {
+	sid := strings.TrimSpace(localSID)
+	if sid == "" {
+		return
+	}
+	h.persistMu.Lock()
+	defer h.persistMu.Unlock()
+	h.mu.Lock()
+	_, existed := h.remoteSessions[sid]
+	delete(h.remoteSessions, sid)
+	var snap map[string]acpRemoteSessionState
+	path := h.remoteSessionFile
+	if existed && path != "" {
+		snap = h.snapshotRemoteSessionsLocked()
+	}
+	h.mu.Unlock()
+	if existed && path != "" {
+		persistRemoteSessionsAtomic(path, snap)
+	}
+}
+
+// snapshotRemoteSessionsLocked returns a shallow copy of h.remoteSessions while holding h.mu.
+// snapshotRemoteSessionsLocked 在持锁状态下生成远端 ACP 会话绑定表的副本供锁外原子写盘。
+func (h *Host) snapshotRemoteSessionsLocked() map[string]acpRemoteSessionState {
+	out := make(map[string]acpRemoteSessionState, len(h.remoteSessions))
+	for k, v := range h.remoteSessions {
+		out[k] = v
+	}
+	return out
+}
+
+// loadRemoteSessionsFromDisk restores persisted local->remote ACP session bindings from h.remoteSessionFile if present.
+// loadRemoteSessionsFromDisk 启动时从本机缓存文件恢复本地会话到远端 ACP 会话 UUID 的绑定映射。
+func (h *Host) loadRemoteSessionsFromDisk() {
+	if h.remoteSessionFile == "" {
+		return
+	}
+	raw, err := os.ReadFile(h.remoteSessionFile)
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	var doc map[string]acpRemoteSessionState
+	if json.Unmarshal(raw, &doc) != nil || len(doc) == 0 {
+		return
+	}
+	h.mu.Lock()
+	for k, v := range doc {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v.RemoteID) != "" {
+			h.remoteSessions[strings.TrimSpace(k)] = v
+		}
+	}
+	h.mu.Unlock()
+}
+
+// persistRemoteSessionsAtomic atomically writes the local-only ACP session binding map to path.
+// persistRemoteSessionsAtomic 采用 CreateTemp -> Sync -> Close -> Rename 原子写入远端 ACP 会话绑定缓存。
+func persistRemoteSessionsAtomic(path string, snap map[string]acpRemoteSessionState) {
+	if strings.TrimSpace(path) == "" {
+		return
+	}
+	raw, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, "acp_sessions.*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	_ = tmp.Sync()
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(path)
+		if err2 := os.Rename(tmpPath, path); err2 != nil {
+			_ = os.Remove(tmpPath)
+		}
+	}
 }
 
 //endregion -----------------------------------------------------------------
@@ -388,7 +598,11 @@ func (h *Host) ProbeModels(ctx context.Context, profileID string, refresh bool) 
 		}
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	probeTimeout := 20 * time.Second
+	if p.ID == "devin" {
+		probeTimeout = 35 * time.Second
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 
 	discovered, probeErr := h.probeBinaryModels(probeCtx, p, binPath)
@@ -459,7 +673,8 @@ func (h *Host) RunAgent(
 		}
 	}
 
-	cmd := buildACPCommand(binPath, profile.Args)
+	launchArgs := h.resolveLaunchArgs(ctx, profile, binPath)
+	cmd := buildACPCommand(binPath, launchArgs)
 	if strings.TrimSpace(req.WorkingDir) != "" {
 		cmd.Dir = req.WorkingDir
 	}
@@ -467,6 +682,9 @@ func (h *Host) RunAgent(
 		cmd.Env = append(os.Environ(), profile.Env...)
 	}
 	configureSubprocess(cmd)
+
+	stderrBuf := newStderrRingBuffer(64 * 1024)
+	cmd.Stderr = stderrBuf
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -496,30 +714,52 @@ func (h *Host) RunAgent(
 		releaseChildGuard(cmd, guard)
 	}()
 
-	return runACPTurn(ctx, h, profile, modelOverride, stdout, stdin, req, emit, onInteract)
+	turnErr := runACPTurn(ctx, h, profile, modelOverride, stdout, stdin, req, emit, onInteract)
+	if turnErr != nil {
+		if tail := stderrBuf.Tail(600); tail != "" && !strings.Contains(turnErr.Error(), tail) {
+			return fmt.Errorf("%w (stderr: %s)", turnErr, tail)
+		}
+	}
+	return turnErr
 }
 
 // probeBinaryModels starts a short-lived ACP subprocess to inspect available models returned by session/new.
 // probeBinaryModels 拉起短生命周期 ACP 子进程执行握手与 session/new，提取代理返回的可用模型目录。
 func (h *Host) probeBinaryModels(ctx context.Context, profile Profile, binPath string) ([]provider.ModelInfo, error) {
-	cmd := buildACPCommand(binPath, profile.Args)
+	var cliMeta map[string]devinCLIMeta
+	var metaWG sync.WaitGroup
+	if profile.ID == "devin" {
+		metaWG.Add(1)
+		go func() {
+			defer metaWG.Done()
+			cliMeta = fetchDevinCLIMetadata(ctx, profile, binPath)
+		}()
+	}
+
+	launchArgs := h.resolveLaunchArgs(ctx, profile, binPath)
+	cmd := buildACPCommand(binPath, launchArgs)
 	if len(profile.Env) > 0 {
 		cmd.Env = append(os.Environ(), profile.Env...)
 	}
 	configureSubprocess(cmd)
+	stderrBuf := newStderrRingBuffer(64 * 1024)
+	cmd.Stderr = stderrBuf
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		metaWG.Wait()
 		return nil, err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
+		metaWG.Wait()
 		return nil, err
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
+		metaWG.Wait()
 		return nil, err
 	}
 	guard := attachChildGuard(cmd.Process.Pid)
@@ -529,7 +769,228 @@ func (h *Host) probeBinaryModels(ctx context.Context, profile Profile, binPath s
 		releaseChildGuard(cmd, guard)
 	}()
 
-	return probeACPModels(ctx, h, profile, stdout, stdin)
+	models, err := probeACPModels(ctx, h, profile, stdout, stdin, func() map[string]devinCLIMeta {
+		metaWG.Wait()
+		return cliMeta
+	})
+	metaWG.Wait()
+	if err != nil {
+		if tail := stderrBuf.Tail(600); tail != "" && !strings.Contains(err.Error(), tail) {
+			return nil, fmt.Errorf("%w (stderr: %s)", err, tail)
+		}
+	}
+	return models, err
+}
+
+// devinVersionPattern extracts major.minor.patch numeric tuples from "devin --version" output.
+// devinVersionPattern 从 devin --version 输出中提取三段数字版本号以判断是否支持 --process-model in-process。
+var devinVersionPattern = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)`)
+
+// resolveLaunchArgs prepends "--process-model in-process" for Devin CLI >= 3000.13.4 so ACP sessions own their subprocess cleanly.
+// resolveLaunchArgs 为 3000.13.4 及以上版本的 Devin CLI 自动附加 --process-model in-process，避免复用过期后台守护进程。
+func (h *Host) resolveLaunchArgs(ctx context.Context, profile Profile, binPath string) []string {
+	args := append([]string(nil), profile.Args...)
+	if profile.ID != "devin" || len(args) == 0 || args[0] != "acp" {
+		return args
+	}
+	for _, a := range args {
+		if a == "--process-model" || strings.HasPrefix(a, "--process-model=") {
+			return args
+		}
+	}
+	h.mu.RLock()
+	useInProc, cached := h.devinInProcess[binPath]
+	h.mu.RUnlock()
+	if !cached {
+		useInProc = probeDevinSupportsInProcess(ctx, profile, binPath)
+		h.mu.Lock()
+		if h.devinInProcess == nil {
+			h.devinInProcess = make(map[string]bool)
+		}
+		h.devinInProcess[binPath] = useInProc
+		h.mu.Unlock()
+	}
+	if useInProc {
+		return append([]string{"--process-model", "in-process"}, args...)
+	}
+	return args
+}
+
+// probeDevinSupportsInProcess checks "devin --version" and reports whether the binary supports "--process-model in-process" (>= 3000.13.4).
+// probeDevinSupportsInProcess 调用 devin --version 判断当前二进制版本是否达到 3000.13.4 以上。
+func probeDevinSupportsInProcess(ctx context.Context, profile Profile, binPath string) bool {
+	vCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := buildACPCommand(binPath, []string{"--version"})
+	if len(profile.Env) > 0 {
+		cmd.Env = append(os.Environ(), profile.Env...)
+	}
+	configureSubprocess(cmd)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	guard := attachChildGuard(cmd.Process.Pid)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		releaseChildGuard(cmd, guard)
+		if err != nil {
+			return false
+		}
+		return devinVersionAtLeast(out.String(), 3000, 13, 4)
+	case <-vCtx.Done():
+		releaseChildGuard(cmd, guard)
+		return false
+	}
+}
+
+// devinVersionAtLeast compares a "devin --version" string against a minimum (major, minor, patch) tuple.
+// devinVersionAtLeast 将 devin --version 输出文本与指定的三段最低版本号进行比较。
+func devinVersionAtLeast(raw string, minMaj, minMin, minPatch int) bool {
+	m := devinVersionPattern.FindStringSubmatch(raw)
+	if len(m) != 4 {
+		return false
+	}
+	maj, err1 := strconv.Atoi(m[1])
+	min, err2 := strconv.Atoi(m[2])
+	pat, err3 := strconv.Atoi(m[3])
+	if err1 != nil || err2 != nil || err3 != nil {
+		return false
+	}
+	if maj != minMaj {
+		return maj > minMaj
+	}
+	if min != minMin {
+		return min > minMin
+	}
+	return pat >= minPatch
+}
+
+// devinCLIMeta holds context window, max output, and family metadata parsed from "devin models list --format json".
+// devinCLIMeta 保存从 devin models list --format json 解析出的上下文窗口、最大输出与家族名称元数据。
+type devinCLIMeta struct {
+	ContextWindow int
+	MaxOutput     int
+	FamilyLabel   string
+	Free          bool
+}
+
+// fetchDevinCLIMetadata invokes "devin models list --format json" (best effort) to enrich Devin ACP models with context windows.
+// fetchDevinCLIMetadata 尝试执行 devin models list --format json，为 Devin ACP 模型补全真实上下文窗口与最大输出。
+func fetchDevinCLIMetadata(ctx context.Context, profile Profile, binPath string) map[string]devinCLIMeta {
+	cCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	cmd := buildACPCommand(binPath, []string{"models", "list", "--format", "json"})
+	if len(profile.Env) > 0 {
+		cmd.Env = append(os.Environ(), profile.Env...)
+	}
+	configureSubprocess(cmd)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Start(); err != nil {
+		return nil
+	}
+	guard := attachChildGuard(cmd.Process.Pid)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		releaseChildGuard(cmd, guard)
+		if err != nil {
+			return nil
+		}
+		return parseDevinModelsJSON(out.Bytes())
+	case <-cCtx.Done():
+		releaseChildGuard(cmd, guard)
+		return nil
+	}
+}
+
+// parseDevinModelsJSON decodes the JSON output of "devin models list --format json" keyed by model_uid and family slug.
+// parseDevinModelsJSON 解析 devin models list --format json 返回的家族与变体清单，生成按 model_uid 与家族 slug 索引的元数据表。
+func parseDevinModelsJSON(raw []byte) map[string]devinCLIMeta {
+	var doc struct {
+		Families []struct {
+			FamilyLabel string `json:"family_label"`
+			Slug        string `json:"slug"`
+			Variants    []struct {
+				ModelUID         string `json:"model_uid"`
+				Label            string `json:"label"`
+				MaxContextTokens int    `json:"max_context_tokens"`
+				MaxOutputTokens  int    `json:"max_output_tokens"`
+				CostTier         string `json:"cost_tier"`
+			} `json:"variants"`
+		} `json:"families"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Families) == 0 {
+		return nil
+	}
+	info := make(map[string]devinCLIMeta, len(doc.Families)*2)
+	for _, fam := range doc.Families {
+		slug := strings.TrimSpace(fam.Slug)
+		famLabel := strings.TrimSpace(fam.FamilyLabel)
+		trustedFamLabel := ""
+		if famLabel != "" {
+			distinctLabel := false
+			distinctVariant := false
+			for _, v := range fam.Variants {
+				uid := strings.TrimSpace(v.ModelUID)
+				if uid == "" {
+					continue
+				}
+				if !strings.EqualFold(strings.TrimSpace(v.Label), famLabel) {
+					distinctLabel = true
+				}
+				if slug != "" && uid != slug {
+					distinctVariant = true
+				}
+			}
+			if distinctLabel || distinctVariant {
+				trustedFamLabel = famLabel
+			}
+		}
+		minWin := 0
+		minOut := 0
+		allFree := true
+		hasVariant := false
+		for _, v := range fam.Variants {
+			uid := strings.TrimSpace(v.ModelUID)
+			if uid == "" {
+				continue
+			}
+			hasVariant = true
+			isFree := strings.EqualFold(strings.TrimSpace(v.CostTier), "Free")
+			info[uid] = devinCLIMeta{
+				ContextWindow: v.MaxContextTokens,
+				MaxOutput:     v.MaxOutputTokens,
+				FamilyLabel:   trustedFamLabel,
+				Free:          isFree,
+			}
+			if v.MaxContextTokens > 0 && (minWin == 0 || v.MaxContextTokens < minWin) {
+				minWin = v.MaxContextTokens
+			}
+			if v.MaxOutputTokens > 0 && (minOut == 0 || v.MaxOutputTokens < minOut) {
+				minOut = v.MaxOutputTokens
+			}
+			if !isFree {
+				allFree = false
+			}
+		}
+		if slug != "" && hasVariant {
+			if _, exists := info[slug]; !exists && (minWin > 0 || minOut > 0) {
+				info[slug] = devinCLIMeta{
+					ContextWindow: minWin,
+					MaxOutput:     minOut,
+					FamilyLabel:   trustedFamLabel,
+					Free:          allFree,
+				}
+			}
+		}
+	}
+	return info
 }
 
 // defaultProfileModelInfo builds the fallback ModelInfo entry representing one ACP profile when no sub-models are listed.

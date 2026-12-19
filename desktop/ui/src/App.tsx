@@ -46,6 +46,7 @@ import {
   detectPreviewFileKind,
   evaluateFusionReadiness,
   findModelConfig,
+  formatAgentMentionHandle,
   formatTelemetryModelName,
   getFirstReachableModel,
   getModelAvailability,
@@ -61,12 +62,14 @@ import {
   parseGoalCommand,
   resolveEffectiveDefaultModel,
   resolvePreferredEffortForModel,
+  resolveProviderPersonaAvatar,
   toDesktopPrefsDTO,
 } from "../bridge/mappers";
 import { playNotificationSound } from "../component/soundPlayer";
 import type {
   AgentSeat,
   ChatMessage,
+  ChatAttachment,
   ComposerContextChip,
   InterfaceSettings,
   PermissionMode,
@@ -271,6 +274,8 @@ export function App() {
     effort: false,
     permission: false,
   });
+  // Per-session monotonic token preventing stale async Session.Open responses from overwriting newer in-flight sends/retries.
+  const sessionOpenSeqRef = useRef<Map<string, number>>(new Map());
 
   const [workspaces, setWorkspaces] = useState<WorkspaceDTO[]>(() =>
     liveBackend
@@ -315,70 +320,6 @@ export function App() {
   );
   const [focusedAgentId, setFocusedAgentId] = useState<string>("main");
 
-  // Merge customized Default Agent (name + static/GIF avatar #6) & user-defined Fusion identities into Team roster
-  const agents = useMemo<AgentSeat[]>(() => {
-    const customName = prefs.defaultAgentName?.trim() || "Iris";
-    const customAvatar = prefs.defaultAgentAvatar?.trim() || "./image/iris_closeup.png";
-    const hydratedBase: AgentSeat[] = baseAgents.map((ag) =>
-      ag.group === "main"
-        ? {
-            ...ag,
-            name: customName,
-            shortCode: customName.slice(0, 2).toUpperCase(),
-            pack: {
-              ...ag.pack,
-              name: customName,
-              avatarUrl: customAvatar,
-            },
-          }
-        : ag,
-    );
-    const groupAccentMap = new Map(prefs.fusionGroups.map((g) => [g.groupId, g.accent]));
-    const customSeats: AgentSeat[] = prefs.fusionRoleBindings
-      .filter((role) => !role.builtin)
-      .map((role) => {
-        const resolvedModel =
-          role.mode === "pinned"
-            ? role.pinnedModel
-            : role.tier === "L3"
-              ? prefs.fusionLights[0]?.model ?? role.pinnedModel
-              : prefs.fusionWorkers[0]?.model ?? role.pinnedModel;
-        const accent = groupAccentMap.get(role.groupId) ?? "#6C8EE8";
-        return {
-          id: `fusion-${role.roleId}`,
-          group: role.groupId,
-          name: role.label,
-          shortCode: role.label.slice(0, 2).toUpperCase(),
-          roleLabel: role.description || role.label,
-          status: "idle",
-          activity: role.description || `${role.tier} · ${role.mode === "pinned" ? resolvedModel : "Pool"}`,
-          model: resolvedModel,
-          tokensUsed: 0,
-          pack: {
-            id: `pack-${role.roleId}`,
-            name: role.label,
-            author: "Custom Fusion",
-            accent,
-            framing: "half-body",
-            alphaBackground: true,
-            avatarUrl: "",
-            stageUrl: "",
-            stageKind: "image",
-            motionLabel: "Standby",
-          },
-        };
-      });
-    return [...hydratedBase, ...customSeats];
-  }, [
-    baseAgents,
-    prefs.defaultAgentName,
-    prefs.defaultAgentAvatar,
-    prefs.fusionGroups,
-    prefs.fusionRoleBindings,
-    prefs.fusionWorkers,
-    prefs.fusionLights,
-  ]);
-
   const rightOpen = settings.rightOpen !== false;
   const setRightOpen = useCallback(
     (nextOrUpdater: boolean | ((prev: boolean) => boolean)) => {
@@ -390,7 +331,7 @@ export function App() {
       settingsRef.current = merged;
       setSettings(liveBackend ? merged : saveLocalSettings(merged));
       if (liveBackend) {
-        void desktopApi.settings.updateInterface({ rightOpen: nextOpen }).catch(() => {});
+        void desktopApi.settings.updateInterface({ rightOpen: nextOpen }).catch(reportSettingsError);
       }
     },
     [liveBackend],
@@ -409,6 +350,47 @@ export function App() {
     typeof window !== "undefined" ? window.innerWidth : 1440,
   );
 
+  const [settingsAlert, setSettingsAlert] = useState<{
+    message: string;
+    corrupt?: boolean;
+    backupPath?: string;
+  } | null>(null);
+  const reportSettingsError = useCallback((err: unknown) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    setSettingsAlert({
+      message: msg,
+      corrupt: /invalid settings|corrupt/i.test(msg),
+    });
+  }, []);
+  const handleResetCorruptSettings = useCallback(async () => {
+    if (!liveBackend) {
+      setSettingsAlert(null);
+      return;
+    }
+    try {
+      const boot = await desktopApi.settings.resetCorruptSettings();
+      if (boot?.interface) {
+        const mapped = hydrateInterfaceFromGo(boot.interface);
+        settingsRef.current = mapped;
+        setSettings(mapped);
+      }
+      if (boot?.prefs) {
+        setPrefs((prev) => {
+          const merged = mergeDesktopPrefsFromGo(prev, boot.prefs);
+          prefsRef.current = merged;
+          return merged;
+        });
+      }
+      if (boot?.locale?.entries?.length) {
+        const lang = boot.locale.language === "zh-CN" ? "zh-CN" : "en-US";
+        hydrateLocaleCatalog(lang, boot.locale.entries);
+        setLocaleTick((n) => n + 1);
+      }
+      setSettingsAlert(null);
+    } catch (err) {
+      reportSettingsError(err);
+    }
+  }, [liveBackend, reportSettingsError]);
   // Live Go backend metadata (populated only when running in Wails v3 or --desktop-api mode)
   const [appVersion, setAppVersion] = useState<string>("0.1.0-alpha");
   const [dataLocalDir, setDataLocalDir] = useState<string>("");
@@ -887,6 +869,11 @@ export function App() {
                       ...f,
                       content: contentDto.content,
                       originalContent: contentDto.originalContent,
+                      hash: contentDto.hash,
+                      encoding: contentDto.encoding || "utf-8",
+                      hasBom: contentDto.hasBom,
+                      readOnly: contentDto.readOnly,
+                      isBinary: contentDto.isBinary,
                     }
                   : f,
               ),
@@ -1121,6 +1108,13 @@ export function App() {
         if (typeof boot.windowMaximized === "boolean") {
           setWindowMaximized(boot.windowMaximized);
         }
+        if (boot.settingsCorrupt) {
+          setSettingsAlert({
+            message: boot.settingsError || "settings.json is corrupt",
+            corrupt: true,
+            backupPath: boot.settingsBackupPath,
+          });
+        }
         setIrisActive(Boolean(boot.prefs?.aafEnabled));
         setPrefs((prev) => {
           const merged = mergeDesktopPrefsFromGo(prev, boot.prefs);
@@ -1150,14 +1144,20 @@ export function App() {
         setSessions((prev) => {
           const prevById = new Map(prev.map((s) => [s.id, s]));
           return catalogList.map((c, idx) =>
-            mapGoSessionCatalog(c, idx, projectNameByIdRef.current, prevById.get(c.id)),
+            mapGoSessionCatalog(c, idx, projectNameByIdRef.current, prevById.get(c.id), defPerm),
           );
         });
         setOpenTabIds([restoreTarget]);
         setActiveSessionId(restoreTarget);
 
+        const openSeq = (sessionOpenSeqRef.current.get(restoreTarget) ?? 0) + 1;
+        sessionOpenSeqRef.current.set(restoreTarget, openSeq);
         const firstDetail = await desktopApi.session.open(restoreTarget).catch(() => null);
-        if (!cancelled && firstDetail) {
+        if (
+          !cancelled &&
+          firstDetail &&
+          sessionOpenSeqRef.current.get(restoreTarget) === openSeq
+        ) {
           setSessions((prev) =>
             prev.map((s) =>
               s.id === firstDetail.catalog.id
@@ -1166,6 +1166,7 @@ export function App() {
                     projectNameByIdRef.current,
                     INITIAL_AGENTS[0].pack.avatarUrl,
                     s,
+                    defPerm,
                   )
                 : s,
             ),
@@ -1224,7 +1225,7 @@ export function App() {
                 projectId: defaultProj?.id,
               };
           const mappedHistory = catalogList.map((c, idx) =>
-            mapGoSessionCatalog(c, idx + 1, projectNameByIdRef.current, prevById.get(c.id)),
+            mapGoSessionCatalog(c, idx + 1, projectNameByIdRef.current, prevById.get(c.id), defPerm),
           );
           return [draft, ...mappedHistory];
         });
@@ -1465,7 +1466,7 @@ export function App() {
       if (liveBackend) {
         void desktopApi.settings
           .updateInterface({ leftWidth: latest.leftWidth, rightWidth: latest.rightWidth })
-          .catch(() => {});
+          .catch(reportSettingsError);
       } else {
         saveLocalSettings(latest);
       }
@@ -1516,7 +1517,7 @@ export function App() {
     settingsRef.current = next;
     setSettings(next);
     if (liveBackend) {
-      void desktopApi.settings.updateInterface(patch).catch(() => {});
+      void desktopApi.settings.updateInterface(patch).catch(reportSettingsError);
       if (patch.language && patch.language !== prev.language) {
         void desktopApi.settings
           .localeBundle(patch.language)
@@ -1530,69 +1531,225 @@ export function App() {
   };
 
   const updatePrefs = (patch: Partial<RuntimePreferences>) => {
-    setPrefs((prev) => {
-      const merged = { ...prev, ...patch };
-      const next = liveBackend ? merged : saveRuntimePrefs(merged);
-      if (liveBackend) {
-        void desktopApi.settings
-          .updateRuntimePrefs(toDesktopPrefsDTO(next, irisActiveRef.current))
-          .catch(() => {});
-      }
-      if (
-        "defaultModel" in patch ||
-        "defaultEffort" in patch ||
-        "defaultPermission" in patch ||
-        "modelEfforts" in patch ||
-        "disabledModelEfforts" in patch ||
-        "hiddenModels" in patch
-      ) {
-        setSessions((prevSessions) =>
-          prevSessions.map((s) => {
-            if (s.id === "draft-session" && s.messages.length === 0) {
-              const firstHealthy = getFirstReachableModel(providersRef.current, next.hiddenModels);
-              const effectiveModel = firstHealthy
-                ? next.defaultModel || firstHealthy.id
-                : "";
-              const nextModel =
-                draftManualOverrideRef.current.model && s.model
-                  ? s.model
-                  : effectiveModel;
-              const nextEffort = nextModel
-                ? resolvePreferredEffortForModel(
-                    providersRef.current,
-                    nextModel,
-                    next.modelEfforts,
-                    next.defaultEffort,
-                    next.disabledModelEfforts,
-                  )
-                : "";
-              const nextPerm = draftManualOverrideRef.current.permission
-                ? s.permissionMode
-                : mapDefaultPermissionToMode(next.defaultPermission);
-              return { ...s, model: nextModel, effort: nextEffort, permissionMode: nextPerm };
-            }
-            if ("disabledModelEfforts" in patch && s.model && s.model !== "Fusion") {
-              const clamped = resolvePreferredEffortForModel(
-                providersRef.current,
-                s.model,
-                undefined,
-                s.effort,
-                next.disabledModelEfforts,
-              );
-              return clamped !== s.effort ? { ...s, effort: clamped } : s;
-            }
-            return s;
-          }),
-        );
-      }
-      return next;
-    });
+    const merged = { ...prefsRef.current, ...patch };
+    const next = liveBackend ? merged : saveRuntimePrefs(merged);
+    prefsRef.current = next;
+    setPrefs(next);
+
+    if (liveBackend) {
+      void desktopApi.settings
+        .updateRuntimePrefs(toDesktopPrefsDTO(next, irisActiveRef.current))
+        .catch(reportSettingsError);
+    }
+
+    if (
+      "defaultModel" in patch ||
+      "defaultEffort" in patch ||
+      "defaultPermission" in patch ||
+      "modelEfforts" in patch ||
+      "disabledModelEfforts" in patch ||
+      "hiddenModels" in patch
+    ) {
+      setSessions((prevSessions) =>
+        prevSessions.map((s) => {
+          if (s.id === "draft-session" && s.messages.length === 0) {
+            const firstHealthy = getFirstReachableModel(providersRef.current, next.hiddenModels);
+            const effectiveModel = firstHealthy
+              ? next.defaultModel || firstHealthy.id
+              : "";
+            const nextModel =
+              draftManualOverrideRef.current.model && s.model
+                ? s.model
+                : effectiveModel;
+            const nextEffort = nextModel
+              ? resolvePreferredEffortForModel(
+                  providersRef.current,
+                  nextModel,
+                  next.modelEfforts,
+                  next.defaultEffort,
+                  next.disabledModelEfforts,
+                )
+              : "";
+            const nextPerm = draftManualOverrideRef.current.permission
+              ? s.permissionMode
+              : mapDefaultPermissionToMode(next.defaultPermission);
+            return { ...s, model: nextModel, effort: nextEffort, permissionMode: nextPerm };
+          }
+          if ("disabledModelEfforts" in patch && s.model && s.model !== "Fusion") {
+            const clamped = resolvePreferredEffortForModel(
+              providersRef.current,
+              s.model,
+              undefined,
+              s.effort,
+              next.disabledModelEfforts,
+            );
+            return clamped !== s.effort ? { ...s, effort: clamped } : s;
+          }
+          return s;
+        }),
+      );
+    }
   };
 
   const activeSession =
     sessions.find((s) => s.id === activeSessionId) ?? sessions[0];
   const activeFile: WorkspaceFile | null =
     files.find((f) => f.path === activeFilePath) ?? files[0] ?? null;
+
+  // Merge customized Default Agent (name + static/GIF avatar #6), live runtime subagents & Fusion roles into Team roster
+  // with slot-level deduplication per group and 2-tier AI-tan persona avatar resolution (local AAF pack -> built-in closeup).
+  const agents = useMemo<AgentSeat[]>(() => {
+    const customName = prefs.defaultAgentName?.trim() || "Iris";
+    const customAvatar = prefs.defaultAgentAvatar?.trim() || "./image/iris_closeup.png";
+    const installedPacks = aafStatus?.installedPacks;
+    const isFusionSession = activeSession.model.trim().toLowerCase() === "fusion";
+    const effectiveMainModel = isFusionSession
+      ? prefs.fusionMain?.model || activeSession.model
+      : activeSession.model;
+    const hydratedBase: AgentSeat[] = baseAgents.map((ag) =>
+      ag.group === "main"
+        ? {
+            ...ag,
+            name: customName,
+            mentionHandle: formatAgentMentionHandle(customName),
+            shortCode: customName.slice(0, 2).toUpperCase(),
+            status: liveBackend
+              ? activeSession.runState === "working"
+                ? "running"
+                : activeSession.runState === "asking"
+                  ? "asking"
+                  : activeSession.runState === "error"
+                    ? "error"
+                    : "active"
+              : ag.status,
+            model: liveBackend
+              ? formatTelemetryModelName(activeSession.model) || activeSession.model || ag.model
+              : ag.model,
+            tokensUsed: liveBackend
+              ? (activeSession.usage.input || 0) +
+                (activeSession.usage.output || 0) +
+                (activeSession.usage.cacheRead || 0) +
+                (activeSession.usage.cacheWrite || 0)
+              : ag.tokensUsed,
+            pack: {
+              ...ag.pack,
+              name: customName,
+              avatarUrl: customAvatar,
+            },
+          }
+        : {
+            ...ag,
+            mentionHandle: ag.mentionHandle || formatAgentMentionHandle(ag.name),
+          },
+    );
+    const groupAccentMap = new Map(prefs.fusionGroups.map((g) => [g.groupId, g.accent]));
+    const configuredFusionSeats: AgentSeat[] = prefs.fusionRoleBindings
+      .map((role) => {
+        const resolvedModel =
+          role.mode === "pinned"
+            ? role.pinnedModel
+            : role.tier === "L3"
+              ? prefs.fusionLights[0]?.model ?? role.pinnedModel
+              : prefs.fusionWorkers[0]?.model ?? role.pinnedModel;
+        return { role, resolvedModel: (resolvedModel || "").trim() };
+      })
+      .filter(({ role, resolvedModel }) => !role.builtin || (isFusionSession && Boolean(resolvedModel)))
+      .map(({ role, resolvedModel }) => {
+        const accent = groupAccentMap.get(role.groupId) ?? "#6C8EE8";
+        const avatarUrl = resolveProviderPersonaAvatar(resolvedModel, effectiveMainModel, installedPacks);
+        return {
+          id: `fusion-${role.roleId}`,
+          group: role.groupId,
+          name: role.label,
+          mentionHandle: formatAgentMentionHandle(role.label),
+          shortCode: role.label.slice(0, 2).toUpperCase(),
+          roleLabel: role.description || role.label,
+          status: "idle",
+          activity: role.description || `${role.tier} · ${role.mode === "pinned" ? resolvedModel : "Pool"}`,
+          model: resolvedModel,
+          tokensUsed: 0,
+          pack: {
+            id: `pack-${role.roleId}`,
+            name: role.label,
+            author: role.builtin ? "Fusion Roster" : "Custom Fusion",
+            accent,
+            framing: "half-body",
+            alphaBackground: true,
+            avatarUrl,
+            stageUrl: "",
+            stageKind: "image",
+            motionLabel: "Standby",
+          },
+        };
+      });
+
+    // Pair static Fusion templates with live runtime subagents by group so a group never renders ghost duplicates.
+    const templateByGroup = new Map<string, AgentSeat>();
+    for (const tpl of configuredFusionSeats) {
+      if (!templateByGroup.has(tpl.group)) {
+        templateByGroup.set(tpl.group, tpl);
+      }
+    }
+    const rawRuntimeSeats = activeSession.runtimeAgents ?? [];
+    const activeRuntimeGroups = new Set<string>();
+    const mergedRuntimeSeats: AgentSeat[] = rawRuntimeSeats.map((rt) => {
+      activeRuntimeGroups.add(rt.group);
+      const tpl = templateByGroup.get(rt.group);
+      const seatModel = rt.model || tpl?.model || effectiveMainModel;
+      const personaAvatar =
+        resolveProviderPersonaAvatar(seatModel, effectiveMainModel, installedPacks) ||
+        tpl?.pack.avatarUrl ||
+        rt.pack.avatarUrl;
+      const displayName = tpl ? tpl.name : rt.name;
+      const subTitle =
+        tpl && rt.name && rt.name.toLowerCase() !== tpl.name.toLowerCase()
+          ? rt.name
+          : rt.roleLabel || tpl?.roleLabel || "Sub-Agent";
+      return {
+        ...rt,
+        name: displayName,
+        mentionHandle: tpl?.mentionHandle || rt.mentionHandle || formatAgentMentionHandle(displayName),
+        shortCode: tpl?.shortCode || rt.shortCode,
+        roleLabel: subTitle,
+        pack: {
+          ...rt.pack,
+          name: displayName,
+          accent: tpl?.pack.accent ?? rt.pack.accent,
+          avatarUrl: personaAvatar,
+        },
+      };
+    });
+
+    const standbyFusionSeats = configuredFusionSeats.filter(
+      (tpl) => !activeRuntimeGroups.has(tpl.group),
+    );
+    const seenIds = new Set<string>();
+    const combined: AgentSeat[] = [];
+    for (const seat of [...hydratedBase, ...mergedRuntimeSeats, ...standbyFusionSeats]) {
+      if (seenIds.has(seat.id)) continue;
+      seenIds.add(seat.id);
+      combined.push(seat);
+    }
+    return combined;
+  }, [
+    baseAgents,
+    liveBackend,
+    aafStatus?.installedPacks,
+    activeSession.runState,
+    activeSession.model,
+    activeSession.usage.input,
+    activeSession.usage.output,
+    activeSession.usage.cacheRead,
+    activeSession.usage.cacheWrite,
+    activeSession.runtimeAgents,
+    prefs.defaultAgentName,
+    prefs.defaultAgentAvatar,
+    prefs.fusionMain?.model,
+    prefs.fusionGroups,
+    prefs.fusionRoleBindings,
+    prefs.fusionWorkers,
+    prefs.fusionLights,
+  ]);
 
   const rememberLastSession = (sid: string) => {
     const clean = sid && sid !== "draft-session" ? sid : "";
@@ -1601,6 +1758,7 @@ export function App() {
   };
 
   const handleSelectSession = (id: string) => {
+    const isAlreadyActive = id === activeSessionId;
     setActiveSessionId(id);
     rememberLastSession(id);
     if (id !== "draft-session") {
@@ -1610,9 +1768,23 @@ export function App() {
       });
     }
     if (liveBackend && liveSessionIdsRef.current.has(id)) {
+      const existing = sessionsRef.current.find((s) => s.id === id);
+      const hasActiveInflight = Boolean(
+        existing &&
+          (existing.runState === "working" ||
+            existing.runState === "asking" ||
+            existing.messages.some((m) => m.deliveryState === "sending" || m.streaming)),
+      );
+      // Clicking the already-active tab/sidebar item during an in-flight turn must NEVER re-hydrate from disk and clobber live streaming state.
+      if (isAlreadyActive && existing && existing.messages.length > 0 && hasActiveInflight) {
+        return;
+      }
+      const openSeq = (sessionOpenSeqRef.current.get(id) ?? 0) + 1;
+      sessionOpenSeqRef.current.set(id, openSeq);
       void desktopApi.session
         .open(id)
         .then((detail) => {
+          if (sessionOpenSeqRef.current.get(id) !== openSeq) return;
           setSessions((prev) =>
             prev.map((s) =>
               s.id === detail.catalog.id
@@ -1720,13 +1892,46 @@ export function App() {
       .readFile(projId, relPath)
       .then((dto) => {
         loadedFilePathsRef.current.add(fullPath);
-        setFiles((prev) =>
-          prev.map((f) =>
-            f.path === fullPath
-              ? { ...f, content: dto.content, originalContent: dto.originalContent }
-              : f,
-          ),
-        );
+        setFiles((prev) => {
+          const exists = prev.some((f) => f.path === fullPath);
+          if (exists) {
+            return prev.map((f) =>
+              f.path === fullPath
+                ? {
+                    ...f,
+                    content: dto.content,
+                    originalContent: dto.originalContent,
+                    hash: dto.hash,
+                    encoding: dto.encoding || "utf-8",
+                    hasBom: dto.hasBom,
+                    readOnly: dto.readOnly,
+                    isBinary: dto.isBinary,
+                  }
+                : f,
+            );
+          }
+          const fileName = fullPath.split("/").pop() || fullPath;
+          const langGuess = (dto.lang || "text") as WorkspaceFile["lang"];
+          return [
+            ...prev,
+            {
+              path: fullPath,
+              name: fileName,
+              project: projName,
+              lang: langGuess,
+              modified: false,
+              added: 0,
+              removed: 0,
+              content: dto.content,
+              originalContent: dto.originalContent,
+              hash: dto.hash,
+              encoding: dto.encoding || "utf-8",
+              hasBom: dto.hasBom,
+              readOnly: dto.readOnly,
+              isBinary: dto.isBinary,
+            },
+          ];
+        });
       })
       .catch(() => {});
   };
@@ -1779,6 +1984,25 @@ export function App() {
     [activeSession.id],
   );
 
+  // Auto-open the Right Panel Plan tab once when a session receives a structured plan (unless user closed it).
+  const autoOpenedPlanSessionsRef = useRef<Set<string>>(new Set());
+  const activePlanStepCount = activeSession.plan?.steps.length ?? 0;
+  useEffect(() => {
+    const sid = activeSession.id;
+    if (!sid || activePlanStepCount === 0) return;
+    const manuallyClosed = (closedAutoModules[sid] ?? []).includes("plan");
+    if (manuallyClosed || autoOpenedPlanSessionsRef.current.has(sid)) return;
+    autoOpenedPlanSessionsRef.current.add(sid);
+    setRightOpen(true);
+    setActiveRightTabForSession("plan", sid);
+  }, [
+    activeSession.id,
+    activePlanStepCount,
+    closedAutoModules,
+    setRightOpen,
+    setActiveRightTabForSession,
+  ]);
+
   const loadRightFilePayload = useCallback(
     async (mod: Extract<RightPaneModule, { kind: "file" }>) => {
       if (!liveBackend) return;
@@ -1786,7 +2010,9 @@ export function App() {
       try {
         let dto: BinaryFileDTO;
         if (mod.absPath) {
-          dto = await desktopApi.workspace.readPickedFile(mod.absPath);
+          dto = mod.fromChatLink
+            ? await desktopApi.workspace.readChatLinkFile(mod.absPath)
+            : await desktopApi.workspace.readPickedFile(mod.absPath);
         } else if (mod.projectId && mod.relPath) {
           dto = await desktopApi.workspace.readBinaryFile(mod.projectId, mod.relPath);
         } else {
@@ -1835,6 +2061,7 @@ export function App() {
       const sid = activeSession.id;
       const tabId = `browser-${++browserTabSeqRef.current}`;
       const isHttp = /^https?:\/\//i.test(initialUrl);
+      const isLocalHtml = /^file:\/\/\/.*\.html?([?#].*)?$/i.test(initialUrl);
       let label = settings.language === "zh-CN" ? `浏览器 ${browserTabSeqRef.current}` : `Browser ${browserTabSeqRef.current}`;
       if (isHttp) {
         try {
@@ -1843,14 +2070,21 @@ export function App() {
         } catch {
           // Keep default label
         }
+      } else if (isLocalHtml) {
+        const base = initialUrl.replace(/[?#].*$/, "").split("/").filter(Boolean).pop();
+        try {
+          if (base) label = decodeURIComponent(base);
+        } catch {
+          if (base) label = base;
+        }
       }
       const nextMod: RightPaneModule = {
         id: tabId,
         kind: "browser",
         title: label,
         url: initialUrl,
-        loading: isHttp,
-        progress: isHttp ? 18 : 100,
+        loading: isHttp || isLocalHtml,
+        progress: isHttp || isLocalHtml ? 18 : 100,
         closable: true,
       };
       setSessionRightModules((prev) => ({
@@ -2096,12 +2330,77 @@ export function App() {
     [sessions],
   );
 
-  const handleOpenFile = (path: string) => {
-    setActiveFilePath(path);
-    activeFilePathRef.current = path;
+  const resolveAnyWorkspaceProjectPath = (absPath: string): string | null => {
+    const normTarget = absPath.replace(/\\/g, "/").replace(/\/+$/, "");
+    const isWinPath = /^[A-Za-z]:\//.test(normTarget);
+    const cmpTarget = isWinPath ? normTarget.toLowerCase() : normTarget;
+    const candidates: Array<{ name: string; path: string }> = [
+      ...prefsRef.current.projects.map((p) => ({ name: p.name, path: p.path })),
+      ...workspaces.flatMap((ws) => ws.projects.map((p) => ({ name: p.name, path: p.path }))),
+    ];
+    let best: { name: string; rel: string; rootLen: number } | null = null;
+    for (const proj of candidates) {
+      if (!proj.name || !proj.path) continue;
+      const normRoot = proj.path.replace(/\\/g, "/").replace(/\/+$/, "");
+      if (!normRoot) continue;
+      const cmpRoot = isWinPath ? normRoot.toLowerCase() : normRoot;
+      if (cmpTarget.startsWith(`${cmpRoot}/`)) {
+        const rel = normTarget.slice(normRoot.length + 1);
+        if (rel && (!best || normRoot.length > best.rootLen)) {
+          best = { name: proj.name, rel, rootLen: normRoot.length };
+        }
+      }
+    }
+    return best ? `${best.name}/${best.rel}` : null;
+  };
+
+  const handleOpenFile = (
+    rawPath: string,
+    highlightLines?: { start: number; end: number },
+  ) => {
+    const cleanInput = (rawPath || "").trim();
+    if (!cleanInput) return;
+    const isAbsInput = /^[A-Za-z]:[\\/]/.test(cleanInput) || cleanInput.startsWith("/");
+    const resolvedProjectRel = isAbsInput ? resolveAnyWorkspaceProjectPath(cleanInput) : null;
+    const path = resolvedProjectRel ?? cleanInput;
     const fileKind = detectPreviewFileKind(path);
     const isBinaryPreview =
       fileKind === "word" || fileKind === "sheet" || fileKind === "slides" || fileKind === "pdf" || fileKind === "image";
+
+    // External local file (outside registered projects) clicked from chat: open directly in Right Panel preview.
+    if (isAbsInput && !resolvedProjectRel) {
+      const normAbs = cleanInput.replace(/\\/g, "/");
+      const name = normAbs.split("/").filter(Boolean).pop() || cleanInput;
+      const modId = `file-link:${normAbs}`;
+      const mod: Extract<RightPaneModule, { kind: "file" }> = {
+        id: modId,
+        kind: "file",
+        title: name,
+        filePath: cleanInput,
+        absPath: cleanInput,
+        fromChatLink: true,
+        highlightLines,
+        fileKind,
+        closable: true,
+      };
+      const sid = activeSession.id;
+      setSessionRightModules((prev) => {
+        const list = prev[sid] ?? [];
+        const exists = list.some((m) => m.id === modId);
+        return exists
+          ? { ...prev, [sid]: list.map((m) => (m.id === modId ? mod : m)) }
+          : { ...prev, [sid]: [...list, mod] };
+      });
+      setRightOpen(true);
+      setActiveRightTabForSession(modId, sid);
+      if (liveBackend) {
+        void loadRightFilePayload(mod);
+      }
+      return;
+    }
+
+    setActiveFilePath(path);
+    activeFilePathRef.current = path;
     if (!isBinaryPreview) {
       hydrateFileFromDisk(path);
     }
@@ -2119,21 +2418,56 @@ export function App() {
         filePath: path,
         projectId: projId,
         relPath,
+        highlightLines,
         fileKind,
         closable: true,
       };
       const sid = activeSession.id;
       setSessionRightModules((prev) => {
         const list = prev[sid] ?? [];
-        return list.some((m) => m.id === modId) ? prev : { ...prev, [sid]: [...list, mod] };
+        const exists = list.some((m) => m.id === modId);
+        return exists
+          ? { ...prev, [sid]: list.map((m) => (m.id === modId ? mod : m)) }
+          : { ...prev, [sid]: [...list, mod] };
       });
       setRightOpen(true);
       setActiveRightTabForSession(modId, sid);
-      if (liveBackend && projId && relPath && (isBinaryPreview || fileKind === "markdown")) {
+      if (liveBackend && projId && relPath) {
         void loadRightFilePayload(mod);
       }
     }
   };
+
+  const handlePreviewAttachment = useCallback(
+    (att: ChatAttachment) => {
+      const mime = (att.mimeType || "").toLowerCase();
+      let fileKind = detectPreviewFileKind(att.name);
+      if (mime.startsWith("image/")) fileKind = "image";
+      else if (mime.startsWith("video/")) fileKind = "video";
+      else if (mime === "application/pdf") fileKind = "pdf";
+      const modId = `att:${att.name}:${att.sizeLabel}`;
+      const mod: Extract<RightPaneModule, { kind: "file" }> = {
+        id: modId,
+        kind: "file",
+        title: att.name,
+        filePath: att.name,
+        fileKind,
+        inlineAttachment: att,
+        closable: true,
+      };
+      const sid = activeSession.id;
+      setSessionRightModules((prev) => {
+        const list = prev[sid] ?? [];
+        const exists = list.some((m) => m.id === modId);
+        return exists
+          ? { ...prev, [sid]: list.map((m) => (m.id === modId ? mod : m)) }
+          : { ...prev, [sid]: [...list, mod] };
+      });
+      setRightOpen(true);
+      setActiveRightTabForSession(modId, sid);
+    },
+    [activeSession.id, setActiveRightTabForSession],
+  );
 
   const handleOpenInPro = (path: string) => {
     setActiveFilePath(path);
@@ -2178,14 +2512,19 @@ export function App() {
       ),
     );
     if (liveBackend && liveSessionIdsRef.current.has(sid)) {
-      void desktopApi.session
-        .selectModel({
-          sid,
-          modelId: model,
-          effort: nextEffort.toLowerCase(),
-          contextWindow: mc?.contextWindow || 0,
-        })
-        .catch(() => {});
+      const wireModelId =
+        model === "Fusion" ? "Fusion" : canonicalizeModelId(providersRef.current, model);
+      const wireEffort = model === "Fusion" ? activeSession.effort : nextEffort;
+      if (wireModelId) {
+        void desktopApi.session
+          .selectModel({
+            sid,
+            modelId: wireModelId,
+            effort: wireEffort.toLowerCase(),
+            contextWindow: mc?.contextWindow || 0,
+          })
+          .catch(() => {});
+      }
     }
   };
 
@@ -2198,13 +2537,19 @@ export function App() {
       prev.map((s) => (s.id === sid ? { ...s, effort } : s)),
     );
     if (liveBackend && liveSessionIdsRef.current.has(sid)) {
-      void desktopApi.session
-        .selectModel({
-          sid,
-          modelId: activeSession.model,
-          effort: effort.toLowerCase(),
-        })
-        .catch(() => {});
+      const wireModelId =
+        activeSession.model === "Fusion"
+          ? "Fusion"
+          : canonicalizeModelId(providersRef.current, activeSession.model);
+      if (wireModelId) {
+        void desktopApi.session
+          .selectModel({
+            sid,
+            modelId: wireModelId,
+            effort: effort.toLowerCase(),
+          })
+          .catch(() => {});
+      }
     }
   };
 
@@ -2212,7 +2557,8 @@ export function App() {
     path: string,
     content: string,
     formatGo: boolean,
-  ): Promise<string | void> => {
+    opts?: { encoding?: string; forceOverwrite?: boolean },
+  ) => {
     if (!liveBackend) return content;
     const slash = path.indexOf("/");
     if (slash <= 0) return content;
@@ -2220,16 +2566,79 @@ export function App() {
     const relPath = path.slice(slash + 1);
     const projId = projectIdByNameRef.current.get(projName);
     if (!projId || !relPath) return content;
+    const curFile = files.find((f) => f.path === path);
     const res = await desktopApi.workspace.writeFile({
       projectId: projId,
       relPath,
       content,
+      expectedHash: opts?.forceOverwrite ? undefined : curFile?.hash,
+      encoding: opts?.encoding ?? curFile?.encoding,
       formatGo,
     });
+    if (!res.conflict) {
+      setFiles((prev) =>
+        prev.map((f) =>
+          f.path === path
+            ? {
+                ...f,
+                content: res.content,
+                hash: res.hash ?? f.hash,
+                encoding: res.encoding ?? f.encoding,
+              }
+            : f,
+        ),
+      );
+    }
+    return res;
+  };
+
+  const handleReopenFileWithEncoding = async (path: string, encoding: string) => {
+    if (!liveBackend) return null;
+    const slash = path.indexOf("/");
+    if (slash <= 0) return null;
+    const projName = path.slice(0, slash);
+    const relPath = path.slice(slash + 1);
+    const projId = projectIdByNameRef.current.get(projName);
+    if (!projId || !relPath) return null;
+    const dto = await desktopApi.workspace.readFileWithEncoding(projId, relPath, encoding);
     setFiles((prev) =>
-      prev.map((f) => (f.path === path ? { ...f, content: res.content } : f)),
+      prev.map((f) =>
+        f.path === path
+          ? {
+              ...f,
+              content: dto.content,
+              originalContent: dto.originalContent,
+              hash: dto.hash,
+              encoding: dto.encoding || encoding,
+              hasBom: dto.hasBom,
+              readOnly: dto.readOnly,
+              isBinary: dto.isBinary,
+            }
+          : f,
+      ),
     );
-    return res.content;
+    return dto;
+  };
+
+  const handleAcceptDiskVersion = (
+    path: string,
+    diskContent: string,
+    diskHash: string,
+    diskEncoding: string,
+  ) => {
+    setFiles((prev) =>
+      prev.map((f) =>
+        f.path === path
+          ? {
+              ...f,
+              content: diskContent,
+              originalContent: diskContent,
+              hash: diskHash,
+              encoding: diskEncoding || f.encoding,
+            }
+          : f,
+      ),
+    );
   };
 
   const clearPreviewTimer = (sid: string) => {
@@ -2251,7 +2660,110 @@ export function App() {
     const card = targetMsg?.specialCard;
 
     if (resolution === "retried" && card?.kind === "error") {
-      const lastUser = [...sess.messages].reverse().find((m) => m.role === "user");
+      const stripAttachments = optionId === "__retry_text_only__";
+      const lastUserIdx = (() => {
+        for (let i = sess.messages.length - 1; i >= 0; i--) {
+          if (sess.messages[i].role === "user") return i;
+        }
+        return -1;
+      })();
+      const lastUser = lastUserIdx >= 0 ? sess.messages[lastUserIdx] : undefined;
+
+      if (liveBackend && liveSessionIdsRef.current.has(sess.id)) {
+        userStoppedRef.current.delete(sess.id);
+        sessionOpenSeqRef.current.set(sess.id, (sessionOpenSeqRef.current.get(sess.id) ?? 0) + 1);
+        setSessions((prev) =>
+          prev.map((s) => {
+            if (s.id !== sess.id) return s;
+            const trimmedMsgs: ChatMessage[] = [];
+            for (let i = 0; i < s.messages.length; i++) {
+              const m = s.messages[i];
+              if (i === lastUserIdx && m.role === "user") {
+                trimmedMsgs.push({
+                  ...m,
+                  deliveryState: "sending",
+                  attachments: stripAttachments ? undefined : m.attachments,
+                });
+                continue;
+              }
+              if (i > lastUserIdx && (m.failed || m.specialCard?.kind === "error" || m.id === msgId)) {
+                continue;
+              }
+              trimmedMsgs.push(m);
+            }
+            return {
+              ...s,
+              runState: "working",
+              messages: trimmedMsgs,
+            };
+          }),
+        );
+        let retryModelId = sess.model;
+        let retryEffort = sess.effort;
+        if (sess.model === "Fusion") {
+          const readiness = evaluateFusionReadiness(
+            providersRef.current,
+            {
+              fusionMain: prefsRef.current.fusionMain,
+              fusionWorkers: prefsRef.current.fusionWorkers,
+              fusionLights: prefsRef.current.fusionLights,
+              hiddenModels: prefsRef.current.hiddenModels,
+            },
+            settings.language,
+          );
+          retryModelId = readiness.effectiveMainModel || "";
+          retryEffort = readiness.effectiveMainEffort || sess.effort;
+        } else {
+          retryModelId = canonicalizeModelId(providersRef.current, retryModelId);
+        }
+        void desktopApi.session
+          .retry({
+            sid: sess.id,
+            stripAttachments,
+            modelId: retryModelId || undefined,
+            sessionModelId: sess.model === "Fusion" ? "Fusion" : undefined,
+            effort: retryEffort,
+            permissionMode: sess.permissionMode,
+          })
+          .catch((err) => {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            setSessions((prev) =>
+              prev.map((s) =>
+                s.id === sess.id
+                  ? {
+                      ...s,
+                      runState: "error",
+                      messages: [
+                        ...s.messages,
+                        {
+                          id: `retry-err-${Date.now()}`,
+                          role: "assistant",
+                          authorName: "Iris",
+                          modelName: s.model,
+                          avatarUrl: agents[0].pack.avatarUrl,
+                          timestamp: new Date().toTimeString().slice(0, 5),
+                          deliveryState: "failed",
+                          failed: true,
+                          content: "",
+                          specialCard: {
+                            kind: "error",
+                            code: "ERR_RETRY_FAILED",
+                            title: settingsRef.current.language === "zh-CN" ? "重试失败" : "Retry Failed",
+                            body: errMsg,
+                            hasAttachments: card.hasAttachments,
+                            canRetryText: card.canRetryText,
+                            pendingTurn: true,
+                          },
+                        },
+                      ],
+                    }
+                  : s,
+              ),
+            );
+          });
+        return;
+      }
+
       setSessions((prev) =>
         prev.map((s) =>
           s.id === sess.id
@@ -2267,7 +2779,12 @@ export function App() {
         ),
       );
       if (lastUser) {
-        handleSendMessage(lastUser.content, lastUser.attachments, lastUser.contextChips, sess.id);
+        handleSendMessage(
+          lastUser.content,
+          stripAttachments ? undefined : lastUser.attachments,
+          lastUser.contextChips,
+          sess.id,
+        );
       }
       return;
     }
@@ -2276,6 +2793,7 @@ export function App() {
     if (liveBackend && callId && liveSessionIdsRef.current.has(sess.id)) {
       let wireAction = "deny";
       let wireOptionId = optionId ?? "";
+      let wireScope: "once" | "session" | "all_projects" | undefined;
 
       if (card?.kind === "asking") {
         wireAction = resolution === "denied" ? "cancel" : "answer";
@@ -2283,6 +2801,15 @@ export function App() {
         if (wireOptionId === "__allow_once__") {
           wireAction = "approve";
           wireOptionId = "";
+          wireScope = "once";
+        } else if (wireOptionId === "__allow_session__") {
+          wireAction = "approve";
+          wireOptionId = "";
+          wireScope = "session";
+        } else if (wireOptionId === "__allow_all_projects__") {
+          wireAction = "approve";
+          wireOptionId = "";
+          wireScope = "all_projects";
         } else if (wireOptionId === "__allow_always__") {
           wireAction = "approve_always";
           wireOptionId = "";
@@ -2310,6 +2837,7 @@ export function App() {
           callId,
           action: wireAction,
           optionId: wireOptionId,
+          scope: wireScope,
           answers: customAnswer ? { answer: customAnswer } : undefined,
         })
         .catch(() => {});
@@ -2391,7 +2919,7 @@ export function App() {
   const handleQueueMessage = (
     sid: string,
     text: string,
-    attachments?: Array<{ name: string; sizeLabel: string }>,
+    attachments?: ChatAttachment[],
     contextChips?: ComposerContextChip[],
   ) => {
     const now = new Date().toTimeString().slice(0, 5);
@@ -2422,36 +2950,189 @@ export function App() {
   const handleSteerMessage = (
     sid: string,
     text: string,
-    attachments?: Array<{ name: string; sizeLabel: string }>,
+    attachments?: ChatAttachment[],
     contextChips?: ComposerContextChip[],
   ) => {
     userStoppedRef.current.delete(sid);
     clearPreviewTimer(sid);
+    if (!liveBackend || !liveSessionIdsRef.current.has(sid)) {
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === sid
+            ? {
+                ...s,
+                runState: "idle",
+                messages: s.messages.map((m) =>
+                  m.streaming ? { ...m, streaming: false, deliveryState: "delivered" as const } : m,
+                ),
+              }
+            : s,
+        ),
+      );
+      handleSendMessage(text, attachments, contextChips, sid);
+      return;
+    }
+
+    const target = sessionsRef.current.find((s) => s.id === sid) ?? activeSession;
+    let dispatchModelId = target.model;
+    let dispatchEffort = target.effort;
+    if (target.model === "Fusion") {
+      const readiness = evaluateFusionReadiness(
+        providersRef.current,
+        {
+          fusionMain: prefsRef.current.fusionMain,
+          fusionWorkers: prefsRef.current.fusionWorkers,
+          fusionLights: prefsRef.current.fusionLights,
+          hiddenModels: prefsRef.current.hiddenModels,
+        },
+        settings.language,
+      );
+      if (!readiness.ready || !readiness.effectiveMainModel) {
+        return;
+      }
+      dispatchModelId = readiness.effectiveMainModel;
+      dispatchEffort = readiness.effectiveMainEffort || target.effort;
+    } else {
+      const avail = getModelAvailability(
+        providersRef.current,
+        target.model,
+        prefsRef.current.hiddenModels,
+        settings.language,
+      );
+      if (!avail.available) {
+        return;
+      }
+      dispatchModelId = canonicalizeModelId(providersRef.current, dispatchModelId);
+    }
+
+    const cleanChips = contextChips && contextChips.length > 0 ? contextChips : undefined;
+    const contextHeader = cleanChips
+      ? cleanChips
+          .map((c) => {
+            const range =
+              c.startLine <= 0
+                ? ""
+                : c.startLine === c.endLine
+                  ? `#L${c.startLine}`
+                  : `#L${c.startLine}-L${c.endLine}`;
+            return c.snippet
+              ? `[${c.kind === "ask" ? "Ask" : "Ref"} ${c.filePath}${range}]\n\`\`\`${c.lang}\n${c.snippet}\n\`\`\``
+              : `[${c.kind === "ask" ? "Ask" : "Ref"} ${c.filePath}${range}]`;
+          })
+          .join("\n\n")
+      : "";
+    const wireText = contextHeader ? `${contextHeader}\n\n${text}` : text;
+    const now = new Date().toTimeString().slice(0, 5);
+    const goalParsed = parseGoalCommand(text);
+    const displayUserText = goalParsed.isGoal ? goalParsed.goalText || text : text;
+    const nextGoalPatch =
+      goalParsed.isGoal && goalParsed.goalText
+        ? { activeGoal: { text: goalParsed.goalText, updatedAt: now } }
+        : {};
+    const userMsgId = `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const userMsg: ChatMessage = {
+      id: userMsgId,
+      role: "user",
+      authorName: "Ryuji",
+      timestamp: now,
+      deliveryState: "sending",
+      steeringPending: true,
+      backendConfirmed: false,
+      goalMode: goalParsed.isGoal || undefined,
+      goalState: goalParsed.isGoal ? "active" : undefined,
+      content: displayUserText,
+      attachments,
+      contextChips: cleanChips,
+    };
+
+    const proj =
+      (target.projectId
+        ? prefsRef.current.projects.find((p) => p.id === target.projectId)
+        : undefined) ??
+      prefsRef.current.projects.find((p) => p.name === target.project) ??
+      prefsRef.current.projects[0];
+
+    sessionOpenSeqRef.current.set(sid, (sessionOpenSeqRef.current.get(sid) ?? 0) + 1);
     setSessions((prev) =>
       prev.map((s) =>
         s.id === sid
           ? {
               ...s,
-              runState: "idle",
-              messages: s.messages.map((m) =>
-                m.streaming ? { ...m, streaming: false, deliveryState: "delivered" as const } : m,
-              ),
+              ...nextGoalPatch,
+              updatedAgo: "now",
+              messages: [...s.messages, userMsg],
             }
           : s,
       ),
     );
-    if (liveBackend && liveSessionIdsRef.current.has(sid)) {
-      void desktopApi.session
-        .cancel(sid)
-        .catch(() => {})
-        .finally(() => {
-          window.setTimeout(() => {
-            handleSendMessage(text, attachments, contextChips, sid);
-          }, 80);
-        });
-      return;
-    }
-    handleSendMessage(text, attachments, contextChips, sid);
+
+    const wireAttachments =
+      attachments && attachments.length > 0
+        ? attachments.map((a) => ({
+            name: a.name,
+            mimeType: a.mimeType,
+            sizeLabel: a.sizeLabel,
+            dataUrl: a.dataUrl,
+            frames: a.frames,
+            textContent: a.textContent,
+          }))
+        : undefined;
+
+    void desktopApi.session
+      .steer({
+        sid,
+        text: wireText,
+        clientMessageId: userMsgId,
+        attachments: wireAttachments,
+        workingDir: proj?.path ?? "",
+        modelId: dispatchModelId,
+        sessionModelId: target.model === "Fusion" ? "Fusion" : undefined,
+        effort: dispatchEffort.toLowerCase(),
+        permissionMode: target.permissionMode,
+        maxImageSide: prefs.maxImageSide ?? 2048,
+      })
+      .then((ack) => {
+        if (!ack?.accepted) {
+          throw new Error("Backend did not confirm steer delivery.");
+        }
+      })
+      .catch((err) => {
+        const msgText = err instanceof Error ? err.message : String(err);
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === sid
+              ? {
+                  ...s,
+                  runState: "error",
+                  messages: [
+                    ...s.messages.map((m) =>
+                      m.id === userMsgId
+                        ? { ...m, deliveryState: "failed" as const, steeringPending: false }
+                        : m,
+                    ),
+                    {
+                      id: `err-steer-${Date.now()}`,
+                      role: "assistant",
+                      authorName: "Iris",
+                      modelName: s.model,
+                      avatarUrl: agents[0].pack.avatarUrl,
+                      timestamp: new Date().toTimeString().slice(0, 5),
+                      deliveryState: "failed",
+                      failed: true,
+                      content: "",
+                      specialCard: {
+                        kind: "error",
+                        code: "ERR_STEER_FAILED",
+                        title: settingsRef.current.language === "zh-CN" ? "引导发送失败" : "Could Not Steer Turn",
+                        body: msgText,
+                      },
+                    },
+                  ],
+                }
+              : s,
+          ),
+        );
+      });
   };
 
   const handleSendQueuedNow = (sid: string, queueId: string) => {
@@ -2464,7 +3145,7 @@ export function App() {
 
   const handleSendMessage = (
     text: string,
-    attachments?: Array<{ name: string; sizeLabel: string }>,
+    attachments?: ChatAttachment[],
     contextChips?: ComposerContextChip[],
     targetSessionId?: string,
   ) => {
@@ -2572,8 +3253,9 @@ export function App() {
             title: isPlaceholder ? "" : target.title,
             workspaceId: activeWorkspaceIdRef.current || "",
             projectId: proj?.id ?? "",
-            modelId: dispatchModelId,
+            modelId: target.model === "Fusion" ? "Fusion" : dispatchModelId,
             effort: dispatchEffort.toLowerCase(),
+            permissionMode: target.permissionMode,
           });
           sid = detail.catalog.id;
           liveSessionIdsRef.current.add(sid);
@@ -2614,6 +3296,8 @@ export function App() {
           setActiveSessionId(sid);
           rememberLastSession(sid);
         }
+        // Invalidate any older in-flight Session.Open RPC so it can never overwrite this new user turn.
+        sessionOpenSeqRef.current.set(sid, (sessionOpenSeqRef.current.get(sid) ?? 0) + 1);
         // Append user message as "sending" first — DO NOT show Working until Go backend confirms delivery!
         setSessions((prev) =>
           prev.map((s) =>
@@ -2628,12 +3312,28 @@ export function App() {
           ),
         );
         try {
+          const wireAttachments =
+            attachments && attachments.length > 0
+              ? attachments.map((a) => ({
+                  name: a.name,
+                  mimeType: a.mimeType,
+                  sizeLabel: a.sizeLabel,
+                  dataUrl: a.dataUrl,
+                  frames: a.frames,
+                  textContent: a.textContent,
+                }))
+              : undefined;
           const ack = await desktopApi.session.send({
             sid,
             text: wireText,
+            clientMessageId: userMsgId,
+            attachments: wireAttachments,
             workingDir: proj?.path ?? "",
             modelId: dispatchModelId,
+            sessionModelId: target.model === "Fusion" ? "Fusion" : undefined,
             effort: dispatchEffort.toLowerCase(),
+            permissionMode: target.permissionMode,
+            maxImageSide: prefs.maxImageSide ?? 2048,
           });
           if (!ack?.accepted) {
             throw new Error("Backend did not confirm delivery of this turn.");
@@ -2765,24 +3465,31 @@ export function App() {
                   contextPercent: Math.min(100, Math.max(1, Math.round((totalUsed / s.contextWindowTokens) * 100))),
                   lastTps: liveTps,
                   usage: done
-                    ? {
-                        ...s.usage,
-                        input: s.usage.input + promptTokEst,
-                        output: s.usage.output + outTokens,
-                        byModel: {
-                          ...s.usage.byModel,
-                          [s.model]: (s.usage.byModel[s.model] ?? 0) + promptTokEst + outTokens,
-                        },
-                        modelDetails: {
-                          ...s.usage.modelDetails,
-                          [s.model]: {
-                            input: (s.usage.modelDetails[s.model]?.input ?? 0) + promptTokEst,
-                            output: (s.usage.modelDetails[s.model]?.output ?? 0) + outTokens,
-                            cacheWrite: s.usage.modelDetails[s.model]?.cacheWrite ?? null,
-                            cacheRead: s.usage.modelDetails[s.model]?.cacheRead ?? 0,
+                    ? (() => {
+                        const mockUsageModel =
+                          s.model === "Fusion"
+                            ? prefsRef.current.fusionMain?.model || "Gemini 4"
+                            : s.model;
+                        return {
+                          ...s.usage,
+                          input: s.usage.input + promptTokEst,
+                          output: s.usage.output + outTokens,
+                          byModel: {
+                            ...s.usage.byModel,
+                            [mockUsageModel]:
+                              (s.usage.byModel[mockUsageModel] ?? 0) + promptTokEst + outTokens,
                           },
-                        },
-                      }
+                          modelDetails: {
+                            ...s.usage.modelDetails,
+                            [mockUsageModel]: {
+                              input: (s.usage.modelDetails[mockUsageModel]?.input ?? 0) + promptTokEst,
+                              output: (s.usage.modelDetails[mockUsageModel]?.output ?? 0) + outTokens,
+                              cacheWrite: s.usage.modelDetails[mockUsageModel]?.cacheWrite ?? null,
+                              cacheRead: s.usage.modelDetails[mockUsageModel]?.cacheRead ?? 0,
+                            },
+                          },
+                        };
+                      })()
                     : s.usage,
                   speed: {
                     tokensPerSecond: liveTps,
@@ -2951,6 +3658,61 @@ export function App() {
           onChangeMode={handleChangeWorkspaceMode}
           onIrisPopoverOpenChange={setIrisPopoverOpen}
         />
+
+        {settingsAlert && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2 text-[12px]"
+            style={{
+              background: "rgba(209, 59, 75, 0.10)",
+              borderColor: "rgba(209, 59, 75, 0.30)",
+              color: "var(--status-err)",
+            }}
+          >
+            <span className="min-w-0 flex-1 truncate font-medium">
+              {settings.language === "zh-CN"
+                ? `配置文件读写异常：${settingsAlert.message}${settingsAlert.backupPath ? `（已留存备份：${settingsAlert.backupPath}）` : ""}`
+                : `Settings error: ${settingsAlert.message}${settingsAlert.backupPath ? ` (backup: ${settingsAlert.backupPath})` : ""}`}
+            </span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  if (liveBackend) void desktopApi.window.revealPath("datalocal", "");
+                }}
+                className="calm-ctl cursor-pointer rounded-[6px] border px-2.5 py-1 text-[11.5px] font-medium"
+                style={{
+                  background: "var(--bg-card)",
+                  borderColor: "rgba(209, 59, 75, 0.35)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                {settings.language === "zh-CN" ? "打开数据目录" : "Open Data Dir"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleResetCorruptSettings()}
+                className="calm-ctl cursor-pointer rounded-[6px] border px-2.5 py-1 text-[11.5px] font-medium"
+                style={{
+                  background: "var(--bg-card)",
+                  borderColor: "rgba(209, 59, 75, 0.45)",
+                  color: "var(--status-err)",
+                }}
+              >
+                {settings.language === "zh-CN" ? "恢复默认设置" : "Reset Defaults"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsAlert(null)}
+                className="calm-ctl cursor-pointer rounded-[6px] px-1.5 py-1 text-[11.5px]"
+                style={{ color: "var(--text-secondary)" }}
+                aria-label="Dismiss"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
           {/* Layer 0: Full-Workspace Background Wallpaper strictly below Titlebar (clipped to prevent any scrollbar) */}
@@ -3149,6 +3911,8 @@ export function App() {
                 }}
                 compactAt={prefs.compactAt}
                 compactAuto={prefs.compactAuto}
+                maxImageSide={prefs.maxImageSide ?? 2048}
+                maxAttachmentMB={prefs.maxAttachmentMB ?? 20}
                 liveBackend={liveBackend}
                 composerSeed={composerSeed}
                 onClearComposerSeed={() => setComposerSeed("")}
@@ -3194,6 +3958,9 @@ export function App() {
                   setActiveFilePath(path);
                   handleOpenModuleKind("review");
                 }}
+                onOpenLocalFile={handleOpenFile}
+                onOpenInEmbeddedBrowser={handleAddBrowserTab}
+                onPreviewAttachment={handlePreviewAttachment}
                 onResolveSpecialCard={handleResolveSpecialCard}
                 onOpenTeamPanel={() => {
                   setRightOpen(true);
@@ -3208,12 +3975,18 @@ export function App() {
                 onChangeModel={handleChangeSessionModel}
                 onChangeEffort={handleChangeSessionEffort}
                 onChangePermission={(permissionMode) => {
-                  if (activeSession.id === "draft-session") {
+                  const sid = activeSession.id;
+                  if (sid === "draft-session") {
                     draftManualOverrideRef.current.permission = true;
                   }
                   setSessions((prev) =>
-                    prev.map((s) => (s.id === activeSession.id ? { ...s, permissionMode } : s)),
+                    prev.map((s) => (s.id === sid ? { ...s, permissionMode } : s)),
                   );
+                  if (liveBackend && liveSessionIdsRef.current.has(sid)) {
+                    void desktopApi.session
+                      .selectModel({ sid, modelId: "", permissionMode })
+                      .catch(() => {});
+                  }
                 }}
                 onChangeProject={(projectId, projectName) =>
                   handleChangeSessionProject(activeSession.id, projectId, projectName)
@@ -3230,6 +4003,8 @@ export function App() {
               codingPrefs={prefs.coding}
               onUpdateFileContent={handleUpdateFileContent}
               onSaveFile={handleSaveFile}
+              onReopenEncoding={liveBackend ? handleReopenFileWithEncoding : undefined}
+              onAcceptDiskVersion={handleAcceptDiskVersion}
               onFormatFile={liveBackend ? handleFormatFile : undefined}
               onAttachContextChip={handleAttachContextChip}
             />
@@ -3270,6 +4045,8 @@ export function App() {
                 }}
                 compactAt={prefs.compactAt}
                 compactAuto={prefs.compactAuto}
+                maxImageSide={prefs.maxImageSide ?? 2048}
+                maxAttachmentMB={prefs.maxAttachmentMB ?? 20}
                 workspaceMode={settings.workspaceMode}
                 activeTab={effectiveRightTab}
                 modules={effectiveRightModules}
@@ -3329,6 +4106,9 @@ export function App() {
                 onOpenLocalFileDialog={liveBackend ? () => void handleOpenLocalFileDialog() : undefined}
                 onOpenModuleKind={handleOpenModuleKind}
                 onRetryLoadFile={(mod) => void loadRightFilePayload(mod)}
+                onSubmitMarkdownComments={(_filePath, formattedPrompt) => {
+                  handleSendMessage(formattedPrompt);
+                }}
                 onCollapse={() => setRightOpen(false)}
                 onFocusAgent={setFocusedAgentId}
                 onMentionAgent={(tag) => {
@@ -3336,8 +4116,10 @@ export function App() {
                   if (settings.workspaceMode === "pro") {
                     setActiveRightTabForSession("chat");
                   }
+                  setFocusComposerTick((n) => n + 1);
                 }}
                 onSelectFile={handleOpenFile}
+                onPreviewAttachment={handlePreviewAttachment}
                 onOpenInPro={handleOpenInPro}
                 onOpenProviderSettings={() => openSettingsAt("providers")}
                 onOpenFusionSettings={() => openSettingsAt("fusion")}
@@ -3348,12 +4130,18 @@ export function App() {
                 onChangeModel={handleChangeSessionModel}
                 onChangeEffort={handleChangeSessionEffort}
                 onChangePermission={(permissionMode) => {
-                  if (activeSession.id === "draft-session") {
+                  const sid = activeSession.id;
+                  if (sid === "draft-session") {
                     draftManualOverrideRef.current.permission = true;
                   }
                   setSessions((prev) =>
-                    prev.map((s) => (s.id === activeSession.id ? { ...s, permissionMode } : s)),
+                    prev.map((s) => (s.id === sid ? { ...s, permissionMode } : s)),
                   );
+                  if (liveBackend && liveSessionIdsRef.current.has(sid)) {
+                    void desktopApi.session
+                      .selectModel({ sid, modelId: "", permissionMode })
+                      .catch(() => {});
+                  }
                 }}
                 onChangeProject={(projectId, projectName) =>
                   handleChangeSessionProject(activeSession.id, projectId, projectName)
@@ -3657,6 +4445,26 @@ export function App() {
           isNativeWails
             ? async () => {
                 const picked = await desktopApi.window.pickDirectory("Select Project Folder");
+                if (!picked || picked.cancelled || !picked.path) return null;
+                return picked.path;
+              }
+            : undefined
+        }
+        onPickFfmpegFile={
+          isNativeWails
+            ? async () => {
+                const picked = await desktopApi.window.pickFile({
+                  title:
+                    settings.language === "zh-CN"
+                      ? "选择本地 FFmpeg 可执行文件"
+                      : "Select Local FFmpeg Executable",
+                  filters: [
+                    {
+                      displayName: "FFmpeg Executable (ffmpeg.exe; *.exe)",
+                      pattern: "ffmpeg.exe;*.exe",
+                    },
+                  ],
+                });
                 if (!picked || picked.cancelled || !picked.path) return null;
                 return picked.path;
               }
@@ -4207,28 +5015,51 @@ export function App() {
                   type="button"
                   onClick={async () => {
                     const el = globalCtxMenu.targetEl;
-                    if (el) {
-                      try {
-                        const clip = await navigator.clipboard.readText();
-                        if (clip) {
-                          const start = el.selectionStart ?? el.value.length;
-                          const end = el.selectionEnd ?? el.value.length;
-                          const nextVal = el.value.slice(0, start) + clip + el.value.slice(end);
-                          const proto =
-                            el instanceof HTMLTextAreaElement
-                              ? HTMLTextAreaElement.prototype
-                              : HTMLInputElement.prototype;
-                          Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(el, nextVal);
-                          el.focus();
-                          const caret = start + clip.length;
-                          el.setSelectionRange(caret, caret);
-                          el.dispatchEvent(new Event("input", { bubbles: true }));
-                        }
-                      } catch {
-                        // Ignore clipboard denial.
-                      }
-                    }
                     setGlobalCtxMenu(null);
+                    if (!el) return;
+                    let pastedText = "";
+                    try {
+                      pastedText = await navigator.clipboard.readText();
+                    } catch {
+                      // Clipboard may contain an image instead of plain text; inspect binary items below.
+                    }
+                    try {
+                      if (pastedText) {
+                        const start = el.selectionStart ?? el.value.length;
+                        const end = el.selectionEnd ?? el.value.length;
+                        const nextVal = el.value.slice(0, start) + pastedText + el.value.slice(end);
+                        const proto =
+                          el instanceof HTMLTextAreaElement
+                            ? HTMLTextAreaElement.prototype
+                            : HTMLInputElement.prototype;
+                        Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(el, nextVal);
+                        el.focus({ preventScroll: true });
+                        const caret = start + pastedText.length;
+                        el.setSelectionRange(caret, caret);
+                        el.dispatchEvent(new Event("input", { bubbles: true }));
+                      } else if (typeof navigator !== "undefined" && typeof navigator.clipboard?.read === "function") {
+                        const clipItems = await navigator.clipboard.read();
+                        const pastedImages: File[] = [];
+                        for (const item of clipItems) {
+                          const imgType = item.types.find((tp) => tp.startsWith("image/"));
+                          if (!imgType) continue;
+                          const blob = await item.getType(imgType);
+                          const ext = imgType.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "png";
+                          pastedImages.push(
+                            new File([blob], `clipboard-${Date.now()}.${ext}`, { type: imgType }),
+                          );
+                        }
+                        if (pastedImages.length > 0) {
+                          window.dispatchEvent(
+                            new CustomEvent("witty-paste-files", { detail: { files: pastedImages } }),
+                          );
+                        }
+                      }
+                    } catch {
+                      // Ignore clipboard read denial.
+                    } finally {
+                      window.requestAnimationFrame(() => el.focus({ preventScroll: true }));
+                    }
                   }}
                   className="calm-ctl flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left"
                   style={{ color: "var(--text-body)" }}

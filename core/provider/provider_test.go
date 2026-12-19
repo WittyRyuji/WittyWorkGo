@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -844,6 +845,77 @@ func TestFactorySuffixAndPrefixConsensusSpecLookup(t *testing.T) {
 	}
 	if _, ok := LookupBuiltinSpec("auto"); ok {
 		t.Fatalf("expected bare 'auto' to return false")
+	}
+}
+
+// TestSecretBoxLegacyMigrationAndConcurrentInit verifies legacy KEK v1 master.key blobs migrate transparently to KEK v2
+// and concurrent NewSecretBox calls on a fresh directory all derive the exact same master key.
+// TestSecretBoxLegacyMigrationAndConcurrentInit 验证旧版 KEK v1 主密钥可无感升级至 KEK v2，且并发初始化绝不互相覆盖主密钥。
+func TestSecretBoxLegacyMigrationAndConcurrentInit(t *testing.T) {
+	// 1. Seed a legacy v1 master.key sealed with deriveLegacyHostWrapKey.
+	migDir := t.TempDir()
+	absMig, err := filepath.Abs(migDir)
+	if err != nil {
+		t.Fatalf("Abs: %v", err)
+	}
+	kekV1, err := deriveLegacyHostWrapKey(absMig)
+	if err != nil {
+		t.Fatalf("deriveLegacyHostWrapKey: %v", err)
+	}
+	var legacyMaster [aes256KeySize]byte
+	for i := range legacyMaster {
+		legacyMaster[i] = byte(i + 17)
+	}
+	legacyBlob, err := sealAESGCM(kekV1, legacyMaster[:], masterKeyWrapPurpose)
+	if err != nil {
+		t.Fatalf("seal v1 master: %v", err)
+	}
+	keyPath := filepath.Join(absMig, masterKeyFileName)
+	if err := os.WriteFile(keyPath, legacyBlob, 0o600); err != nil {
+		t.Fatalf("write legacy master.key: %v", err)
+	}
+
+	box1, err := NewSecretBox(migDir)
+	if err != nil {
+		t.Fatalf("NewSecretBox migrating v1: %v", err)
+	}
+	if !bytes.Equal(box1.masterKey[:], legacyMaster[:]) {
+		t.Fatalf("migrated master key mismatch")
+	}
+	// Verify master.key on disk was re-sealed under KEK v2.
+	migratedDisk, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatalf("read migrated master.key: %v", err)
+	}
+	kekV2, err := deriveHostWrapKey(absMig)
+	if err != nil {
+		t.Fatalf("deriveHostWrapKey: %v", err)
+	}
+	if raw, err := unsealAESGCM(kekV2, migratedDisk, masterKeyWrapPurposeV2); err != nil || !bytes.Equal(raw, legacyMaster[:]) {
+		t.Fatalf("expected master.key re-sealed with KEK v2, got err=%v", err)
+	}
+
+	// 2. Concurrent initialization on a fresh directory must converge on a single master key.
+	raceDir := t.TempDir()
+	const workers = 12
+	boxes := make([]*SecretBox, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			boxes[idx], errs[idx] = NewSecretBox(raceDir)
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d NewSecretBox error: %v", i, errs[i])
+		}
+		if !bytes.Equal(boxes[i].masterKey[:], boxes[0].masterKey[:]) {
+			t.Fatalf("worker %d observed diverged master key", i)
+		}
 	}
 }
 

@@ -517,8 +517,8 @@ export function SessionAgentFlow({
         >
           {groups.length}{" "}
           {lang === "zh-CN"
-            ? "团队 · 双击 Iris 折叠/展开全部"
-            : "teams · double-click Iris to toggle all"}
+            ? `团队 · 双击 ${mainAgent.name || "Iris"} 折叠/展开全部`
+            : `teams · double-click ${mainAgent.name || "Iris"} to toggle all`}
         </span>
         {isCustomViewport && (
           <button

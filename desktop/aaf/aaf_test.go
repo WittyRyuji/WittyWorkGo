@@ -126,7 +126,7 @@ func TestBridgeProbeEmitAndRedaction(t *testing.T) {
 			mu.Unlock()
 		},
 	})
-	defer func() { _ = b.Close() }()
+	defer func() { _ = Close(b) }()
 
 	st := b.Probe(context.Background())
 	if st.ServiceState != StateOnline {
@@ -140,7 +140,7 @@ func TestBridgeProbeEmitAndRedaction(t *testing.T) {
 		t.Fatalf("Status JSON leaked secret Bearer token: %s", string(encoded))
 	}
 
-	b.EmitSessionState(context.Background(), "aaaa-bbbb-cccc", "working", "Phase 3", "Streaming")
+	EmitSessionState(b, context.Background(), "aaaa-bbbb-cccc", "working", "Phase 3", "Streaming")
 	mu.Lock()
 	evCount := len(gotEvents)
 	authHdr := gotAuth
@@ -154,7 +154,7 @@ func TestBridgeProbeEmitAndRedaction(t *testing.T) {
 	if offSt.ServiceState != StateUnconfigured || offSt.Enabled {
 		t.Fatalf("SetEnabled(false) = %+v, want unconfigured", offSt)
 	}
-	b.EmitSessionState(context.Background(), "aaaa-bbbb-cccc", "done", "Phase 3", "Done")
+	EmitSessionState(b, context.Background(), "aaaa-bbbb-cccc", "done", "Phase 3", "Done")
 	mu.Lock()
 	evCountAfterOff := len(gotEvents)
 	mu.Unlock()
@@ -172,7 +172,7 @@ func TestBridgeErrorAndMissingStates(t *testing.T) {
 		Mode:            ModeAuto,
 		DefaultPathFunc: func() string { return missingPath },
 	})
-	defer func() { _ = b.Close() }()
+	defer func() { _ = Close(b) }()
 
 	if st := b.Probe(context.Background()); st.ServiceState != StateUnconfigured {
 		t.Fatalf("auto missing runtime.json = %q, want unconfigured", st.ServiceState)
@@ -190,10 +190,10 @@ func TestBridgeErrorAndMissingStates(t *testing.T) {
 
 	// Heartbeat starts and stops cleanly without leaking goroutines.
 	ctx, cancel := context.WithCancel(context.Background())
-	b.StartHeartbeat(ctx, 15*time.Millisecond)
+	StartHeartbeat(b, ctx, 15*time.Millisecond)
 	time.Sleep(35 * time.Millisecond)
 	cancel()
-	if err := b.Close(); err != nil {
+	if err := Close(b); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 }
@@ -207,7 +207,7 @@ func TestBridgeConfigureAndConfigSavedHook(t *testing.T) {
 		Mode:            ModeAuto,
 		DefaultPathFunc: func() string { return missingPath },
 	})
-	defer func() { _ = b.Close() }()
+	defer func() { _ = Close(b) }()
 
 	if st := b.Status(); st.Enabled || st.ServiceState != StateUnconfigured {
 		t.Fatalf("initial Status = %+v", st)
@@ -216,7 +216,7 @@ func TestBridgeConfigureAndConfigSavedHook(t *testing.T) {
 	var saveCalls int
 	var savedEnabled bool
 	var savedMode, savedPath string
-	b.SetConfigSavedHook(func(enabled bool, mode, customPath string) {
+	SetConfigSavedHook(b, func(enabled bool, mode, customPath string) {
 		saveCalls++
 		savedEnabled = enabled
 		savedMode = mode
@@ -224,7 +224,7 @@ func TestBridgeConfigureAndConfigSavedHook(t *testing.T) {
 	})
 
 	// Configure must NOT echo back to onConfigSaved.
-	cfgSt := b.Configure(context.Background(), true, ModeCustom, missingPath)
+	cfgSt := Configure(b, context.Background(), true, ModeCustom, missingPath)
 	if !cfgSt.Enabled || cfgSt.Mode != ModeCustom || cfgSt.ServiceState != StateError || saveCalls != 0 {
 		t.Fatalf("Configure = (%+v, saveCalls=%d)", cfgSt, saveCalls)
 	}
@@ -240,6 +240,37 @@ func TestBridgeConfigureAndConfigSavedHook(t *testing.T) {
 	}
 	if defPath := DefaultRuntimePath(); defPath == "" {
 		t.Fatalf("expected non-empty DefaultRuntimePath on active OS")
+	}
+}
+
+// TestDiscoverLocalPacksAndConfinedAvatar verifies read-only scanning of AAF cache/packs avatar.toml
+// and strict traversal-resistant avatar path resolution.
+// TestDiscoverLocalPacksAndConfinedAvatar 验证本机 AAF 形象包只读扫描及防路径穿越头像解析。
+func TestDiscoverLocalPacksAndConfinedAvatar(t *testing.T) {
+	base := t.TempDir()
+	packDir := filepath.Join(base, "cache", "gpt-chan", "1.0.0")
+	if err := os.MkdirAll(packDir, 0o700); err != nil {
+		t.Fatalf("mkdir pack: %v", err)
+	}
+	manifest := "schema_version = \"1.0\"\n\n[meta]\n  id = \"gpt-chan\"\n  name = \"GPT娘\"\n  version = \"1.0.0\"\n"
+	if err := os.WriteFile(filepath.Join(packDir, "avatar.toml"), []byte(manifest), 0o600); err != nil {
+		t.Fatalf("write avatar.toml: %v", err)
+	}
+	previewPath := filepath.Join(packDir, "preview.png")
+	if err := os.WriteFile(previewPath, []byte("\x89PNG\r\n\x1a\nfake"), 0o600); err != nil {
+		t.Fatalf("write preview.png: %v", err)
+	}
+
+	packs := DiscoverLocalPacks(base)
+	if len(packs) != 1 || packs[0].ID != "gpt-chan" || packs[0].AvatarURL != "/aaf-pack/gpt-chan/avatar" {
+		t.Fatalf("DiscoverLocalPacks = %+v, want 1 gpt-chan pack", packs)
+	}
+	resolved, ok := ResolveLocalPackAvatar(base, "gpt-chan")
+	if !ok || resolved == "" {
+		t.Fatalf("ResolveLocalPackAvatar(gpt-chan) = (%q, %v), want ok", resolved, ok)
+	}
+	if _, bad := ResolveLocalPackAvatar(base, "../etc"); bad {
+		t.Fatalf("traversal packID must be rejected")
 	}
 }
 

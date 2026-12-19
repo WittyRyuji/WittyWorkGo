@@ -649,4 +649,591 @@ func TestAGYEffortVariantFoldingAndWireDispatch(t *testing.T) {
 	}
 }
 
+// TestDevinConfigOptionsProbeAndTurn verifies Devin ACP configOptions model discovery, fusion-* filtering,
+// per-model thought_level probing, scratch session/delete cleanup, and runtime session/set_config_option dispatch.
+// TestDevinConfigOptionsProbeAndTurn 验证 Devin ACP 的 configOptions 模型探测、fusion-* 过滤、按模型探测 thought_level、
+// 临时会话删除清理，以及运行期通过 session/set_config_option 切换模型和思考档位。
+func TestDevinConfigOptionsProbeAndTurn(t *testing.T) {
+	prof := PresetDevin()
+	host := New(Config{Profiles: []Profile{prof}})
+
+	// Helper to build a fake Devin ACP server over io.Pipe.
+	startFakeDevin := func(t *testing.T) (
+		toServerW *io.PipeWriter,
+		fromServerR *io.PipeReader,
+		done <-chan struct{},
+		getState func() (sawElicitation bool, probeCWD string, setConfigs []acpSessionSetConfigOptionParams, setModelCalled bool, deletedSession string),
+	) {
+		t.Helper()
+		c2sR, c2sW := io.Pipe()
+		s2cR, s2cW := io.Pipe()
+		doneCh := make(chan struct{})
+
+		var sawElicit bool
+		var gotCWD string
+		var setCalls []acpSessionSetConfigOptionParams
+		var sawSetModel bool
+		var delSess string
+
+		modelChoices := []map[string]any{
+			{
+				"value": "claude-opus-4-6",
+				"name":  "Claude Opus 4.6 Medium",
+				"_meta": map[string]any{"cognition.ai/supportsImages": true},
+			},
+			{
+				"value": "mock-text-only",
+				"name":  "Mock Text-Only",
+				"_meta": map[string]any{"cognition.ai/supportsImages": false},
+			},
+			{
+				"value": "fast-plain",
+				"name":  "Fast Plain",
+			},
+			{
+				"value": "fusion-claude-opus-4-6-swe-1-5",
+				"name":  "Fusion Opus + SWE",
+			},
+		}
+		buildConfigOpts := func(modelVal, thoughtVal string) []map[string]any {
+			opts := []map[string]any{
+				{
+					"id":           "model",
+					"category":     "model",
+					"currentValue": modelVal,
+					"options":      modelChoices,
+				},
+			}
+			switch modelVal {
+			case "claude-opus-4-6":
+				if thoughtVal == "" {
+					thoughtVal = "medium"
+				}
+				opts = append(opts, map[string]any{
+					"id":           "thought_level",
+					"category":     "thought_level",
+					"currentValue": thoughtVal,
+					"options": []map[string]any{
+						{"value": "none", "name": "None"},
+						{"value": "low", "name": "Low"},
+						{"value": "medium", "name": "Medium"},
+						{"value": "high", "name": "High"},
+						{"value": "max", "name": "Max"},
+					},
+				})
+			case "mock-text-only":
+				if thoughtVal == "" {
+					thoughtVal = "medium"
+				}
+				opts = append(opts, map[string]any{
+					"id":           "thought_level",
+					"category":     "thought_level",
+					"currentValue": thoughtVal,
+					"options": []map[string]any{
+						{"value": "low", "name": "Low"},
+						{"value": "medium", "name": "Medium"},
+						{"value": "high", "name": "High"},
+					},
+				})
+			}
+			return opts
+		}
+
+		go func() {
+			defer close(doneCh)
+			defer func() { _ = s2cW.Close() }()
+			dec := json.NewDecoder(c2sR)
+			enc := json.NewEncoder(s2cW)
+			curModel := "claude-opus-4-6"
+			curThought := "medium"
+			for {
+				var req struct {
+					JSONRPC string          `json:"jsonrpc"`
+					ID      any             `json:"id"`
+					Method  string          `json:"method"`
+					Params  json.RawMessage `json:"params"`
+				}
+				if err := dec.Decode(&req); err != nil {
+					return
+				}
+				switch req.Method {
+				case "initialize":
+					var p acpInitializeParams
+					if json.Unmarshal(req.Params, &p) == nil && p.ClientCapabilities != nil && p.ClientCapabilities.Elicitation != nil {
+						sawElicit = true
+					}
+					_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": 1}})
+				case "session/new":
+					var p acpSessionNewParams
+					_ = json.Unmarshal(req.Params, &p)
+					gotCWD = p.CWD
+					_ = enc.Encode(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      req.ID,
+						"result": map[string]any{
+							"sessionId":     "devin-sess-1",
+							"configOptions": buildConfigOpts(curModel, curThought),
+						},
+					})
+				case "session/set_config_option":
+					var p acpSessionSetConfigOptionParams
+					_ = json.Unmarshal(req.Params, &p)
+					setCalls = append(setCalls, p)
+					switch p.ConfigID {
+					case "model":
+						curModel = p.Value
+						curThought = "medium"
+					case "thought_level":
+						curThought = p.Value
+					}
+					_ = enc.Encode(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      req.ID,
+						"result": map[string]any{
+							"configOptions": buildConfigOpts(curModel, curThought),
+						},
+					})
+				case "session/set_model":
+					sawSetModel = true
+					_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
+				case "session/delete":
+					var p acpSessionDeleteParams
+					_ = json.Unmarshal(req.Params, &p)
+					delSess = p.SessionID
+					_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
+				case "session/prompt":
+					_ = enc.Encode(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": "devin-sess-1",
+							"update": map[string]any{
+								"sessionUpdate": "agent_message_chunk",
+								"content":       map[string]any{"type": "text", "text": curModel + "@" + curThought},
+							},
+						},
+					})
+					_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+					return
+				}
+			}
+		}()
+
+		return c2sW, s2cR, doneCh, func() (bool, string, []acpSessionSetConfigOptionParams, bool, string) {
+			return sawElicit, gotCWD, setCalls, sawSetModel, delSess
+		}
+	}
+
+	// 1. Verify probeACPModels against Devin configOptions + CLI metadata enrichment.
+	c2sW, s2cR, doneCh, getState := startFakeDevin(t)
+	cliMeta := map[string]devinCLIMeta{
+		"claude-opus-4-6": {ContextWindow: 1000000, MaxOutput: 128000, FamilyLabel: "Claude Opus 4.6"},
+		"mock-text-only":  {ContextWindow: 400000, MaxOutput: 65536, FamilyLabel: "Mock Text-Only"},
+	}
+	probed, err := probeACPModels(context.Background(), host, prof, s2cR, c2sW, func() map[string]devinCLIMeta {
+		return cliMeta
+	})
+	_ = c2sW.Close()
+	<-doneCh
+	if err != nil {
+		t.Fatalf("probeACPModels(devin) error = %v", err)
+	}
+	sawElicit, probeCWD, _, _, delSess := getState()
+	if !sawElicit {
+		t.Fatalf("expected initialize clientCapabilities.elicitation.form to be sent")
+	}
+	if !strings.HasSuffix(filepath.ToSlash(probeCWD), "wittycode-devin-probe") {
+		t.Fatalf("expected isolated scratch CWD for devin probe, got %q", probeCWD)
+	}
+	if delSess != "devin-sess-1" {
+		t.Fatalf("expected session/delete on devin-sess-1, got %q", delSess)
+	}
+	if len(probed) != 3 {
+		t.Fatalf("probed devin models = %d (fusion-* must be filtered), got %+v", len(probed), probed)
+	}
+	byID := make(map[string]provider.ModelInfo, len(probed))
+	for _, m := range probed {
+		byID[m.NativeID] = m
+	}
+
+	opus := byID["claude-opus-4-6"]
+	if opus.DisplayName != "Claude Opus 4.6" || opus.Caps.ContextWindow != 1000000 || opus.Caps.MaxOutput != 128000 || !opus.Caps.Images {
+		t.Fatalf("unexpected opus model info: %+v", opus)
+	}
+	if opus.Caps.DefaultEffort != provider.EffortMedium || len(opus.Caps.Efforts) != 5 || opus.Caps.Efforts[0] != provider.EffortOff || opus.Caps.Efforts[4] != provider.EffortMax {
+		t.Fatalf("unexpected opus efforts: %+v (default=%q)", opus.Caps.Efforts, opus.Caps.DefaultEffort)
+	}
+
+	textOnly := byID["mock-text-only"]
+	if textOnly.Caps.Images {
+		t.Fatalf("expected mock-text-only supportsImages=false to be preserved")
+	}
+	if textOnly.Caps.ContextWindow != 400000 || len(textOnly.Caps.Efforts) != 3 || textOnly.Caps.DefaultEffort != provider.EffortMedium {
+		t.Fatalf("unexpected mock-text-only model info: %+v", textOnly)
+	}
+
+	plain := byID["fast-plain"]
+	if len(plain.Caps.Efforts) != 0 || plain.Caps.DefaultEffort != provider.EffortDefault {
+		t.Fatalf("expected model without thought_level to keep empty Efforts, got %+v", plain.Caps)
+	}
+
+	// Verify cold-start disk cache seeding preserves Devin's explicit Images=false and empty Efforts verbatim.
+	seededHost := New(Config{Profiles: []Profile{prof}})
+	seeded := seededHost.SeedCachedModels("devin", probed)
+	if len(seeded) != 3 || seeded[1].Caps.Images || len(seeded[2].Caps.Efforts) != 0 {
+		t.Fatalf("SeedCachedModels(devin) clobbered explicit capabilities: %+v", seeded)
+	}
+
+	// 2. Verify runACPTurn negotiates model + clamped thought_level via session/set_config_option (not session/set_model).
+	c2sW2, s2cR2, doneCh2, getState2 := startFakeDevin(t)
+	var outText string
+	err = runACPTurn(
+		context.Background(),
+		host,
+		prof,
+		"mock-text-only",
+		s2cR2,
+		c2sW2,
+		provider.Request{
+			ModelID:  "acp:devin:mock-text-only",
+			Effort:   provider.EffortXHigh, // Must clamp to high for mock-text-only.
+			Messages: []provider.Message{{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "hi"}}}},
+		},
+		func(d provider.ModelData) error {
+			if d.Kind == provider.DataTextDone {
+				outText = d.Text
+			}
+			return nil
+		},
+		nil,
+	)
+	_ = c2sW2.Close()
+	<-doneCh2
+	if err != nil {
+		t.Fatalf("runACPTurn(devin mock-text-only) error = %v", err)
+	}
+	_, _, setCalls2, sawSetModel2, _ := getState2()
+	if sawSetModel2 {
+		t.Fatalf("Devin configOptions session must not call session/set_model")
+	}
+	if len(setCalls2) != 2 || setCalls2[0].ConfigID != "model" || setCalls2[0].Value != "mock-text-only" ||
+		setCalls2[1].ConfigID != "thought_level" || setCalls2[1].Value != "high" {
+		t.Fatalf("unexpected set_config_option calls: %+v", setCalls2)
+	}
+	if outText != "mock-text-only@high" {
+		t.Fatalf("runACPTurn(devin mock-text-only) text = %q, want mock-text-only@high", outText)
+	}
+
+	// 3. Verify EffortOff maps to Devin's wire value "none" even when model is already currentValue.
+	c2sW3, s2cR3, doneCh3, getState3 := startFakeDevin(t)
+	var outText3 string
+	err = runACPTurn(
+		context.Background(),
+		host,
+		prof,
+		"claude-opus-4-6",
+		s2cR3,
+		c2sW3,
+		provider.Request{
+			ModelID:  "acp:devin:claude-opus-4-6",
+			Effort:   provider.EffortOff,
+			Messages: []provider.Message{{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "hi"}}}},
+		},
+		func(d provider.ModelData) error {
+			if d.Kind == provider.DataTextDone {
+				outText3 = d.Text
+			}
+			return nil
+		},
+		nil,
+	)
+	_ = c2sW3.Close()
+	<-doneCh3
+	if err != nil {
+		t.Fatalf("runACPTurn(devin opus off) error = %v", err)
+	}
+	_, _, setCalls3, _, _ := getState3()
+	if len(setCalls3) != 1 || setCalls3[0].ConfigID != "thought_level" || setCalls3[0].Value != "none" {
+		t.Fatalf("expected single thought_level=none call, got %+v", setCalls3)
+	}
+	if outText3 != "claude-opus-4-6@none" {
+		t.Fatalf("runACPTurn(devin opus off) text = %q, want claude-opus-4-6@none", outText3)
+	}
+}
+
+// TestDevinCLIMetadataAndVersionHelpers verifies Devin CLI JSON parsing, slug fallback, display-name cleanup, and version gating.
+// TestDevinCLIMetadataAndVersionHelpers 验证 Devin CLI 模型 JSON 解析、家族 slug 回退、显示名清洗与版本号比较逻辑。
+func TestDevinCLIMetadataAndVersionHelpers(t *testing.T) {
+	rawJSON := []byte(`{
+		"families": [
+			{
+				"slug": "claude-opus-4-6",
+				"family_label": "Claude Opus 4.6",
+				"variants": [
+					{"model_uid": "claude-opus-4-6-1m", "label": "Claude Opus 4.6 1M", "max_context_tokens": 1000000, "max_output_tokens": 128000, "cost_tier": "premium"},
+					{"model_uid": "claude-opus-4-6", "label": "Claude Opus 4.6", "max_context_tokens": 200000, "max_output_tokens": 64000, "cost_tier": "high"}
+				]
+			},
+			{
+				"slug": "claude-opus",
+				"family_label": "Claude Opus",
+				"variants": [
+					{"model_uid": "claude-opus-legacy", "label": "Claude Opus Legacy", "max_context_tokens": 128000, "max_output_tokens": 16384}
+				]
+			}
+		]
+	}`)
+
+	meta := parseDevinModelsJSON(rawJSON)
+	if got := lookupDevinCLIMeta("claude-opus-4-6-1m", meta); got.ContextWindow != 1000000 || got.MaxOutput != 128000 || got.FamilyLabel != "Claude Opus 4.6" {
+		t.Fatalf("exact lookup claude-opus-4-6-1m = %+v", got)
+	}
+	// Unknown variant sharing family prefix falls back to the longest matching slug ("claude-opus-4-6", not "claude-opus").
+	if got := lookupDevinCLIMeta("claude-opus-4-6-fast", meta); got.ContextWindow != 200000 || got.MaxOutput != 64000 || got.FamilyLabel != "Claude Opus 4.6" {
+		t.Fatalf("longest slug fallback = %+v", got)
+	}
+
+	// cleanDevinDisplayName strips redundant trailing default effort but preserves genuine family labels.
+	effs := []provider.Effort{provider.EffortLow, provider.EffortMedium, provider.EffortHigh}
+	if got := cleanDevinDisplayName("claude-opus-4-6", "Claude Opus 4.6 Medium", effs, provider.EffortMedium, "Claude Opus 4.6"); got != "Claude Opus 4.6" {
+		t.Fatalf("cleanDevinDisplayName strip = %q, want Claude Opus 4.6", got)
+	}
+	if got := cleanDevinDisplayName("special-high", "Special High", effs, provider.EffortHigh, "Special High"); got != "Special High" {
+		t.Fatalf("cleanDevinDisplayName family preserve = %q, want Special High", got)
+	}
+
+	// devinVersionAtLeast parses calendar-style devin CLI version strings accurately.
+	cases := []struct {
+		raw  string
+		want bool
+	}{
+		{"devin 3000.17.21", true},
+		{"3000.13.4", true},
+		{"devin 3000.13.3", false},
+		{"devin 2999.99.99", false},
+		{"unknown", false},
+	}
+	for _, tc := range cases {
+		if got := devinVersionAtLeast(tc.raw, 3000, 13, 4); got != tc.want {
+			t.Fatalf("devinVersionAtLeast(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+
+	// extractACPPromptBlocks must emit raw base64 (never data:...;base64, prefix) and mimeType for ACP images.
+	imgDataURL := "data:image/png;base64,iVBORw0KGgo="
+	blocks := extractACPPromptBlocks(provider.Request{
+		Messages: []provider.Message{{
+			Role: provider.RoleUser,
+			Parts: []provider.Part{
+				{Kind: provider.PartText, Text: "inspect"},
+				{Kind: provider.PartImage, Image: &provider.ImagePart{DataURL: imgDataURL}},
+			},
+		}},
+	})
+	if len(blocks) != 2 || blocks[1].Type != "image" || blocks[1].MimeType != "image/png" || blocks[1].Data != "iVBORw0KGgo=" {
+		t.Fatalf("extractACPPromptBlocks image = %+v, want raw base64 iVBORw0KGgo=", blocks)
+	}
+}
+
+// TestACPPromptHistoryAndRemoteSessionMapping verifies cross-model history injection on fresh session/new,
+// zero duplication when resumed, and strict localSessionId -> remoteAcpSessionId isolation across switches.
+// TestACPPromptHistoryAndRemoteSessionMapping 验证新会话跨模型历史注入、恢复会话防重复注入及本地/远端会话 ID 严格隔离映射。
+func TestACPPromptHistoryAndRemoteSessionMapping(t *testing.T) {
+	multiTurnReq := provider.Request{
+		Instructions: "Be concise.",
+		Messages: []provider.Message{
+			{
+				Role: provider.RoleUser,
+				Parts: []provider.Part{
+					{Kind: provider.PartText, Text: "Describe this GIF"},
+					{Kind: provider.PartImage, Image: &provider.ImagePart{MimeType: "image/png", Data: []byte{1, 2, 3}}},
+				},
+			},
+			{
+				Role: provider.RoleAssistant,
+				Parts: []provider.Part{
+					{Kind: provider.PartText, Text: "It shows Taiga waving."},
+				},
+			},
+			{
+				Role: provider.RoleUser,
+				Parts: []provider.Part{
+					{Kind: provider.PartText, Text: "Can you see our previous chat?"},
+				},
+			},
+		},
+	}
+
+	freshBlocks := buildACPPromptBlocks(multiTurnReq, true)
+	if len(freshBlocks) != 4 {
+		t.Fatalf("fresh session prompt blocks = %d, want 4 (history preamble + historical image header + historical image + current user)", len(freshBlocks))
+	}
+	if !strings.Contains(freshBlocks[0].Text, "Be concise.") ||
+		!strings.Contains(freshBlocks[0].Text, "Describe this GIF") ||
+		!strings.Contains(freshBlocks[0].Text, "1 image attachment(s)") ||
+		!strings.Contains(freshBlocks[0].Text, "It shows Taiga waving.") {
+		t.Fatalf("fresh history preamble missing prior context: %q", freshBlocks[0].Text)
+	}
+	if freshBlocks[2].Type != "image" || freshBlocks[2].MimeType != "image/png" || freshBlocks[2].Data == "" {
+		t.Fatalf("fresh session must preserve recent historical image as real ACP image block, got %+v", freshBlocks[2])
+	}
+	if freshBlocks[3].Text != "Can you see our previous chat?" {
+		t.Fatalf("fresh current prompt = %q", freshBlocks[3].Text)
+	}
+
+	resumedBlocks := buildACPPromptBlocks(multiTurnReq, false)
+	if len(resumedBlocks) != 1 || resumedBlocks[0].Text != "Can you see our previous chat?" {
+		t.Fatalf("resumed session must send only latest user turn without duplicate history, got %+v", resumedBlocks)
+	}
+
+	// Verify Host remote session binding matches only same profile + cwd + priorMsgCount and survives restart via RemoteSessionFile.
+	cacheFile := filepath.Join(t.TempDir(), "acp_sessions.json")
+	h := New(Config{RemoteSessionFile: cacheFile})
+	if _, ok := h.lookupRemoteSession("local-sid-1", "antigravity", "/repo", 0); ok {
+		t.Fatalf("empty host must not return a remote session")
+	}
+	h.saveRemoteSession("local-sid-1", "antigravity", "/repo", "remote-uuid-aaa", 2)
+	if rid, ok := h.lookupRemoteSession("local-sid-1", "antigravity", "/repo", 2); !ok || rid != "remote-uuid-aaa" {
+		t.Fatalf("same profile/cwd/count lookup = (%q, %v), want (remote-uuid-aaa, true)", rid, ok)
+	}
+	restarted := New(Config{RemoteSessionFile: cacheFile})
+	if rid, ok := restarted.lookupRemoteSession("local-sid-1", "antigravity", "/repo", 2); !ok || rid != "remote-uuid-aaa" {
+		t.Fatalf("restarted host must recover persisted remote ACP session binding, got (%q, %v)", rid, ok)
+	}
+	// Switching to another ACP profile or having an intervening non-ACP turn (priorMsgCount=4) MUST invalidate reuse.
+	if _, ok := h.lookupRemoteSession("local-sid-1", "devin", "/repo", 2); ok {
+		t.Fatalf("different ACP profile must not reuse antigravity remote session")
+	}
+	if _, ok := h.lookupRemoteSession("local-sid-1", "antigravity", "/repo", 4); ok {
+		t.Fatalf("intervening turn (priorMsgCount mismatch) must invalidate stale remote session")
+	}
+	h.clearRemoteSession("local-sid-1")
+	if _, ok := h.lookupRemoteSession("local-sid-1", "antigravity", "/repo", 2); ok {
+		t.Fatalf("cleared session must not be returned")
+	}
+
+	// Verify matchPermissionOption resolves Allow/Deny cleanly even when an ACP server omits option.Kind.
+	noKindReq := acpPermissionParams{
+		Options: []struct {
+			OptionID string `json:"optionId"`
+			Name     string `json:"name"`
+			Kind     string `json:"kind"`
+		}{
+			{OptionID: "opt-allow", Name: "Allow"},
+			{OptionID: "opt-deny", Name: "Deny"},
+		},
+	}
+	if got := matchPermissionOption(noKindReq, provider.ActionApprove); got != "opt-allow" {
+		t.Fatalf("matchPermissionOption(Approve, noKind) = %q, want opt-allow", got)
+	}
+	if got := matchPermissionOption(noKindReq, provider.ActionDeny); got != "opt-deny" {
+		t.Fatalf("matchPermissionOption(Deny, noKind) = %q, want opt-deny", got)
+	}
+}
+
+// TestACPUpdateDecodesToolContentArrayAndPlanEntries verifies tool_call_update with array-shaped content
+// never fails JSON unmarshal (preventing stuck Running steps) and native ACP plan updates forward cleanly.
+// TestACPUpdateDecodesToolContentArrayAndPlanEntries 验证含数组格式 content 的 tool_call_update 正常解码并回传输出，且原生 ACP plan 更新能正确转发给前端计划面板。
+func TestACPUpdateDecodesToolContentArrayAndPlanEntries(t *testing.T) {
+	var collected []provider.ModelData
+	em := provider.NewEmitter("acp:antigravity", func(d provider.ModelData) error {
+		collected = append(collected, d)
+		return nil
+	})
+	var metrics acpTurnMetrics
+
+	toolDoneJSON := []byte(`{
+		"sessionId": "s-1",
+		"update": {
+			"sessionUpdate": "tool_call_update",
+			"toolCallId": "call-read-1",
+			"kind": "read",
+			"title": "File AGENTS.md",
+			"status": "completed",
+			"content": [
+				{"type": "content", "content": {"type": "text", "text": "# AGENTS.md\nHello"}}
+			]
+		}
+	}`)
+	var upd1 acpSessionUpdateParams
+	if err := json.Unmarshal(toolDoneJSON, &upd1); err != nil {
+		t.Fatalf("unmarshal tool_call_update with array content failed: %v", err)
+	}
+	if err := applyACPUpdate(em, upd1, &metrics); err != nil {
+		t.Fatalf("applyACPUpdate(tool_call_update) failed: %v", err)
+	}
+
+	planJSON := []byte(`{
+		"sessionId": "s-1",
+		"update": {
+			"sessionUpdate": "plan",
+			"entries": [
+				{"content": "Audit storage", "priority": "high", "status": "completed"},
+				{"content": "Fix ACP protocol", "priority": "high", "status": "in_progress"}
+			]
+		}
+	}`)
+	var upd2 acpSessionUpdateParams
+	if err := json.Unmarshal(planJSON, &upd2); err != nil {
+		t.Fatalf("unmarshal plan update failed: %v", err)
+	}
+	if err := applyACPUpdate(em, upd2, &metrics); err != nil {
+		t.Fatalf("applyACPUpdate(plan) failed: %v", err)
+	}
+
+	var gotTool, gotPlan *provider.ToolProgress
+	for _, ev := range collected {
+		if ev.Kind != provider.DataToolProgress || ev.ToolProgress == nil {
+			continue
+		}
+		if ev.ToolProgress.CallID == "call-read-1" {
+			gotTool = ev.ToolProgress
+		}
+		if ev.ToolProgress.CallID == "acp:plan" {
+			gotPlan = ev.ToolProgress
+		}
+	}
+	if gotTool == nil || gotTool.Status != "completed" || !strings.Contains(gotTool.Output, "# AGENTS.md") {
+		t.Fatalf("tool_call_update progress = %+v, want completed with decoded content output", gotTool)
+	}
+	if gotPlan == nil || gotPlan.Name != "plan" || !strings.Contains(string(gotPlan.Input), "Fix ACP protocol") {
+		t.Fatalf("plan progress = %+v, want acp:plan with entries input", gotPlan)
+	}
+}
+
+// TestDecodeACPToolContentTextUTF8SafeTruncation verifies 16 KiB truncation aligns to UTF-8 rune boundaries without corrupting CJK runes.
+// TestDecodeACPToolContentTextUTF8SafeTruncation 验证 16 KiB 截断严格对齐 UTF-8 字符边界，不会腰斩中文字符产生乱码。
+func TestDecodeACPToolContentTextUTF8SafeTruncation(t *testing.T) {
+	// 6000 CJK runes = 18000 bytes (> 16384 bytes; 16384 % 3 == 1, right inside a 3-byte rune).
+	longCJK := strings.Repeat("汉", 6000)
+	cases := []json.RawMessage{
+		func() json.RawMessage {
+			b, _ := json.Marshal(map[string]any{"type": "text", "text": longCJK})
+			return b
+		}(),
+		func() json.RawMessage {
+			b, _ := json.Marshal([]map[string]any{{"type": "text", "text": longCJK}})
+			return b
+		}(),
+	}
+	for i, raw := range cases {
+		got := decodeACPToolContentText(raw)
+		if !strings.HasSuffix(got, "\n… (truncated)") {
+			t.Fatalf("case %d: expected truncated suffix, got len=%d", i, len(got))
+		}
+		prefix := strings.TrimSuffix(got, "\n… (truncated)")
+		if len(prefix) > 16384 {
+			t.Fatalf("case %d: prefix exceeded 16384 bytes: %d", i, len(prefix))
+		}
+		if len(prefix)%3 != 0 {
+			t.Fatalf("case %d: prefix cut mid-CJK rune: len=%d", i, len(prefix))
+		}
+		for _, r := range prefix {
+			if r != '汉' {
+				t.Fatalf("case %d: corrupted UTF-8 rune found: %U", i, r)
+			}
+		}
+	}
+}
+
 //endregion -----------------------------------------------------------------

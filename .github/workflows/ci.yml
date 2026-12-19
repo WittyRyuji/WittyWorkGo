@@ -51,6 +51,56 @@ jobs:
       - name: Verify go.mod cleanliness
         run: go mod verify
 
+      - name: Run static repository audit (AST, DAG, Wails surface, WITTY_KIND, temp/ manifest)
+        env:
+          CGO_ENABLED: "0"
+        run: go run scripts/audit_repo.go
+
+  frontend-and-desktop:
+    name: Frontend & Windows Desktop (-tags desktop)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          lfs: true
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: desktop/ui/package-lock.json
+
+      - name: Install frontend dependencies & check TypeScript + unit tests + Vite bundle
+        working-directory: desktop/ui
+        shell: pwsh
+        run: |
+          npm ci
+          npx tsc --noEmit
+          node --import ./bridge/test-loader.mjs --test bridge/bridge.test.mjs
+          npm run build
+
+      - name: Vet and build Windows desktop binary (-tags desktop, CGO_ENABLED=0)
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+          WITTYCODE_OFFLINE: "1"
+        run: |
+          go vet -tags desktop ./...
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          go build -tags desktop -trimpath -ldflags="-s -w -H=windowsgui" -o dist/wittyworkgo-windows-amd64.exe .
+
+      - name: Run static audit with -allow-dist
+        shell: pwsh
+        run: go run scripts/audit_repo.go -allow-dist
+
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

@@ -15,6 +15,7 @@ package desktop
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,7 +23,71 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+
+	"wittycode/desktop/service"
 )
+
+// pickerTestWindowStub simulates native OS file picker authorization in desktop package tests.
+// pickerTestWindowStub 在 desktop 集成测试中模拟原生系统文件选择框的显式授权。
+type pickerTestWindowStub struct {
+	pickedFile string
+}
+
+// Minimize is a no-op in tests.
+// Minimize 在单测中为空操作。
+func (s *pickerTestWindowStub) Minimize() {}
+
+// ToggleMaximize returns false in tests.
+// ToggleMaximize 在单测中返回 false。
+func (s *pickerTestWindowStub) ToggleMaximize() bool { return false }
+
+// Close is a no-op in tests.
+// Close 在单测中为空操作。
+func (s *pickerTestWindowStub) Close() {}
+
+// StartResize is a no-op in tests.
+// StartResize 在单测中为空操作。
+func (s *pickerTestWindowStub) StartResize(string) {}
+
+// SetTaskbarBadge is a no-op in tests.
+// SetTaskbarBadge 在单测中为空操作。
+func (s *pickerTestWindowStub) SetTaskbarBadge(int) {}
+
+// PickDirectory returns cancelled in this stub.
+// PickDirectory 在此桩中返回取消。
+func (s *pickerTestWindowStub) PickDirectory(string) (string, bool, error) { return "", true, nil }
+
+// PickFile returns the configured test file path.
+// PickFile 返回测试预设的选中文件路径。
+func (s *pickerTestWindowStub) PickFile(string, []string) (string, bool, error) {
+	return s.pickedFile, false, nil
+}
+
+// ConfirmAction returns false (Fail-Closed) in this stub unless explicitly overridden.
+// ConfirmAction 在此单测桩中默认返回 false（Fail-Closed 拦截）。
+func (s *pickerTestWindowStub) ConfirmAction(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+
+// RevealPath is a no-op in tests.
+// RevealPath 在单测中为空操作。
+func (s *pickerTestWindowStub) RevealPath(string) error { return nil }
+
+// OpenURL is a no-op in tests.
+// OpenURL 在单测中为空操作。
+func (s *pickerTestWindowStub) OpenURL(string) error { return nil }
+
+// SyncEmbeddedBrowser is a no-op in tests.
+// SyncEmbeddedBrowser 在单测中为空操作。
+func (s *pickerTestWindowStub) SyncEmbeddedBrowser(service.EmbeddedBrowserSyncReq) error { return nil }
+
+// EmbeddedBrowserNav is a no-op in tests.
+// EmbeddedBrowserNav 在单测中为空操作。
+func (s *pickerTestWindowStub) EmbeddedBrowserNav(string, string) error { return nil }
+
+// CloseEmbeddedBrowserTab is a no-op in tests.
+// CloseEmbeddedBrowserTab 在单测中为空操作。
+func (s *pickerTestWindowStub) CloseEmbeddedBrowserTab(string) error { return nil }
 
 // region Shell Assembly & Lifecycle Tests ----------------------------------
 
@@ -80,9 +145,16 @@ func TestAssetHandlerWallpaperAndTraversal(t *testing.T) {
 		"index.html": {Data: []byte("<!doctype html><html><body>WittyWorkGo</body></html>")},
 		"app.js":     {Data: []byte("console.log('ok');")},
 	}
+	srcPNG := filepath.Join(t.TempDir(), "hero.png")
+	pngBytes := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00}
+	if err := os.WriteFile(srcPNG, pngBytes, 0o600); err != nil {
+		t.Fatalf("write png: %v", err)
+	}
+	winStub := &pickerTestWindowStub{pickedFile: srcPNG}
 	app, err := NewApp(Config{
 		DataRoot:    root,
 		DistFS:      distFS,
+		Window:      winStub,
 		AAFPathFunc: func() string { return filepath.Join(t.TempDir(), "none.json") },
 	})
 	if err != nil {
@@ -90,12 +162,13 @@ func TestAssetHandlerWallpaperAndTraversal(t *testing.T) {
 	}
 	defer func() { _ = app.Close() }()
 
-	srcPNG := filepath.Join(t.TempDir(), "hero.png")
-	pngBytes := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00}
-	if err := os.WriteFile(srcPNG, pngBytes, 0o600); err != nil {
-		t.Fatalf("write png: %v", err)
+	if _, err := app.Services.Settings.ImportWallpaper(context.Background(), srcPNG); err == nil {
+		t.Fatalf("expected unpicked ImportWallpaper rejected by picker allowlist")
 	}
-	wp, err := app.Services.Settings.ImportWallpaper(srcPNG)
+	if _, err := app.Services.Window.PickFile(service.FilePickReq{Title: "Wallpaper"}); err != nil {
+		t.Fatalf("PickFile: %v", err)
+	}
+	wp, err := app.Services.Settings.ImportWallpaper(context.Background(), srcPNG)
 	if err != nil {
 		t.Fatalf("ImportWallpaper: %v", err)
 	}
@@ -123,11 +196,14 @@ func TestAssetHandlerWallpaperAndTraversal(t *testing.T) {
 		}
 	}
 
-	// 3. Embedded distFS serves static files and SPA fallback.
+	// 3. Embedded distFS serves static files and SPA fallback with strict CSP.
 	spaRec := httptest.NewRecorder()
 	handler.ServeHTTP(spaRec, httptest.NewRequest(http.MethodGet, "/session/demo", nil))
 	if spaRec.Code != http.StatusOK || !strings.Contains(spaRec.Body.String(), "WittyWorkGo") {
 		t.Fatalf("SPA fallback = (%d, %q)", spaRec.Code, spaRec.Body.String())
+	}
+	if csp := spaRec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "object-src 'none'") {
+		t.Fatalf("expected strict CSP on SPA HTML response, got %q", csp)
 	}
 }
 
@@ -152,9 +228,13 @@ func TestAAFPersistenceAvatarAssetsAndLaunchStub(t *testing.T) {
 	app1.AAF.SetEnabled(context.Background(), false)
 	_ = app1.Close()
 
+	srcGIF := filepath.Join(t.TempDir(), "iris.gif")
+	_ = os.WriteFile(srcGIF, []byte("GIF89a\x01\x00\x01\x00"), 0o600)
+	winStub2 := &pickerTestWindowStub{pickedFile: srcGIF}
 	app2, err := NewApp(Config{
 		DataRoot:    root,
 		AppVersion:  "0.1.0-persist",
+		Window:      winStub2,
 		AAFPathFunc: func() string { return missingAAF },
 	})
 	if err != nil {
@@ -167,9 +247,10 @@ func TestAAFPersistenceAvatarAssetsAndLaunchStub(t *testing.T) {
 	}
 
 	// 2. /avatar/* serves imported avatar with nosniff and rejects non-GET methods.
-	srcGIF := filepath.Join(t.TempDir(), "iris.gif")
-	_ = os.WriteFile(srcGIF, []byte("GIF89a\x01\x00\x01\x00"), 0o600)
-	av, err := app2.Services.Settings.ImportAvatar(srcGIF)
+	if _, err := app2.Services.Window.PickFile(service.FilePickReq{Title: "Avatar"}); err != nil {
+		t.Fatalf("PickFile avatar: %v", err)
+	}
+	av, err := app2.Services.Settings.ImportAvatar(context.Background(), srcGIF)
 	if err != nil {
 		t.Fatalf("ImportAvatar: %v", err)
 	}
@@ -191,6 +272,96 @@ func TestAAFPersistenceAvatarAssetsAndLaunchStub(t *testing.T) {
 			t.Fatalf("expected headless Launch to return ErrNativeDesktopDisabled")
 		}
 	}
+}
+
+// TestDataRootSingleInstanceLockAndUnifiedCredRoot verifies A8/H4+D7: a second concurrent NewApp on the same DataRoot
+// fails with ErrDataRootLocked until Close releases .lock, and master.key never splits from legacy models.json.
+// TestDataRootSingleInstanceLockAndUnifiedCredRoot 验证 H4/D7 回归：同 DataRoot 双实例并发启动被独占锁拦截，关闭后恢复，且凭据根目录绝不分裂。
+func TestDataRootSingleInstanceLockAndUnifiedCredRoot(t *testing.T) {
+	root := t.TempDir()
+	// Pre-create legacy models.json at root without master.key -> unified decision must place master.key in root too.
+	if err := os.WriteFile(filepath.Join(root, "models.json"), []byte(`{"customModels":[]}`), 0o600); err != nil {
+		t.Fatalf("seed legacy models.json: %v", err)
+	}
+	missingAAF := filepath.Join(t.TempDir(), "absent-aaf.json")
+	app1, err := NewApp(Config{
+		DataRoot:    root,
+		AppVersion:  "0.1.0-lock",
+		AAFPathFunc: func() string { return missingAAF },
+	})
+	if err != nil {
+		t.Fatalf("NewApp #1: %v", err)
+	}
+
+	// Verify master.key was created alongside legacy models.json at root (not split into auth/master.key).
+	if _, err := os.Stat(filepath.Join(root, "master.key")); err != nil {
+		t.Fatalf("expected unified credential root to place master.key beside legacy models.json: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "auth", "master.key")); !os.IsNotExist(err) {
+		t.Fatalf("credential root split: unexpected auth/master.key created alongside legacy root models.json")
+	}
+
+	// Concurrent second instance against the same DataRoot MUST fail immediately with ErrDataRootLocked.
+	if app2, err2 := NewApp(Config{
+		DataRoot:    root,
+		AppVersion:  "0.1.0-lock",
+		AAFPathFunc: func() string { return missingAAF },
+	}); !errors.Is(err2, ErrDataRootLocked) {
+		if app2 != nil {
+			_ = app2.Close()
+		}
+		t.Fatalf("expected ErrDataRootLocked on concurrent NewApp, got err=%v", err2)
+	}
+
+	// Closing app1 releases <DataRoot>/.lock so a fresh instance succeeds cleanly.
+	if err := app1.Close(); err != nil {
+		t.Fatalf("app1.Close: %v", err)
+	}
+	app3, err := NewApp(Config{
+		DataRoot:    root,
+		AppVersion:  "0.1.0-lock",
+		AAFPathFunc: func() string { return missingAAF },
+	})
+	if err != nil {
+		t.Fatalf("NewApp after lock release: %v", err)
+	}
+	_ = app3.Close()
+}
+
+// TestGUISingleInstanceMutex verifies P1-3: a second Windows GUI mutex acquisition on the same DataRoot
+// reports alreadyRunning=true before <DataRoot>/.lock is touched, while distinct --data-dir roots remain isolated.
+// TestGUISingleInstanceMutex 验证 P1-3：同 DataRoot 二次获取 GUI 互斥体立即返回已运行，且不同 --data-dir 彼此独立。
+func TestGUISingleInstanceMutex(t *testing.T) {
+	if !NativeSupported() && os.PathSeparator != '\\' {
+		t.Skip("Windows named mutex test only applies on Windows hosts")
+	}
+	rootA := t.TempDir()
+	rootB := t.TempDir()
+	m1, dup1, err := acquireGUISingleInstance(rootA)
+	if err != nil || dup1 || m1 == nil {
+		t.Fatalf("acquire #1 = (%v, %v, %v), want fresh handle", m1, dup1, err)
+	}
+	defer m1.Release()
+
+	m2, dup2, err := acquireGUISingleInstance(rootA)
+	if err != nil || !dup2 || m2 != nil {
+		if m2 != nil {
+			m2.Release()
+		}
+		t.Fatalf("acquire duplicate = (%v, %v, %v), want alreadyRunning=true", m2, dup2, err)
+	}
+
+	mOther, dupOther, err := acquireGUISingleInstance(rootB)
+	if err != nil || dupOther || mOther == nil {
+		t.Fatalf("acquire distinct DataRoot = (%v, %v, %v), want independent handle", mOther, dupOther, err)
+	}
+	mOther.Release()
+	m1.Release()
+	m3, dup3, err := acquireGUISingleInstance(rootA)
+	if err != nil || dup3 || m3 == nil {
+		t.Fatalf("acquire after Release = (%v, %v, %v), want fresh handle", m3, dup3, err)
+	}
+	m3.Release()
 }
 
 //endregion -----------------------------------------------------------------

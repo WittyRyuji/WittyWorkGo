@@ -25,11 +25,13 @@ import (
 	"image/png"
 	"io/fs"
 	"math"
+	"net/http"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -38,6 +40,8 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/events"
 	"github.com/wailsapp/wails/v3/pkg/w32"
 
+	"wittycode/core"
+	"wittycode/core/locale"
 	"wittycode/desktop/aaf"
 	"wittycode/desktop/service"
 )
@@ -111,6 +115,8 @@ var (
 	procSetWindowLongPtrW = user32DLL.NewProc("SetWindowLongPtrW")
 	procGetWindowLongW    = user32DLL.NewProc("GetWindowLongW")
 	procSetWindowLongW    = user32DLL.NewProc("SetWindowLongW")
+	procIsWindow          = user32DLL.NewProc("IsWindow")
+	procIsWindowVisible   = user32DLL.NewProc("IsWindowVisible")
 )
 
 // getWindowLongPtr reads a window style or extended style word across 64-bit and 32-bit Windows.
@@ -338,31 +344,34 @@ func renderTaskbarBadgePNG(count int) ([]byte, error) {
 //endregion -----------------------------------------------------------------
 // region Wails Adapter Bridges ---------------------------------------------
 
-// wailsEventSink forwards desktop/service and desktop/aaf events onto Wails v3's native EventManager.
-// wailsEventSink 将 Go 后端事件桥接到 Wails v3 原生事件总线。
+// wailsEventSink forwards desktop/service and desktop/aaf events strictly to the trusted main WebView2 window.
+// wailsEventSink 将 Go 后端事件严格单播给受信任的主 WebView2 窗口，绝不向嵌入网页子窗口广播。
 type wailsEventSink struct {
-	mu  sync.RWMutex
-	app *application.App
+	mu      sync.RWMutex
+	mainWin *application.WebviewWindow
 }
 
-// attach binds the live Wails application handle once constructed.
-// attach 在 Wails 应用创建后注入事件发射目标。
-func (s *wailsEventSink) attach(a *application.App) {
+// attach binds the trusted main Wails WebView2 window handle once constructed.
+// attach 在主窗口创建后注入唯一允许接收后端事件的目标句柄。
+func (s *wailsEventSink) attach(mainWin *application.WebviewWindow) {
 	s.mu.Lock()
-	s.app = a
+	s.mainWin = mainWin
 	s.mu.Unlock()
 }
 
-// Emit dispatches a named event payload to all open WebView2 windows.
-// Emit 将命名事件负载推送至前端 WebView2 窗口。
+// Emit dispatches a named event payload strictly to the main WebView2 window (never to untrusted child browser tabs).
+// Emit 仅将命名事件负载单播给主 WebView2 窗口，防止第三方嵌入式网页窃听流式内容或审批状态。
 func (s *wailsEventSink) Emit(name string, payload any) {
 	s.mu.RLock()
-	a := s.app
+	w := s.mainWin
 	s.mu.RUnlock()
-	if a == nil {
+	if w == nil {
 		return
 	}
-	a.Event.Emit(name, payload)
+	w.DispatchWailsEvent(&application.CustomEvent{
+		Name: name,
+		Data: payload,
+	})
 }
 
 // embeddedBrowserTab holds one docked child WebView2 instance and its last known URL and geometry.
@@ -382,6 +391,7 @@ type wailsWindowDelegate struct {
 	app    *application.App
 	win    *application.WebviewWindow
 	events service.EventSink
+	router *locale.Router
 
 	embedMu        sync.Mutex
 	embeddedTabs   map[string]*embeddedBrowserTab
@@ -397,13 +407,14 @@ type wailsWindowDelegate struct {
 	lastBadgeCount int
 }
 
-// attach binds the Wails application, main frameless window handles, and event sink.
-// attach 绑定已创建的 Wails 应用、主无边框窗口句柄以及前端事件推送通道。
-func (d *wailsWindowDelegate) attach(a *application.App, w *application.WebviewWindow, events service.EventSink) {
+// attach binds the Wails application, main frameless window handles, event sink, and locale router.
+// attach 绑定已创建的 Wails 应用、主无边框窗口句柄、前端事件推送通道及多语言路由器。
+func (d *wailsWindowDelegate) attach(a *application.App, w *application.WebviewWindow, events service.EventSink, router *locale.Router) {
 	d.mu.Lock()
 	d.app = a
 	d.win = w
 	d.events = events
+	d.router = router
 	d.mu.Unlock()
 }
 
@@ -578,6 +589,84 @@ func (d *wailsWindowDelegate) PickFile(title string, patterns []string) (string,
 	return picked, false, nil
 }
 
+// ConfirmAction displays a native OS Wails QuestionDialog attached to the visible main window with Fail-Closed guards for headless/hidden windows and ctx cancellation.
+// ConfirmAction 通过 Wails 原生 QuestionDialog 弹出系统确认框征询用户授权；主窗口无效、不可见或 ctx 取消时严格 Fail-Closed 拒绝，绝不挂死 RPC。
+func (d *wailsWindowDelegate) ConfirmAction(ctx context.Context, title, message string) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	d.mu.RLock()
+	a := d.app
+	w := d.win
+	router := d.router
+	d.mu.RUnlock()
+	if a == nil || w == nil {
+		return false, fmt.Errorf("native confirmation window unavailable")
+	}
+
+	allowLabel, cancelLabel := "Allow", "Cancel"
+	if router != nil {
+		if s := strings.TrimSpace(router.Text(locale.SurfaceDesktop, "desktop.confirm.allow")); s != "" && s != "desktop.confirm.allow" {
+			allowLabel = s
+		}
+		if s := strings.TrimSpace(router.Text(locale.SurfaceDesktop, "desktop.confirm.cancel")); s != "" && s != "desktop.confirm.cancel" {
+			cancelLabel = s
+		}
+	}
+
+	// Visibility & validity Fail-Closed guard on the UI thread before spawning a modal dialog.
+	visible := false
+	application.InvokeSync(func() {
+		hwnd := uintptr(w.NativeWindow())
+		if hwnd == 0 {
+			return
+		}
+		isWin, _, _ := procIsWindow.Call(hwnd)
+		if isWin == 0 {
+			return
+		}
+		if w.IsMinimised() {
+			w.UnMinimise()
+			w.Show()
+			w.Focus()
+		}
+		isVis, _, _ := procIsWindowVisible.Call(hwnd)
+		visible = isVis != 0
+	})
+	if !visible {
+		return false, fmt.Errorf("main window is hidden or unavailable for confirmation")
+	}
+
+	resultCh := make(chan bool, 1)
+	go func() {
+		var approved atomic.Bool
+		dlg := a.Dialog.Question().
+			SetTitle(strings.TrimSpace(title)).
+			SetMessage(strings.TrimSpace(message)).
+			AttachToWindow(w)
+		cancelBtn := dlg.AddButton(cancelLabel).SetAsDefault().SetAsCancel().OnClick(func() {
+			approved.Store(false)
+		})
+		dlg.AddButton(allowLabel).OnClick(func() {
+			approved.Store(true)
+		})
+		dlg.SetDefaultButton(cancelBtn)
+		dlg.SetCancelButton(cancelBtn)
+		dlg.Show()
+		resultCh <- approved.Load()
+	}()
+
+	select {
+	case ok := <-resultCh:
+		return ok, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
 // RevealPath opens an already-allowlisted directory in Windows Explorer.
 // RevealPath 使用系统资源管理器打开已经白名单校验的目录路径。
 func (d *wailsWindowDelegate) RevealPath(absPath string) error {
@@ -701,6 +790,7 @@ func (d *wailsWindowDelegate) SyncEmbeddedBrowser(req service.EmbeddedBrowserSyn
 			Progress: 20,
 		})
 		child := a.Window.NewWithOptions(application.WebviewWindowOptions{
+			Name:             "embed-" + tabID,
 			Title:            "WittyWorkGo Embedded Browser",
 			URL:              req.URL,
 			Width:            initW,
@@ -708,12 +798,24 @@ func (d *wailsWindowDelegate) SyncEmbeddedBrowser(req service.EmbeddedBrowserSyn
 			Frameless:        true,
 			Hidden:           true,
 			DisableResize:    true,
+			DevToolsEnabled:  false,
 			BackgroundColour: application.NewRGB(255, 255, 255),
 			Windows: application.WindowsWindow{
 				HiddenOnTaskbar:                   true,
 				DisableFramelessWindowDecorations: true,
 				DisableMenu:                       true,
 				EnableSwipeGestures:               true,
+				GeneralAutofillEnabled:            false,
+				PasswordAutosaveEnabled:           false,
+				Permissions: map[application.CoreWebView2PermissionKind]application.CoreWebView2PermissionState{
+					application.CoreWebView2PermissionKindUnknownPermission: application.CoreWebView2PermissionStateDeny,
+					application.CoreWebView2PermissionKindMicrophone:        application.CoreWebView2PermissionStateDeny,
+					application.CoreWebView2PermissionKindCamera:            application.CoreWebView2PermissionStateDeny,
+					application.CoreWebView2PermissionKindGeolocation:       application.CoreWebView2PermissionStateDeny,
+					application.CoreWebView2PermissionKindNotifications:     application.CoreWebView2PermissionStateDeny,
+					application.CoreWebView2PermissionKindOtherSensors:      application.CoreWebView2PermissionStateDeny,
+					application.CoreWebView2PermissionKindClipboardRead:     application.CoreWebView2PermissionStateDeny,
+				},
 			},
 		})
 		if child == nil {
@@ -1300,9 +1402,15 @@ func (t *windowGeometryTracker) onGeometryChanged() {
 	}
 }
 
-// flushSynchronously captures final live bounds and persists them immediately during window close or app shutdown.
-// flushSynchronously 在窗口关闭或应用退出前同步采样最新窗口几何状态并立即写入磁盘。
+// flushSynchronously captures final live bounds (if window is still alive) and persists them immediately during close/shutdown.
+// flushSynchronously 在窗口关闭前同步采样有效几何状态并落盘；窗口已销毁后（OnShutdown 重入时）不再访问 HWND 避免写入零值。
 func (t *windowGeometryTracker) flushSynchronously() {
+	t.mu.Lock()
+	alreadyClosed := t.closed
+	t.mu.Unlock()
+	if alreadyClosed {
+		return
+	}
 	if t.win != nil {
 		minimised := t.win.IsMinimised()
 		if !minimised {
@@ -1346,7 +1454,7 @@ func (t *windowGeometryTracker) persistSnapshot(closing bool) {
 	t.mu.Unlock()
 
 	if settings != nil {
-		_ = settings.SaveWindowBounds(snap)
+		_ = service.SaveWindowBounds(settings, snap)
 	}
 }
 
@@ -1368,8 +1476,26 @@ func NativeSupported() bool {
 }
 
 // Launch starts the pure-Go CGO_ENABLED=0 Windows Wails v3 frameless desktop window and registers all 6 services.
-// Launch 启动纯 Go Windows Wails v3 无边框桌面主窗口，注册 5 个核心服务与独立 AAF 伴侣服务。
+// Launch 启动纯 Go Windows Wails v3 无边框桌面主窗口，先检测已有单实例并聚焦唤醒，再获取数据锁并注册全部 6 个服务。
 func Launch(ctx context.Context, cfg LaunchConfig) error {
+	// P1-3: Check single-instance GUI mutex BEFORE NewApp acquires <DataRoot>/.lock so double-clicking .exe wakes the existing window cleanly without ErrDataRootLocked popups.
+	rootForMutex := strings.TrimSpace(cfg.DataRoot)
+	if rootForMutex == "" {
+		if defRoot, err := core.DataLocalDefaultDir(); err == nil {
+			rootForMutex = defRoot
+		}
+	}
+	if rootForMutex != "" {
+		guiInst, alreadyRunning, mErr := acquireGUISingleInstance(rootForMutex)
+		if mErr == nil {
+			if alreadyRunning {
+				focusExistingMainWindow()
+				return nil
+			}
+			defer guiInst.Release()
+		}
+	}
+
 	distSub, err := fs.Sub(embeddedDistFS, "ui/dist")
 	if err != nil {
 		return fmt.Errorf("open embedded desktop/ui/dist: %w", err)
@@ -1388,14 +1514,27 @@ func Launch(ctx context.Context, cfg LaunchConfig) error {
 		HTTPConfig:  cfg.HTTPConfig,
 	})
 	if err != nil {
+		showNativeFatalError("WittyWorkGo Startup Error", err.Error())
 		return err
 	}
 
 	var geoTracker *windowGeometryTracker
+	var mainWin *application.WebviewWindow
+	var mainWinID atomic.Uint64
 	wailsApp := application.New(application.Options{
 		Name:        "WittyWorkGo",
 		Description: "AI-Native ADE with Agent Avatar Framework",
 		Icon:        embeddedAppIconPNG,
+		SingleInstance: &application.SingleInstanceOptions{
+			UniqueID: guiInstanceID(rootForMutex),
+			OnSecondInstanceLaunch: func(_ application.SecondInstanceData) {
+				if mainWin != nil {
+					mainWin.UnMinimise()
+					mainWin.Show()
+					mainWin.Focus()
+				}
+			},
+		},
 		Services: []application.Service{
 			application.NewService(desktopApp.Services.Window),
 			application.NewService(desktopApp.Services.Settings),
@@ -1406,6 +1545,22 @@ func Launch(ctx context.Context, cfg LaunchConfig) error {
 		},
 		Assets: application.AssetOptions{
 			Handler: desktopApp.AssetHandler(),
+			Middleware: func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					winName := strings.TrimSpace(r.Header.Get("x-wails-window-name"))
+					if winName != "" && winName != "main" {
+						http.Error(w, "forbidden", http.StatusForbidden)
+						return
+					}
+					if expectedID := mainWinID.Load(); expectedID > 0 {
+						if winID := strings.TrimSpace(r.Header.Get("x-wails-window-id")); winID != "" && winID != strconv.FormatUint(expectedID, 10) {
+							http.Error(w, "forbidden", http.StatusForbidden)
+							return
+						}
+					}
+					next.ServeHTTP(w, r)
+				})
+			},
 		},
 		OnShutdown: func() {
 			if geoTracker != nil {
@@ -1415,7 +1570,7 @@ func Launch(ctx context.Context, cfg LaunchConfig) error {
 		},
 	})
 
-	savedBounds := desktopApp.Services.Settings.WindowBounds()
+	savedBounds := service.WindowBounds(desktopApp.Services.Settings)
 	initialRect, useXY := resolveWindowRectOnScreens(savedBounds, wailsApp.Screen.GetAll())
 	initPos := application.WindowCentered
 	if useXY {
@@ -1427,7 +1582,8 @@ func Launch(ctx context.Context, cfg LaunchConfig) error {
 	savedBounds.Width = initialRect.Width
 	savedBounds.Height = initialRect.Height
 
-	mainWin := wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
+	mainWin = wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
+		Name:                       "main",
 		Title:                      "WittyWorkGo",
 		Width:                      initialRect.Width,
 		Height:                     initialRect.Height,
@@ -1443,9 +1599,12 @@ func Launch(ctx context.Context, cfg LaunchConfig) error {
 		DevToolsEnabled:            cfg.Debug,
 		DefaultContextMenuDisabled: true,
 	})
+	if mainWin != nil {
+		mainWinID.Store(uint64(mainWin.ID()))
+	}
 
-	sink.attach(wailsApp)
-	winDel.attach(wailsApp, mainWin, sink)
+	sink.attach(mainWin)
+	winDel.attach(wailsApp, mainWin, sink, desktopApp.Router)
 	geoTracker = newWindowGeometryTracker(wailsApp, mainWin, desktopApp.Services.Settings, sink, savedBounds)
 
 	mainWin.OnWindowEvent(events.Common.WindowShow, func(_ *application.WindowEvent) {
@@ -1478,7 +1637,7 @@ func Launch(ctx context.Context, cfg LaunchConfig) error {
 
 	go func() {
 		desktopApp.AAF.Probe(ctx)
-		desktopApp.AAF.StartHeartbeat(ctx, aaf.DefaultHeartbeatInterval)
+		aaf.StartHeartbeat(desktopApp.AAF, ctx, aaf.DefaultHeartbeatInterval)
 	}()
 
 	go func() {
@@ -1486,7 +1645,23 @@ func Launch(ctx context.Context, cfg LaunchConfig) error {
 		wailsApp.Quit()
 	}()
 
-	return wailsApp.Run()
+	runErr := wailsApp.Run()
+	_ = desktopApp.Close()
+	return runErr
+}
+
+// showNativeFatalError displays a Win32 MessageBoxW when fatal startup errors occur under -H=windowsgui (no console attached).
+// showNativeFatalError 在 -H=windowsgui 无控制台模式下遇到致命启动失败（如锁冲突/配置损坏）时弹出原生 Windows 错误提示框。
+func showNativeFatalError(title, message string) {
+	u32 := syscall.NewLazyDLL("user32.dll")
+	msgBox := u32.NewProc("MessageBoxW")
+	tPtr, err1 := syscall.UTF16PtrFromString(title)
+	mPtr, err2 := syscall.UTF16PtrFromString(message)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	const mbOKError = 0x00000010
+	_, _, _ = msgBox.Call(0, uintptr(unsafe.Pointer(mPtr)), uintptr(unsafe.Pointer(tPtr)), mbOKError)
 }
 
 //endregion -----------------------------------------------------------------

@@ -18,7 +18,7 @@
 - Keep `go.mod` strictly free of unapproved third-party dependencies. Only the following **four pure-Go modules** are approved across Phases 1–8:
   1. **`modernc.org/sqlite`** (Phase 2+, active — SQLite FTS5 `trigram` indexing & Phase 6 local memory sharing).
   2. **`github.com/wailsapp/wails/v3`** (Phase 3+, active — Windows native desktop shell, strictly isolated behind `//go:build windows && desktop` in a single file `desktop/launch_windows.go`).
-  3. **`golang.org/x/text`** (Phase 3.5+, approved — Layer 1 `core/tool/encoding.go` for BOM/header/multi-charset detection and lossless encoding round-trip).
+  3. **`golang.org/x/text`** (Phase 3.5+, active — Layer 1 `core/tool/encoding.go` for BOM/header/multi-charset detection and lossless encoding round-trip).
   4. **`golang.org/x/crypto`** (**Planned in Phase 5**, not imported until Phase 5 — Layer 1 `core/safety/passphrase.go` for optional Argon2id Master Passphrase key derivation).
 - All OS-specific helpers (Windows Job Objects, Registry proxy/PATH lookup, Linux Landlock LSM, process groups, sandbox guards) must cross-compile cleanly on `windows`, `darwin`, and `linux` (`amd64` & `arm64`) with `CGO_ENABLED=0` via `*_windows.go` / `*_darwin.go` / `*_linux.go` / `*_unix.go` build-tag files.
 

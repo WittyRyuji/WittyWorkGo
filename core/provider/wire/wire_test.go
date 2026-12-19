@@ -832,4 +832,96 @@ func TestSSEReaderIdleTimeout(t *testing.T) {
 	}
 }
 
+// TestCrossProviderACPToolHistoryEncoding verifies that a single RoleAssistant message containing
+// [PartToolCall(Origin:"acp"), PartToolResult, PartText("Final answer")] encodes validly across
+// chat, responses, anthropic, and gemini wire encoders with valid JSON arguments and causal message order.
+// TestCrossProviderACPToolHistoryEncoding 验证单条含 [PartToolCall, PartToolResult, PartText] 的 ACP 历史消息在 chat/responses/anthropic/gemini 四套编码器下均严格合规且因果有序。
+func TestCrossProviderACPToolHistoryEncoding(t *testing.T) {
+	req := provider.Request{
+		ModelID: "test-model",
+		Messages: []provider.Message{
+			{
+				Role:  provider.RoleUser,
+				Parts: []provider.Part{{Kind: provider.PartText, Text: "inspect file"}},
+			},
+			{
+				Role: provider.RoleAssistant,
+				Parts: []provider.Part{
+					{
+						Kind: provider.PartToolCall,
+						ToolCall: &provider.ToolCall{
+							ID:        "acp-call-1",
+							Name:      "read_file",
+							Arguments: `{"_title":"Read main.go","path":"main.go"}`,
+							Origin:    "acp",
+						},
+					},
+					{
+						Kind: provider.PartToolResult,
+						ToolResult: &provider.ToolResult{
+							CallID: "acp-call-1",
+							Name:   "read_file",
+							Output: "package main",
+						},
+					},
+					{
+						Kind: provider.PartText,
+						Text: "Final answer",
+					},
+				},
+			},
+			{
+				Role:  provider.RoleUser,
+				Parts: []provider.Part{{Kind: provider.PartText, Text: "next question"}},
+			},
+		},
+	}
+
+	// 1. OpenAI Chat Completions encoder must split into [user, assistant(tool_calls), tool, assistant("Final answer"), user].
+	chatBody, err := EncodeChatRequest(Options{NativeModel: "grok-4"}, req)
+	if err != nil {
+		t.Fatalf("EncodeChatRequest: %v", err)
+	}
+	var chatParsed struct {
+		Messages []struct {
+			Role       string `json:"role"`
+			Content    any    `json:"content"`
+			ToolCallID string `json:"tool_call_id"`
+			ToolCalls  []struct {
+				ID       string `json:"id"`
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(chatBody, &chatParsed); err != nil {
+		t.Fatalf("unmarshal chatBody: %v", err)
+	}
+	if len(chatParsed.Messages) != 5 {
+		t.Fatalf("expected 5 chat messages [user, assistant(tc), tool, assistant(final), user], got %d: %s", len(chatParsed.Messages), string(chatBody))
+	}
+	if chatParsed.Messages[1].Role != "assistant" || len(chatParsed.Messages[1].ToolCalls) != 1 || !json.Valid([]byte(chatParsed.Messages[1].ToolCalls[0].Function.Arguments)) {
+		t.Fatalf("unexpected chat assistant tool_call msg: %+v", chatParsed.Messages[1])
+	}
+	if chatParsed.Messages[2].Role != "tool" || chatParsed.Messages[2].ToolCallID != "acp-call-1" {
+		t.Fatalf("unexpected chat tool msg: %+v", chatParsed.Messages[2])
+	}
+	if chatParsed.Messages[3].Role != "assistant" || chatParsed.Messages[3].Content != "Final answer" {
+		t.Fatalf("unexpected chat final assistant msg: %+v", chatParsed.Messages[3])
+	}
+
+	// 2. Responses, Anthropic, and Gemini encoders must all succeed with valid JSON payloads.
+	if _, err := EncodeResponsesRequest(Options{NativeModel: "gpt-5"}, req); err != nil {
+		t.Fatalf("EncodeResponsesRequest: %v", err)
+	}
+	if _, err := EncodeAnthropicRequest(Options{NativeModel: "claude-4-sonnet", MaxOutput: 1024}, req); err != nil {
+		t.Fatalf("EncodeAnthropicRequest: %v", err)
+	}
+	if _, err := EncodeGeminiRequest(Options{NativeModel: "gemini-3-pro", Origin: "gemini"}, req); err != nil {
+		t.Fatalf("EncodeGeminiRequest: %v", err)
+	}
+}
+
 //endregion -----------------------------------------------------------------

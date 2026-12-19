@@ -66,6 +66,15 @@ powershell -ExecutionPolicy Bypass -File scripts/build_desktop.ps1 -Out "$env:TE
 # 可选：仅编译无头 CLI 二进制
 $env:CGO_ENABLED = "0"
 go build -trimpath -o wittycode.exe .
+
+# 可选：使用仅环回可访问的 --desktop-api 搭配 Vite HMR 实时联调（强制 Bearer Token 鉴权）
+# 终端 1：启动 Go 后端调试桥（启动时在标准输出打印本次随机 Bearer Token，拒绝非环回监听地址）
+$env:CGO_ENABLED = "0"
+go run . --desktop-api --api-addr 127.0.0.1:17420
+# 终端 2：启动 Vite 前端，在浏览器打开 http://localhost:5173/?devApi=http://127.0.0.1:17420&devToken=<TOKEN>
+# （直接调用 /api/* 需带请求头 Authorization: Bearer <TOKEN>，订阅 /api/events SSE 可传 ?token=<TOKEN>）
+Set-Location desktop/ui
+npm run dev
 ```
 
 macOS / Linux：

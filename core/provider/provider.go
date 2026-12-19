@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // region Constants ---------------------------------------------------------
@@ -648,6 +649,30 @@ func NormalizeEffort(raw string) Effort {
 	default:
 		return EffortDefault
 	}
+}
+
+// gracefulSteerCtxKey indexes the atomic graceful-steer cancellation marker stored in context.Context.
+// gracefulSteerCtxKey 用于在 context.Context 中存取子步安全边界顺势引导取消标记。
+type gracefulSteerCtxKey struct{}
+
+// WithGracefulSteerCancel derives a context carrying a graceful-steer flag so agent backends (such as ACP)
+// preserve warm remote sessions and prompt caches when canceled at a sub-step safe point.
+// WithGracefulSteerCancel 派生携带优雅引导标记的上下文，通知 ACP 等代理后端在子步安全点让位时保留远端热会话与 Prompt Cache。
+func WithGracefulSteerCancel(ctx context.Context) (context.Context, func()) {
+	flag := &atomic.Bool{}
+	return context.WithValue(ctx, gracefulSteerCtxKey{}, flag), func() {
+		flag.Store(true)
+	}
+}
+
+// IsGracefulSteerCanceled reports whether ctx was canceled via a graceful sub-step steer handoff.
+// IsGracefulSteerCanceled 判断上下文是否因顺势引导（Steer）在子步安全边界处主动让位而取消。
+func IsGracefulSteerCanceled(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	flag, ok := ctx.Value(gracefulSteerCtxKey{}).(*atomic.Bool)
+	return ok && flag != nil && flag.Load()
 }
 
 // normalizePrefix lowercases and trims a Switcher registration prefix.

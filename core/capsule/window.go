@@ -16,6 +16,7 @@ package capsule
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -116,6 +117,68 @@ func (c *Capsule) writeCurrentContextLocked(msgs []provider.Message) error {
 		buf.WriteByte('\n')
 	}
 	return writeFileAtomic(ctxPath, buf.Bytes())
+}
+
+// catchUpCachesLocked repairs lagging or missing current_window.jsonl and current_context.jsonl from authoritative shards on Open.
+// catchUpCachesLocked 在打开胶囊时检测并追平落后于 hdr.LastTurnSeq 或缺失的 current_window.jsonl 与 current_context.jsonl 缓存。
+func (c *Capsule) catchUpCachesLocked() {
+	hdr, err := c.idx.loadHeader()
+	if err != nil || hdr.LastTurnSeq == 0 {
+		return
+	}
+
+	// 1. Catch up current_window.jsonl if missing or behind hdr.LastTurnSeq.
+	winTurns, wErr := c.readWindowTurnsLocked()
+	winBehind := wErr != nil || len(winTurns) == 0 || winTurns[len(winTurns)-1].TurnSeq < hdr.LastTurnSeq
+	if winBehind {
+		if page, pErr := c.loadPageBeforeLocked(0, c.cfg.WindowTurns); pErr == nil && len(page.Turns) > 0 {
+			_ = c.writeWindowTurnsLocked(page.Turns)
+		}
+	}
+
+	// 2. Catch up current_context.jsonl if missing/empty while committed turns exist in shards.
+	ctxMsgs, cErr := c.readCurrentContextLocked()
+	if cErr == nil && len(ctxMsgs) > 0 {
+		return
+	}
+	shards, sErr := c.listShardNumbersLocked()
+	if sErr != nil || len(shards) == 0 {
+		return
+	}
+	var latestSummary string
+	var rebuilt []provider.Message
+	for _, shardNo := range shards {
+		entries, scErr := c.scanShardFileLocked(shardNo)
+		if scErr != nil {
+			continue
+		}
+		for _, entry := range entries {
+			rec := entry.rec
+			switch rec.Kind {
+			case RecordCompaction:
+				if rec.Compaction != nil && rec.Compaction.UpToTurnSeq <= hdr.CompactionUpTo && strings.TrimSpace(rec.Compaction.Summary) != "" {
+					latestSummary = rec.Compaction.Summary
+				}
+			case RecordTurn:
+				if rec.Turn != nil && rec.Turn.TurnSeq > hdr.CompactionUpTo {
+					rebuilt = append(rebuilt, rec.Turn.Messages...)
+				}
+			}
+		}
+	}
+	if latestSummary != "" {
+		summaryMsg := provider.Message{
+			Role: provider.RoleSystem,
+			Parts: []provider.Part{{
+				Kind: provider.PartText,
+				Text: "[Compacted earlier conversation summary]\n" + latestSummary,
+			}},
+		}
+		rebuilt = append([]provider.Message{summaryMsg}, rebuilt...)
+	}
+	if len(rebuilt) > 0 {
+		_ = c.writeCurrentContextLocked(rebuilt)
+	}
 }
 
 //endregion -----------------------------------------------------------------
@@ -323,6 +386,8 @@ func turnToWindowTurn(turn TurnRecord) WindowTurn {
 		TurnSeq:   turn.TurnSeq,
 		ModelID:   turn.ModelID,
 		Effort:    turn.Effort,
+		Status:    turn.Status,
+		ErrorText: turn.ErrorText,
 		Usage:     turn.Usage,
 		CreatedAt: turn.CreatedAt,
 	}
@@ -368,6 +433,7 @@ func partToWindowBlock(p provider.Part) WindowBlock {
 				CallID:   p.ToolResult.CallID,
 				ToolName: p.ToolResult.Name,
 				Text:     p.ToolResult.Output,
+				IsError:  p.ToolResult.IsError,
 			}
 			if strings.HasPrefix(p.ToolResult.Output, "[receipt] ") {
 				var r ToolReceipt
@@ -379,7 +445,27 @@ func partToWindowBlock(p provider.Part) WindowBlock {
 			return blk
 		}
 	case provider.PartImage:
-		return WindowBlock{Kind: "image"}
+		blk := WindowBlock{Kind: "image"}
+		if p.Image != nil {
+			mime := strings.TrimSpace(p.Image.MimeType)
+			dataURL := strings.TrimSpace(p.Image.DataURL)
+			if dataURL == "" && len(p.Image.Data) > 0 {
+				if mime == "" {
+					mime = "image/png"
+				}
+				dataURL = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(p.Image.Data)
+			}
+			if mime == "" && dataURL != "" {
+				if parsedMime, _, ok := provider.ParseDataURL(dataURL); ok {
+					mime = parsedMime
+				}
+			}
+			blk.MimeType = mime
+			if len(dataURL) <= MaxToolOutputBytes {
+				blk.DataURL = dataURL
+			}
+		}
+		return blk
 	}
 	return WindowBlock{}
 }

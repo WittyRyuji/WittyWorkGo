@@ -1,0 +1,450 @@
+/*
+    WITTYCODE APPLICATION
+
+	Single-slot bounded HotCache in-memory buffer, Windows-safe atomic hot_cache.json recovery, and Capsule sink helpers
+
+    File    : core/session/hot_cache.go
+	Author	: Ryuji
+	GitHub	: ryuji@wittyloong.com
+	Version	: 0.0.1 alpha
+	Update	: 2026/12/17 - 22:30
+	Note	: Keeps active/failed/cancelled turns out of Capsule shards and current_context.jsonl until completed or superseded.
+*/
+
+package session
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"unicode/utf8"
+
+	"wittycode/core"
+	"wittycode/core/capsule"
+	"wittycode/core/provider"
+)
+
+// region Constants & Structs -----------------------------------------------
+
+// Memory ceiling constants for one active HotCache aligned with Capsule shard and tool output caps.
+// 单个活跃热回合的内存硬顶常量，与 Capsule 单记录 15.9 MiB 及单工具输出 4 MiB 硬顶保持一致以杜绝坏输出 OOM。
+const (
+	MaxHotCacheBytes           = 15_900_000
+	MaxHotCacheToolOutputBytes = 4 * 1024 * 1024
+	minHotOutputBudgetBytes    = 1 * 1024 * 1024
+	hotCacheTruncatedMarker    = "\n... [truncated: turn memory cap reached] ..."
+)
+
+// ErrNoPendingTurn indicates Retry was invoked on a session that has no failed or cancelled HotCache.
+// ErrNoPendingTurn 表示调用 Retry 时当前会话不存在可原地重试的失败或中断热回合。
+var ErrNoPendingTurn = errors.New("no pending failed or cancelled turn to retry")
+
+// HotCache represents the sole uncommitted turn slot (in-flight, cancelled, or errored) held outside Capsule.
+// HotCache 表示独立于 Capsule 的单活未下沉回合槽位（流式进行中/中断/出错态），支持原地含附件或纯文本重试。
+type HotCache struct {
+	TurnSeq        uint32              `json:"turnSeq"`
+	Status         string              `json:"status"`
+	ErrorText      string              `json:"errorText,omitempty"`
+	ModelID        string              `json:"modelId,omitempty"`
+	Origin         string              `json:"origin,omitempty"`
+	Effort         provider.Effort     `json:"effort,omitempty"`
+	Text           string              `json:"text,omitempty"`
+	UserParts      []provider.Part     `json:"userParts,omitempty"`
+	Instructions   string              `json:"instructions,omitempty"`
+	Tools          []provider.ToolDecl `json:"tools,omitempty"`
+	WorkingDir     string              `json:"workingDir,omitempty"`
+	ServiceTier    string              `json:"serviceTier,omitempty"`
+	Shape          provider.Shape      `json:"shape,omitempty"`
+	Assistant      *provider.Message   `json:"assistant,omitempty"`
+	Usage          *provider.Usage     `json:"usage,omitempty"`
+	HasAttachments bool                `json:"hasAttachments,omitempty"`
+	Truncated      bool                `json:"truncated,omitempty"`
+	CreatedAt      int64               `json:"createdAt"`
+	UpdatedAt      int64               `json:"updatedAt"`
+}
+
+// PendingTurnView projects an uncommitted HotCache into a UI-ready WindowTurn plus retry capability flags.
+// PendingTurnView 将未下沉的 HotCache 投影为前端可直接渲染的 WindowTurn 及双模式重试能力标识。
+type PendingTurnView struct {
+	Turn           capsule.WindowTurn `json:"turn"`
+	HasAttachments bool               `json:"hasAttachments"`
+	CanRetryText   bool               `json:"canRetryText"`
+}
+
+// RetryOptions configures an in-place Retry of the session's current pending HotCache.
+// RetryOptions 配置原地重试当前未下沉失败/中断回合的参数（含去附件纯文本重试与模型覆盖）。
+type RetryOptions struct {
+	StripAttachments bool
+	ModelID          string
+	SessionModelID   string
+	Effort           provider.Effort
+	OnInteract       provider.InteractFunc
+	Summarizer       capsule.Summarizer
+}
+
+//endregion -----------------------------------------------------------------
+// region Disk Persistence (Windows-Safe Atomic Write) ----------------------
+
+// writeHotCacheAtomic writes hot to <DataRoot>/session/<sid>/hot_cache.json via CreateTemp -> Sync -> Close -> Rename.
+// writeHotCacheAtomic 严格按 CreateTemp -> Sync -> Close -> Rename 顺序原子落盘 hot_cache.json，兼容 Windows NTFS 文件锁语义。
+func writeHotCacheAtomic(local *core.DataLocal, sid core.SessionID, hot *HotCache) error {
+	if local == nil || hot == nil {
+		return nil
+	}
+	dstPath, err := local.SessionHotCache(sid)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(dstPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create hot cache dir: %w", err)
+	}
+	raw, err := json.Marshal(hot)
+	if err != nil {
+		return fmt.Errorf("encode hot_cache.json: %w", err)
+	}
+
+	tmpFile, err := os.CreateTemp(dir, "hot_cache.*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp hot_cache: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("write temp hot_cache: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("sync temp hot_cache: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp hot_cache: %w", err)
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		return fmt.Errorf("rename hot_cache.json: %w", err)
+	}
+	cleanup = false
+	return nil
+}
+
+// loadHotCacheFromDisk reads <DataRoot>/session/<sid>/hot_cache.json if present; missing or corrupt files do not block session open.
+// loadHotCacheFromDisk 从磁盘读取 hot_cache.json（不存在返回 nil, nil）；若原状态为运行中崩溃残留则归类为 cancelled。
+func loadHotCacheFromDisk(local *core.DataLocal, sid core.SessionID) (*HotCache, error) {
+	if local == nil {
+		return nil, nil
+	}
+	path, err := local.SessionHotCache(sid)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read hot_cache.json: %w", err)
+	}
+	var hot HotCache
+	if err := json.Unmarshal(raw, &hot); err != nil {
+		return nil, fmt.Errorf("decode hot_cache.json: %w", err)
+	}
+	if hot.Status == "" || hot.Status == "running" {
+		hot.Status = TurnStatusCancelled
+		if strings.TrimSpace(hot.ErrorText) == "" {
+			hot.ErrorText = "turn interrupted before completion"
+		}
+	}
+	return &hot, nil
+}
+
+// removeHotCacheFile deletes <DataRoot>/session/<sid>/hot_cache.json if it exists.
+// removeHotCacheFile 删除已下沉或已清理的 hot_cache.json 本地快照文件。
+func removeHotCacheFile(local *core.DataLocal, sid core.SessionID) error {
+	if local == nil {
+		return nil
+	}
+	path, err := local.SessionHotCache(sid)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+//endregion -----------------------------------------------------------------
+// region Cloning, Projection & Bounded Helpers -----------------------------
+
+// cloneHotCache creates a deep read-only copy of hot so disk writes never race against concurrent slice updates.
+// cloneHotCache 对 HotCache 执行深拷贝快照，保证关闭兜底落盘与流式协程之间绝不产生切片并发竞态。
+func cloneHotCache(src *HotCache) *HotCache {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if len(src.UserParts) > 0 {
+		cp.UserParts = cloneParts(src.UserParts)
+	}
+	if len(src.Tools) > 0 {
+		cp.Tools = append([]provider.ToolDecl(nil), src.Tools...)
+	}
+	if src.Assistant != nil {
+		msg := provider.Message{
+			Role:  src.Assistant.Role,
+			Parts: cloneParts(src.Assistant.Parts),
+		}
+		cp.Assistant = &msg
+	}
+	if src.Usage != nil {
+		u := cloneUsage(*src.Usage)
+		cp.Usage = &u
+	}
+	return &cp
+}
+
+// cloneParts deep-copies a slice of provider.Part including image byte buffers, reasoning, and tool calls.
+// cloneParts 深拷贝 provider.Part 切片，完整隔离图片字节切片、思考块与工具调用对象。
+func cloneParts(parts []provider.Part) []provider.Part {
+	if len(parts) == 0 {
+		return nil
+	}
+	out := make([]provider.Part, len(parts))
+	for i, p := range parts {
+		cp := p
+		if p.Image != nil {
+			img := *p.Image
+			if len(p.Image.Data) > 0 {
+				img.Data = append([]byte(nil), p.Image.Data...)
+			}
+			cp.Image = &img
+		}
+		if p.Reasoning != nil {
+			r := *p.Reasoning
+			if p.Reasoning.Opaque != nil {
+				op := *p.Reasoning.Opaque
+				r.Opaque = &op
+			}
+			cp.Reasoning = &r
+		}
+		if p.ToolCall != nil {
+			tc := *p.ToolCall
+			cp.ToolCall = &tc
+		}
+		if p.ToolResult != nil {
+			tr := *p.ToolResult
+			cp.ToolResult = &tr
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+// stripHeavyAttachmentBytes removes bulky binary/data-URL bytes from an already-persisted HotCache to free RAM on inactive sessions.
+// stripHeavyAttachmentBytes 释放已落盘热回合在非活跃会话内存中的大图片/媒体字节载荷，仅保留轻量元数据，重试或下沉时再按需回读。
+func stripHeavyAttachmentBytes(hot *HotCache) {
+	if hot == nil || len(hot.UserParts) == 0 {
+		return
+	}
+	for i := range hot.UserParts {
+		if hot.UserParts[i].Kind == provider.PartImage && hot.UserParts[i].Image != nil {
+			hot.UserParts[i].Image.Data = nil
+			hot.UserParts[i].Image.DataURL = ""
+		}
+	}
+}
+
+// estimatePartsBytes returns an approximate UTF-8/binary byte footprint for parts to enforce HotCache memory caps.
+// estimatePartsBytes 估算消息内容块切片的内存字节占用，用于计算热回合输出预算硬顶。
+func estimatePartsBytes(parts []provider.Part) int {
+	total := 0
+	for _, p := range parts {
+		total += len(p.Text)
+		if p.Image != nil {
+			total += len(p.Image.Data) + len(p.Image.DataURL)
+		}
+		if p.Reasoning != nil {
+			total += len(p.Reasoning.Text)
+		}
+		if p.ToolCall != nil {
+			total += len(p.ToolCall.Name) + len(p.ToolCall.Arguments)
+		}
+		if p.ToolResult != nil {
+			total += len(p.ToolResult.Output)
+		}
+	}
+	return total
+}
+
+// detectHasAttachments reports whether userParts contain any non-text media or formatted attachment payload.
+// detectHasAttachments 判断本轮用户输入是否携带图片、视频抽帧或文件附件载荷。
+func detectHasAttachments(userParts []provider.Part, plainText string) bool {
+	if len(userParts) > 1 {
+		return true
+	}
+	for _, p := range userParts {
+		if p.Kind != provider.PartText {
+			return true
+		}
+		if strings.HasPrefix(strings.TrimSpace(p.Text), "[Attached file:") ||
+			strings.HasPrefix(strings.TrimSpace(p.Text), "[Video ") ||
+			strings.HasPrefix(strings.TrimSpace(p.Text), "[Animated GIF ") {
+			return true
+		}
+	}
+	if len(userParts) == 1 && strings.TrimSpace(plainText) == "" && strings.TrimSpace(userParts[0].Text) != "" {
+		return true
+	}
+	return false
+}
+
+// appendBoundedString appends delta to dst without exceeding remaining bytes, trimming on a valid UTF-8 rune boundary.
+// appendBoundedString 在不超过 remaining 字节预算的前提下按 UTF-8 安全边界追加增量文本，返回实际写入字节数与是否触顶。
+func appendBoundedString(dst *strings.Builder, delta string, remaining int) (int, bool) {
+	if delta == "" {
+		return 0, false
+	}
+	if remaining <= 0 {
+		return 0, true
+	}
+	if len(delta) <= remaining {
+		dst.WriteString(delta)
+		return len(delta), false
+	}
+	cut := remaining
+	for cut > 0 && !utf8.RuneStart(delta[cut]) {
+		cut--
+	}
+	if cut > 0 {
+		dst.WriteString(delta[:cut])
+	}
+	dst.WriteString(hotCacheTruncatedMarker)
+	return cut + len(hotCacheTruncatedMarker), true
+}
+
+// hotCacheToTurnRecord converts a HotCache into a durable capsule.TurnRecord ready to sink into Capsule.
+// hotCacheToTurnRecord 将未下沉的热回合转换为可正式写入 Capsule 的 TurnRecord。
+func hotCacheToTurnRecord(hot *HotCache, turnSeq uint32) capsule.TurnRecord {
+	msgs := make([]provider.Message, 0, 2)
+	if len(hot.UserParts) > 0 {
+		msgs = append(msgs, provider.Message{
+			Role:  provider.RoleUser,
+			Parts: cloneParts(hot.UserParts),
+		})
+	} else if strings.TrimSpace(hot.Text) != "" {
+		msgs = append(msgs, provider.Message{
+			Role:  provider.RoleUser,
+			Parts: []provider.Part{{Kind: provider.PartText, Text: strings.TrimSpace(hot.Text)}},
+		})
+	}
+	if hot.Assistant != nil && len(hot.Assistant.Parts) > 0 {
+		msgs = append(msgs, provider.Message{
+			Role:  provider.RoleAssistant,
+			Parts: cloneParts(hot.Assistant.Parts),
+		})
+	}
+	status := hot.Status
+	if status == "" || status == "running" {
+		status = TurnStatusCancelled
+	}
+	var usageCopy *provider.Usage
+	if hot.Usage != nil {
+		u := cloneUsage(*hot.Usage)
+		usageCopy = &u
+	}
+	return capsule.TurnRecord{
+		TurnSeq:   turnSeq,
+		ModelID:   hot.ModelID,
+		Effort:    hot.Effort,
+		Status:    status,
+		ErrorText: strings.TrimSpace(hot.ErrorText),
+		Messages:  msgs,
+		Usage:     usageCopy,
+		CreatedAt: hot.CreatedAt,
+	}
+}
+
+// hotCacheToWindowTurn projects a HotCache into a capsule.WindowTurn for instant UI restoration.
+// hotCacheToWindowTurn 将未下沉的热回合投影为 WindowTurn 渲染结构，供打开/重启会话秒级恢复失败卡片。
+func hotCacheToWindowTurn(hot *HotCache) capsule.WindowTurn {
+	wt := capsule.WindowTurn{
+		TurnSeq:   hot.TurnSeq,
+		ModelID:   hot.ModelID,
+		Effort:    hot.Effort,
+		Status:    hot.Status,
+		ErrorText: strings.TrimSpace(hot.ErrorText),
+		CreatedAt: hot.CreatedAt,
+	}
+	if hot.Usage != nil {
+		u := cloneUsage(*hot.Usage)
+		wt.Usage = &u
+	}
+	if len(hot.UserParts) > 0 {
+		wt.UserBlocks = partsToWindowBlocks(hot.UserParts)
+	} else if strings.TrimSpace(hot.Text) != "" {
+		wt.UserBlocks = []capsule.WindowBlock{{Kind: "text", Text: strings.TrimSpace(hot.Text)}}
+	}
+	if hot.Assistant != nil && len(hot.Assistant.Parts) > 0 {
+		wt.AssistantBlocks = partsToWindowBlocks(hot.Assistant.Parts)
+	}
+	return wt
+}
+
+// partsToWindowBlocks converts vendor-neutral provider.Part items into structured capsule.WindowBlock entries.
+// partsToWindowBlocks 将中性 provider.Part 切片映射为前端结构化渲染块 WindowBlock。
+func partsToWindowBlocks(parts []provider.Part) []capsule.WindowBlock {
+	out := make([]capsule.WindowBlock, 0, len(parts))
+	for _, p := range parts {
+		switch p.Kind {
+		case provider.PartText:
+			if p.Text != "" {
+				out = append(out, capsule.WindowBlock{Kind: "text", Text: p.Text})
+			}
+		case provider.PartImage:
+			if p.Image != nil {
+				dataURL := strings.TrimSpace(p.Image.DataURL)
+				mime := strings.TrimSpace(p.Image.MimeType)
+				if dataURL == "" && len(p.Image.Data) > 0 {
+					if mime == "" {
+						mime = "image/png"
+					}
+					dataURL = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(p.Image.Data)
+				}
+				if dataURL != "" {
+					out = append(out, capsule.WindowBlock{
+						Kind:     "image",
+						MimeType: mime,
+						DataURL:  dataURL,
+					})
+				}
+			}
+		case provider.PartReasoning:
+			if p.Reasoning != nil && p.Reasoning.Text != "" {
+				out = append(out, capsule.WindowBlock{Kind: "reasoning", Text: p.Reasoning.Text})
+			}
+		case provider.PartToolCall:
+			if p.ToolCall != nil {
+				out = append(out, capsule.WindowBlock{
+					Kind:     "tool_call",
+					CallID:   p.ToolCall.ID,
+					ToolName: p.ToolCall.Name,
+					Args:     p.ToolCall.Arguments,
+				})
+			}
+		}
+	}
+	return out
+}
+
+//endregion -----------------------------------------------------------------

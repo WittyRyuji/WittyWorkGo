@@ -66,6 +66,15 @@ powershell -ExecutionPolicy Bypass -File scripts/build_desktop.ps1 -Out "$env:TE
 # Optional: build headless CLI binary only
 $env:CGO_ENABLED = "0"
 go build -trimpath -o wittycode.exe .
+
+# Optional: Vite HMR live debugging with loopback-only --desktop-api (Bearer token required)
+# Terminal 1: start Go backend bridge (prints a per-session random Bearer token on stdout)
+$env:CGO_ENABLED = "0"
+go run . --desktop-api --api-addr 127.0.0.1:17420
+# Terminal 2: launch Vite dev server and open http://localhost:5173/?devApi=http://127.0.0.1:17420&devToken=<TOKEN>
+# (or pass Authorization: Bearer <TOKEN> on /api/* and ?token=<TOKEN> on /api/events SSE; non-loopback addresses are refused)
+Set-Location desktop/ui
+npm run dev
 ```
 
 On macOS / Linux:

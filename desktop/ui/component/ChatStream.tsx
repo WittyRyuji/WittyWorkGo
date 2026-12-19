@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
 import {
@@ -12,13 +12,17 @@ import {
   Copy,
   CornerDownLeft,
   CornerUpRight,
+  ExternalLink,
   FileCode2,
   Folder,
   GitFork,
+  Globe,
   HelpCircle,
   ListChecks,
   ListOrdered,
   ListPlus,
+  Loader2,
+  Minus,
   Paperclip,
   Plus,
   Quote,
@@ -32,7 +36,9 @@ import {
   X,
 } from "lucide-react";
 import type {
+  ActivityStep,
   AgentSeat,
+  ChatAttachment,
   ChatMessage,
   ComposerContextChip,
   LanguageCode,
@@ -41,10 +47,12 @@ import type {
   ProviderSummary,
   SessionRecord,
 } from "../bridge/types";
+import { desktopApi } from "../bridge/events";
 import { t } from "../bridge/locale";
 import {
   evaluateFusionReadiness,
-  findOwningProvider,
+  formatActivityToolLabel,
+  formatAgentMentionHandle,
   formatContextWindowShort,
   formatEffortLabel,
   getEffortsForModel,
@@ -52,11 +60,13 @@ import {
   getModelDisplayLabel,
   modelMatchesKey,
   normalizeEffortKey,
-  normalizeModelLabelForCollision,
   parseGoalCommand,
-  shortProviderTag,
+  summarizeActivitySteps,
   type FusionConfigSlice,
 } from "../bridge/mappers";
+import { resolveAssetUrl } from "../bridge/client";
+import { SubAgentAvatar } from "./AnimeSilhouetteAvatar";
+import { prepareComposerAttachments } from "./attachmentPrep";
 import { DiffCard } from "./CodeBlock";
 import { TelemetryBar } from "./TelemetryBar";
 import { TurnNav, readingIndex, type TurnNavItem } from "./TurnNav";
@@ -73,6 +83,8 @@ interface ChatStreamProps {
   fusionConfig?: FusionConfigSlice;
   compactAt?: number;
   compactAuto?: boolean;
+  maxImageSide?: number;
+  maxAttachmentMB?: number;
   compact?: boolean;
   liveBackend?: boolean;
   composerSeed?: string;
@@ -87,23 +99,26 @@ interface ChatStreamProps {
   onStopTurn?: () => void;
   onQueueMessage?: (
     text: string,
-    attachments?: Array<{ name: string; sizeLabel: string }>,
+    attachments?: ChatAttachment[],
     contextChips?: ComposerContextChip[],
   ) => void;
   onSteerMessage?: (
     text: string,
-    attachments?: Array<{ name: string; sizeLabel: string }>,
+    attachments?: ChatAttachment[],
     contextChips?: ComposerContextChip[],
   ) => void;
   onRemoveQueuedMessage?: (queueId: string) => void;
   onSendQueuedNow?: (queueId: string) => void;
   onSendMessage: (
     text: string,
-    attachments?: Array<{ name: string; sizeLabel: string }>,
+    attachments?: ChatAttachment[],
     contextChips?: ComposerContextChip[],
   ) => void;
   onApproveDiff: (diffId: string) => void;
   onOpenFileReview: (path: string) => void;
+  onOpenLocalFile?: (pathOrAbs: string, highlightLines?: { start: number; end: number }) => void;
+  onOpenInEmbeddedBrowser?: (url: string) => void;
+  onPreviewAttachment?: (att: ChatAttachment) => void;
   onOpenTeamPanel: () => void;
   onOpenPlanPanel?: () => void;
   onOpenProviderSettings?: () => void;
@@ -167,15 +182,331 @@ const PERMISSION_OPTIONS: Array<{
   },
 ];
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+interface CachedMarkdownImage {
+  dataUrl: string;
+  mime: string;
+  sizeBytes: number;
 }
 
-function renderInlineMarkdown(text: string) {
-  const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+const MAX_MARKDOWN_IMAGE_CACHE_ITEMS = 120;
+const MAX_MARKDOWN_IMAGE_CACHE_BYTES = 32 * 1024 * 1024;
+const localMarkdownImageCache = new Map<string, CachedMarkdownImage>();
+let localMarkdownImageCacheBytes = 0;
+
+function cacheLocalMarkdownImage(key: string, entry: CachedMarkdownImage) {
+  const existing = localMarkdownImageCache.get(key);
+  if (existing) {
+    localMarkdownImageCacheBytes = Math.max(0, localMarkdownImageCacheBytes - existing.sizeBytes);
+    localMarkdownImageCache.delete(key);
+  }
+  const entryBytes = Math.max(entry.sizeBytes, entry.dataUrl.length);
+  const stored: CachedMarkdownImage = { ...entry, sizeBytes: entryBytes };
+  while (
+    localMarkdownImageCache.size >= MAX_MARKDOWN_IMAGE_CACHE_ITEMS ||
+    (localMarkdownImageCache.size > 0 &&
+      localMarkdownImageCacheBytes + entryBytes > MAX_MARKDOWN_IMAGE_CACHE_BYTES)
+  ) {
+    const oldestKey = localMarkdownImageCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = localMarkdownImageCache.get(oldestKey);
+    localMarkdownImageCache.delete(oldestKey);
+    if (oldest) {
+      localMarkdownImageCacheBytes = Math.max(0, localMarkdownImageCacheBytes - oldest.sizeBytes);
+    }
+  }
+  localMarkdownImageCache.set(key, stored);
+  localMarkdownImageCacheBytes += entryBytes;
+}
+
+// Preserve unsent composer drafts & attachments per session across Standard <-> PRO ChatStream unmount/remount.
+const sessionComposerDraftCache = new Map<string, { draft: string; attachments: ChatAttachment[] }>();
+
+function unwrapMarkdownHref(rawUrl: string): string {
+  const trimmed = (rawUrl || "").trim();
+  if (trimmed.startsWith("<") && trimmed.endsWith(">") && trimmed.length >= 2) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function parseLineAnchor(rawUrl: string): { start: number; end: number } | undefined {
+  const hashIdx = rawUrl.indexOf("#");
+  if (hashIdx < 0) return undefined;
+  const frag = rawUrl.slice(hashIdx + 1).trim();
+  const m = /^L?(\d+)(?:-L?(\d+))?$/i.exec(frag);
+  if (!m) return undefined;
+  const start = Number(m[1]);
+  const end = m[2] ? Number(m[2]) : start;
+  if (!Number.isFinite(start) || start <= 0) return undefined;
+  return { start, end: Number.isFinite(end) && end >= start ? end : start };
+}
+
+function decodeLocalFileRef(rawUrl: string): string | null {
+  const trimmed = unwrapMarkdownHref(rawUrl);
+  if (!trimmed) return null;
+  if (/^file:\/\//i.test(trimmed)) {
+    let stripped = trimmed.replace(/^file:\/\//i, "").replace(/#.*$/, "");
+    try {
+      stripped = decodeURIComponent(stripped);
+    } catch {
+      // Keep raw path if percent-encoding is malformed.
+    }
+    if (/^\/[A-Za-z]:\//.test(stripped)) {
+      stripped = stripped.slice(1);
+    }
+    return stripped;
+  }
+  if (/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    return trimmed.replace(/#.*$/, "");
+  }
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    return trimmed.replace(/#.*$/, "");
+  }
+  return null;
+}
+
+function resolveRelativeFileRef(
+  rawUrl: string,
+  projects?: ProjectFolderItem[],
+  activeProjectName?: string,
+): { localPath: string; projectRel: string } | null {
+  const trimmed = unwrapMarkdownHref(rawUrl);
+  if (!trimmed || trimmed.startsWith("#")) return null;
+  // Reject explicit URI schemes (http:, https:, mailto:, conversation:, etc.) and absolute paths.
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) || trimmed.startsWith("/")) return null;
+  const cleanRel = trimmed
+    .replace(/#.*$/, "")
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "");
+  if (!cleanRel || cleanRel.startsWith("..") || cleanRel.includes("/../")) return null;
+  // Require a path separator or recognizable file extension so plain non-path labels aren't misread.
+  if (!cleanRel.includes("/") && !/\.[A-Za-z0-9]{1,10}$/.test(cleanRel)) return null;
+  if (!projects || projects.length === 0) return null;
+  const preferred =
+    (activeProjectName ? projects.find((p) => p.name === activeProjectName && p.path) : undefined) ??
+    projects.find((p) => Boolean(p.path));
+  if (!preferred || !preferred.path || !preferred.name) return null;
+  const normRoot = preferred.path.replace(/\\/g, "/").replace(/\/+$/, "");
+  return {
+    localPath: `${normRoot}/${cleanRel}`,
+    projectRel: `${preferred.name}/${cleanRel}`,
+  };
+}
+
+function isSafeHttpUrl(rawUrl: string): boolean {
+  return /^https?:\/\//i.test(unwrapMarkdownHref(rawUrl));
+}
+
+function isSafeInlineImageUrl(rawUrl: string): boolean {
+  const u = unwrapMarkdownHref(rawUrl);
+  return /^data:image\/(png|jpe?g|gif|webp|bmp|x-icon);base64,/i.test(u) || /^https?:\/\//i.test(u);
+}
+
+function resolveProjectRelPath(
+  localPath: string,
+  projects?: ProjectFolderItem[],
+): string | null {
+  if (!localPath || !projects?.length) return null;
+  const normTarget = localPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  const isWinPath = /^[A-Za-z]:\//.test(normTarget);
+  const cmpTarget = isWinPath ? normTarget.toLowerCase() : normTarget;
+  let bestMatch: { name: string; rel: string; rootLen: number } | null = null;
+  for (const proj of projects) {
+    if (!proj.path || !proj.name) continue;
+    const normRoot = proj.path.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (!normRoot) continue;
+    const cmpRoot = isWinPath ? normRoot.toLowerCase() : normRoot;
+    if (cmpTarget.startsWith(`${cmpRoot}/`)) {
+      const rel = normTarget.slice(normRoot.length + 1);
+      if (rel && (!bestMatch || normRoot.length > bestMatch.rootLen)) {
+        bestMatch = { name: proj.name, rel, rootLen: normRoot.length };
+      }
+    }
+  }
+  return bestMatch ? `${bestMatch.name}/${bestMatch.rel}` : null;
+}
+
+function ChatMarkdownImage({
+  src,
+  alt,
+  lang,
+  liveBackend,
+  onPreviewAttachment,
+}: {
+  src: string;
+  alt: string;
+  lang: LanguageCode;
+  liveBackend: boolean;
+  onPreviewAttachment?: (att: ChatAttachment) => void;
+}) {
+  const localPath = useMemo(() => decodeLocalFileRef(src), [src]);
+  const directSafe = useMemo(() => isSafeInlineImageUrl(src), [src]);
+  const cached = localPath ? localMarkdownImageCache.get(localPath) : undefined;
+  const [resolved, setResolved] = useState<CachedMarkdownImage | null>(
+    () => (directSafe ? { dataUrl: src, mime: "image/png", sizeBytes: 0 } : cached ?? null),
+  );
+  const [failed, setFailed] = useState<boolean>(false);
+  const [loading, setLoading] = useState<boolean>(() => Boolean(localPath && !cached && liveBackend));
+  const [retrySeq, setRetrySeq] = useState<number>(0);
+
+  useEffect(() => {
+    if (directSafe) {
+      setResolved({ dataUrl: src, mime: "image/png", sizeBytes: 0 });
+      setFailed(false);
+      setLoading(false);
+      return;
+    }
+    if (!localPath || !liveBackend) {
+      setFailed(true);
+      setLoading(false);
+      return;
+    }
+    const hit = retrySeq === 0 ? localMarkdownImageCache.get(localPath) : undefined;
+    if (hit) {
+      setResolved(hit);
+      setFailed(false);
+      setLoading(false);
+      return;
+    }
+    let alive = true;
+    setLoading(true);
+    setFailed(false);
+    void desktopApi.workspace
+      .readPickedFile(localPath)
+      .then((dto) => {
+        if (!alive) return;
+        if (dto?.base64 && dto.kind === "image") {
+          const entry: CachedMarkdownImage = {
+            dataUrl: `data:${dto.mime || "image/png"};base64,${dto.base64}`,
+            mime: dto.mime || "image/png",
+            sizeBytes: dto.sizeBytes || 0,
+          };
+          cacheLocalMarkdownImage(localPath, entry);
+          setResolved(entry);
+          setFailed(false);
+        } else {
+          setFailed(true);
+        }
+      })
+      .catch(() => {
+        if (!alive) return;
+        setFailed(true);
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [src, localPath, directSafe, liveBackend, retrySeq]);
+
+  const fileName = (() => {
+    const clean = (localPath || src).replace(/\\/g, "/");
+    const seg = clean.split("/").pop();
+    return seg || alt || "image";
+  })();
+
+  if (loading) {
+    return (
+      <span
+        className="font-code my-1.5 inline-flex items-center gap-2 rounded-[9px] border px-3 py-2 text-[11.5px]"
+        style={{
+          background: "var(--bg-card-soft)",
+          borderColor: "var(--border)",
+          color: "var(--text-faint)",
+        }}
+      >
+        <Paperclip className="h-3.5 w-3.5 animate-pulse" />
+        <span>{lang === "zh-CN" ? `正在加载图片 ${alt || fileName}…` : `Loading image ${alt || fileName}…`}</span>
+      </span>
+    );
+  }
+
+  if (failed || !resolved) {
+    return (
+      <button
+        type="button"
+        onClick={() => {
+          if (localPath && liveBackend) {
+            setRetrySeq((n) => n + 1);
+          }
+        }}
+        className="font-code my-1.5 inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-[8px] border px-2.5 py-1.5 text-[11.5px] transition-opacity hover:opacity-85"
+        title={
+          localPath && liveBackend
+            ? lang === "zh-CN"
+              ? `点击重试加载图片：${localPath}`
+              : `Click to retry loading image: ${localPath}`
+            : localPath || src
+        }
+        style={{
+          background: "var(--bg-card-soft)",
+          borderColor: "var(--border)",
+          color: "var(--text-secondary)",
+        }}
+      >
+        <Paperclip className="h-3.5 w-3.5 shrink-0 opacity-75" />
+        <span className="truncate">{alt || fileName}</span>
+      </button>
+    );
+  }
+
+  const formatSize = (bytes: number) =>
+    bytes <= 0
+      ? ""
+      : bytes >= 1024 * 1024
+        ? `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+        : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+
+  return (
+    <span className="my-2 block">
+      <button
+        type="button"
+        onClick={() =>
+          onPreviewAttachment?.({
+            name: alt || fileName,
+            mimeType: resolved.mime,
+            sizeLabel: formatSize(resolved.sizeBytes),
+            dataUrl: resolved.dataUrl,
+          })
+        }
+        title={lang === "zh-CN" ? `点击在右侧预览 ${alt || fileName}` : `Click to preview ${alt || fileName}`}
+        className="group inline-block cursor-zoom-in overflow-hidden rounded-[10px] border transition-opacity hover:opacity-95"
+        style={{
+          background: "var(--bg-card)",
+          borderColor: "var(--border-strong)",
+          boxShadow: "var(--shadow-card)",
+        }}
+      >
+        <img
+          src={resolved.dataUrl}
+          alt={alt || fileName}
+          onError={() => setFailed(true)}
+          className="block max-h-[300px] max-w-[420px] object-contain"
+        />
+      </button>
+    </span>
+  );
+}
+
+interface MarkdownRenderOptions {
+  lang?: LanguageCode;
+  liveBackend?: boolean;
+  projects?: ProjectFolderItem[];
+  activeProjectName?: string;
+  onOpenLocalFile?: (pathOrAbs: string, highlightLines?: { start: number; end: number }) => void;
+  onPreviewAttachment?: (att: ChatAttachment) => void;
+}
+
+function renderInlineMarkdown(text: string, opts?: MarkdownRenderOptions) {
+  const lang = opts?.lang ?? "en-US";
+  const liveBackend = Boolean(opts?.liveBackend);
+  // Match Markdown images and links BEFORE inline backticks so [`file.ts`](file:///...) parses as a clickable link.
+  const parts = text.split(
+    /(!\[[^\]]*\]\((?:<[^>\n]+>|[^)\n]+)\)|\[[^\]]+\]\((?:<[^>\n]+>|[^)\n]+)\)|`[^`]+`|\*\*[^*]+\*\*)/g,
+  );
   return parts.map((part, idx) => {
+    if (!part) return null;
     if (part.startsWith("`") && part.endsWith("`")) {
       return (
         <code
@@ -191,6 +522,109 @@ function renderInlineMarkdown(text: string) {
         </code>
       );
     }
+    const imgMatch = /^!\[([^\]]*)\]\(((?:<[^>\n]+>|[^)\n]+))\)$/.exec(part);
+    if (imgMatch) {
+      return (
+        <ChatMarkdownImage
+          key={idx}
+          alt={imgMatch[1]}
+          src={unwrapMarkdownHref(imgMatch[2])}
+          lang={lang}
+          liveBackend={liveBackend}
+          onPreviewAttachment={opts?.onPreviewAttachment}
+        />
+      );
+    }
+    const linkMatch = /^\[([^\]]+)\]\(((?:<[^>\n]+>|[^)\n]+))\)$/.exec(part);
+    if (linkMatch) {
+      const rawLabel = linkMatch[1];
+      const label =
+        rawLabel.startsWith("`") && rawLabel.endsWith("`") && rawLabel.length >= 2
+          ? rawLabel.slice(1, -1)
+          : rawLabel;
+      const href = unwrapMarkdownHref(linkMatch[2]);
+      const lineAnchor = parseLineAnchor(href);
+      const absLocalPath = decodeLocalFileRef(href);
+      const relResolved = !absLocalPath
+        ? resolveRelativeFileRef(href, opts?.projects, opts?.activeProjectName)
+        : null;
+      const localPath = absLocalPath || relResolved?.localPath || null;
+      if (isSafeHttpUrl(href)) {
+        return (
+          <a
+            key={idx}
+            href={href}
+            data-ctx-web-url={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(e) => {
+              if (liveBackend) {
+                e.preventDefault();
+                void desktopApi.window.openExternalURL(href).catch(() => {});
+              }
+            }}
+            className="underline decoration-current/40 underline-offset-2 transition-opacity hover:opacity-80"
+            style={{ color: "var(--accent)" }}
+          >
+            {label}
+          </a>
+        );
+      }
+      if (localPath) {
+        const isImgPath = /\.(png|jpe?g|gif|webp|bmp|ico)$/i.test(localPath);
+        const isHtmlPath = /\.html?$/i.test(localPath);
+        const projectRel = relResolved?.projectRel || resolveProjectRelPath(localPath, opts?.projects);
+        const openTarget = projectRel || localPath;
+        const lineSuffix = lineAnchor
+          ? lineAnchor.end > lineAnchor.start
+            ? ` (L${lineAnchor.start}–L${lineAnchor.end})`
+            : ` (L${lineAnchor.start})`
+          : "";
+        const tip =
+          lang === "zh-CN"
+            ? `点击在右侧预览 ${openTarget}${lineSuffix}`
+            : `Click to preview ${openTarget}${lineSuffix}`;
+        return (
+          <button
+            key={idx}
+            type="button"
+            data-ctx-local-path={localPath}
+            data-ctx-is-html={isHtmlPath ? "true" : undefined}
+            title={tip}
+            onClick={() => {
+              if (opts?.onOpenLocalFile) {
+                opts.onOpenLocalFile(openTarget, lineAnchor);
+                return;
+              }
+              if (isImgPath && liveBackend && opts?.onPreviewAttachment) {
+                void desktopApi.workspace
+                  .readChatLinkFile(localPath)
+                  .then((dto) => {
+                    if (dto?.base64 && dto.kind === "image") {
+                      opts.onPreviewAttachment?.({
+                        name: dto.name || label,
+                        mimeType: dto.mime || "image/png",
+                        sizeLabel: dto.sizeBytes ? `${Math.max(1, Math.round(dto.sizeBytes / 1024))} KB` : "",
+                        dataUrl: `data:${dto.mime || "image/png"};base64,${dto.base64}`,
+                      });
+                    }
+                  })
+                  .catch(() => {});
+                return;
+              }
+              if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                void navigator.clipboard.writeText(localPath).catch(() => {});
+              }
+            }}
+            className="font-code inline cursor-pointer underline decoration-current/40 underline-offset-2 transition-opacity hover:opacity-80"
+            style={{ color: "var(--accent)" }}
+          >
+            {label}
+          </button>
+        );
+      }
+      return <span key={idx}>{label}</span>;
+    }
     if (part.startsWith("**") && part.endsWith("**")) {
       return (
         <strong key={idx} className="font-semibold" style={{ color: "var(--text-primary)" }}>
@@ -202,7 +636,7 @@ function renderInlineMarkdown(text: string) {
   });
 }
 
-function renderMarkdownBlocks(raw: string, streaming = false) {
+function renderMarkdownBlocks(raw: string, streaming = false, opts?: MarkdownRenderOptions) {
   if (!raw) {
     return streaming ? <span className="stream-cursor" /> : null;
   }
@@ -287,7 +721,7 @@ function renderMarkdownBlocks(raw: string, streaming = false) {
                     className="border-b px-2.5 py-1.5 text-left font-semibold"
                     style={{ borderColor: "var(--border)", color: "var(--text-primary)" }}
                   >
-                    {renderInlineMarkdown(h)}
+                    {renderInlineMarkdown(h, opts)}
                   </th>
                 ))}
               </tr>
@@ -301,7 +735,7 @@ function renderMarkdownBlocks(raw: string, streaming = false) {
                 >
                   {row.map((cell, cIdx) => (
                     <td key={cIdx} className="px-2.5 py-1.5" style={{ color: "var(--text-body)" }}>
-                      {renderInlineMarkdown(cell)}
+                      {renderInlineMarkdown(cell, opts)}
                     </td>
                   ))}
                 </tr>
@@ -313,6 +747,19 @@ function renderMarkdownBlocks(raw: string, streaming = false) {
       continue;
     }
 
+    // Horizontal rule (---, ***, ___)
+    if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      blocks.push(
+        <hr
+          key={`hr-${blocks.length}`}
+          className="my-2.5 border-0 border-t"
+          style={{ borderColor: "var(--border)" }}
+        />,
+      );
+      i++;
+      continue;
+    }
+
     // Heading (#, ##, ###)
     const headingMatch = /^(#{1,3})\s+(.+)$/.exec(line.trim());
     if (headingMatch) {
@@ -321,7 +768,7 @@ function renderMarkdownBlocks(raw: string, streaming = false) {
         lvl === 1 ? "text-[15.5px] font-semibold mt-2.5 mb-1" : lvl === 2 ? "text-[14.5px] font-semibold mt-2 mb-1" : "text-[13.8px] font-semibold mt-1.5 mb-0.5";
       blocks.push(
         <div key={`h-${blocks.length}`} className={sizeCls} style={{ color: "var(--text-primary)" }}>
-          {renderInlineMarkdown(headingMatch[2])}
+          {renderInlineMarkdown(headingMatch[2], opts)}
         </div>,
       );
       i++;
@@ -338,7 +785,7 @@ function renderMarkdownBlocks(raw: string, streaming = false) {
       blocks.push(
         <ul key={`ul-${blocks.length}`} className="my-1.5 list-disc space-y-1 pl-5">
           {items.map((it, idx) => (
-            <li key={idx}>{renderInlineMarkdown(it)}</li>
+            <li key={idx}>{renderInlineMarkdown(it, opts)}</li>
           ))}
         </ul>,
       );
@@ -355,7 +802,7 @@ function renderMarkdownBlocks(raw: string, streaming = false) {
       blocks.push(
         <ol key={`ol-${blocks.length}`} className="my-1.5 list-decimal space-y-1 pl-5">
           {items.map((it, idx) => (
-            <li key={idx}>{renderInlineMarkdown(it)}</li>
+            <li key={idx}>{renderInlineMarkdown(it, opts)}</li>
           ))}
         </ol>,
       );
@@ -379,7 +826,7 @@ function renderMarkdownBlocks(raw: string, streaming = false) {
             color: "var(--text-body)",
           }}
         >
-          {renderInlineMarkdown(qLines.join(" "))}
+          {renderInlineMarkdown(qLines.join(" "), opts)}
         </blockquote>,
       );
       continue;
@@ -391,6 +838,7 @@ function renderMarkdownBlocks(raw: string, streaming = false) {
       i < lines.length &&
       lines[i].trim() !== "" &&
       !lines[i].trimStart().startsWith("```") &&
+      !/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(lines[i]) &&
       !/^#{1,3}\s+/.test(lines[i].trim()) &&
       !/^\s*[-*•]\s+/.test(lines[i]) &&
       !/^\s*\d+\.\s+/.test(lines[i]) &&
@@ -406,9 +854,9 @@ function renderMarkdownBlocks(raw: string, streaming = false) {
     }
     if (paraLines.length > 0) {
       blocks.push(
-        <p key={`p-${blocks.length}`} className="my-1 first:mt-0 last:mb-0 whitespace-pre-wrap">
-          {renderInlineMarkdown(paraLines.join("\n"))}
-        </p>,
+        <div key={`p-${blocks.length}`} className="my-1 first:mt-0 last:mb-0 whitespace-pre-wrap">
+          {renderInlineMarkdown(paraLines.join("\n"), opts)}
+        </div>,
       );
     }
   }
@@ -421,36 +869,173 @@ function renderMarkdownBlocks(raw: string, streaming = false) {
   );
 }
 
-function formatThoughtDuration(ms: number, lang: LanguageCode): string {
-  const sec = Math.max(0.1, ms / 1000);
-  if (sec < 60) {
-    const label = sec >= 10 ? `${Math.round(sec)}s` : `${sec.toFixed(1)}s`;
-    return lang === "zh-CN" ? `已思考 ${label}` : `Worked for ${label}`;
+function splitShellTokens(raw: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: string | null = null;
+  for (const ch of raw) {
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        out.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
   }
-  const mins = Math.floor(sec / 60);
-  const rem = Math.round(sec % 60);
+  if (cur) out.push(cur);
+  return out;
+}
+
+function extractPermCommandLabel(title: string): string {
+  const raw = (title || "").trim();
+  if (!raw) return "";
+  const fields = splitShellTokens(raw);
+  if (fields.length === 0) return "";
+  let idx = 0;
+  if (fields[idx] === "&" && fields.length > 1) idx++;
+  const baseName = (s: string) => {
+    const clean = s.replace(/^["']+|["']+$/g, "").replace(/\\/g, "/");
+    const parts = clean.split("/");
+    return (parts[parts.length - 1] || clean).replace(/\.exe$/i, "");
+  };
+  let cmd = baseName(fields[idx]);
+  const lower = cmd.toLowerCase();
+  if (lower === "powershell" || lower === "pwsh" || lower === "cmd" || lower === "bash" || lower === "sh") {
+    for (let j = idx + 1; j + 1 < fields.length; j++) {
+      const flag = fields[j].toLowerCase();
+      if (flag === "-c" || flag === "/c" || flag === "-command") {
+        const inner = splitShellTokens(fields[j + 1]);
+        if (inner.length > 0) {
+          const innerIdx = inner[0] === "&" && inner.length > 1 ? 1 : 0;
+          cmd = baseName(inner[innerIdx]);
+        }
+        break;
+      }
+    }
+  }
+  return cmd.length > 32 ? `${cmd.slice(0, 29)}…` : cmd;
+}
+
+function formatCompactStepDuration(ms: number | undefined, lang: LanguageCode): string {
+  if (ms === undefined || !Number.isFinite(ms) || ms <= 0) return "";
+  const sec = Math.max(0.1, ms / 1000);
+  if (sec < 9.95) return lang === "zh-CN" ? `${sec.toFixed(1)} 秒` : `${sec.toFixed(1)}s`;
+  const total = Math.round(sec);
+  if (total < 60) return lang === "zh-CN" ? `${total} 秒` : `${total}s`;
+  const mins = Math.floor(total / 60);
+  const rem = total % 60;
   return lang === "zh-CN"
-    ? `已思考 ${mins}分${rem}秒`
-    : `Worked for ${mins}m ${rem}s`;
+    ? `${mins} 分 ${String(rem).padStart(2, "0")} 秒`
+    : `${mins}m ${rem}s`;
+}
+
+function clipInlinePreview(raw: string | undefined, maxChars: number): string {
+  const flat = (raw ?? "").replace(/\s+/g, " ").trim();
+  if (!flat) return "";
+  const chars = Array.from(flat);
+  return chars.length > maxChars ? `${chars.slice(0, maxChars - 1).join("")}…` : flat;
+}
+
+function StepStatusIcon({ step }: { step: ActivityStep }) {
+  if (step.kind === "thinking") {
+    if (step.status === "running" || step.status === "pending") {
+      return <Loader2 className="h-3 w-3 shrink-0 animate-spin" style={{ color: "var(--accent)" }} />;
+    }
+    return (
+      <span
+        className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+        style={{ background: "var(--text-faint)" }}
+      />
+    );
+  }
+  switch (step.status) {
+    case "running":
+    case "pending":
+      return <Loader2 className="h-3 w-3 shrink-0 animate-spin" style={{ color: "var(--accent)" }} />;
+    case "done":
+      return <Check className="h-3 w-3 shrink-0" style={{ color: "var(--status-ok)" }} />;
+    case "error":
+      return <X className="h-3 w-3 shrink-0" style={{ color: "var(--status-err)" }} />;
+    case "cancelled":
+      return <Minus className="h-3 w-3 shrink-0" style={{ color: "var(--text-faint)" }} />;
+    case "awaiting_permission":
+      return <AlertCircle className="h-3 w-3 shrink-0" style={{ color: "#D97706" }} />;
+    default:
+      return <Check className="h-3 w-3 shrink-0" style={{ color: "var(--text-faint)" }} />;
+  }
+}
+
+function formatStepRightStatus(step: ActivityStep, lang: LanguageCode, liveNow?: number): string {
+  const zh = lang === "zh-CN";
+  if (step.kind === "thinking") {
+    if (step.status === "running" || step.status === "pending") {
+      // Never repeat "Thinking" on the right when the left label already says "Thinking"; show live elapsed duration instead.
+      if (typeof liveNow === "number" && typeof step.startedAt === "number" && liveNow >= step.startedAt) {
+        const elapsedMs = Math.max(100, liveNow - step.startedAt);
+        return elapsedMs >= 60_000
+          ? formatCompactStepDuration(elapsedMs, lang)
+          : elapsedMs >= 10_000
+            ? zh
+              ? `${Math.round(elapsedMs / 1000)} 秒`
+              : `${Math.round(elapsedMs / 1000)}s`
+            : zh
+              ? `${(elapsedMs / 1000).toFixed(1)} 秒`
+              : `${(elapsedMs / 1000).toFixed(1)}s`;
+      }
+      return "";
+    }
+    return formatCompactStepDuration(step.durationMs, lang);
+  }
+  if (step.status === "done") {
+    return formatCompactStepDuration(step.durationMs, lang);
+  }
+  switch (step.status) {
+    case "pending":
+      return zh ? "准备中" : "Pending";
+    case "awaiting_permission":
+      return zh ? "等待确认" : "Awaiting";
+    case "running":
+      return zh ? "运行中" : "Running";
+    case "error":
+      return zh ? "失败" : "Failed";
+    case "cancelled":
+      return zh ? "已取消" : "Cancelled";
+    default:
+      return "";
+  }
 }
 
 function ThoughtPill({
   lang,
+  resolvedTheme = "light",
   summary,
   trace,
+  activitySteps,
   startedAt,
   durationMs,
   active = false,
 }: {
   lang: LanguageCode;
+  resolvedTheme?: "light" | "dark";
   summary?: string;
   trace?: string[];
+  activitySteps?: ActivityStep[];
   startedAt?: number;
   durationMs?: number;
   active?: boolean;
 }) {
-  // Always collapsed by default across Claude, GPT, Gemini, Grok, and ACP — click to expand like AG's "Worked for X.Xs"
+  // Always collapsed by default — click outer pill to view grouped steps, click any individual step to inspect detail.
   const [open, setOpen] = useState(false);
+  const [openSteps, setOpenSteps] = useState<Record<string, boolean>>({});
   const [liveNow, setLiveNow] = useState(() => Date.now());
   const mountTimeRef = useRef<number>(startedAt ?? Date.now());
 
@@ -467,21 +1052,127 @@ function ThoughtPill({
     return () => window.clearInterval(id);
   }, [active]);
 
-  const hasTrace = Boolean(trace && trace.length > 0);
-  const resolvedLabel = (() => {
-    if (active) {
-      const elapsedSec = Math.max(0.1, (liveNow - mountTimeRef.current) / 1000);
-      const secText = elapsedSec >= 10 ? `${Math.round(elapsedSec)}s` : `${elapsedSec.toFixed(1)}s`;
-      return lang === "zh-CN" ? `思考中… ${secText}` : `Working… ${secText}`;
+  const effectiveSteps = useMemo<ActivityStep[]>(() => {
+    if (activitySteps && activitySteps.length > 0) return activitySteps;
+    if (!trace || trace.length === 0) return [];
+    return trace
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line, idx): ActivityStep => ({
+        id: `legacy-trace-${idx}`,
+        kind: "thinking",
+        title: "",
+        status: active && idx === trace.length - 1 ? "running" : "done",
+        text: line,
+      }));
+  }, [activitySteps, trace, active]);
+
+  const stats = useMemo(() => summarizeActivitySteps(effectiveSteps, lang), [effectiveSteps, lang]);
+  const hasEntries = effectiveSteps.length > 0;
+  const zh = lang === "zh-CN";
+
+  const toggleSingleStep = (id: string) => {
+    setOpenSteps((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const primaryLabel = (() => {
+    if (hasEntries) {
+      if (active && stats.toolCount === 0) {
+        return zh ? "思考中…" : "Thinking…";
+      }
+      return stats.summaryText;
     }
-    if (typeof durationMs === "number" && durationMs > 0) {
-      return formatThoughtDuration(durationMs, lang);
+    if (active) {
+      return zh ? "思考中…" : "Working…";
     }
     if (summary && summary.trim() && summary !== "Reasoning..." && summary !== "Reasoning trace") {
-      return summary;
+      return summary.trim();
     }
-    return lang === "zh-CN" ? "查看思考过程" : "Thought process";
+    return zh ? "思考" : "Thought process";
   })();
+
+  const liveActivityHint = (() => {
+    if (!active) return "";
+    if (stats.activeTool) {
+      const prefix =
+        stats.activeTool.status === "awaiting_permission"
+          ? zh
+            ? "等待确认："
+            : "Awaiting: "
+          : stats.activeTool.status === "running"
+            ? zh
+              ? "正在运行："
+              : "Running: "
+            : zh
+              ? "准备："
+              : "Preparing: ";
+      const tLbl = formatActivityToolLabel(stats.activeTool, lang);
+      return `${prefix}${clipInlinePreview(`${tLbl} ${stats.activeTool.title}`.trim(), 48)}`;
+    }
+    // Only append "Thinking…" hint when primaryLabel summarizes tool counts (avoid "Thinking · Thinking…").
+    if (hasEntries && stats.toolCount > 0) {
+      return zh ? "正在思考…" : "Thinking…";
+    }
+    return "";
+  })();
+
+  const timingText = (() => {
+    if (active) {
+      const elapsedSec = Math.max(0.1, (liveNow - mountTimeRef.current) / 1000);
+      return elapsedSec >= 60
+        ? formatCompactStepDuration(elapsedSec * 1000, lang)
+        : elapsedSec >= 10
+          ? zh
+            ? `${Math.round(elapsedSec)} 秒`
+            : `${Math.round(elapsedSec)}s`
+          : zh
+            ? `${elapsedSec.toFixed(1)} 秒`
+            : `${elapsedSec.toFixed(1)}s`;
+    }
+    if (typeof durationMs === "number" && durationMs > 0) {
+      return formatCompactStepDuration(durationMs, lang);
+    }
+    return "";
+  })();
+
+  const headerIcon = (() => {
+    if (stats.activeTool?.status === "awaiting_permission") {
+      return <AlertCircle className="h-3.5 w-3.5 shrink-0" style={{ color: "#D97706" }} />;
+    }
+    if (active) {
+      return (
+        <Sparkles
+          className="h-3 w-3 shrink-0 animate-pulse"
+          style={{ color: "var(--accent)" }}
+        />
+      );
+    }
+    if (stats.errors > 0) {
+      return <AlertCircle className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--status-err)" }} />;
+    }
+    if (stats.cancelled > 0) {
+      return <Minus className="h-3.5 w-3.5 shrink-0" style={{ color: "#D97706" }} />;
+    }
+    if (stats.toolCount > 0) {
+      return <Check className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-faint)" }} />;
+    }
+    return <Sparkles className="h-3 w-3 shrink-0" style={{ color: "var(--text-faint)" }} />;
+  })();
+
+  // Dense overlapping Gaussian light nodes riding the exact same CSS offset-path perimeter:
+  // more-negative delay = further ahead on the track, so the bright specular tip leads and the soft indigo wake trails smoothly.
+  const streamNodes: ReadonlyArray<{ tier: "tip" | "hot" | "body" | "wake"; delay: string; alpha: number }> = [
+    { tier: "wake", delay: "0ms", alpha: 0.1 },
+    { tier: "wake", delay: "-95ms", alpha: 0.2 },
+    { tier: "wake", delay: "-185ms", alpha: 0.34 },
+    { tier: "wake", delay: "-270ms", alpha: 0.48 },
+    { tier: "body", delay: "-350ms", alpha: 0.6 },
+    { tier: "body", delay: "-425ms", alpha: 0.72 },
+    { tier: "body", delay: "-495ms", alpha: 0.82 },
+    { tier: "hot", delay: "-560ms", alpha: 0.9 },
+    { tier: "hot", delay: "-620ms", alpha: 0.96 },
+    { tier: "tip", delay: "-675ms", alpha: 1 },
+  ];
 
   return (
     <div
@@ -492,59 +1183,299 @@ function ThoughtPill({
     >
       <button
         type="button"
-        onClick={() => hasTrace && setOpen((v) => !v)}
-        className={`calm-ctl inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11.5px] select-none ${
+        aria-expanded={open}
+        onClick={() => hasEntries && setOpen((v) => !v)}
+        className={`calm-ctl relative inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11.5px] select-none ${
           active ? "thought-pill-running" : ""
-        } ${hasTrace ? "cursor-pointer" : "cursor-default"}`}
+        } ${hasEntries ? "cursor-pointer" : "cursor-default"}`}
         style={{
           background: active ? "var(--accent-tint)" : "var(--bg-card-soft)",
-          borderColor: active ? "transparent" : "var(--border)",
+          borderColor: active
+            ? resolvedTheme === "dark"
+              ? "rgba(125, 162, 248, 0.26)"
+              : "rgba(26, 115, 232, 0.22)"
+            : "var(--border)",
           color: active ? "var(--accent-ink)" : "var(--text-secondary)",
         }}
       >
-        <Sparkles
-          className={`h-3 w-3 shrink-0 ${active ? "animate-pulse" : ""}`}
-          style={{ color: active ? "var(--accent)" : "var(--text-faint)" }}
-        />
         {active && (
-          <span className="inline-flex h-2.5 items-end gap-[2px]" aria-hidden="true">
+          <>
+            <span aria-hidden="true" className="thought-pill-bloom">
+              <span
+                className="thought-pill-stream-node"
+                data-tier="body"
+                style={{ "--beam-delay": "-485ms", "--beam-alpha": 0.45 } as React.CSSProperties}
+              />
+              <span
+                className="thought-pill-stream-node"
+                data-tier="hot"
+                style={{ "--beam-delay": "-585ms", "--beam-alpha": 0.72 } as React.CSSProperties}
+              />
+              <span
+                className="thought-pill-stream-node"
+                data-tier="tip"
+                style={{ "--beam-delay": "-675ms", "--beam-alpha": 0.85 } as React.CSSProperties}
+              />
+            </span>
+            <span aria-hidden="true" className="thought-pill-rim">
+              {streamNodes.map((n, idx) => (
+                <span
+                  key={idx}
+                  className="thought-pill-stream-node"
+                  data-tier={n.tier}
+                  style={{ "--beam-delay": n.delay, "--beam-alpha": n.alpha } as React.CSSProperties}
+                />
+              ))}
+            </span>
+          </>
+        )}
+
+        {headerIcon}
+        {active && (
+          <span className="inline-flex h-2.5 shrink-0 items-end gap-[2px]" aria-hidden="true">
             <span className="wave-bar h-2.5" style={{ animationDelay: "0ms" }} />
             <span className="wave-bar h-2.5" style={{ animationDelay: "180ms" }} />
             <span className="wave-bar h-2.5" style={{ animationDelay: "360ms" }} />
           </span>
         )}
-        <span className={`font-code font-medium ${active ? "satin-ink" : ""}`}>{resolvedLabel}</span>
-        {hasTrace &&
+        <span className={`font-code inline-flex h-[18px] items-center truncate text-[11.5px] font-medium leading-[18px] ${active ? "satin-ink" : ""}`}>
+          {primaryLabel}
+        </span>
+        {liveActivityHint && (
+          <span
+            className="font-code hidden h-[18px] max-w-[260px] items-center truncate text-[11.5px] leading-[18px] opacity-80 sm:inline-flex"
+            style={{ color: "var(--accent-ink)" }}
+          >
+            · {liveActivityHint}
+          </span>
+        )}
+        {timingText && (
+          <span
+            className="font-code inline-flex h-[18px] shrink-0 items-center text-[11.5px] leading-[18px] tabular-nums opacity-75"
+            style={{ color: active ? "var(--accent-ink)" : "var(--text-faint)" }}
+          >
+            · {timingText}
+          </span>
+        )}
+        {hasEntries &&
           (open ? (
-            <ChevronDown className="h-3.5 w-3.5 opacity-75" />
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-75" />
           ) : (
-            <ChevronRight className="h-3.5 w-3.5 opacity-75" />
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-75" />
           ))}
       </button>
 
       <AnimatePresence initial={false}>
-        {open && trace && trace.length > 0 && (
+        {open && hasEntries && (
           <motion.div
             initial={{ height: 0, opacity: 0 }}
             animate={{ height: "auto", opacity: 1 }}
             exit={{ height: 0, opacity: 0 }}
-            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+            transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
             className="overflow-hidden"
           >
             <div
-              className="font-code max-h-[300px] space-y-1.5 overflow-y-auto rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed whitespace-pre-wrap select-text"
+              data-activity-steps-list="true"
+              className="max-h-[380px] divide-y overflow-y-auto rounded-[9px] border"
               style={{
                 background: "var(--bg-card)",
                 borderColor: "var(--border)",
-                color: "var(--text-secondary)",
               }}
             >
-              {trace.map((step, idx) => (
-                <div key={idx} className="flex gap-2">
-                  {trace.length > 1 && <span style={{ color: "var(--accent)" }}>{idx + 1}.</span>}
-                  <span className="min-w-0 flex-1 break-words">{step}</span>
-                </div>
-              ))}
+              {effectiveSteps.map((step) => {
+                const isStepOpen = Boolean(openSteps[step.id]);
+                const toolNameLabel = formatActivityToolLabel(step, lang);
+                const rowDesc =
+                  step.kind === "thinking"
+                    ? clipInlinePreview(step.text, 84)
+                    : clipInlinePreview(step.title, 96);
+                const rightText = formatStepRightStatus(step, lang, active ? liveNow : undefined);
+                const hasDetail =
+                  step.kind === "thinking"
+                    ? Boolean((step.text || "").trim())
+                    : Boolean(
+                        step.input ||
+                          step.output ||
+                          (step.title && step.title.length > 64) ||
+                          step.category === "command",
+                      );
+
+                return (
+                  <div
+                    key={step.id}
+                    data-activity-step-id={step.id}
+                    data-activity-step-kind={step.kind}
+                    data-activity-step-open={isStepOpen ? "true" : "false"}
+                    style={{ borderColor: "var(--border)" }}
+                  >
+                    <button
+                      type="button"
+                      aria-expanded={isStepOpen}
+                      onClick={() => toggleSingleStep(step.id)}
+                      className="calm-ctl font-code flex min-h-[30px] w-full cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left text-[11.5px] leading-[18px] transition-colors"
+                      style={{
+                        background: isStepOpen ? "var(--bg-card-soft)" : "transparent",
+                        color: "var(--text-body)",
+                      }}
+                    >
+                      <span className="flex h-[18px] w-3 shrink-0 items-center justify-center">
+                        <ChevronRight
+                          className={`h-3 w-3 shrink-0 opacity-65 transition-transform duration-150 ${
+                            isStepOpen ? "rotate-90" : ""
+                          }`}
+                        />
+                      </span>
+                      <span className="flex h-[18px] w-3.5 shrink-0 items-center justify-center">
+                        <StepStatusIcon step={step} />
+                      </span>
+                      <span
+                        className={`inline-flex h-[18px] shrink-0 items-center truncate font-medium leading-[18px] ${
+                          zh ? "w-[60px]" : "w-[74px]"
+                        }`}
+                        style={{
+                          color:
+                            step.status === "error"
+                              ? "var(--status-err)"
+                              : step.kind === "thinking"
+                                ? "var(--text-secondary)"
+                                : "var(--text-primary)",
+                        }}
+                      >
+                        {toolNameLabel}
+                      </span>
+                      {rowDesc && (
+                        <span
+                          className="block h-[18px] min-w-0 flex-1 truncate leading-[18px]"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {rowDesc}
+                        </span>
+                      )}
+                      {!rowDesc && <span className="flex-1" />}
+                      {rightText && (
+                        <span
+                          className="inline-flex h-[18px] min-w-[38px] shrink-0 items-center justify-end leading-[18px] tabular-nums"
+                          style={{
+                            color:
+                              step.status === "error"
+                                ? "var(--status-err)"
+                                : step.status === "running" || step.status === "awaiting_permission"
+                                  ? "var(--accent-ink)"
+                                  : "var(--text-faint)",
+                          }}
+                        >
+                          {rightText}
+                        </span>
+                      )}
+                    </button>
+
+                    {isStepOpen && (
+                      <div
+                        className="space-y-2 border-t px-3 py-2 text-[11.5px] leading-relaxed select-text"
+                        style={{
+                          background: "var(--bg-card-soft)",
+                          borderColor: "var(--border)",
+                          color: "var(--text-secondary)",
+                        }}
+                      >
+                        {step.kind === "thinking" ? (
+                          <div className="whitespace-pre-wrap break-words" style={{ color: "var(--text-body)" }}>
+                            {step.text || (zh ? "没有更多内容。" : "No additional details.")}
+                          </div>
+                        ) : !hasDetail ? (
+                          <div className="text-[11px]" style={{ color: "var(--text-faint)" }}>
+                            {zh ? "没有更多内容。" : "No additional details."}
+                          </div>
+                        ) : (
+                          <>
+                            {(step.category === "command" || (step.title && step.title.length > 64)) &&
+                              step.title && (
+                                <div className="space-y-1">
+                                  <div
+                                    className="text-[10px] font-semibold tracking-[0.04em] uppercase"
+                                    style={{ color: "var(--text-faint)" }}
+                                  >
+                                    {step.category === "command"
+                                      ? zh
+                                        ? "命令"
+                                        : "Command"
+                                      : zh
+                                        ? "目标"
+                                        : "Target"}
+                                  </div>
+                                  <pre
+                                    className="font-code m-0 max-h-[160px] overflow-auto rounded-[6px] border px-2.5 py-1.5 text-[11px] whitespace-pre-wrap break-all"
+                                    style={{
+                                      background: "var(--bg-card)",
+                                      borderColor: "var(--border)",
+                                      color: "var(--text-primary)",
+                                    }}
+                                  >
+                                    {step.title}
+                                  </pre>
+                                </div>
+                              )}
+                            {step.input && (
+                              <div className="space-y-1">
+                                <div
+                                  className="text-[10px] font-semibold tracking-[0.04em] uppercase"
+                                  style={{ color: "var(--text-faint)" }}
+                                >
+                                  {zh ? "输入参数" : "Input"}
+                                </div>
+                                <pre
+                                  className="font-code m-0 max-h-[180px] overflow-auto rounded-[6px] border px-2.5 py-1.5 text-[11px] whitespace-pre-wrap break-words"
+                                  style={{
+                                    background: "var(--bg-card)",
+                                    borderColor: "var(--border)",
+                                    color: "var(--text-primary)",
+                                  }}
+                                >
+                                  {step.input}
+                                </pre>
+                              </div>
+                            )}
+                            {step.output && (
+                              <div className="space-y-1">
+                                <div
+                                  className="text-[10px] font-semibold tracking-[0.04em] uppercase"
+                                  style={{
+                                    color:
+                                      step.status === "error"
+                                        ? "var(--status-err)"
+                                        : "var(--text-faint)",
+                                  }}
+                                >
+                                  {zh ? "输出" : "Output"}
+                                </div>
+                                <pre
+                                  className="font-code m-0 max-h-[220px] overflow-auto rounded-[6px] border px-2.5 py-1.5 text-[11px] whitespace-pre-wrap break-words"
+                                  style={{
+                                    background:
+                                      step.status === "error"
+                                        ? "var(--status-err-bg)"
+                                        : "var(--bg-card)",
+                                    borderColor:
+                                      step.status === "error"
+                                        ? "rgba(209, 59, 75, 0.36)"
+                                        : "var(--border)",
+                                    color:
+                                      step.status === "error"
+                                        ? "var(--status-err)"
+                                        : "var(--text-body)",
+                                  }}
+                                >
+                                  {step.output}
+                                </pre>
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </motion.div>
         )}
@@ -565,6 +1496,8 @@ export function ChatStream({
   fusionConfig,
   compactAt = 85,
   compactAuto = true,
+  maxImageSide = 2048,
+  maxAttachmentMB = 20,
   compact = false,
   liveBackend = false,
   composerSeed,
@@ -584,6 +1517,9 @@ export function ChatStream({
   onSendMessage,
   onApproveDiff,
   onOpenFileReview,
+  onOpenLocalFile,
+  onOpenInEmbeddedBrowser,
+  onPreviewAttachment,
   onOpenTeamPanel,
   onOpenPlanPanel,
   onOpenProviderSettings,
@@ -596,11 +1532,95 @@ export function ChatStream({
   onBranchFromTurn,
   onResolveSpecialCard,
 }: ChatStreamProps) {
-  const [draft, setDraft] = useState("");
+  const [draftState, setDraftState] = useState<{
+    sid: string;
+    text: string;
+    attachments: ChatAttachment[];
+  }>(() => {
+    const cached = sessionComposerDraftCache.get(session.id);
+    return {
+      sid: session.id,
+      text: cached?.draft ?? "",
+      attachments: cached?.attachments ?? [],
+    };
+  });
+  const sessionIdRef = useRef<string>(session.id);
+  sessionIdRef.current = session.id;
+  useEffect(() => {
+    setDraftState((prev) => {
+      if (prev.sid === session.id) return prev;
+      const cached = sessionComposerDraftCache.get(session.id);
+      return {
+        sid: session.id,
+        text: cached?.draft ?? "",
+        attachments: cached?.attachments ?? [],
+      };
+    });
+  }, [session.id]);
+  const draft =
+    draftState.sid === session.id
+      ? draftState.text
+      : (sessionComposerDraftCache.get(session.id)?.draft ?? "");
+  const attachments =
+    draftState.sid === session.id
+      ? draftState.attachments
+      : (sessionComposerDraftCache.get(session.id)?.attachments ?? []);
+  const setDraft = useCallback((nextOrUpdater: string | ((prev: string) => string)) => {
+    const sid = sessionIdRef.current;
+    setDraftState((prev) => {
+      const baseText =
+        prev.sid === sid ? prev.text : (sessionComposerDraftCache.get(sid)?.draft ?? "");
+      const baseAtts =
+        prev.sid === sid ? prev.attachments : (sessionComposerDraftCache.get(sid)?.attachments ?? []);
+      const nextText = typeof nextOrUpdater === "function" ? nextOrUpdater(baseText) : nextOrUpdater;
+      if (!nextText && baseAtts.length === 0) {
+        sessionComposerDraftCache.delete(sid);
+      } else {
+        sessionComposerDraftCache.set(sid, { draft: nextText, attachments: baseAtts });
+      }
+      return { sid, text: nextText, attachments: baseAtts };
+    });
+  }, []);
+  const setAttachments = useCallback(
+    (nextOrUpdater: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[])) => {
+      const sid = sessionIdRef.current;
+      setDraftState((prev) => {
+        const baseText =
+          prev.sid === sid ? prev.text : (sessionComposerDraftCache.get(sid)?.draft ?? "");
+        const baseAtts =
+          prev.sid === sid
+            ? prev.attachments
+            : (sessionComposerDraftCache.get(sid)?.attachments ?? []);
+        const nextAtts =
+          typeof nextOrUpdater === "function" ? nextOrUpdater(baseAtts) : nextOrUpdater;
+        if (!baseText && nextAtts.length === 0) {
+          sessionComposerDraftCache.delete(sid);
+        } else {
+          sessionComposerDraftCache.set(sid, { draft: baseText, attachments: nextAtts });
+        }
+        return { sid, text: baseText, attachments: nextAtts };
+      });
+    },
+    [],
+  );
   const [askingDrafts, setAskingDrafts] = useState<
     Record<string, { optionId?: string; customText: string }>
   >({});
-  const [attachments, setAttachments] = useState<Array<{ name: string; sizeLabel: string }>>([]);
+  const removeComposerAttachment = (targetIdx: number) => {
+    setAttachments((prev) => {
+      const removed = prev[targetIdx];
+      if (removed?.previewUrl && removed.previewUrl.startsWith("blob:")) {
+        try {
+          URL.revokeObjectURL(removed.previewUrl);
+        } catch {
+          // Ignore revoke failures.
+        }
+      }
+      return prev.filter((_, i) => i !== targetIdx);
+    });
+  };
+  const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; name: string } | null>(null);
   const [openMenu, setOpenMenu] = useState<"model" | "effort" | "permission" | "project" | "team" | null>(null);
   const [menuAnchor, setMenuAnchor] = useState<{ left: number; bottom: number } | null>(null);
   const [stripFade, setStripFade] = useState<{ left: boolean; right: boolean }>({
@@ -610,6 +1630,11 @@ export function ChatStream({
   const leftStripRef = useRef<HTMLDivElement>(null);
   const portalMenuRef = useRef<HTMLDivElement>(null);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [caretPos, setCaretPos] = useState(0);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionDismissedKey, setMentionDismissedKey] = useState<string>("");
+  const wasTextareaFocusedOnBlurRef = useRef(false);
+  const lastTextareaWidthRef = useRef(0);
   const [selectedChip, setSelectedChip] = useState<string>("core/capsule/shard.go");
   const [sweepingChip, setSweepingChip] = useState<string>("");
   const [isDragOver, setIsDragOver] = useState(false);
@@ -622,6 +1647,9 @@ export function ChatStream({
     messageText: string;
     authorLabel: string;
     timestamp: string;
+    linkUrl?: string;
+    localPath?: string;
+    isHtmlFile?: boolean;
   } | null>(null);
   const dragDepthRef = useRef(0);
   const chatCtxMenuRef = useRef<HTMLDivElement>(null);
@@ -638,12 +1666,103 @@ export function ChatStream({
   const composerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const resize = () => {
+      const minH = compact ? 44 : 24;
+      const maxH = compact ? 156 : 220;
+      el.style.height = "auto";
+      const nextH = Math.min(maxH, Math.max(minH, el.scrollHeight));
+      el.style.height = `${nextH}px`;
+      el.style.overflowY = el.scrollHeight > maxH ? "auto" : "hidden";
+    };
+    resize();
+  }, [draft, compact, session.id]);
+
+  // Separate width-only ResizeObserver so typing never recreates observers or causes self-resize jitter.
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    lastTextareaWidthRef.current = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      const curW = el.clientWidth;
+      if (Math.abs(curW - lastTextareaWidthRef.current) < 1) return;
+      lastTextareaWidthRef.current = curW;
+      const minH = compact ? 44 : 24;
+      const maxH = compact ? 156 : 220;
+      el.style.height = "auto";
+      const nextH = Math.min(maxH, Math.max(minH, el.scrollHeight));
+      el.style.height = `${nextH}px`;
+      el.style.overflowY = el.scrollHeight > maxH ? "auto" : "hidden";
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [compact]);
+
   const slashMatch = /^\/([A-Za-z0-9-]*)$/.exec(draft);
   const slashQuery = slashMatch ? slashMatch[1].toLowerCase() : null;
   const filteredSlash = SLASH_COMMANDS.filter(
     (c) => slashQuery === null || c.name.startsWith(slashQuery),
   );
   const showSlashPopup = slashQuery !== null && filteredSlash.length > 0;
+
+  // Cursor-aware inline @ mention autocomplete (mirrors / Slash popup).
+  const safeCaret = Math.min(caretPos, draft.length);
+  const atMatch = /(?:^|[\s(（])@([^\s@]*)$/.exec(draft.slice(0, safeCaret));
+  const atQuery = atMatch ? atMatch[1].toLowerCase() : null;
+  const atTriggerKey = atMatch ? `${safeCaret - atMatch[1].length - 1}:${atMatch[1]}` : "";
+  const filteredMentions = useMemo(() => {
+    if (atQuery === null) return [];
+    return agents.filter((ag) => {
+      if (!atQuery) return true;
+      const handle = (ag.mentionHandle || formatAgentMentionHandle(ag.name)).toLowerCase();
+      return (
+        handle.includes(atQuery) ||
+        ag.name.toLowerCase().includes(atQuery) ||
+        ag.roleLabel.toLowerCase().includes(atQuery) ||
+        ag.group.toLowerCase().includes(atQuery)
+      );
+    });
+  }, [agents, atQuery]);
+  const showMentionPopup =
+    !showSlashPopup &&
+    atQuery !== null &&
+    filteredMentions.length > 0 &&
+    mentionDismissedKey !== atTriggerKey;
+
+  const insertAgentMention = useCallback(
+    (ag: AgentSeat) => {
+      const handle = ag.mentionHandle || formatAgentMentionHandle(ag.name);
+      const token = `@${handle} `;
+      const curPos = textareaRef.current?.selectionStart ?? safeCaret;
+      const before = draft.slice(0, curPos);
+      const after = draft.slice(curPos);
+      const match = /(?:^|[\s(（])@([^\s@]*)$/.exec(before);
+      let nextDraft: string;
+      let nextCaret: number;
+      if (match) {
+        const atOffset = before.length - match[1].length - 1;
+        nextDraft = `${before.slice(0, atOffset)}${token}${after}`;
+        nextCaret = atOffset + token.length;
+      } else {
+        const sep = before && !/\s$/.test(before) ? " " : "";
+        nextDraft = `${before}${sep}${token}${after}`;
+        nextCaret = before.length + sep.length + token.length;
+      }
+      setDraft(nextDraft);
+      setCaretPos(nextCaret);
+      setMentionIndex(0);
+      setMentionDismissedKey("");
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus({ preventScroll: true });
+        el.setSelectionRange(nextCaret, nextCaret);
+      });
+    },
+    [draft, safeCaret, setDraft],
+  );
 
   const runSlashCommand = (cmdName: string) => {
     setOpenMenu(null);
@@ -718,8 +1837,26 @@ export function ChatStream({
 
   useEffect(() => {
     if (composerSeed) {
-      setDraft((prev) => (prev ? `${prev}\n${composerSeed}` : composerSeed));
+      let nextLen = composerSeed.length;
+      setDraft((prev) => {
+        const next = prev ? `${prev}\n${composerSeed}` : composerSeed;
+        nextLen = next.length;
+        return next;
+      });
+      setCaretPos(nextLen);
       onClearComposerSeed?.();
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus({ preventScroll: true });
+        const end = el.value.length;
+        try {
+          el.setSelectionRange(end, end);
+        } catch {
+          // Ignore non-selectable inputs.
+        }
+        setCaretPos(end);
+      });
     }
   }, [composerSeed, onClearComposerSeed]);
 
@@ -1129,6 +2266,7 @@ export function ChatStream({
   };
 
   const clearComposerInputs = () => {
+    sessionComposerDraftCache.delete(session.id);
     setDraft("");
     setAttachments([]);
     onClearContextChips?.();
@@ -1181,8 +2319,14 @@ export function ChatStream({
     e.preventDefault();
     e.stopPropagation();
     const sel = window.getSelection()?.toString().trim() ?? "";
-    const menuW = 228;
-    const menuH = 196;
+    const hitEl = (e.target as HTMLElement | null)?.closest?.(
+      "[data-ctx-web-url], [data-ctx-local-path]",
+    ) as HTMLElement | null;
+    const linkUrl = hitEl?.dataset.ctxWebUrl?.trim() || undefined;
+    const localPath = hitEl?.dataset.ctxLocalPath?.trim() || undefined;
+    const isHtmlFile = hitEl?.dataset.ctxIsHtml === "true";
+    const menuW = 240;
+    const menuH = linkUrl || isHtmlFile ? 308 : localPath ? 274 : 196;
     setChatCtxMenu({
       x: Math.max(8, Math.min(e.clientX, window.innerWidth - menuW)),
       y: Math.max(8, Math.min(e.clientY, window.innerHeight - menuH)),
@@ -1190,6 +2334,9 @@ export function ChatStream({
       messageText: messageText.trim(),
       authorLabel,
       timestamp,
+      linkUrl,
+      localPath,
+      isHtmlFile,
     });
   };
 
@@ -1222,14 +2369,115 @@ export function ChatStream({
     requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
-  const handleAttachFiles = (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
-    const next = Array.from(fileList).map((f) => ({
-      name: f.name,
-      sizeLabel: formatBytes(f.size),
-    }));
-    setAttachments((prev) => [...prev, ...next]);
-  };
+  const handleAttachFiles = useCallback(
+    (fileList: FileList | File[] | null) => {
+      if (!fileList || fileList.length === 0) return;
+      setAttachmentNotice(null);
+      const prevEl = textareaRef.current;
+      const hadFocus = Boolean(prevEl && document.activeElement === prevEl);
+      const selStart = prevEl?.selectionStart ?? null;
+      const selEnd = prevEl?.selectionEnd ?? null;
+      void prepareComposerAttachments(
+        fileList,
+        lang,
+        attachments.length,
+        maxImageSide,
+        maxAttachmentMB,
+      ).then(({ accepted, rejected }) => {
+        if (accepted.length > 0) {
+          setAttachments((prev) => [...prev, ...accepted]);
+        }
+        if (rejected.length > 0) {
+          const msg = rejected
+            .map((r) => `${r.name}: ${r.reason}`)
+            .join(lang === "zh-CN" ? "；" : "; ");
+          setAttachmentNotice(msg);
+        }
+        // Re-anchor WebView2 / Windows TSF IME focus after attachment strip layout shift.
+        requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (!el) return;
+          if (hadFocus || document.activeElement === document.body || document.activeElement === null) {
+            el.focus({ preventScroll: true });
+            if (selStart !== null && selEnd !== null) {
+              const clampedStart = Math.min(selStart, el.value.length);
+              const clampedEnd = Math.min(selEnd, el.value.length);
+              el.setSelectionRange(clampedStart, clampedEnd);
+            }
+          }
+        });
+      });
+    },
+    [attachments.length, lang, maxAttachmentMB, maxImageSide, setAttachments],
+  );
+
+  // Restore IME/composer focus after OS screenshot overlays (Win+Shift+S / Snipaste / PixPin) return focus to the frameless WebView2 window,
+  // and handle window-level Ctrl+V screenshot paste or right-click Paste image events.
+  useEffect(() => {
+    const onWinBlur = () => {
+      wasTextareaFocusedOnBlurRef.current = Boolean(
+        textareaRef.current && document.activeElement === textareaRef.current,
+      );
+    };
+    const onWinFocus = () => {
+      if (!wasTextareaFocusedOnBlurRef.current) return;
+      wasTextareaFocusedOnBlurRef.current = false;
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        const active = document.activeElement;
+        const modalOpen = Boolean(document.querySelector('[role="dialog"], [data-global-edit-menu="true"]'));
+        if (!modalOpen && (!active || active === document.body || active === document.documentElement)) {
+          el.focus({ preventScroll: true });
+        }
+      });
+    };
+    const onWinPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target === textareaRef.current) return;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"]')) return;
+      const items = e.clipboardData?.items;
+      if (!items || items.length === 0) return;
+      const pastedFiles: File[] = [];
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (it.kind === "file" && it.type.startsWith("image/")) {
+          const f = it.getAsFile();
+          if (f) pastedFiles.push(f);
+        }
+      }
+      if (pastedFiles.length > 0) {
+        e.preventDefault();
+        textareaRef.current?.focus({ preventScroll: true });
+        handleAttachFiles(pastedFiles);
+      }
+    };
+    const onCustomPasteFiles = (ev: Event) => {
+      const files = (ev as CustomEvent<{ files?: File[] }>).detail?.files;
+      if (files && files.length > 0) {
+        textareaRef.current?.focus({ preventScroll: true });
+        handleAttachFiles(files);
+      }
+    };
+    window.addEventListener("blur", onWinBlur);
+    window.addEventListener("focus", onWinFocus);
+    window.addEventListener("paste", onWinPaste);
+    window.addEventListener("witty-paste-files", onCustomPasteFiles);
+    return () => {
+      window.removeEventListener("blur", onWinBlur);
+      window.removeEventListener("focus", onWinFocus);
+      window.removeEventListener("paste", onWinPaste);
+      window.removeEventListener("witty-paste-files", onCustomPasteFiles);
+    };
+  }, [handleAttachFiles]);
 
   const backendGroups: Array<{
     backendName: string;
@@ -1337,22 +2585,6 @@ export function ChatStream({
       : lang === "zh-CN"
         ? "选择模型"
         : "Select Model");
-  const activeModelOwner =
-    session.model && session.model !== "Fusion"
-      ? findOwningProvider(providers, session.model)
-      : undefined;
-  const activeModelCollisionTag = (() => {
-    if (!activeModelOwner || !session.model || session.model === "Fusion") return "";
-    const norm = normalizeModelLabelForCollision(activeModelDisplay);
-    if (!norm) return "";
-    let matchingBackends = 0;
-    for (const grp of backendGroups) {
-      if (grp.models.some((m) => normalizeModelLabelForCollision(m.label) === norm)) {
-        matchingBackends++;
-      }
-    }
-    return matchingBackends > 1 ? shortProviderTag(activeModelOwner) : "";
-  })();
   const rawEffortKey = normalizeEffortKey(session.effort);
   const activeEffortKey =
     rawEffortKey && activeModelEfforts.includes(rawEffortKey)
@@ -1602,24 +2834,71 @@ export function ChatStream({
                     ))}
                   </div>
                 )}
-                {msg.attachments && msg.attachments.length > 0 && (
-                  <div className="flex flex-wrap justify-end gap-1.5">
-                    {msg.attachments.map((att, idx) => (
-                      <span
-                        key={idx}
-                        className="font-code inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px]"
-                        style={{
-                          background: "var(--bg-card)",
-                          borderColor: "var(--border)",
-                          color: "var(--text-secondary)",
-                        }}
-                      >
-                        <Paperclip className="h-3 w-3" />
-                        {att.name} ({att.sizeLabel})
-                      </span>
-                    ))}
-                  </div>
-                )}
+                {msg.attachments && msg.attachments.length > 0 && (() => {
+                  const isVideoAtt = (a: ChatAttachment) =>
+                    Boolean(a.mimeType?.toLowerCase().startsWith("video/")) ||
+                    /\.(mp4|m4v|webm|mov|mkv|avi)$/i.test(a.name);
+                  const imgAtts = msg.attachments.filter((a) => !isVideoAtt(a) && Boolean(a.previewUrl || a.dataUrl));
+                  const fileAtts = msg.attachments.filter((a) => isVideoAtt(a) || !(a.previewUrl || a.dataUrl));
+                  return (
+                    <div className="flex max-w-[78%] flex-col items-end gap-1.5">
+                      {imgAtts.length > 0 && (
+                        <div className="flex flex-wrap justify-end gap-2">
+                          {imgAtts.map((att, idx) => {
+                            const src = att.previewUrl || att.dataUrl!;
+                            return (
+                              <button
+                                key={`img-${idx}`}
+                                type="button"
+                                title={lang === "zh-CN" ? `点击预览 ${att.name}` : `Preview ${att.name}`}
+                                onClick={() => {
+                                  if (onPreviewAttachment) {
+                                    onPreviewAttachment(att);
+                                  } else {
+                                    setLightboxImage({ src, name: att.name });
+                                  }
+                                }}
+                                className="group relative cursor-zoom-in overflow-hidden rounded-[10px] border transition-opacity hover:opacity-95"
+                                style={{
+                                  background: "var(--bg-card)",
+                                  borderColor: "var(--border-strong)",
+                                  boxShadow: "var(--shadow-card)",
+                                }}
+                              >
+                                <img
+                                  src={src}
+                                  alt={att.name}
+                                  className="block max-h-[220px] max-w-[280px] object-contain"
+                                />
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                      {fileAtts.length > 0 && (
+                        <div className="flex flex-wrap justify-end gap-1.5">
+                          {fileAtts.map((att, idx) => (
+                            <button
+                              key={`file-${idx}`}
+                              type="button"
+                              onClick={() => onPreviewAttachment?.(att)}
+                              title={lang === "zh-CN" ? `在右侧预览 ${att.name}` : `Preview ${att.name} in right panel`}
+                              className="font-code inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition-opacity hover:opacity-85"
+                              style={{
+                                background: "var(--bg-card)",
+                                borderColor: "var(--border)",
+                                color: "var(--text-secondary)",
+                              }}
+                            >
+                              <Paperclip className="h-3 w-3" />
+                              {att.name} ({att.sizeLabel})
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
                 <div
                   data-chat-msg-bubble="user"
                   onContextMenu={(e) =>
@@ -1705,7 +2984,15 @@ export function ChatStream({
                   }}
                 >
                   {msg.deliveryState === "sending" ? (
-                    <span>{lang === "zh-CN" ? "发送中…" : "Sending…"}</span>
+                    <span>
+                      {msg.steeringPending
+                        ? lang === "zh-CN"
+                          ? "等待当前子步完成后引导…"
+                          : "Steering after current step…"
+                        : lang === "zh-CN"
+                          ? "发送中…"
+                          : "Sending…"}
+                    </span>
                   ) : msg.deliveryState === "failed" ? (
                     <span>
                       {lang === "zh-CN" ? "未送达" : "Failed"} · {msg.timestamp}
@@ -1782,38 +3069,111 @@ export function ChatStream({
                   })()}
                 </div>
 
-                {!msg.failed &&
-                  msg.specialCard?.kind !== "error" &&
-                  (Boolean(msg.thoughtTrace?.length) ||
-                    Boolean(msg.thoughtSummary) ||
-                    typeof msg.thoughtDurationMs === "number" ||
-                    (msg.streaming && !msg.content)) && (
-                    <ThoughtPill
-                      lang={lang}
-                      summary={msg.thoughtSummary}
-                      trace={msg.thoughtTrace}
-                      startedAt={msg.thoughtStartedAt}
-                      durationMs={msg.thoughtDurationMs}
-                      active={Boolean(msg.streaming && !msg.content)}
-                    />
-                  )}
-
-                {(msg.content || !msg.streaming) && (
-                  <div
-                    data-chat-msg-bubble="assistant"
-                    onContextMenu={(e) =>
-                      openChatContextMenu(
-                        e,
-                        msg.content,
-                        msg.authorName === "Iris" ? mainAgentName : msg.authorName,
-                        msg.timestamp,
-                      )
+                {!msg.failed && msg.specialCard?.kind !== "error" && msg.blocks && msg.blocks.length > 0 ? (
+                  msg.blocks.map((blk, bIdx) => {
+                    const isLastBlk = bIdx === msg.blocks!.length - 1;
+                    if (blk.kind === "activity") {
+                      const blkActive = Boolean(
+                        msg.streaming &&
+                          (blk.steps.some(
+                            (st) =>
+                              st.status === "running" ||
+                              st.status === "pending" ||
+                              st.status === "awaiting_permission",
+                          ) ||
+                            (isLastBlk && (session.runState === "working" || !blk.durationMs))),
+                      );
+                      return (
+                        <ThoughtPill
+                          key={blk.id}
+                          lang={lang}
+                          resolvedTheme={resolvedTheme}
+                          activitySteps={blk.steps}
+                          startedAt={blk.startedAt ?? msg.thoughtStartedAt}
+                          durationMs={blk.durationMs}
+                          active={blkActive}
+                        />
+                      );
                     }
-                    className="text-[13.6px] leading-[1.64] select-text"
-                    style={{ color: "var(--text-body)" }}
-                  >
-                    {renderMarkdownBlocks(msg.content, Boolean(msg.streaming))}
-                  </div>
+                    if (!blk.content) return null;
+                    return (
+                      <div
+                        key={blk.id}
+                        data-chat-msg-bubble="assistant"
+                        onContextMenu={(e) =>
+                          openChatContextMenu(
+                            e,
+                            blk.content,
+                            msg.authorName === "Iris" ? mainAgentName : msg.authorName,
+                            msg.timestamp,
+                          )
+                        }
+                        className="text-[13.6px] leading-[1.64] select-text"
+                        style={{ color: "var(--text-body)" }}
+                      >
+                        {renderMarkdownBlocks(blk.content, Boolean(msg.streaming && isLastBlk), {
+                          lang,
+                          liveBackend,
+                          projects,
+                          activeProjectName: session.project,
+                          onOpenLocalFile,
+                          onPreviewAttachment,
+                        })}
+                      </div>
+                    );
+                  })
+                ) : (
+                  <>
+                    {!msg.failed &&
+                      msg.specialCard?.kind !== "error" &&
+                      (Boolean(msg.activitySteps?.length) ||
+                        Boolean(msg.thoughtTrace?.length) ||
+                        Boolean(msg.thoughtSummary) ||
+                        typeof msg.thoughtDurationMs === "number" ||
+                        (msg.streaming && !msg.content)) && (
+                        <ThoughtPill
+                          lang={lang}
+                          resolvedTheme={resolvedTheme}
+                          summary={msg.thoughtSummary}
+                          trace={msg.thoughtTrace}
+                          activitySteps={msg.activitySteps}
+                          startedAt={msg.thoughtStartedAt}
+                          durationMs={msg.thoughtDurationMs}
+                          active={Boolean(
+                            msg.streaming &&
+                              (!msg.content ||
+                                msg.activitySteps?.some(
+                                  (st) => st.status === "running" || st.status === "awaiting_permission",
+                                )),
+                          )}
+                        />
+                      )}
+
+                    {Boolean(msg.content) && (
+                      <div
+                        data-chat-msg-bubble="assistant"
+                        onContextMenu={(e) =>
+                          openChatContextMenu(
+                            e,
+                            msg.content,
+                            msg.authorName === "Iris" ? mainAgentName : msg.authorName,
+                            msg.timestamp,
+                          )
+                        }
+                        className="text-[13.6px] leading-[1.64] select-text"
+                        style={{ color: "var(--text-body)" }}
+                      >
+                        {renderMarkdownBlocks(msg.content, Boolean(msg.streaming), {
+                          lang,
+                          liveBackend,
+                          projects,
+                          activeProjectName: session.project,
+                          onOpenLocalFile,
+                          onPreviewAttachment,
+                        })}
+                      </div>
+                    )}
+                  </>
                 )}
 
                 {msg.diff && !compact && (
@@ -1960,22 +3320,40 @@ export function ChatStream({
 
                     {isPerm && (() => {
                       const resolved = sc.resolved;
+                      const cmdLabel = extractPermCommandLabel(sc.title);
+                      const zh = lang === "zh-CN";
                       const pickedOpt = sc.options?.find((o) => o.id === sc.selectedOptionId);
                       const pickedText = pickedOpt
                         ? formatPermOptionLabel(pickedOpt.label, pickedOpt.hint)
-                        : sc.selectedOptionId === "__allow_always__"
-                          ? lang === "zh-CN"
-                            ? "始终允许"
-                            : "Allow Always"
-                          : sc.selectedOptionId === "__allow_once__"
-                            ? lang === "zh-CN"
-                              ? "允许本次"
-                              : "Allow Once"
-                            : sc.selectedOptionId === "__deny__"
-                              ? lang === "zh-CN"
-                                ? "拒绝"
-                                : "Deny"
-                              : "";
+                        : sc.selectedOptionId === "__allow_session__"
+                          ? zh
+                            ? cmdLabel
+                              ? `当前会话始终允许 ${cmdLabel}`
+                              : "当前会话始终允许"
+                            : cmdLabel
+                              ? `Allow all ${cmdLabel} (this session)`
+                              : "Allow all (this session)"
+                          : sc.selectedOptionId === "__allow_all_projects__"
+                            ? zh
+                              ? cmdLabel
+                                ? `所有项目始终允许 ${cmdLabel}`
+                                : "所有项目始终允许"
+                              : cmdLabel
+                                ? `Allow all ${cmdLabel} (all projects)`
+                                : "Allow all (all projects)"
+                            : sc.selectedOptionId === "__allow_always__"
+                              ? zh
+                                ? "始终允许"
+                                : "Allow Always"
+                              : sc.selectedOptionId === "__allow_once__"
+                                ? zh
+                                  ? "允许本次"
+                                  : "Allow"
+                                : sc.selectedOptionId === "__deny__"
+                                  ? zh
+                                    ? "拒绝"
+                                    : "Deny"
+                                  : "";
                       if (resolved === "approved") {
                         return (
                           <div
@@ -1988,7 +3366,7 @@ export function ChatStream({
                           >
                             <Check className="h-3.5 w-3.5 shrink-0" />
                             <span>
-                              {lang === "zh-CN" ? "已允许执行" : "Allowed"}
+                              {zh ? "已允许执行" : "Allowed"}
                               {pickedText ? ` · ${pickedText}` : ""}
                             </span>
                           </div>
@@ -2006,65 +3384,45 @@ export function ChatStream({
                           >
                             <X className="h-3.5 w-3.5 shrink-0" />
                             <span>
-                              {lang === "zh-CN" ? "已拒绝本次执行" : "Denied"}
+                              {zh ? "已拒绝本次执行" : "Denied"}
                               {pickedText ? ` · ${pickedText}` : ""}
                             </span>
                           </div>
                         );
                       }
-                      const rawOpts = sc.options && sc.options.length > 0 ? sc.options : null;
-                      if (rawOpts) {
-                        return (
-                          <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                            {rawOpts.map((opt, idx) => {
-                              const sig = `${opt.hint || ""} ${opt.id} ${opt.label}`.toLowerCase();
-                              const isDeny = /reject|deny|cancel/.test(sig);
-                              const isAlways = !isDeny && /always/.test(sig);
-                              const isPrimary = !isDeny && !isAlways && (idx === 0 || /allow_once|once/.test(sig));
-                              return (
-                                <button
-                                  key={opt.id}
-                                  type="button"
-                                  onClick={() =>
-                                    onResolveSpecialCard?.(
-                                      msg.id,
-                                      isDeny ? "denied" : "approved",
-                                      opt.id,
-                                    )
-                                  }
-                                  className="calm-ctl cursor-pointer rounded-[7px] border px-3 py-1.5 text-[12px] font-semibold"
-                                  style={
-                                    isDeny
-                                      ? {
-                                          background: "var(--bg-card)",
-                                          borderColor: "rgba(209, 59, 75, 0.36)",
-                                          color: "var(--status-err)",
-                                        }
-                                      : isPrimary
-                                        ? {
-                                            background: "var(--accent)",
-                                            borderColor: "var(--accent)",
-                                            color: "#FFFFFF",
-                                          }
-                                        : {
-                                            background: "var(--bg-card)",
-                                            borderColor: "var(--border-active)",
-                                            color: "var(--accent-ink)",
-                                          }
-                                  }
-                                >
-                                  {formatPermOptionLabel(opt.label, opt.hint)}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        );
-                      }
+                      const rawOpts = sc.options ?? [];
+                      const isDenySig = (sig: string) => /reject|deny|cancel/.test(sig);
+                      const isAlwaysSig = (sig: string) => !isDenySig(sig) && /always/.test(sig);
+                      const allowOnceOpt = rawOpts.find((o) => {
+                        const sig = `${o.hint || ""} ${o.id} ${o.label}`.toLowerCase();
+                        return !isDenySig(sig) && !isAlwaysSig(sig);
+                      });
+                      const denyOpt = rawOpts.find((o) => {
+                        const sig = `${o.hint || ""} ${o.id} ${o.label}`.toLowerCase();
+                        return isDenySig(sig);
+                      });
+                      const allowOnceId = allowOnceOpt?.id ?? "__allow_once__";
+                      const denyId = denyOpt?.id ?? "__deny__";
+                      const sessionAllowLabel = zh
+                        ? cmdLabel
+                          ? `当前会话始终允许 ${cmdLabel}`
+                          : "当前会话始终允许此类命令"
+                        : cmdLabel
+                          ? `Allow all ${cmdLabel} for current session`
+                          : "Allow all for current session";
+                      const allProjectsAllowLabel = zh
+                        ? cmdLabel
+                          ? `所有项目始终允许 ${cmdLabel}`
+                          : "所有项目始终允许此类命令"
+                        : cmdLabel
+                          ? `Allow all ${cmdLabel} for all projects`
+                          : "Allow all for all projects";
                       return (
                         <div className="flex flex-wrap items-center gap-2 pt-0.5">
                           <button
                             type="button"
-                            onClick={() => onResolveSpecialCard?.(msg.id, "approved", "__allow_once__")}
+                            data-perm-action="allow-once"
+                            onClick={() => onResolveSpecialCard?.(msg.id, "approved", allowOnceId)}
                             className="calm-ctl cursor-pointer rounded-[7px] border px-3 py-1.5 text-[12px] font-semibold"
                             style={{
                               background: "var(--accent)",
@@ -2072,11 +3430,12 @@ export function ChatStream({
                               color: "#FFFFFF",
                             }}
                           >
-                            {lang === "zh-CN" ? "允许本次" : "Allow Once"}
+                            {zh ? "允许本次" : "Allow"}
                           </button>
                           <button
                             type="button"
-                            onClick={() => onResolveSpecialCard?.(msg.id, "approved", "__allow_always__")}
+                            data-perm-action="allow-session"
+                            onClick={() => onResolveSpecialCard?.(msg.id, "approved", "__allow_session__")}
                             className="calm-ctl cursor-pointer rounded-[7px] border px-3 py-1.5 text-[12px] font-medium"
                             style={{
                               background: "var(--bg-card)",
@@ -2084,11 +3443,25 @@ export function ChatStream({
                               color: "var(--accent-ink)",
                             }}
                           >
-                            {lang === "zh-CN" ? "始终允许" : "Allow Always"}
+                            {sessionAllowLabel}
                           </button>
                           <button
                             type="button"
-                            onClick={() => onResolveSpecialCard?.(msg.id, "denied", "__deny__")}
+                            data-perm-action="allow-all-projects"
+                            onClick={() => onResolveSpecialCard?.(msg.id, "approved", "__allow_all_projects__")}
+                            className="calm-ctl cursor-pointer rounded-[7px] border px-3 py-1.5 text-[12px] font-medium"
+                            style={{
+                              background: "var(--bg-card)",
+                              borderColor: "var(--border-strong)",
+                              color: "var(--text-primary)",
+                            }}
+                          >
+                            {allProjectsAllowLabel}
+                          </button>
+                          <button
+                            type="button"
+                            data-perm-action="deny"
+                            onClick={() => onResolveSpecialCard?.(msg.id, "denied", denyId)}
                             className="calm-ctl cursor-pointer rounded-[7px] border px-3 py-1.5 text-[12px] font-medium"
                             style={{
                               background: "var(--bg-card)",
@@ -2096,7 +3469,7 @@ export function ChatStream({
                               color: "var(--status-err)",
                             }}
                           >
-                            {lang === "zh-CN" ? "拒绝" : "Deny"}
+                            {zh ? "拒绝" : "Deny"}
                           </button>
                         </div>
                       );
@@ -2269,10 +3642,10 @@ export function ChatStream({
                     )}
 
                     {sc.kind === "error" && (
-                      <div className="flex items-center gap-2 pt-0.5">
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
                         <button
                           type="button"
-                          onClick={() => onResolveSpecialCard?.(msg.id, "retried")}
+                          onClick={() => onResolveSpecialCard?.(msg.id, "retried", "__retry_with_attachments__")}
                           className="calm-ctl inline-flex cursor-pointer items-center gap-1.5 rounded-[7px] border px-3 py-1.5 text-[12px] font-medium"
                           style={{
                             background: "var(--bg-card)",
@@ -2281,8 +3654,35 @@ export function ChatStream({
                           }}
                         >
                           <RotateCw className="h-3.5 w-3.5" />
-                          <span>{lang === "zh-CN" ? "重试本轮请求" : "Retry Turn"}</span>
+                          <span>
+                            {sc.hasAttachments
+                              ? lang === "zh-CN"
+                                ? "重试（含附件）"
+                                : "Retry (with attachments)"
+                              : lang === "zh-CN"
+                                ? "重试"
+                                : "Retry"}
+                          </span>
                         </button>
+                        {sc.hasAttachments && sc.canRetryText !== false && (
+                          <button
+                            type="button"
+                            onClick={() => onResolveSpecialCard?.(msg.id, "retried", "__retry_text_only__")}
+                            className="calm-ctl inline-flex cursor-pointer items-center gap-1.5 rounded-[7px] border px-3 py-1.5 text-[12px] font-medium"
+                            style={{
+                              background: "var(--bg-card)",
+                              borderColor: "var(--border-strong)",
+                              color: "var(--text-primary)",
+                            }}
+                          >
+                            <RotateCw className="h-3.5 w-3.5" />
+                            <span>
+                              {lang === "zh-CN"
+                                ? "仅重试文本（不带附件）"
+                                : "Retry text only (no attachments)"}
+                            </span>
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
@@ -2390,7 +3790,7 @@ export function ChatStream({
         {/* Floating Quick Jump-to-Bottom button anchored centered directly above Composer / Goal cap */}
         <div className="pointer-events-none absolute inset-x-0 bottom-2.5 z-20 flex justify-center">
           <AnimatePresence>
-            {showScrollDown && !showSlashPopup && session.messages.length > 0 && (
+            {showScrollDown && !showSlashPopup && !showMentionPopup && session.messages.length > 0 && (
               <motion.button
                 type="button"
                 data-jump-to-bottom-btn="true"
@@ -2469,6 +3869,75 @@ export function ChatStream({
                     </span>
                     <span className="truncate text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
                       {lang === "zh-CN" ? cmd.zhDesc : cmd.desc}
+                    </span>
+                  </button>
+                );
+              })}
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* Inline @ Teammate Mention Autocomplete Popup */}
+        <AnimatePresence>
+          {showMentionPopup && (
+            <motion.div
+              data-at-mention-popup="true"
+              initial={{ opacity: 0, y: 6, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 6, scale: 0.98 }}
+              transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+              className="mb-2 max-h-[240px] w-full overflow-y-auto rounded-[10px] border p-1.5 select-none"
+              style={{
+                background: "var(--bg-card)",
+                borderColor: "var(--border-strong)",
+                boxShadow: "var(--shadow-float)",
+                backdropFilter: "blur(16px)",
+              }}
+            >
+              <div
+                className="mb-1 flex items-center justify-between px-2 py-0.5 text-[10.5px] font-semibold uppercase tracking-[0.04em]"
+                style={{ color: "var(--text-faint)" }}
+              >
+                <span>{lang === "zh-CN" ? "@ 指派团队成员" : "@ Mention Teammate"}</span>
+                <span className="font-code">↑↓ Tab / Enter</span>
+              </div>
+              {filteredMentions.map((ag, i) => {
+                const active = i === mentionIndex % filteredMentions.length;
+                const handle = ag.mentionHandle || formatAgentMentionHandle(ag.name);
+                return (
+                  <button
+                    key={ag.id}
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onMouseEnter={() => setMentionIndex(i)}
+                    onClick={() => insertAgentMention(ag)}
+                    className="calm-ctl flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-[7px] px-2.5 py-1.5 text-left"
+                    style={{
+                      background: active ? "var(--accent-tint)" : "transparent",
+                    }}
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <SubAgentAvatar
+                        src={ag.pack.avatarUrl ? resolveAssetUrl(ag.pack.avatarUrl) : ""}
+                        alt={ag.name}
+                        size={22}
+                        active={ag.status === "running" || ag.status === "active"}
+                        borderColor={active ? "var(--accent)" : "var(--border)"}
+                      />
+                      <span
+                        className="font-code shrink-0 text-[12px] font-semibold"
+                        style={{ color: active ? "var(--accent-ink)" : "var(--text-primary)" }}
+                      >
+                        @{handle}
+                      </span>
+                      {ag.roleLabel && ag.roleLabel.toLowerCase() !== ag.name.toLowerCase() && (
+                        <span className="truncate text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                          {ag.roleLabel}
+                        </span>
+                      )}
+                    </div>
+                    <span className="shrink-0 text-[10.5px]" style={{ color: "var(--text-faint)" }}>
+                      {ag.group === "main" ? "Main" : ag.group}
                     </span>
                   </button>
                 );
@@ -2785,28 +4254,98 @@ export function ChatStream({
                   </button>
                 </span>
               ))}
-              {attachments.map((att, idx) => (
-                <span
-                  key={`${att.name}-${idx}`}
-                  className="font-code inline-flex items-center gap-1.5 rounded-[7px] border px-2 py-0.5 text-[11px]"
-                  style={{
-                    background: "var(--accent-tint)",
-                    borderColor: "var(--border-active)",
-                    color: "var(--text-primary)",
-                  }}
-                >
-                  <Paperclip className="h-3 w-3" style={{ color: "var(--accent)" }} />
-                  <span className="max-w-[140px] truncate">{att.name}</span>
-                  <span style={{ color: "var(--text-faint)" }}>{att.sizeLabel}</span>
-                  <button
-                    type="button"
-                    onClick={() => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
-                    className="cursor-pointer opacity-70 hover:opacity-100"
+              {attachments.map((att, idx) =>
+                !att.mimeType?.toLowerCase().startsWith("video/") &&
+                !/\.(mp4|m4v|webm|mov|mkv|avi)$/i.test(att.name) &&
+                (att.previewUrl || att.dataUrl) ? (
+                  <div
+                    key={`${att.name}-${idx}`}
+                    title={`${att.name} (${att.sizeLabel})`}
+                    className="group relative h-[52px] w-[52px] shrink-0 overflow-hidden rounded-[8px] border"
+                    style={{
+                      background: "var(--bg-card)",
+                      borderColor: "var(--border-active)",
+                    }}
                   >
-                    <X className="h-3 w-3" />
-                  </button>
-                </span>
-              ))}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (onPreviewAttachment) {
+                          onPreviewAttachment(att);
+                        } else {
+                          setLightboxImage({ src: (att.previewUrl || att.dataUrl)!, name: att.name });
+                        }
+                      }}
+                      className="block h-full w-full cursor-zoom-in"
+                    >
+                      <img
+                        src={att.previewUrl || att.dataUrl}
+                        alt={att.name}
+                        className="h-full w-full object-cover"
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={lang === "zh-CN" ? "移除图片" : "Remove image"}
+                      onClick={() => removeComposerAttachment(idx)}
+                      className="absolute top-0.5 right-0.5 flex h-4 w-4 cursor-pointer items-center justify-center rounded-full text-white opacity-85 transition-opacity hover:opacity-100"
+                      style={{ background: "rgba(15, 23, 42, 0.72)" }}
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <span
+                    key={`${att.name}-${idx}`}
+                    className="font-code inline-flex items-center gap-1.5 rounded-[7px] border px-2 py-0.5 text-[11px]"
+                    style={{
+                      background: "var(--accent-tint)",
+                      borderColor: "var(--border-active)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onPreviewAttachment?.(att)}
+                      className="inline-flex cursor-pointer items-center gap-1.5 hover:opacity-80"
+                    >
+                      <Paperclip className="h-3 w-3" style={{ color: "var(--accent)" }} />
+                      <span className="max-w-[140px] truncate">{att.name}</span>
+                      <span style={{ color: "var(--text-faint)" }}>{att.sizeLabel}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => removeComposerAttachment(idx)}
+                      className="cursor-pointer opacity-70 hover:opacity-100"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ),
+              )}
+            </div>
+          )}
+
+          {attachmentNotice && (
+            <div
+              className="flex items-center justify-between gap-2 rounded-[7px] border px-2.5 py-1 text-[11.5px]"
+              style={{
+                background: "rgba(245, 158, 11, 0.1)",
+                borderColor: "rgba(245, 158, 11, 0.35)",
+                color: "var(--text-primary)",
+              }}
+            >
+              <span className="min-w-0 truncate" title={attachmentNotice}>
+                {attachmentNotice}
+              </span>
+              <button
+                type="button"
+                aria-label={lang === "zh-CN" ? "关闭提示" : "Dismiss"}
+                onClick={() => setAttachmentNotice(null)}
+                className="shrink-0 cursor-pointer opacity-70 hover:opacity-100"
+              >
+                <X className="h-3 w-3" />
+              </button>
             </div>
           )}
 
@@ -2816,11 +4355,63 @@ export function ChatStream({
             spellCheck={false}
             value={draft}
             onChange={(e) => {
-              setDraft(e.target.value);
+              const nextVal = e.target.value;
+              setDraft(nextVal);
+              setCaretPos(e.target.selectionStart ?? nextVal.length);
               setSlashIndex(0);
+              setMentionIndex(0);
+            }}
+            onClick={(e) => {
+              setCaretPos(e.currentTarget.selectionStart ?? 0);
+            }}
+            onSelect={(e) => {
+              setCaretPos(e.currentTarget.selectionStart ?? 0);
+            }}
+            onKeyUp={(e) => {
+              setCaretPos(e.currentTarget.selectionStart ?? 0);
+            }}
+            onPaste={(e) => {
+              const items = e.clipboardData?.items;
+              if (!items || items.length === 0) return;
+              const pastedFiles: File[] = [];
+              for (let i = 0; i < items.length; i++) {
+                const it = items[i];
+                if (it.kind === "file" && it.type.startsWith("image/")) {
+                  const f = it.getAsFile();
+                  if (f) pastedFiles.push(f);
+                }
+              }
+              if (pastedFiles.length > 0) {
+                e.preventDefault();
+                e.currentTarget.focus({ preventScroll: true });
+                handleAttachFiles(pastedFiles);
+              }
             }}
             onKeyDown={(e) => {
-              if (showSlashPopup) {
+              if (showMentionPopup && !e.nativeEvent.isComposing) {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setMentionIndex((i) => (i + 1) % filteredMentions.length);
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setMentionIndex((i) => (i - 1 + filteredMentions.length) % filteredMentions.length);
+                  return;
+                }
+                if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                  e.preventDefault();
+                  const picked = filteredMentions[mentionIndex % filteredMentions.length];
+                  if (picked) insertAgentMention(picked);
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setMentionDismissedKey(atTriggerKey);
+                  return;
+                }
+              }
+              if (showSlashPopup && !e.nativeEvent.isComposing) {
                 if (e.key === "ArrowDown") {
                   e.preventDefault();
                   setSlashIndex((i) => (i + 1) % filteredSlash.length);
@@ -2856,7 +4447,11 @@ export function ChatStream({
                 : `Ask ${mainAgentName} or @mention a teammate...`
             } (${lang === "zh-CN" ? "键入 / 查看命令" : "Type / for commands"})`}
             className="w-full resize-none bg-transparent text-[13.5px] leading-relaxed outline-none"
-            style={{ color: "var(--text-primary)" }}
+            style={{
+              color: "var(--text-primary)",
+              minHeight: compact ? "44px" : "24px",
+              maxHeight: compact ? "156px" : "220px",
+            }}
           />
 
           {/* Row 1: Single-row flex-nowrap toolbar — left controls strip fades cleanly when narrow; Send/Stop stays flush right */}
@@ -2951,15 +4546,6 @@ export function ChatStream({
               >
                 <span style={{ color: selectedModelUnavailable ? "var(--status-err)" : "var(--accent)" }}>✦</span>
                 <span>{activeModelDisplay}</span>
-                {activeModelCollisionTag && (
-                  <span
-                    data-composer-model-backend="true"
-                    className="text-[10.5px] font-normal"
-                    style={{ color: selectedModelUnavailable ? "var(--status-err)" : "var(--text-faint)" }}
-                  >
-                    · {activeModelCollisionTag}
-                  </span>
-                )}
                 {selectedModelUnavailable && (
                   <AlertCircle
                     data-model-unavailable-icon="true"
@@ -3578,25 +5164,38 @@ export function ChatStream({
                     {lang === "zh-CN" ? "查看 Team →" : "Open Team →"}
                   </button>
                 </div>
-                {agents.map((ag) => (
-                  <button
-                    key={ag.id}
-                    type="button"
-                    onClick={() => {
-                      const tag = `@${ag.name.replace(/\s+/g, "")} `;
-                      setDraft((d) => `${d}${d && !d.endsWith(" ") ? " " : ""}${tag}`);
-                      closeComposerMenu();
-                    }}
-                    className="calm-ctl flex w-full cursor-pointer items-center justify-between rounded-md px-2 py-1.5 text-left text-[12px]"
-                  >
-                    <span className="font-medium" style={{ color: "var(--text-primary)" }}>
-                      @{ag.name.replace(/\s+/g, "")}
-                    </span>
-                    <span className="text-[11px]" style={{ color: "var(--text-faint)" }}>
-                      {ag.group === "main" ? "Main" : ag.group}
-                    </span>
-                  </button>
-                ))}
+                {agents.map((ag) => {
+                  const handle = ag.mentionHandle || formatAgentMentionHandle(ag.name);
+                  return (
+                    <button
+                      key={ag.id}
+                      type="button"
+                      onClick={() => {
+                        const tag = `@${handle} `;
+                        setDraft((d) => `${d}${d && !d.endsWith(" ") ? " " : ""}${tag}`);
+                        closeComposerMenu();
+                        requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }));
+                      }}
+                      className="calm-ctl flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px]"
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <SubAgentAvatar
+                          src={ag.pack.avatarUrl ? resolveAssetUrl(ag.pack.avatarUrl) : ""}
+                          alt={ag.name}
+                          size={18}
+                          active={ag.status === "running" || ag.status === "active"}
+                          borderColor="var(--border)"
+                        />
+                        <span className="truncate font-medium" style={{ color: "var(--text-primary)" }}>
+                          @{handle}
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-[11px]" style={{ color: "var(--text-faint)" }}>
+                        {ag.group === "main" ? "Main" : ag.group}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>,
@@ -3610,7 +5209,7 @@ export function ChatStream({
             ref={chatCtxMenuRef}
             data-chat-context-menu="true"
             onContextMenu={(e) => e.preventDefault()}
-            className="fixed z-[165] w-[224px] rounded-[9px] border p-1 text-[12px] select-none"
+            className="fixed z-[165] w-[236px] rounded-[9px] border p-1 text-[12px] select-none"
             style={{
               left: chatCtxMenu.x,
               top: chatCtxMenu.y,
@@ -3620,6 +5219,136 @@ export function ChatStream({
               backdropFilter: "blur(18px)",
             }}
           >
+            {(chatCtxMenu.linkUrl || chatCtxMenu.isHtmlFile) && (() => {
+              const targetUrl =
+                chatCtxMenu.linkUrl ||
+                (chatCtxMenu.localPath
+                  ? `file:///${chatCtxMenu.localPath
+                      .replace(/\\/g, "/")
+                      .replace(/^\/+/, "")
+                      .split("/")
+                      .map((seg, idx) => (idx === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+                      .join("/")}`
+                  : "");
+              const copyTarget = chatCtxMenu.linkUrl || chatCtxMenu.localPath || "";
+              return (
+                <>
+                  <button
+                    type="button"
+                    data-chat-ctx-open-ext="true"
+                    onClick={() => {
+                      if (chatCtxMenu.linkUrl) {
+                        if (liveBackend) {
+                          void desktopApi.window.openExternalURL(chatCtxMenu.linkUrl).catch(() => {});
+                        } else {
+                          window.open(chatCtxMenu.linkUrl, "_blank", "noopener,noreferrer");
+                        }
+                      } else if (chatCtxMenu.localPath && liveBackend) {
+                        void desktopApi.window.openLocalPath(chatCtxMenu.localPath).catch(() => {});
+                      }
+                      setChatCtxMenu(null);
+                    }}
+                    className="calm-ctl flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    <ExternalLink className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                    <span className="truncate">
+                      {lang === "zh-CN" ? "在外部浏览器打开" : "Open in External Browser"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-chat-ctx-open-embed="true"
+                    onClick={() => {
+                      if (targetUrl) {
+                        onOpenInEmbeddedBrowser?.(targetUrl);
+                      }
+                      setChatCtxMenu(null);
+                    }}
+                    className="calm-ctl mt-0.5 flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    <Globe className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                    <span className="truncate">
+                      {lang === "zh-CN" ? "在内部浏览器打开" : "Open in Embedded Browser"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-chat-ctx-copy-target="true"
+                    onClick={async () => {
+                      if (copyTarget) {
+                        try {
+                          await navigator.clipboard.writeText(copyTarget);
+                        } catch {
+                          // Ignore restricted clipboard permissions.
+                        }
+                      }
+                      setChatCtxMenu(null);
+                    }}
+                    className="calm-ctl mt-0.5 flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left"
+                    style={{ color: "var(--text-body)" }}
+                  >
+                    <Copy className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-secondary)" }} />
+                    <span className="truncate">
+                      {chatCtxMenu.linkUrl
+                        ? lang === "zh-CN"
+                          ? "复制链接"
+                          : "Copy Link"
+                        : lang === "zh-CN"
+                          ? "复制路径"
+                          : "Copy Path"}
+                    </span>
+                  </button>
+                  <div className="my-1 border-t" style={{ borderColor: "var(--border)" }} />
+                </>
+              );
+            })()}
+
+            {!chatCtxMenu.linkUrl && chatCtxMenu.localPath && !chatCtxMenu.isHtmlFile && (
+              <>
+                <button
+                  type="button"
+                  data-chat-ctx-open-default="true"
+                  onClick={() => {
+                    if (chatCtxMenu.localPath && liveBackend) {
+                      void desktopApi.window.openLocalPath(chatCtxMenu.localPath).catch(() => {});
+                    }
+                    setChatCtxMenu(null);
+                  }}
+                  className="calm-ctl flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left"
+                  style={{ color: "var(--text-primary)" }}
+                >
+                  <ExternalLink className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                  <span className="truncate">
+                    {lang === "zh-CN" ? "用默认程序打开" : "Open with Default App"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  data-chat-ctx-copy-path="true"
+                  onClick={async () => {
+                    if (chatCtxMenu.localPath) {
+                      try {
+                        await navigator.clipboard.writeText(chatCtxMenu.localPath);
+                      } catch {
+                        // Ignore restricted clipboard permissions.
+                      }
+                    }
+                    setChatCtxMenu(null);
+                  }}
+                  className="calm-ctl mt-0.5 flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left"
+                  style={{ color: "var(--text-body)" }}
+                >
+                  <Copy className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-secondary)" }} />
+                  <span className="truncate">
+                    {lang === "zh-CN" ? "复制路径" : "Copy Path"}
+                  </span>
+                </button>
+                <div className="my-1 border-t" style={{ borderColor: "var(--border)" }} />
+              </>
+            )}
+
             <button
               type="button"
               data-chat-ctx-ask="true"
@@ -3720,6 +5449,42 @@ export function ChatStream({
                 Ctrl+A
               </span>
             </button>
+          </div>,
+          document.body,
+        )}
+
+      {/* Full-size Image Attachment Lightbox */}
+      {lightboxImage &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={lightboxImage.name}
+            onClick={() => setLightboxImage(null)}
+            className="fixed inset-0 z-[260] flex items-center justify-center p-6 select-none"
+            style={{ background: "rgba(10, 12, 18, 0.78)", backdropFilter: "blur(6px)" }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="relative flex max-h-[90vh] max-w-[90vw] flex-col items-center gap-2"
+            >
+              <img
+                src={lightboxImage.src}
+                alt={lightboxImage.name}
+                className="max-h-[82vh] max-w-[88vw] rounded-[12px] border object-contain"
+                style={{ borderColor: "rgba(255,255,255,0.16)", boxShadow: "0 20px 60px rgba(0,0,0,0.5)" }}
+              />
+              <div className="flex items-center gap-3 text-[12px] text-white/85">
+                <span className="font-code max-w-[60vw] truncate">{lightboxImage.name}</span>
+                <button
+                  type="button"
+                  onClick={() => setLightboxImage(null)}
+                  className="cursor-pointer rounded-md border border-white/20 bg-white/10 px-2.5 py-0.5 text-[11.5px] hover:bg-white/20"
+                >
+                  {lang === "zh-CN" ? "关闭" : "Close"}
+                </button>
+              </div>
+            </div>
           </div>,
           document.body,
         )}

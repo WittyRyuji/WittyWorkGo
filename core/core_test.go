@@ -417,4 +417,59 @@ func TestSettingsWorkspaceAndProjectMetaIO(t *testing.T) {
 	}
 }
 
+// TestSettingsCorruptFailClosedAndBackup verifies A1/H2: SaveSettings & SaveSettingsSection refuse to overwrite
+// corrupt settings.json and create a timestamped .bad-* backup copy instead.
+// TestSettingsCorruptFailClosedAndBackup 验证 H2 回归：settings.json 损坏时写入必须 fail-closed 报错并留存 .bad 备份，绝不静默清空。
+func TestSettingsCorruptFailClosedAndBackup(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, FileSettingsName)
+	corruptPayload := []byte(`{"interface":{"language":"zh-CN", BROKEN`)
+	if err := os.WriteFile(path, corruptPayload, 0o600); err != nil {
+		t.Fatalf("write corrupt settings: %v", err)
+	}
+
+	if err := SaveSettings(path, DefaultSettings()); !errors.Is(err, ErrInvalidSettings) {
+		t.Fatalf("SaveSettings on corrupt file = %v, want ErrInvalidSettings", err)
+	}
+	if err := SaveSettingsSection(path, "desktop", map[string]any{"ok": true}); !errors.Is(err, ErrInvalidSettings) {
+		t.Fatalf("SaveSettingsSection on corrupt file = %v, want ErrInvalidSettings", err)
+	}
+
+	// Original corrupt bytes must remain untouched (never overwritten) and a .bad-* backup must exist.
+	after, err := os.ReadFile(path)
+	if err != nil || string(after) != string(corruptPayload) {
+		t.Fatalf("corrupt settings.json was mutated: got %q, err=%v", string(after), err)
+	}
+	matches, _ := filepath.Glob(path + ".bad-*")
+	if len(matches) != 1 {
+		t.Fatalf("expected exactly 1 deduplicated .bad-* backup for identical corrupt payload, got %d (%v)", len(matches), matches)
+	}
+	// Repeating failing saves with identical corrupt bytes must NOT multiply .bad-* files (P2-7 SHA-256 dedup).
+	for i := 0; i < 4; i++ {
+		if err := SaveSettings(path, DefaultSettings()); !errors.Is(err, ErrInvalidSettings) {
+			t.Fatalf("repeat SaveSettings #%d = %v, want ErrInvalidSettings", i, err)
+		}
+	}
+	matchesAfter, _ := filepath.Glob(path + ".bad-*")
+	if len(matchesAfter) != 1 {
+		t.Fatalf("SHA-256 dedup failed: expected 1 .bad-* backup after repeated saves, got %d (%v)", len(matchesAfter), matchesAfter)
+	}
+	// Distinct corrupt content must produce a new backup.
+	corruptPayload2 := []byte(`{"interface":{"language":"en-US", BROKEN_V2`)
+	if err := os.WriteFile(path, corruptPayload2, 0o600); err != nil {
+		t.Fatalf("write second corrupt settings: %v", err)
+	}
+	backup2 := BackupCorruptSettings(path)
+	if backup2 == "" {
+		t.Fatalf("BackupCorruptSettings(v2) returned empty path")
+	}
+	matchesV2, _ := filepath.Glob(path + ".bad-*")
+	if len(matchesV2) != 2 {
+		t.Fatalf("expected 2 .bad-* backups after distinct corrupt payload, got %d (%v)", len(matchesV2), matchesV2)
+	}
+	if corrupt, _, _ := InspectSettingsCorruption(path); !corrupt {
+		t.Fatalf("InspectSettingsCorruption expected corrupt=true")
+	}
+}
+
 //endregion -----------------------------------------------------------------

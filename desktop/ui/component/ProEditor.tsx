@@ -51,6 +51,7 @@ import {
   setSearchQuery,
 } from "@codemirror/search";
 import { marked } from "marked";
+import { handleSafeMarkdownClick, sanitizeMarkdownHtml } from "./sanitizeHtml";
 import type {
   CodingPrefs,
   ComposerContextChip,
@@ -58,7 +59,12 @@ import type {
   LanguageCode,
   WorkspaceFile,
 } from "../bridge/types";
-import { DEFAULT_CODING_PREFS, type FormatContentDTO } from "../bridge/client";
+import {
+  DEFAULT_CODING_PREFS,
+  type FileContentDTO,
+  type FileSaveDTO,
+  type FormatContentDTO,
+} from "../bridge/client";
 import { t } from "../bridge/locale";
 import { DiffCard, HighlightedSource } from "./CodeBlock";
 import {
@@ -144,6 +150,22 @@ function formatLocalTextBuffer(path: string, raw: string): FormatContentDTO {
   };
 }
 
+const SUPPORTED_ENCODINGS: { id: string; label: string }[] = [
+  { id: "utf-8", label: "UTF-8" },
+  { id: "utf-8-bom", label: "UTF-8 BOM" },
+  { id: "utf-16le", label: "UTF-16 LE" },
+  { id: "utf-16be", label: "UTF-16 BE" },
+  { id: "gb18030", label: "GB18030 / GBK" },
+  { id: "big5", label: "Big5" },
+  { id: "shift_jis", label: "Shift_JIS" },
+  { id: "windows-1252", label: "Windows-1252" },
+];
+
+function formatEncodingLabel(enc?: string): string {
+  const norm = (enc || "utf-8").toLowerCase();
+  return SUPPORTED_ENCODINGS.find((e) => e.id === norm)?.label ?? norm.toUpperCase();
+}
+
 interface ProEditorProps {
   lang: LanguageCode;
   resolvedTheme: "light" | "dark";
@@ -151,7 +173,14 @@ interface ProEditorProps {
   agentName?: string;
   codingPrefs?: CodingPrefs;
   onUpdateFileContent: (path: string, content: string) => void;
-  onSaveFile?: (path: string, content: string, formatGo: boolean) => Promise<string | void> | void;
+  onSaveFile?: (
+    path: string,
+    content: string,
+    formatGo: boolean,
+    opts?: { encoding?: string; forceOverwrite?: boolean },
+  ) => Promise<FileSaveDTO | string | void> | void;
+  onReopenEncoding?: (path: string, encoding: string) => Promise<FileContentDTO | null> | void;
+  onAcceptDiskVersion?: (path: string, content: string, hash: string, encoding: string) => void;
   onFormatFile?: (path: string, content: string) => Promise<FormatContentDTO | null>;
   onAttachContextChip: (chip: ComposerContextChip) => void;
 }
@@ -199,6 +228,8 @@ export function ProEditor({
   codingPrefs,
   onUpdateFileContent,
   onSaveFile,
+  onReopenEncoding,
+  onAcceptDiskVersion,
   onFormatFile,
   onAttachContextChip,
 }: ProEditorProps) {
@@ -206,6 +237,14 @@ export function ProEditor({
   const codingDepsKey = useMemo(() => JSON.stringify(effectiveCoding), [effectiveCoding]);
   const [subMode, setSubMode] = useState<EditorSubMode>("edit");
   const [savedFlash, setSavedFlash] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [encodingMenuOpen, setEncodingMenuOpen] = useState(false);
+  const [encodingMode, setEncodingMode] = useState<"reopen" | "saveAs">("reopen");
+  const [conflictModal, setConflictModal] = useState<{
+    diskContent: string;
+    diskHash: string;
+    diskEncoding: string;
+  } | null>(null);
   const [formatState, setFormatState] = useState<{
     kind: "idle" | "formatted" | "clean" | "error";
     detail?: string;
@@ -543,6 +582,7 @@ export function ProEditor({
         history(),
         indentOnInput(),
         EditorState.tabSize.of(effectiveCoding.tabSize === 4 ? 4 : 2),
+        EditorState.readOnly.of(Boolean(file.readOnly || file.isBinary)),
         bracketMatching(),
         ...bracketExts,
         ...completionExts,
@@ -627,7 +667,7 @@ export function ProEditor({
 
   const renderedMarkdown = useMemo(() => {
     if (!file || file.lang !== "markdown") return "";
-    return marked.parse(file.content, { async: false }) as string;
+    return sanitizeMarkdownHtml(marked.parse(file.content, { async: false }) as string);
   }, [file]);
 
   if (!file) {
@@ -652,25 +692,64 @@ export function ProEditor({
     );
   }
 
-  const handleSave = async () => {
+  const isReadOnlyFile = Boolean(file.readOnly || file.isBinary);
+
+  const handleSave = async (opts?: { encoding?: string; forceOverwrite?: boolean }) => {
+    if (isReadOnlyFile) return;
+    setSaveError(null);
     try {
-      const saved = await onSaveFile?.(file.path, file.content, false);
-      if (typeof saved === "string" && saved !== file.content) {
-        onUpdateFileContent(file.path, saved);
+      const saved = await onSaveFile?.(file.path, file.content, false, opts);
+      if (saved && typeof saved === "object" && "conflict" in saved && saved.conflict) {
+        setConflictModal({
+          diskContent: saved.diskContent ?? "",
+          diskHash: saved.diskHash ?? "",
+          diskEncoding: saved.diskEncoding ?? file.encoding ?? "utf-8",
+        });
+        return;
+      }
+      setConflictModal(null);
+      const savedContent =
+        typeof saved === "string"
+          ? saved
+          : saved && typeof saved === "object" && typeof saved.content === "string"
+            ? saved.content
+            : undefined;
+      if (typeof savedContent === "string" && savedContent !== file.content) {
+        onUpdateFileContent(file.path, savedContent);
         if (viewRef.current) {
           viewRef.current.dispatch({
-            changes: { from: 0, to: viewRef.current.state.doc.length, insert: saved },
+            changes: { from: 0, to: viewRef.current.state.doc.length, insert: savedContent },
           });
         }
       }
       setSavedFlash(true);
       setTimeout(() => setSavedFlash(false), 1400);
-    } catch {
-      // Keep editor content intact if backend reports a disk error.
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
     }
   };
   saveActionRef.current = () => {
     void handleSave();
+  };
+
+  const handleReopenWithEncoding = async (enc: string) => {
+    setEncodingMenuOpen(false);
+    setSaveError(null);
+    try {
+      const dto = await onReopenEncoding?.(file.path, enc);
+      if (dto && viewRef.current) {
+        viewRef.current.dispatch({
+          changes: { from: 0, to: viewRef.current.state.doc.length, insert: dto.content },
+        });
+      }
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSaveWithEncoding = async (enc: string) => {
+    setEncodingMenuOpen(false);
+    await handleSave({ encoding: enc });
   };
 
   const openEditorContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -1002,10 +1081,103 @@ export function ProEditor({
                     : t(lang, "pro.format")}
             </span>
           </button>
+          {/* Encoding Badge + Reopen / Save-As Popover (P2-6) */}
+          <div className="relative">
+            <button
+              type="button"
+              data-pro-encoding-btn="true"
+              disabled={isReadOnlyFile}
+              onClick={() => setEncodingMenuOpen((v) => !v)}
+              title={lang === "zh-CN" ? "文件编码（点击以其他编码重新打开或另存）" : "File encoding (reopen or save with another encoding)"}
+              className="calm-ctl inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
+              style={{
+                background: encodingMenuOpen ? "var(--accent-tint)" : "var(--bg-card)",
+                borderColor: encodingMenuOpen ? "var(--border-active)" : "var(--border)",
+                color: encodingMenuOpen ? "var(--accent-ink)" : "var(--text-secondary)",
+              }}
+            >
+              <span className="font-code">{formatEncodingLabel(file.encoding)}</span>
+              <ChevronDown className="h-3 w-3" />
+            </button>
+            {encodingMenuOpen && !isReadOnlyFile && (
+              <div
+                data-pro-encoding-menu="true"
+                className="absolute right-0 top-full z-40 mt-1.5 w-[236px] rounded-[10px] border p-2 text-[11.5px] shadow-xl"
+                style={{
+                  background: "var(--bg-card)",
+                  borderColor: "var(--border-strong)",
+                  boxShadow: "var(--shadow-float)",
+                }}
+              >
+                <div className="mb-1 flex items-center justify-between px-1">
+                  <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                    {lang === "zh-CN" ? "编码操作" : "Encoding"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setEncodingMenuOpen(false)}
+                    className="cursor-pointer rounded p-0.5 hover:opacity-75"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+                <div className="mb-1.5 flex gap-1 rounded-md p-0.5" style={{ background: "var(--bg-card-soft)" }}>
+                  <button
+                    type="button"
+                    onClick={() => setEncodingMode("reopen")}
+                    className="flex-1 cursor-pointer rounded px-1.5 py-1 text-[11px] font-medium"
+                    style={{
+                      background: encodingMode === "reopen" ? "var(--accent-tint)" : "transparent",
+                      color: encodingMode === "reopen" ? "var(--accent-ink)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {lang === "zh-CN" ? "以编码重新打开" : "Reopen"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEncodingMode("saveAs")}
+                    className="flex-1 cursor-pointer rounded px-1.5 py-1 text-[11px] font-medium"
+                    style={{
+                      background: encodingMode === "saveAs" ? "var(--accent-tint)" : "transparent",
+                      color: encodingMode === "saveAs" ? "var(--accent-ink)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {lang === "zh-CN" ? "另存为编码" : "Save As"}
+                  </button>
+                </div>
+                <div className="max-h-[210px] space-y-0.5 overflow-y-auto">
+                  {SUPPORTED_ENCODINGS.map((enc) => {
+                    const active = (file.encoding || "utf-8").toLowerCase() === enc.id;
+                    return (
+                      <button
+                        key={enc.id}
+                        type="button"
+                        onClick={() =>
+                          void (encodingMode === "reopen"
+                            ? handleReopenWithEncoding(enc.id)
+                            : handleSaveWithEncoding(enc.id))
+                        }
+                        className="calm-ctl flex w-full cursor-pointer items-center justify-between rounded-md px-2 py-1 text-left"
+                        style={{
+                          background: active ? "var(--accent-tint)" : "transparent",
+                          color: active ? "var(--accent-ink)" : "var(--text-body)",
+                        }}
+                      >
+                        <span className="font-code text-[11px]">{enc.label}</span>
+                        {active && <Check className="h-3 w-3" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
           <button
             type="button"
-            onClick={handleSave}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 text-[11.5px] font-semibold transition-colors"
+            disabled={isReadOnlyFile}
+            onClick={() => void handleSave()}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 text-[11.5px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45"
             style={{
               background: savedFlash ? "var(--status-ok)" : "var(--accent)",
               color: savedFlash ? "#ffffff" : "var(--accent-text)",
@@ -1016,6 +1188,47 @@ export function ProEditor({
           </button>
         </div>
       </div>
+
+      {/* Binary / Read-Only Notice Banner (P2-6) */}
+      {isReadOnlyFile && (
+        <div
+          data-pro-binary-banner="true"
+          className="flex shrink-0 items-center justify-between gap-2 border-b px-4 py-1.5 text-[11.5px]"
+          style={{
+            background: "var(--status-warn-bg)",
+            borderColor: "var(--border)",
+            color: "var(--text-primary)",
+          }}
+        >
+          <span>
+            {lang === "zh-CN"
+              ? "检测到二进制或不可编辑文件：已进入只读保护模式并禁用保存，防止损坏原始字节流。"
+              : "Binary or read-only file detected: editing and saving are disabled to prevent data corruption."}
+          </span>
+        </div>
+      )}
+
+      {/* Save / Encoding Error Banner (P2-6) */}
+      {saveError && (
+        <div
+          data-pro-save-error="true"
+          className="flex shrink-0 items-center justify-between gap-2 border-b px-4 py-1.5 text-[11.5px]"
+          style={{
+            background: "var(--status-err-bg)",
+            borderColor: "rgba(209, 59, 75, 0.30)",
+            color: "var(--status-err)",
+          }}
+        >
+          <span className="truncate">{saveError}</span>
+          <button
+            type="button"
+            onClick={() => setSaveError(null)}
+            className="cursor-pointer rounded p-0.5 hover:opacity-75"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Format syntax error feedback strip */}
       {formatState.kind === "error" && formatState.detail && (
@@ -1293,6 +1506,7 @@ export function ProEditor({
             {file.lang === "markdown" ? (
               <div
                 className="doc-prose max-w-3xl"
+                onClick={handleSafeMarkdownClick}
                 dangerouslySetInnerHTML={{ __html: renderedMarkdown }}
               />
             ) : (
@@ -1549,6 +1763,110 @@ export function ProEditor({
                 </span>
               </span>
             </button>
+          </div>,
+          document.body,
+        )}
+      {/* External Disk Conflict Diff Resolution Modal (P2-6) */}
+      {conflictModal &&
+        createPortal(
+          <div
+            data-pro-conflict-modal="true"
+            className="fixed inset-0 z-[170] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+          >
+            <div
+              className="flex max-h-[82vh] w-full max-w-[780px] flex-col overflow-hidden rounded-[12px] border shadow-2xl"
+              style={{
+                background: "var(--bg-card)",
+                borderColor: "var(--border-strong)",
+                boxShadow: "var(--shadow-float)",
+              }}
+            >
+              <div
+                className="flex items-center justify-between border-b px-4 py-3"
+                style={{ borderColor: "var(--border)" }}
+              >
+                <div>
+                  <div className="text-[13.5px] font-semibold" style={{ color: "var(--text-primary)" }}>
+                    {lang === "zh-CN" ? "检测到外部磁盘变更冲突" : "Disk File Changed Externally"}
+                  </div>
+                  <div className="mt-0.5 text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
+                    {lang === "zh-CN"
+                      ? `文件 ${file.name}（磁盘编码 ${formatEncodingLabel(conflictModal.diskEncoding)}）已被外部修改。下方对比「磁盘最新版」与「你的当前缓冲」：`
+                      : `${file.name} (disk encoding: ${formatEncodingLabel(conflictModal.diskEncoding)}) changed on disk. Compare Disk vs Your Buffer below:`}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setConflictModal(null)}
+                  className="cursor-pointer rounded p-1 hover:opacity-75"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto p-4">
+                <DiffCard
+                  lang={lang}
+                  resolvedTheme={resolvedTheme}
+                  diff={buildQuickDiff({
+                    ...file,
+                    originalContent: conflictModal.diskContent,
+                    content: file.content,
+                  })}
+                  onApproveToggle={() => {}}
+                  onOpenReview={() => {}}
+                />
+              </div>
+              <div
+                className="flex flex-wrap items-center justify-end gap-2 border-t px-4 py-3"
+                style={{ borderColor: "var(--border)" }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setConflictModal(null)}
+                  className="calm-ctl cursor-pointer rounded-md border px-3 py-1.5 text-[12px]"
+                  style={{
+                    background: "var(--bg-card-soft)",
+                    borderColor: "var(--border)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  {lang === "zh-CN" ? "取消" : "Cancel"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const { diskContent, diskHash, diskEncoding } = conflictModal;
+                    onAcceptDiskVersion?.(file.path, diskContent, diskHash, diskEncoding);
+                    if (viewRef.current) {
+                      viewRef.current.dispatch({
+                        changes: { from: 0, to: viewRef.current.state.doc.length, insert: diskContent },
+                      });
+                    }
+                    setConflictModal(null);
+                  }}
+                  className="calm-ctl cursor-pointer rounded-md border px-3 py-1.5 text-[12px] font-medium"
+                  style={{
+                    background: "var(--bg-card)",
+                    borderColor: "var(--border-strong)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {lang === "zh-CN" ? "放弃修改并加载磁盘最新版" : "Discard Mine & Load Disk Version"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSave({ forceOverwrite: true })}
+                  className="cursor-pointer rounded-md px-3 py-1.5 text-[12px] font-semibold"
+                  style={{
+                    background: "var(--accent)",
+                    color: "var(--accent-text)",
+                  }}
+                >
+                  {lang === "zh-CN" ? "用我的版本强制覆盖" : "Overwrite Disk with Mine"}
+                </button>
+              </div>
+            </div>
           </div>,
           document.body,
         )}

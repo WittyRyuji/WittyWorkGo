@@ -8,6 +8,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   CopyPlus,
   FileCode2,
   FilePlus2,
@@ -445,12 +446,7 @@ export function Sidebar({
             <span
               className="font-code min-w-0 truncate text-[10.5px]"
               style={{
-                color:
-                  backendLabel === "WittyFusion"
-                    ? "var(--accent-ink)"
-                    : backendLabel === "ACP"
-                      ? "#0E7C7B"
-                      : "var(--text-faint)",
+                color: "var(--text-faint)",
               }}
             >
               {backendLabel}
@@ -1208,7 +1204,7 @@ export function Sidebar({
             className="fixed z-[120] w-56 rounded-[10px] border p-1.5 shadow-lg select-none"
             style={{
               left: Math.min(sessCtxMenu.x, (typeof window !== "undefined" ? window.innerWidth : 1600) - 240),
-              top: Math.min(sessCtxMenu.y, (typeof window !== "undefined" ? window.innerHeight : 900) - 340),
+              top: Math.min(sessCtxMenu.y, (typeof window !== "undefined" ? window.innerHeight : 900) - 380),
               background: "var(--bg-card)",
               borderColor: "var(--border-strong)",
               boxShadow: "var(--shadow-float)",
@@ -1263,6 +1259,40 @@ export function Sidebar({
                 <span>{lang === "zh-CN" ? "重命名" : "Rename"}</span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => {
+                const sid = sessCtxMenu.session.id;
+                const fallbackCopy = () => {
+                  try {
+                    const ta = document.createElement("textarea");
+                    ta.value = sid;
+                    ta.style.position = "fixed";
+                    ta.style.opacity = "0";
+                    document.body.appendChild(ta);
+                    ta.focus();
+                    ta.select();
+                    document.execCommand("copy");
+                    document.body.removeChild(ta);
+                  } catch {
+                    // ignore clipboard fallback errors
+                  }
+                };
+                if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                  void navigator.clipboard.writeText(sid).catch(fallbackCopy);
+                } else {
+                  fallbackCopy();
+                }
+                setSessCtxMenu(null);
+              }}
+              title={sessCtxMenu.session.id}
+              className="calm-ctl flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[12px]"
+              style={{ color: "var(--text-primary)" }}
+            >
+              <Copy className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-secondary)" }} />
+              <span className="whitespace-nowrap">{lang === "zh-CN" ? "复制会话 ID" : "Copy Session ID"}</span>
+            </button>
 
             {onAssignSessionProject && (
               <div>

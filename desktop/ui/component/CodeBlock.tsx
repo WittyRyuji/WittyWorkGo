@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { Check, Copy, ExternalLink } from "lucide-react";
 import { createHighlighterCore, type HighlighterCore, type ThemedToken } from "shiki/core";
@@ -257,19 +257,48 @@ const SHIKI_LOADED_LANGS = new Set([
   "css",
 ]);
 
+const SHIKI_EXT_ALIASES: Record<string, string> = {
+  ts: "typescript",
+  mts: "typescript",
+  cts: "typescript",
+  tsx: "tsx",
+  jsx: "tsx",
+  js: "javascript",
+  mjs: "javascript",
+  cjs: "javascript",
+  py: "python",
+  rs: "rust",
+  yml: "yaml",
+  sh: "bash",
+  zsh: "bash",
+  ps1: "bash",
+  md: "markdown",
+  mdx: "markdown",
+  htm: "html",
+  jsonl: "json",
+};
+
 interface HighlightedSourceProps {
   code: string;
   lang: string;
   resolvedTheme: "light" | "dark";
+  highlightLines?: { start: number; end: number };
 }
 
-export function HighlightedSource({ code, lang, resolvedTheme }: HighlightedSourceProps) {
+export function HighlightedSource({
+  code,
+  lang,
+  resolvedTheme,
+  highlightLines,
+}: HighlightedSourceProps) {
   const [tokenLines, setTokenLines] = useState<ThemedToken[][] | null>(null);
+  const firstHighlightedRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    const norm = (lang || "").toLowerCase();
-    const shikiLang = norm === "jsx" ? "tsx" : SHIKI_LOADED_LANGS.has(norm) ? norm : "text";
+    const norm = (lang || "").toLowerCase().replace(/^\./, "");
+    const aliased = SHIKI_EXT_ALIASES[norm] ?? norm;
+    const shikiLang = SHIKI_LOADED_LANGS.has(aliased) ? aliased : "text";
     if (shikiLang === "text") {
       setTokenLines(null);
       return;
@@ -291,29 +320,57 @@ export function HighlightedSource({ code, lang, resolvedTheme }: HighlightedSour
     };
   }, [code, lang, resolvedTheme]);
 
+  useEffect(() => {
+    if (!highlightLines || highlightLines.start <= 0) return;
+    const id = window.requestAnimationFrame(() => {
+      firstHighlightedRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [code, highlightLines?.start, highlightLines?.end]);
+
   const rawLines = code.split("\n");
 
   return (
     <div className="font-code py-3 text-[12.5px] leading-[1.68]">
-      {rawLines.map((line, i) => (
-        <div key={i} className="flex px-4">
-          <span
-            className="w-9 shrink-0 select-none pr-3 text-right"
-            style={{ color: "var(--text-faint)" }}
+      {rawLines.map((line, i) => {
+        const lineNo = i + 1;
+        const isHighlighted =
+          Boolean(highlightLines) &&
+          lineNo >= (highlightLines?.start ?? 0) &&
+          lineNo <= (highlightLines?.end ?? 0);
+        const isFirstHighlight = Boolean(highlightLines) && lineNo === highlightLines?.start;
+        return (
+          <div
+            key={i}
+            ref={isFirstHighlight ? firstHighlightedRef : undefined}
+            className="flex px-4"
+            style={
+              isHighlighted
+                ? {
+                    background: "var(--accent-tint)",
+                    boxShadow: "inset 2px 0 0 var(--accent)",
+                  }
+                : undefined
+            }
           >
-            {i + 1}
-          </span>
-          <span className="min-w-0 flex-1 whitespace-pre">
-            {tokenLines?.[i]
-              ? tokenLines[i].map((tk, ti) => (
-                  <span key={ti} style={{ color: tk.color }}>
-                    {tk.content}
-                  </span>
-                ))
-              : line}
-          </span>
-        </div>
-      ))}
+            <span
+              className="w-10 shrink-0 select-none pr-3 text-right"
+              style={{ color: isHighlighted ? "var(--accent-ink)" : "var(--text-faint)" }}
+            >
+              {lineNo}
+            </span>
+            <span className="min-w-0 flex-1 whitespace-pre">
+              {tokenLines?.[i]
+                ? tokenLines[i].map((tk, ti) => (
+                    <span key={ti} style={{ color: tk.color }}>
+                      {tk.content}
+                    </span>
+                  ))
+                : line}
+            </span>
+          </div>
+        );
+      })}
     </div>
   );
 }

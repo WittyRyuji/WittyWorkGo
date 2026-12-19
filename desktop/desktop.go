@@ -60,6 +60,10 @@ type LaunchConfig struct {
 	HTTPConfig provider.HTTPConfig
 }
 
+// ErrDataRootLocked indicates another WittyWorkGo instance currently holds the exclusive <DataRoot>/.lock file.
+// ErrDataRootLocked 表示已有另一 WittyWorkGo 实例独占持有 <DataRoot>/.lock 文件，防止双实例损坏本地数据。
+var ErrDataRootLocked = errors.New("data directory is already in use by another WittyWorkGo instance")
+
 // App owns the assembled pure-Go desktop backend: DataLocal, Switcher, Session Manager, 5 core services, and AAF Bridge.
 // App 持有装配完成的纯 Go 桌面后端全套组件（DataLocal、Switcher、Session Manager、5 核心服务与独立 AAF 桥接）。
 type App struct {
@@ -70,9 +74,10 @@ type App struct {
 	Services *service.Bundle
 	AAF      *aaf.Bridge
 
-	distFS fs.FS
-	mu     sync.Mutex
-	closed bool
+	distFS   fs.FS
+	dataLock *dataRootLock
+	mu       sync.Mutex
+	closed   bool
 }
 
 //endregion -----------------------------------------------------------------
@@ -96,6 +101,16 @@ func NewApp(cfg Config) (*App, error) {
 	if err := local.EnsureBaseDirs(); err != nil {
 		return nil, err
 	}
+	dataLock, err := acquireDataRootLock(local.Root())
+	if err != nil {
+		return nil, err
+	}
+	releaseLockOnErr := true
+	defer func() {
+		if releaseLockOnErr && dataLock != nil {
+			_ = dataLock.Release()
+		}
+	}()
 
 	coreSet, err := core.LoadSettings(local.SettingsFile())
 	if err != nil {
@@ -110,18 +125,18 @@ func NewApp(cfg Config) (*App, error) {
 		return nil, err
 	}
 
-	// Preserve existing Phase 1 credentials at <DataRoot>/ when present; new installs use <DataRoot>/auth/.
-	secretRoot := resolveCompatDir(local.Root(), "master.key", local.AuthDir())
-	box, err := provider.NewSecretBox(secretRoot)
+	// Single unified credential root decision (D7): never split master.key and models.json across root vs auth/.
+	credRoot := resolveCredentialRoot(local)
+	box, err := provider.NewSecretBox(credRoot)
 	if err != nil {
 		return nil, fmt.Errorf("init secret box: %w", err)
 	}
 
 	httpCli := provider.NewHTTPClient(cfg.HTTPConfig)
-	modelsFile := resolveCompatFile(filepath.Join(local.Root(), "models.json"), local.AuthModelsFile())
-	providersFile := resolveCompatFile(filepath.Join(local.Root(), "providers.json"), local.AuthProvidersFile())
-	gptDir := resolveCompatDir(filepath.Join(local.Root(), "chatgpt"), "", local.AuthGPTDir())
-	grokFile := resolveCompatFile(filepath.Join(local.Root(), "grok.json"), local.AuthGrokFile())
+	modelsFile := filepath.Join(credRoot, "models.json")
+	providersFile := filepath.Join(credRoot, "providers.json")
+	gptDir := filepath.Join(credRoot, "chatgpt")
+	grokFile := filepath.Join(credRoot, "grok.json")
 
 	apiCli := api.New(api.Config{
 		ModelsFile:  modelsFile,
@@ -149,6 +164,7 @@ func NewApp(cfg Config) (*App, error) {
 			acp.PresetDevin(),
 			acp.PresetFactory(),
 		},
+		RemoteSessionFile: local.CacheACPSessionsFile(),
 	})
 
 	switcher := provider.NewSwitcher()
@@ -192,24 +208,27 @@ func NewApp(cfg Config) (*App, error) {
 		GPT:        gptCli,
 		Grok:       grokCli,
 		ACP:        acpHost,
+		SecretBox:  box,
 		HTTPClient: httpCli,
+		ProxyFunc:  cfg.HTTPConfig.Proxy,
 		Events:     cfg.Events,
 		Window:     cfg.Window,
-		Companion:  aafBridge,
+		Companion:  aaf.NewSessionNotifier(aafBridge),
 		AppVersion: cfg.AppVersion,
 		OnAAFConfig: func(enabled bool, mode, customPath string) {
-			aafBridge.Configure(context.Background(), enabled, mode, customPath)
+			aaf.Configure(aafBridge, context.Background(), enabled, mode, customPath)
 		},
 	})
 	if err != nil {
-		_ = aafBridge.Close()
+		_ = aaf.Close(aafBridge)
 		_ = sessMgr.Close()
 		return nil, err
 	}
-	aafBridge.SetConfigSavedHook(func(enabled bool, mode, customPath string) {
-		_ = bundle.Settings.SaveAAFPrefs(enabled, mode, customPath)
+	aaf.SetConfigSavedHook(aafBridge, func(enabled bool, mode, customPath string) {
+		_ = service.SaveAAFPrefs(bundle.Settings, enabled, mode, customPath)
 	})
 
+	releaseLockOnErr = false
 	return &App{
 		Local:    local,
 		Router:   router,
@@ -218,6 +237,7 @@ func NewApp(cfg Config) (*App, error) {
 		Services: bundle,
 		AAF:      aafBridge,
 		distFS:   cfg.DistFS,
+		dataLock: dataLock,
 	}, nil
 }
 
@@ -239,8 +259,11 @@ func (a *App) Close() error {
 	a.mu.Unlock()
 
 	var errs []error
+	if a.Services != nil {
+		a.Services.Close()
+	}
 	if a.AAF != nil {
-		if err := a.AAF.Close(); err != nil {
+		if err := aaf.Close(a.AAF); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -249,33 +272,34 @@ func (a *App) Close() error {
 			errs = append(errs, err)
 		}
 	}
+	if a.dataLock != nil {
+		if err := a.dataLock.Release(); err != nil {
+			errs = append(errs, err)
+		}
+		a.dataLock = nil
+	}
 	return errors.Join(errs...)
+}
+
+// resolveCredentialRoot makes a single unified decision between legacy Phase 1 <DataRoot> and modern <DataRoot>/auth/
+// so master.key, models.json, providers.json, chatgpt/, and grok.json never split across two directories.
+// resolveCredentialRoot 统一决策凭据根目录（历史 Phase 1 根目录或锁定 auth/），杜绝密钥与凭据文件跨目录分裂。
+func resolveCredentialRoot(local *core.DataLocal) string {
+	authDir := local.AuthDir()
+	if _, err := os.Stat(filepath.Join(authDir, "master.key")); err == nil {
+		return authDir
+	}
+	root := local.Root()
+	for _, legacyName := range []string{"master.key", "models.json", "providers.json", "grok.json", "chatgpt"} {
+		if _, err := os.Stat(filepath.Join(root, legacyName)); err == nil {
+			return root
+		}
+	}
+	return authDir
 }
 
 //endregion -----------------------------------------------------------------
 // region Helpers -----------------------------------------------------------
-
-// resolveCompatFile prefers legacyPath when it already exists on disk, otherwise returns modernPath.
-// resolveCompatFile 优先兼容 Phase 1 已存在的根目录老凭据文件，新安装则使用锁定 auth/ 路径。
-func resolveCompatFile(legacyPath, modernPath string) string {
-	if _, err := os.Stat(legacyPath); err == nil {
-		return legacyPath
-	}
-	return modernPath
-}
-
-// resolveCompatDir prefers legacyDir when legacyMarker (or legacyDir itself if marker is empty) already exists.
-// resolveCompatDir 在 Phase 1 根目录凭据目录/标记文件已存在时优先沿用，避免破坏老登录态。
-func resolveCompatDir(legacyDir, legacyMarker, modernDir string) string {
-	probe := legacyDir
-	if legacyMarker != "" {
-		probe = filepath.Join(legacyDir, legacyMarker)
-	}
-	if _, err := os.Stat(probe); err == nil {
-		return legacyDir
-	}
-	return modernDir
-}
 
 // loadInitialAAFPrefs reads persisted AAF preferences from settings.json["desktop"] (defaulting to enabled + auto).
 // loadInitialAAFPrefs 从 settings.json 桌面分区读取初始 AAF 启用与路径模式配置（默认开启自动发现）。

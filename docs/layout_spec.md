@@ -34,17 +34,19 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 ├── cache/                              # [LOCAL ONLY — NEVER SYNC] Local caches (NOTE: wallpaper/, avatar/, skill/ are PERMANENTLY EXEMPT from StorageAutoclean)
 │   ├── model_spec.json                 # 24h TTL public OpenRouter model specs cache (lazy-fetched on demand in Personal mode; disabled in Strict/Offline mode)
 │   ├── provider_models.json            # <1ms cold-start discovered provider/ACP model catalog snapshot
+│   ├── acp_sessions.json               # Local-only ACP remote sessionId mapping across restarts (rebuildable)
 │   ├── wallpaper/                      # User-imported custom desktop wallpapers (protected from auto-clean)
 │   ├── avatar/                         # User-imported custom agent avatars (protected from auto-clean)
 │   ├── skill/                          # Locally installed / cached market SKILL.md packages (protected from auto-clean)
 │   └── sync_cursor.db                  # [Phase 8] Local machine cloud sync cursor (deleting only triggers remote re-pull)
 ├── session/                            # [Phase 2] Self-contained session storage (NO separate output/ folder!)
-│   ├── index.db                        # [Tier 0 SYNC metadata] Sidebar catalog index (sid, title, wid, pid, meta_id, updated_at, pinned)
+│   ├── index.db                        # [Tier 0 SYNC metadata] Global sidebar catalog index (sid, title, wid, pid, meta_id, model_id, effort, permission_mode, updated_at, last_opened_at, pinned; rebuilt from session/*/session.json)
 │   └── <sid>/                          # SessionID: 12-char lowercase Base36 (xxxx-xxxx-xxxx, Windows NTFS case-safe)
-│       ├── session_self.db             # Per-session SQLite (modernc.org/sqlite): shard/offset pointers + FTS5 trigram + nullable meta_id
+│       ├── session.json                # [Tier 0 SYNC — SOLE TRUTH] Human-readable session basic metadata (title, wid, pid, metaId, modelId/Fusion, effort, permissionMode, turnCount, pinned, archived, revision, usage ledger, createdAt/updatedAt/lastOpenedAt)
+│       ├── session_self.db             # Disposable per-session Context index SQLite (modernc.org/sqlite): context_state shard cursors + shard/offset pointers + FTS5 trigram (100% rebuildable from context.*.jsonl)
 │       ├── current_context.jsonl       # [Tier 1 SYNC] Fixed-name active/compacted LLM context snapshot (neutral provider.Message)
 │       ├── current_window.jsonl        # [Tier 1 SYNC] Structured UI render cache of latest 3 turns (instant open on new machine)
-│       ├── hot_turn.json               # [Phase 3.5 — LOCAL ONLY, NEVER SYNC] Single-slot failed/cancelled/exit turn recovery snapshot; deleted upon Capsule sink
+│       ├── hot_cache.json              # [Phase 3.5 — LOCAL ONLY, NEVER SYNC] Single-slot failed/cancelled/exit turn recovery snapshot; deleted upon Capsule sink
 │       └── context.0000.jsonl          # [Tier 2 LAZY SYNC] 0-based verbatim turns + >4K tool outputs (8MB/90% roll, 15.9MB cap, 16MB gate)
 ├── project/                            # [Phase 2 / 8] Physical per-project metadata (ProjectID: 8-char lowercase Base36 xxxx-xxxx)
 │   └── <pid>/
@@ -68,9 +70,9 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 | `auth/` | **Never Sync** | Machine-bound `master.key`, sealed secrets, OS-specific CLI paths, local `permissions.json` & `mcp.json` |
 | `cache/` | **Never Sync** | Local caches (`wallpaper/`, `avatar/`, `skill/` protected from local auto-clean; `model_spec.json` & `sync_cursor.db` rebuildable) |
 | `log/` | **Never Sync** | Machine diagnostics only |
-| `session/<sid>/hot_turn.json` | **Never Sync** | Transient local interrupted/failed single-turn recovery state |
+| `session/<sid>/hot_cache.json` | **Never Sync** | Transient local interrupted/failed single-turn recovery state |
 | `settings.json`, `workspace.json`, `project/<pid>/meta.json` | **Tier 0** | Lightweight config & `MetaId` / fingerprint (local disk paths stripped) |
-| `session/index.db` *(logical catalog metadata)* | **Tier 0 (Highest)** | Synced first via Cloud PGV metadata table (or append-only manifest on BYO Git/WebDAV/Drive — never raw SQLite WAL overwrite) so sidebar loads in `< 1s` (`~80 KB` compressed for 1,500 sessions) |
+| `session/<sid>/session.json` + `session/index.db` *(logical catalog metadata)* | **Tier 0 (Highest)** | `session.json` is the human-readable single source of truth per session; `session/index.db` mirrors sidebar rows for `<1ms` startup and rebuilds from `session/*/session.json` (synced via Cloud PGV metadata table or append-only manifest — never raw SQLite WAL overwrite) |
 | `session/<sid>/current_context.jsonl` + `current_window.jsonl` | **Tier 1 (Instant Open)** | Tiny (`~10–40 KB` compressed/session); opening a session on a new machine pulls both in `3–5s` for immediate 3-turn UI rendering + instant continuation |
 | `session/<sid>/context.0000.jsonl`.. | **Tier 2 (Reverse Lazy + Priority)** | Background trickle downloads shards in **reverse order** (newest first) while a session is open. On explicit user scroll or model `recall`, background trickle suspends immediately so the requested shard downloads with elevated priority. Immutable completed shards never re-upload. |
 | `memory/` (`index.db`, `journal.jsonl`, `YYMMDD/`) | **Tier 0/1** | L0 index + remote PGV sync + self-contained daily L1 `.md` & `asset/` |
@@ -82,9 +84,10 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 
 ### 1.4 Context Sharding, Instant Window, Inline Tool Outputs, SQLite Concurrency & Model Switching Rules
 
-1. **Two-Tier Session Storage (`session/index.db` + `session/<sid>/session_self.db`)**:
-   - `session/index.db` holds sidebar catalog fields (`sid, title, wid, pid, meta_id, updated_at, pinned`) so startup never scans every session directory; corrupt local DB rebuilds from `session/*/session_self.db` or Tier 0 remote catalog.
-   - `session/<sid>/session_self.db` stores lightweight metadata, single-format shard byte-offset pointers `(shard, offset, len)`, FTS5 `trigram` index, and nullable `meta_id TEXT DEFAULT ''` ONLY — **never** verbatim transcripts or large tool outputs.
+1. **Clean Separation: `session.json` (Metadata Truth) + `session_self.db` (Context Index) + `session/index.db` (Sidebar Catalog Index)**:
+   - `session/<sid>/session.json` is the sole human-readable source of truth for session basic metadata (`sid, title, wid, pid, metaId, modelId, effort, permissionMode, turnCount, pinned, archived, revision, usage, createdAt, updatedAt, lastOpenedAt, deletedAt`).
+   - `session/index.db` caches sidebar catalog rows so startup never scans every session directory; corrupt or missing `index.db` rebuilds directly from `session/*/session.json` (or Tier 0 remote catalog).
+   - `session/<sid>/session_self.db` is strictly a disposable Context index storing `context_state` (`active_shard, last_turn_seq, compaction_upto`), single-format shard byte-offset pointers `(shard_no, byte_offset, byte_len)`, and FTS5 `trigram` index ONLY — **never** session basic metadata, verbatim transcripts, or large tool outputs; deleting it triggers 100% lossless rebuild from `context.*.jsonl`.
 2. **Unified Shard Storage for `> 4K token` Tool Outputs (Zero `output/` Small-File Explosion)**:
    - Tool outputs `<= 4K tokens` stay inline in `current_context.jsonl` and `context.XXXX.jsonl`.
    - Tool outputs `> 4K tokens` are capped at a realistic **4 MB** hard safety ceiling in `core/tool` (head/tail truncated with `[truncated]` notice if a runaway command emits more) and appended directly into `context.XXXX.jsonl` as a `tool_output` JSONL record, recording `(shard, offset, len)` in `session_self.db`. (`7.2 MB + 4 MB = 11.2 MB < 15.9 MB` hard cap.)
@@ -116,7 +119,7 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 
 ### 1.5 Windows / UNC `MAX_PATH` (260-Char) Budget
 
-- Longest relative path across the entire `DataRoot`: `session\a7k2-m9p4-x3q8\current_context.jsonl` (**44 chars**; `hot_turn.json` is **36 chars**).
+- Longest relative path across the entire `DataRoot`: `session\a7k2-m9p4-x3q8\current_context.jsonl` (**44 chars**; `hot_cache.json` is **37 chars**).
 - Standard Windows AppData (`C:\Users\alice\AppData\Roaming\WittyCode`, 39 chars): worst-case **84 / 260 (32%)**.
 - Deep Enterprise UNC (`\\nas-01.example.local\homes\alice\AppData\Roaming\WittyCode`, 68 chars): worst-case **113 / 260 (43%)**.
 
@@ -127,7 +130,7 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 Module: `module wittycode` · Go `1.27` · `CGO_ENABLED=0` · Explicitly approved pure-Go dependencies:
 1. `modernc.org/sqlite` (Phase 2+, active — SQLite & FTS5 `trigram`)
 2. `github.com/wailsapp/wails/v3` (Phase 3+, active — Windows native WebView2 shell, isolated to `desktop/launch_windows.go`)
-3. `golang.org/x/text` (Phase 3.5+, approved — Layer 1 `core/tool/encoding.go` lossless text encoding detection & conversion)
+3. `golang.org/x/text` (Phase 3.5+, active — Layer 1 `core/tool/encoding.go` lossless text encoding detection & conversion)
 4. `golang.org/x/crypto` (**Planned in Phase 5** — Layer 1 `core/safety/passphrase.go` optional Argon2id Master Passphrase key derivation)
 
 ### 2.1 Locked Repository Tree
@@ -152,7 +155,7 @@ WittyWorkGo/
 ├── core/                               # Domain kernel & packages (NO internal/, all single lowercase singular words)
 │   ├── core.go                         # [Phase 2 — DONE] .h-style header: WittyDomain (0..8, DomainCloud=8, DomainPlan=64), WittyKind, DataEmitter
 │   ├── core_test.go                    # [Phase 2 — DONE] Consolidated unit tests for package core
-│   ├── data_local.go                   # [Phase 2 — DONE; Phase 3.5 HotTurn IN PROGRESS] DataLocal struct, DataLocalDefaultDir, NewDataLocal, safe typed path resolvers
+│   ├── data_local.go                   # [Phase 2/3.5 — DONE] DataLocal struct, DataLocalDefaultDir, NewDataLocal, safe typed path resolvers (incl. SessionHotCache)
 │   ├── data_witty.go                   # [Phase 2 — DONE] DataWitty envelope, NewDataWitty, DataWittyValidate, DataSequence, NewDataSequence
 │   ├── id_codec.go                     # [Phase 2 — DONE] SessionID / ProjectID / WorkspaceID / MemoryID / UserID + New*ID / *IDParse / *IDValidate + Day*
 │   ├── settings.go                     # [Phase 2/3 — DONE] Strongly-typed settings.json, Load/SaveSettingsSection, workspace.json & project meta.json IO
@@ -164,11 +167,11 @@ WittyWorkGo/
 │   │   ├── grok/                       # xAI Grok Build device-code OAuth backend
 │   │   └── acp/                        # Stateless ACP CLI host (Antigravity / Devin / Factory) + binary fingerprint & handshake guard (P4)
 │   ├── capsule/                        # [Phase 2 — DONE] Context engineering (capsule.go, index.go, shard.go, window.go, history.go)
-│   ├── session/                        # [Phase 2 — DONE; Phase 3.5 HotTurn IN PROGRESS] Session runtime, HotTurn recovery & sync state machine
+│   ├── session/                        # [Phase 2/3.5 — DONE] Session runtime, HotCache recovery & sync state machine
 │   ├── harness/                        # [Phase 4] Single-model Agent Engine (harness.go, router.go, loop.go, ask.go, fallback.go, plan.go)
 │   ├── safety/                         # [Phase 5 — Planned] Security & compliance boundaries (egress gate, optional Argon2id passphrase, bidirectional scrubbing, AST command/config pinning)
 │   ├── sandbox/                        # [Phase 5 — Planned] Standalone OS-level sandbox isolation, <DataRoot>/auth/ read-block & System Memory Safe guards
-│   ├── tool/                           # [Phase 3.5 IN PROGRESS — encoding.go; Phase 4–5] Lossless text encoding (P3.5), stateless incremental edit & WriteScope (P4), PermissionRouter, IO/Shell (4MB cap)
+│   ├── tool/                           # [Phase 3.5 DONE — encoding.go; Phase 4–5] Lossless text encoding (P3.5 DONE), stateless incremental edit & WriteScope (P4), PermissionRouter, IO/Shell (4MB cap)
 │   │   ├── browser/                    # [Phase 5 — Planned] Off-screen Web-Browser automation
 │   │   └── screen/                     # [Phase 5 — Planned] Computer Use & Off-Screen Testing
 │   ├── memory/                         # [Phase 6 — Planned] Simplified deterministic local cross-provider shared memory & per-package SQLite dual-handle store
@@ -186,7 +189,7 @@ WittyWorkGo/
 │   └── ui/                             # Self-contained React 19 + TS + Vite frontend root
 │       ├── asset/{icon,image,sound}/   # Categorized static media (zero uncategorized files or dead media)
 │       ├── bridge/                     # Dual-transport Go <-> Frontend bridge & locale mirror
-│       ├── component/                  # Locked ADE UI components, modular settings/* tabs (P3.5 IN PROGRESS) & tokens.css
+│       ├── component/                  # Locked ADE UI components, modular settings/* tabs (P3.5 DONE) & tokens.css
 │       └── src/                        # React application root (App.tsx, main.tsx)
 ├── scripts/                            # Automated verification & auto-clean build scripts (verify_gates.ps1, build_desktop.ps1, audit_repo.go)
 ├── temp/                               # [Phase 1–7 TEMPORARY, frozen after Phase 1] Electron/Python Strangler-Fig fallback (DELETE ENTIRELY at end of Phase 7)
@@ -205,7 +208,7 @@ Naming convention across `package core` (and future value-type helpers):
 | :--- | :--- | :--- | :--- |
 | **`core/core.go`** | `WittyDomain` (`0=System`, `1=Model`, `2=Session`, `3=Capsule`, `4=Harness`, `5=Tool`, `6=Memory`, `7=Fusion`, `8=Cloud`, `64=Plan`), `WittyKind`, `DataEmitter`, `DataEmitterFunc` | — | `WittyDomainValidate(d) error`<br>`WittyKindToDomain(k) WittyDomain`<br>`WittyKindValidate(k) error` |
 | **`core/data_witty.go`** | `DataWitty`, `DataSequence` | `NewDataWitty(kind, sid, seq, payload)`<br>`NewDataSequence()` | `DataWittyValidate(d) error`<br>`(*DataSequence).Next(kind, sid, payload)`<br>`(*DataSequence).NextSeq() uint32` |
-| **`core/data_local.go`** | `DataLocal` | `NewDataLocal(root)` | `DataLocalDefaultDir() (string, error)`<br>`(*DataLocal)` typed path & `EnsureBaseDirs()` methods (`SessionIndexDB`, `SessionSelfDB`, `SessionCurrentContext`, `SessionCurrentWindow`, `SessionHotTurn` *[P3.5]*, `SessionContextShard`, `ProjectMetaFile`, `MemoryIndexDB`, `MemoryJournalFile`, `MemoryNoteFile`, `MemoryAssetDir`, `CacheWallpaperDir`, `CacheAvatarDir`, `CacheSkillDir`, `CacheProviderModelsFile`, `LogErrorFile`, `LogInfoFile`) |
+| **`core/data_local.go`** | `DataLocal` | `NewDataLocal(root)` | `DataLocalDefaultDir() (string, error)`<br>`(*DataLocal)` typed path & `EnsureBaseDirs()` methods (`SessionIndexDB`, `SessionSelfDB`, `SessionCurrentContext`, `SessionCurrentWindow`, `SessionHotCache` *[P3.5]*, `SessionContextShard`, `ProjectMetaFile`, `MemoryIndexDB`, `MemoryJournalFile`, `MemoryNoteFile`, `MemoryAssetDir`, `CacheWallpaperDir`, `CacheAvatarDir`, `CacheSkillDir`, `CacheProviderModelsFile`, `LogErrorFile`, `LogInfoFile`) |
 | **`core/id_codec.go`** | `SessionID` (`xxxx-xxxx-xxxx` Base36)<br>`ProjectID` (`xxxx-xxxx` Base36)<br>`WorkspaceID` (`xxxx-xxxx` Base36)<br>`MemoryID` (`xxxx` Base36)<br>`UserID` (`xxxxxxxx` Base62) | `NewSessionID()`<br>`NewProjectID()`<br>`NewWorkspaceID()`<br>`NewMemoryID()` | `SessionIDParse` / `SessionIDValidate`<br>`ProjectIDParse` / `ProjectIDValidate`<br>`WorkspaceIDParse` / `WorkspaceIDValidate`<br>`MemoryIDParse` / `MemoryIDValidate`<br>`UserIDParse` / `UserIDValidate`<br>`DayFormat(t)` / `DayValidate(day)` |
 | **`core/core_test.go`** | — | — | Consolidated white-box unit tests |
 

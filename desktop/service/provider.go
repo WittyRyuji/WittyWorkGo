@@ -16,6 +16,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -213,7 +214,18 @@ type providerProbeState struct {
 
 // providerModelCacheCooldown rate-limits background OAuth/ACP catalog refreshes across repeated ListProviders calls.
 // providerModelCacheCooldown 限制后台模型目录刷新频次，避免频繁重复触发网络或子进程探测。
-const providerModelCacheCooldown = 5 * time.Minute
+const (
+	providerModelCacheCooldown = 5 * time.Minute
+	providerBgProbeMaxRetries  = 3
+)
+
+// defaultProviderProbeRetryDelays defines exponential backoff waits for the 3 automatic background provider reconnect retries.
+// defaultProviderProbeRetryDelays 定义后台连接失败后自动重试 3 次的退避等待间隔。
+var defaultProviderProbeRetryDelays = []time.Duration{
+	1500 * time.Millisecond,
+	3 * time.Second,
+	5 * time.Second,
+}
 
 //endregion -----------------------------------------------------------------
 // region Provider Service --------------------------------------------------
@@ -230,11 +242,13 @@ type Provider struct {
 	acp        *acp.Host
 	httpClient *provider.HTTPClient
 	events     EventSink
+	appCtx     context.Context
 
 	mu               sync.Mutex
 	acpPrefs         map[string]acpProfilePref
 	modelCache       map[string][]ProviderModelConfigDTO
 	probeState       map[string]providerProbeState
+	probeRetryDelays []time.Duration
 	bgRefreshRunning bool
 	lastBgRefresh    time.Time
 }
@@ -253,18 +267,20 @@ func NewProvider(
 	events EventSink,
 ) *Provider {
 	p := &Provider{
-		local:      local,
-		router:     router,
-		switcher:   switcher,
-		api:        apiCli,
-		gpt:        gptCli,
-		grok:       grokCli,
-		acp:        acpHost,
-		httpClient: httpClient,
-		events:     events,
-		acpPrefs:   make(map[string]acpProfilePref),
-		modelCache: make(map[string][]ProviderModelConfigDTO),
-		probeState: make(map[string]providerProbeState),
+		local:            local,
+		router:           router,
+		switcher:         switcher,
+		api:              apiCli,
+		gpt:              gptCli,
+		grok:             grokCli,
+		acp:              acpHost,
+		httpClient:       httpClient,
+		events:           events,
+		appCtx:           context.Background(),
+		acpPrefs:         make(map[string]acpProfilePref),
+		modelCache:       make(map[string][]ProviderModelConfigDTO),
+		probeState:       make(map[string]providerProbeState),
+		probeRetryDelays: append([]time.Duration(nil), defaultProviderProbeRetryDelays...),
 	}
 	p.loadACPPrefs()
 	p.loadModelCache()
@@ -405,9 +421,9 @@ func (p *Provider) ListProviders(ctx context.Context) ([]ProviderSummaryDTO, err
 // RefreshProviders forces an immediate live reachability and catalog verification across all configured providers.
 // RefreshProviders 强制绕过冷却期立即执行一次全量在线连通性与模型目录校验，并返回更新后的提供商摘要列表。
 func (p *Provider) RefreshProviders(ctx context.Context) ([]ProviderSummaryDTO, error) {
-	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	p.runLiveProbe(probeCtx)
+	p.runLiveProbe(probeCtx, 1)
 	return p.ListProviders(ctx)
 }
 
@@ -454,7 +470,7 @@ func (p *Provider) ListModels(ctx context.Context, refresh bool) (ModelCatalogDT
 // SaveByokProvider 校验输入并用 SecretBox 加密明文 API Key 后落盘，仅返回脱敏后的提供商摘要。
 func (p *Provider) SaveByokProvider(_ context.Context, req SaveByokProviderReq) (ProviderSummaryDTO, error) {
 	if p.api == nil {
-		return ProviderSummaryDTO{}, fmt.Errorf("api provider backend is not configured")
+		return ProviderSummaryDTO{}, formatBoundaryError(p.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.backend_not_configured", locale.NewArg("backend", "api")))
 	}
 	baseURL := strings.TrimSpace(req.BaseURL)
 	if baseURL == "" {
@@ -513,12 +529,53 @@ func (p *Provider) SaveByokProvider(_ context.Context, req SaveByokProviderReq) 
 		return ProviderSummaryDTO{}, formatBoundaryError(p.router, locale.NewError(locale.SurfaceDesktop, "provider.config.invalid_format"))
 	}
 
-	if strings.TrimSpace(req.ID) != "" {
-		_ = p.api.RemoveProvider(req.ID)
-	}
+	// M17: Build the complete updated models.json and providers.json documents in memory before writing
+	// so any validation/load failure never deletes the existing provider first.
 	doc, err := p.api.LoadDocument()
 	if err != nil {
 		return ProviderSummaryDTO{}, err
+	}
+	sidecars := p.api.LoadSidecarList()
+	targetID := strings.TrimSpace(req.ID)
+	if targetID != "" {
+		// Identify old kind+baseURL so matching model records are replaced cleanly in memory.
+		var oldKind, oldBaseURL string
+		keptSidecars := make([]api.SidecarRecord, 0, len(sidecars))
+		for _, sc := range sidecars {
+			if sc.ID == targetID {
+				oldKind = sc.Kind
+				oldBaseURL = sc.BaseURL
+				continue
+			}
+			keptSidecars = append(keptSidecars, sc)
+		}
+		sidecars = keptSidecars
+
+		// Also resolve via Providers() if this provider had no explicit sidecar entry yet.
+		if oldKind == "" || oldBaseURL == "" {
+			if existingGroups, grpErr := p.api.Providers(); grpErr == nil {
+				for _, g := range existingGroups {
+					if g.ID == targetID {
+						oldKind = string(g.Kind)
+						oldBaseURL = g.BaseURL
+						break
+					}
+				}
+			}
+		}
+		if oldKind != "" && oldBaseURL != "" {
+			oldNormURL := strings.TrimRight(strings.TrimSpace(oldBaseURL), "/")
+			keptModels := make([]api.RawModelRecord, 0, len(doc.CustomModels))
+			for _, rec := range doc.CustomModels {
+				recKind := strings.TrimSpace(rec.Provider)
+				recURL := strings.TrimRight(strings.TrimSpace(rec.BaseURL), "/")
+				if strings.EqualFold(recKind, oldKind) && strings.EqualFold(recURL, oldNormURL) {
+					continue
+				}
+				keptModels = append(keptModels, rec)
+			}
+			doc.CustomModels = keptModels
+		}
 	}
 
 	for _, m := range req.Models {
@@ -568,7 +625,7 @@ func (p *Provider) SaveByokProvider(_ context.Context, req SaveByokProviderReq) 
 		return ProviderSummaryDTO{}, err
 	}
 
-	provID := strings.TrimSpace(req.ID)
+	provID := targetID
 	if provID == "" {
 		provID = fmt.Sprintf("byok-%d", time.Now().UnixNano())
 	}
@@ -576,7 +633,6 @@ func (p *Provider) SaveByokProvider(_ context.Context, req SaveByokProviderReq) 
 	if provName == "" {
 		provName = baseURL
 	}
-	sidecars := p.api.LoadSidecarList()
 	sidecars = append(sidecars, api.SidecarRecord{
 		ID:      provID,
 		Name:    provName,
@@ -629,7 +685,7 @@ func (p *Provider) DeleteByokProvider(providerID string) error {
 // TestProvider 执行轻量 GET /models 连通性测试（绝不发起隐藏推理探测）。
 func (p *Provider) TestProvider(ctx context.Context, req TestProviderReq) (ConnectionTestDTO, error) {
 	if p.api == nil {
-		return ConnectionTestDTO{}, fmt.Errorf("api provider backend is not configured")
+		return ConnectionTestDTO{}, formatBoundaryError(p.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.backend_not_configured", locale.NewArg("backend", "api")))
 	}
 	resolvedKey, err := p.resolveDraftKey(req.KeyMode, req.EnvVar, req.PlaintextKey)
 	if err != nil {
@@ -648,7 +704,7 @@ func (p *Provider) TestProvider(ctx context.Context, req TestProviderReq) (Conne
 // DiscoverModels 请求目标端点的 GET /models 返回可用模型清单与能力元数据。
 func (p *Provider) DiscoverModels(ctx context.Context, req DiscoverModelsReq) ([]ProviderModelConfigDTO, error) {
 	if p.api == nil {
-		return nil, fmt.Errorf("api provider backend is not configured")
+		return nil, formatBoundaryError(p.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.backend_not_configured", locale.NewArg("backend", "api")))
 	}
 	resolvedKey, err := p.resolveDraftKeyForProvider(req.ProviderID, protocolToRouteKind(req.APIProtocol), req.BaseURL, req.KeyMode, req.EnvVar, req.PlaintextKey)
 	if err != nil {
@@ -699,19 +755,19 @@ func (p *Provider) StartOAuthSignIn(ctx context.Context, backend string) (SignIn
 	switch strings.ToLower(strings.TrimSpace(backend)) {
 	case "gpt", "openai", "oauth-chatgpt":
 		if p.gpt == nil {
-			return SignInChallengeDTO{}, fmt.Errorf("gpt oauth backend is not configured")
+			return SignInChallengeDTO{}, formatBoundaryError(p.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.backend_not_configured", locale.NewArg("backend", "gpt")))
 		}
 		ch, err := p.gpt.StartSignIn(ctx)
 		if err != nil {
 			return SignInChallengeDTO{}, err
 		}
 		go func() {
-			rec, waitErr := p.gpt.WaitSignIn(context.Background())
+			rec, waitErr := p.gpt.WaitSignIn(p.bgContext())
 			if waitErr != nil {
 				emitEvent(p.events, EventAuth, AuthProgressDTO{Backend: "gpt", State: "error", ErrorText: waitErr.Error()})
 				return
 			}
-			mCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			mCtx, cancel := context.WithTimeout(p.bgContext(), 8*time.Second)
 			if models, mErr := p.gpt.FetchLiveModels(mCtx); mErr == nil && len(models) > 0 {
 				p.setCachedModels("oauth-chatgpt", modelInfosToConfigs(models))
 				p.clearProbeState("oauth-chatgpt")
@@ -723,19 +779,19 @@ func (p *Provider) StartOAuthSignIn(ctx context.Context, backend string) (SignIn
 
 	case "grok", "oauth-grok":
 		if p.grok == nil {
-			return SignInChallengeDTO{}, fmt.Errorf("grok oauth backend is not configured")
+			return SignInChallengeDTO{}, formatBoundaryError(p.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.backend_not_configured", locale.NewArg("backend", "grok")))
 		}
 		ch, err := p.grok.StartSignIn(ctx)
 		if err != nil {
 			return SignInChallengeDTO{}, err
 		}
 		go func() {
-			waitErr := p.grok.WaitSignIn(context.Background())
+			waitErr := p.grok.WaitSignIn(p.bgContext())
 			if waitErr != nil {
 				emitEvent(p.events, EventAuth, AuthProgressDTO{Backend: "grok", State: "error", ErrorText: waitErr.Error()})
 				return
 			}
-			mCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			mCtx, cancel := context.WithTimeout(p.bgContext(), 8*time.Second)
 			if models, mErr := p.grok.FetchLiveModels(mCtx); mErr == nil && len(models) > 0 {
 				p.setCachedModels("oauth-grok", modelInfosToConfigs(models))
 				p.clearProbeState("oauth-grok")
@@ -855,7 +911,11 @@ func (p *Provider) SetAcpConfig(ctx context.Context, req SetAcpConfigReq) (AcpPr
 	p.clearProbeState("acp-" + id)
 	if p.acp != nil && os.Getenv("WITTYCODE_OFFLINE") != "1" {
 		if found, _, _, _ := p.acp.ProfileStatus(id); found && req.Enabled {
-			probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			timeout := 20 * time.Second
+			if id == "devin" {
+				timeout = 35 * time.Second
+			}
+			probeCtx, cancel := context.WithTimeout(ctx, timeout)
 			probed, pErr := p.acp.ProbeModels(probeCtx, id, true)
 			cancel()
 			if pErr != nil {
@@ -1259,6 +1319,62 @@ func (p *Provider) loadModelCache() {
 	}
 }
 
+// lookupModelCapabilities resolves cached or configured model capabilities (including SupportsImages and ContextWindow) with zero network I/O.
+// lookupModelCapabilities 零网络解析模型缓存或 BYOK 配置中的真实多模态与上下文窗口能力，避免历史图片在跨轮清洗时被误剥离。
+func (p *Provider) lookupModelCapabilities(modelID string) (provider.Capabilities, bool) {
+	want := strings.TrimSpace(modelID)
+	if want == "" {
+		return provider.Capabilities{}, false
+	}
+	toCaps := func(cfg ProviderModelConfigDTO) provider.Capabilities {
+		effs := make([]provider.Effort, 0, len(cfg.Efforts))
+		for _, e := range cfg.Efforts {
+			if norm := provider.NormalizeEffort(e); norm != "" {
+				effs = append(effs, norm)
+			}
+		}
+		return provider.Capabilities{
+			ContextWindow: cfg.ContextWindow,
+			MaxOutput:     cfg.MaxOutput,
+			Images:        cfg.SupportsImages,
+			Tools:         true,
+			Efforts:       effs,
+			DefaultEffort: provider.NormalizeEffort(cfg.DefaultReasoning),
+		}
+	}
+	p.mu.Lock()
+	for _, list := range p.modelCache {
+		for _, cfg := range list {
+			if strings.EqualFold(strings.TrimSpace(cfg.ID), want) {
+				p.mu.Unlock()
+				return toCaps(cfg), true
+			}
+		}
+	}
+	p.mu.Unlock()
+
+	if p.acp != nil && strings.HasPrefix(strings.ToLower(want), "acp:") {
+		rest := want[4:]
+		if profID, _, ok := strings.Cut(rest, ":"); ok && profID != "" {
+			for _, mi := range p.acp.CachedProfileModels(profID) {
+				if strings.EqualFold(strings.TrimSpace(mi.ID), want) {
+					return mi.Caps, true
+				}
+			}
+		}
+	}
+	if p.api != nil && strings.HasPrefix(strings.ToLower(want), "api:") {
+		if list, err := p.api.Models(context.Background()); err == nil {
+			for _, mi := range list {
+				if strings.EqualFold(strings.TrimSpace(mi.ID), want) {
+					return mi.Caps, true
+				}
+			}
+		}
+	}
+	return provider.Capabilities{}, false
+}
+
 // saveModelCacheLocked atomically persists p.modelCache to <DataLocal>/cache/provider_models.json. Caller holds p.mu.
 // saveModelCacheLocked 原子落盘本地模型目录缓存；调用方必须持有 p.mu。
 func (p *Provider) saveModelCacheLocked() error {
@@ -1359,8 +1475,32 @@ func formatProbeError(err error) string {
 	return msg
 }
 
+// bgContext returns the app-scoped background context cancelled on Bundle.Close().
+// bgContext 返回随桌面应用关闭一起取消的后台任务上下文。
+func (p *Provider) bgContext() context.Context {
+	p.mu.Lock()
+	c := p.appCtx
+	p.mu.Unlock()
+	if c == nil {
+		return context.Background()
+	}
+	return c
+}
+
+// setAppContext injects the cancellable app-lifetime context into Provider background goroutines.
+// setAppContext 注入与应用生命周期绑定的可取消上下文，确保退出时中止 OAuth 轮询与后台探活。
+func (p *Provider) setAppContext(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	p.mu.Lock()
+	p.appCtx = ctx
+	p.mu.Unlock()
+}
+
 // triggerBackgroundModelRefresh asynchronously verifies live reachability and refreshes catalogs without blocking startup.
-// triggerBackgroundModelRefresh 在后台并行校验所有已配置 OAuth / BYOK / ACP 后端的真实连通性与模型清单，状态或清单变更时立即推送前端修正。
+// Any unreachable provider automatically retries up to 3 times in the background before surfacing an error status.
+// triggerBackgroundModelRefresh 在后台并行校验所有已配置 OAuth / BYOK / ACP 后端的真实连通性与模型清单；连不上时自动后台重试 3 次，状态或清单变更时立即推送前端修正。
 func (p *Provider) triggerBackgroundModelRefresh() {
 	p.mu.Lock()
 	if p.bgRefreshRunning || (!p.lastBgRefresh.IsZero() && time.Since(p.lastBgRefresh) < providerModelCacheCooldown) {
@@ -1378,45 +1518,168 @@ func (p *Provider) triggerBackgroundModelRefresh() {
 			p.mu.Unlock()
 		}()
 
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		ctx, cancel := context.WithTimeout(p.bgContext(), 120*time.Second)
 		defer cancel()
-		p.runLiveProbe(ctx)
+		p.runLiveProbe(ctx, providerBgProbeMaxRetries)
 	}()
 }
 
+// isNonRetryableProbeError reports whether a probe failure is permanent and should skip background reconnect retries.
+// isNonRetryableProbeError 判断探测错误是否属于永久性凭据或本地缺失错误（如已登出、invalid_grant），此类错误无需无意义重试。
+func isNonRetryableProbeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(err.Error()))
+	for _, marker := range []string{
+		"not signed in",
+		"invalid_grant",
+		"plan scope not granted",
+		"sign in again",
+		"executable file not found",
+		"not found in path",
+	} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// probeWithRetries executes one provider health/catalog check with up to maxRetries background retries on transient failures.
+// probeWithRetries 对单个提供商执行带退避等待的连通性探测；遇瞬态网络或超时故障最多自动重试 maxRetries 次。
+func probeWithRetries[T any](
+	ctx context.Context,
+	maxRetries int,
+	delays []time.Duration,
+	attemptTimeout time.Duration,
+	fn func(context.Context) (T, error),
+) (T, error) {
+	var zero T
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	var lastErr error
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if ctx.Err() != nil {
+			return zero, ctx.Err()
+		}
+		aCtx, aCancel := context.WithTimeout(ctx, attemptTimeout)
+		val, err := fn(aCtx)
+		aCancel()
+		if err == nil {
+			return val, nil
+		}
+		lastErr = err
+		if attempt >= maxRetries || isNonRetryableProbeError(err) || ctx.Err() != nil {
+			break
+		}
+		wait := 2 * time.Second
+		if attempt < len(delays) {
+			wait = delays[attempt]
+		} else if len(delays) > 0 {
+			wait = delays[len(delays)-1]
+		}
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return zero, ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	return zero, lastErr
+}
+
+// commitProviderProbeResult merges one provider's settled probe outcome into cache/probeState and immediately emits EventAuth if changed.
+// commitProviderProbeResult 将单个提供商探测完成的结果增量写入缓存与状态表，并在变化时立即推送 EventAuth，无需等待其他慢速重试协程。
+func (p *Provider) commitProviderProbeResult(
+	providerKey string,
+	nextCfgs []ProviderModelConfigDTO,
+	probeErr error,
+	now time.Time,
+) bool {
+	changed := false
+	cacheChanged := false
+	p.mu.Lock()
+	if probeErr == nil {
+		if len(nextCfgs) > 0 && !modelConfigsEqual(p.modelCache[providerKey], nextCfgs) {
+			p.modelCache[providerKey] = cloneModelConfigs(nextCfgs)
+			cacheChanged = true
+			changed = true
+		}
+		if prevSt, had := p.probeState[providerKey]; had && prevSt.Unreachable {
+			changed = true
+		}
+		delete(p.probeState, providerKey)
+	} else {
+		nextSt := providerProbeState{
+			Unreachable: true,
+			ErrorText:   formatProbeError(probeErr),
+			CheckedAt:   now,
+		}
+		prevSt := p.probeState[providerKey]
+		if !prevSt.Unreachable || prevSt.ErrorText != nextSt.ErrorText {
+			changed = true
+		}
+		p.probeState[providerKey] = nextSt
+	}
+	if cacheChanged {
+		_ = p.saveModelCacheLocked()
+	}
+	p.mu.Unlock()
+
+	if changed {
+		emitEvent(p.events, EventAuth, AuthProgressDTO{Backend: "catalog", State: "models_refreshed"})
+	}
+	return changed
+}
+
 // runLiveProbe performs real non-fallback connectivity & catalog checks for all signed-in OAuth, BYOK API, and detected ACP providers.
-// runLiveProbe 并行执行所有已登录 OAuth、BYOK API 与已启用 ACP 后端的真实连通性探测，并在模型列表或可达性变化时推送 EventAuth。
-func (p *Provider) runLiveProbe(ctx context.Context) bool {
+// Each provider runs concurrently with up to maxRetries automatic retries on transient failures and commits its result incrementally.
+// runLiveProbe 并行执行所有已登录 OAuth、BYOK API 与已启用 ACP 后端的真实连通性探测，每个通道在瞬态失败时最多自动重试 maxRetries 次并增量推送前端。
+func (p *Provider) runLiveProbe(ctx context.Context, maxRetries int) bool {
 	var wg sync.WaitGroup
-	var resMu sync.Mutex
-	modelUpdates := make(map[string][]ProviderModelConfigDTO)
-	probeUpdates := make(map[string]providerProbeState)
-	now := time.Now()
+	var anyChangedMu sync.Mutex
+	anyChanged := false
+	markChanged := func(c bool) {
+		if !c {
+			return
+		}
+		anyChangedMu.Lock()
+		anyChanged = true
+		anyChangedMu.Unlock()
+	}
+
+	p.mu.Lock()
+	delays := append([]time.Duration(nil), p.probeRetryDelays...)
+	p.mu.Unlock()
 
 	if p.gpt != nil {
 		if st, _ := p.gpt.AccountStatus(ctx); st.State == "signed_in" {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				pCtx, pCancel := context.WithTimeout(ctx, 10*time.Second)
-				defer pCancel()
-				models, err := p.gpt.FetchLiveModels(pCtx)
+				models, err := probeWithRetries(ctx, maxRetries, delays, 20*time.Second, func(aCtx context.Context) ([]provider.ModelInfo, error) {
+					return p.gpt.FetchLiveModels(aCtx)
+				})
 				// Re-check sign-in state to avoid writing stale state if user signed out mid-probe.
 				if cur, _ := p.gpt.AccountStatus(ctx); cur.State != "signed_in" {
 					return
 				}
-				resMu.Lock()
 				if err == nil && len(models) > 0 {
-					modelUpdates["oauth-chatgpt"] = modelInfosToConfigs(models)
-					probeUpdates["oauth-chatgpt"] = providerProbeState{Unreachable: false, CheckedAt: now}
+					markChanged(p.commitProviderProbeResult("oauth-chatgpt", modelInfosToConfigs(models), nil, time.Now()))
 				} else {
-					probeUpdates["oauth-chatgpt"] = providerProbeState{
-						Unreachable: true,
-						ErrorText:   formatProbeError(err),
-						CheckedAt:   now,
+					if err == nil {
+						err = fmt.Errorf("remote catalog returned no models")
 					}
+					markChanged(p.commitProviderProbeResult("oauth-chatgpt", nil, err, time.Now()))
 				}
-				resMu.Unlock()
 			}()
 		}
 	}
@@ -1426,24 +1689,20 @@ func (p *Provider) runLiveProbe(ctx context.Context) bool {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				pCtx, pCancel := context.WithTimeout(ctx, 10*time.Second)
-				defer pCancel()
-				models, err := p.grok.FetchLiveModels(pCtx)
+				models, err := probeWithRetries(ctx, maxRetries, delays, 20*time.Second, func(aCtx context.Context) ([]provider.ModelInfo, error) {
+					return p.grok.FetchLiveModels(aCtx)
+				})
 				if cur, _ := p.grok.AccountStatus(ctx); cur.State != "signed_in" {
 					return
 				}
-				resMu.Lock()
 				if err == nil && len(models) > 0 {
-					modelUpdates["oauth-grok"] = modelInfosToConfigs(models)
-					probeUpdates["oauth-grok"] = providerProbeState{Unreachable: false, CheckedAt: now}
+					markChanged(p.commitProviderProbeResult("oauth-grok", modelInfosToConfigs(models), nil, time.Now()))
 				} else {
-					probeUpdates["oauth-grok"] = providerProbeState{
-						Unreachable: true,
-						ErrorText:   formatProbeError(err),
-						CheckedAt:   now,
+					if err == nil {
+						err = fmt.Errorf("remote catalog returned no models")
 					}
+					markChanged(p.commitProviderProbeResult("oauth-grok", nil, err, time.Now()))
 				}
-				resMu.Unlock()
 			}()
 		}
 	}
@@ -1455,20 +1714,10 @@ func (p *Provider) runLiveProbe(ctx context.Context) bool {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					pCtx, pCancel := context.WithTimeout(ctx, 6*time.Second)
-					defer pCancel()
-					_, pErr := p.api.ProbeProvider(pCtx, gid)
-					resMu.Lock()
-					if pErr == nil {
-						probeUpdates[gid] = providerProbeState{Unreachable: false, CheckedAt: now}
-					} else {
-						probeUpdates[gid] = providerProbeState{
-							Unreachable: true,
-							ErrorText:   formatProbeError(pErr),
-							CheckedAt:   now,
-						}
-					}
-					resMu.Unlock()
+					_, pErr := probeWithRetries(ctx, maxRetries, delays, 10*time.Second, func(aCtx context.Context) (time.Duration, error) {
+						return p.api.ProbeProvider(aCtx, gid)
+					})
+					markChanged(p.commitProviderProbeResult(gid, nil, pErr, time.Now()))
 				}()
 			}
 		}
@@ -1484,61 +1733,32 @@ func (p *Provider) runLiveProbe(ctx context.Context) bool {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				pCtx, pCancel := context.WithTimeout(ctx, 15*time.Second)
-				defer pCancel()
-				probed, pErr := p.acp.ProbeModels(pCtx, pid, true)
-				resMu.Lock()
+				timeout := 15 * time.Second
+				if pid == "devin" {
+					timeout = 35 * time.Second
+				}
+				probed, pErr := probeWithRetries(ctx, maxRetries, delays, timeout, func(aCtx context.Context) ([]provider.ModelInfo, error) {
+					return p.acp.ProbeModels(aCtx, pid, true)
+				})
 				if pErr == nil {
 					cfgs := modelInfosToConfigs(probed)
-					if !isDefaultACPPlaceholder(cfgs, pid) {
-						modelUpdates["acp-"+pid] = cfgs
+					if isDefaultACPPlaceholder(cfgs, pid) {
+						cfgs = nil
 					}
-					probeUpdates["acp-"+pid] = providerProbeState{Unreachable: false, CheckedAt: now}
+					markChanged(p.commitProviderProbeResult("acp-"+pid, cfgs, nil, time.Now()))
 				} else {
-					probeUpdates["acp-"+pid] = providerProbeState{
-						Unreachable: true,
-						ErrorText:   formatProbeError(pErr),
-						CheckedAt:   now,
-					}
+					markChanged(p.commitProviderProbeResult("acp-"+pid, nil, pErr, time.Now()))
 				}
-				resMu.Unlock()
 			}()
 		}
 	}
 
 	wg.Wait()
 
-	changed := false
-	cacheChanged := false
 	p.mu.Lock()
-	for k, nextCfgs := range modelUpdates {
-		if !modelConfigsEqual(p.modelCache[k], nextCfgs) {
-			p.modelCache[k] = cloneModelConfigs(nextCfgs)
-			cacheChanged = true
-			changed = true
-		}
-	}
-	for k, nextSt := range probeUpdates {
-		prevSt := p.probeState[k]
-		if prevSt.Unreachable != nextSt.Unreachable || prevSt.ErrorText != nextSt.ErrorText {
-			changed = true
-		}
-		if !nextSt.Unreachable {
-			delete(p.probeState, k)
-		} else {
-			p.probeState[k] = nextSt
-		}
-	}
-	if cacheChanged {
-		_ = p.saveModelCacheLocked()
-	}
 	p.lastBgRefresh = time.Now()
 	p.mu.Unlock()
-
-	if changed {
-		emitEvent(p.events, EventAuth, AuthProgressDTO{Backend: "catalog", State: "models_refreshed"})
-	}
-	return changed
+	return anyChanged
 }
 
 // cloneModelConfigs creates a shallow slice copy of ProviderModelConfigDTO entries.

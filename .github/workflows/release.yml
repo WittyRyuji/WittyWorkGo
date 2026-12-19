@@ -54,6 +54,21 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: desktop/ui/package-lock.json
+
+      - name: Build embedded desktop frontend bundle
+        working-directory: desktop/ui
+        run: |
+          npm ci
+          npx tsc --noEmit
+          node --import ./bridge/test-loader.mjs --test bridge/bridge.test.mjs
+          npm run build
+
       - name: Determine release tag
         id: meta
         run: |
@@ -85,7 +100,11 @@ jobs:
             fi
             STAGE="stage-${GOOS}-${GOARCH}"
             mkdir -p "$STAGE"
-            GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags="-s -w" -o "${STAGE}/wittycode${EXT}" .
+            if [ "$GOOS" = "windows" ]; then
+              GOOS="$GOOS" GOARCH="$GOARCH" go build -tags desktop -trimpath -ldflags="-s -w -H=windowsgui" -o "${STAGE}/wittycode${EXT}" .
+            else
+              GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags="-s -w" -o "${STAGE}/wittycode${EXT}" .
+            fi
             cp LICENSE "$STAGE/"
             if [ "$GOOS" = "windows" ]; then
               (cd "$STAGE" && zip -q "../release/wittycode-${TAG}-${GOOS}-${GOARCH}.zip" "wittycode${EXT}" LICENSE)

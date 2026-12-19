@@ -229,3 +229,26 @@ Instead of inventing a second event protocol, Phase 3 directly forwards Phase 2'
 | **M3.2 · Wails v3 Windows `CGO_ENABLED=0` Shell** | Add `github.com/wailsapp/wails/v3` to `go.mod`; implement `desktop/launch_windows.go` (`//go:build windows && desktop`), `desktop/launch_stub.go` (`--desktop-api` loopback server), and `main.go` mode dispatch | `CGO_ENABLED=0 go build -tags desktop` produces standalone Windows `.exe` launching native frameless WebView2 window; headless CI build (`without -tags desktop`) stays green |
 | **M3.3 · Frontend Bridge Cutover (`desktop/bridge/`)** | Wire `desktop/bridge/client.ts` & `events.ts` to live Wails v3 bindings (with graceful dev fallback): real `Settings -> Appearance / Accounts & Models / External Programs (AAF & ACP)`, real project tree + PRO edit/save, real `DataWitty` streaming chat + lazy `A → B` model switching | End-to-end live native Windows smoke test: launch `.exe` → configure/verify provider → create session → stream real reply → switch model → edit & save file in PRO → verify real AAF `runtime.json` green service dot |
 | **M3.4 · Stabilization & Handoff** | Update `docs/HANDOFF.md` with Phase 3 completion notes, verify `temp/` remains completely untouched, full `gofmt` + `go vet` + `go test` + `npm run build` | All automated checks & live Windows native verification green |
+
+---
+
+## 7. Trust Boundary & Security Model (Phase 3.5 Locked)
+
+WittyWorkGo treats the Go backend process as the sole **trusted computing base (TCB)** and enforces defense-in-depth between the main SPA WebView2, docked embedded third-party browser tabs, and the optional development loopback API:
+
+1. **WebView Window Isolation (S0-1)**:
+   - The main application window is named `"main"`; docked right-panel browser tabs are created as `"embed-<tabId>"` with `DevToolsEnabled: false`, autofill/password-save disabled, and all 7 WebView2 device/clipboard permissions explicitly set to `Deny`.
+   - `wailsEventSink.Emit` unicasts backend events exclusively to `mainWin.DispatchWailsEvent(...)` — never global `app.Event.Emit(...)` — so untrusted pages in docked tabs can never eavesdrop on streaming tokens, prompts, or approvals.
+   - `Assets.Middleware` checks `x-wails-window-name` and `x-wails-window-id` on every AssetServer request and returns `403 Forbidden` for any non-main window, blocking child tabs from reaching `/wails/runtime*`, `/wallpaper/*`, or `/avatar/*`.
+2. **Main WebView XSS & CSP Hardening (S0-2)**:
+   - All Markdown-to-HTML previews (`FilePreviewPane.tsx`, `ProEditor.tsx`) pass through a strict DOM whitelist sanitizer (`sanitizeHtml.ts`) that drops `<script>`, `<iframe>`, `<object>`, `<embed>`, `<svg>`, `<math>`, `on*` handlers, `style`, and non-`http(s)/mailto/#` links. Anchor clicks are intercepted and delegated to `Window.OpenExternalURL`.
+   - `AssetHandler` serves HTML/SPA responses with `Content-Security-Policy` (`script-src 'self' 'wasm-unsafe-eval'`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`), `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
+3. **Development Loopback API Protection (`--desktop-api`, S0-3)**:
+   - Disabled in production builds unless explicitly passed on the CLI; strictly bound to loopback (`127.0.0.1` / `localhost` / `::1`).
+   - Enforces four checks on every request: loopback `Host` header (`403`, defeats DNS rebinding), non-loopback `Origin` rejection (`403`, defeats browser CSRF), `Content-Type: application/json` on `/api/call` (`415`), and a cryptographically random 32-byte per-launch Bearer token (`401`).
+4. **Minimized Wails RPC Surface & Native Picker Allowlists (H6)**:
+   - Internal Go wiring hooks (`AllowPickedPath`, `SetHTTPClient`, `WindowBounds`, `SaveWindowBounds`, `SaveAAFPrefs`, `ProjectPath`, and `aaf.Bridge` lifecycle helpers `Configure`, `SetConfigSavedHook`, `EmitSessionState`, `StartHeartbeat`, `Close`) are unexported or package-level Go functions and never bound to WebView JS.
+   - `Workspace.ReadPickedFile`, `Workspace.AddProject` / `AddProjectToWorkspace`, `Settings.ImportWallpaper`, and `Settings.ImportAvatar` strictly require prior explicit authorization from the native OS `PickFile` / `PickDirectory` dialog.
+5. **Credential & Secret Isolation**:
+   - Provider API keys, OAuth tokens, and custom MCP `env`/`headers` are encrypted at rest via `provider.SecretBox` (AES-256-GCM under `<DataLocal>/auth/`). External MCP/CLI discoveries expose only server name, transport type, and executable basename and are never persisted into `settings.json`.
+

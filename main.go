@@ -286,13 +286,13 @@ func runDesktopDevAPI(ctx context.Context, opts cliOptions, logger *log.Logger, 
 	if dataRoot == "" && strings.TrimSpace(opts.config.SettingsPath) != "" {
 		dataRoot = resolveProfileDir(opts.config.SettingsPath)
 	}
-	err := devapi.Serve(ctx, opts.desktopAPIURL, desktop.LaunchConfig{
+	err := devapi.ServeWithReady(ctx, opts.desktopAPIURL, desktop.LaunchConfig{
 		DataRoot:   dataRoot,
 		AppVersion: "0.1.0-phase3-dev",
 		Debug:      opts.config.Debug,
 		HTTPConfig: provider.HTTPConfig{Proxy: temp.SystemProxyFunc()},
-	}, func(boundAddr string) {
-		logger.Printf("desktop dev API listening on http://%s", boundAddr)
+	}, func(boundAddr, token string) {
+		logger.Printf("desktop dev API listening on http://%s (token=%s)", boundAddr, token)
 	})
 	if err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(stderr, "wittycode desktop-api: %v\n", err)

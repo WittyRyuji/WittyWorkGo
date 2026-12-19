@@ -223,6 +223,12 @@ func (c *Client) pollDeviceToken(ctx context.Context, deviceCode string, interva
 // accessToken returns a fresh access token, serializing refresh_token exchanges across concurrent callers.
 // accessToken 返回有效的访问令牌；临近过期时在刷新锁内串行续期并持久化新令牌。
 func (c *Client) accessToken(ctx context.Context) (string, error) {
+	return c.accessTokenWithRejected(ctx, "")
+}
+
+// accessTokenWithRejected returns a fresh access token, forcing a refresh when rejectedToken matches the cached token.
+// accessTokenWithRejected 返回有效的访问令牌；若 rejectedToken 与当前缓存一致（如遇 401）则强制刷新续期。
+func (c *Client) accessTokenWithRejected(ctx context.Context, rejectedToken string) (string, error) {
 	c.refreshMu.Lock()
 	defer c.refreshMu.Unlock()
 
@@ -232,7 +238,7 @@ func (c *Client) accessToken(ctx context.Context) (string, error) {
 	if cur == nil {
 		return "", &provider.Error{Kind: provider.ErrAuth, Provider: "grok", Message: "not signed in to Grok subscription"}
 	}
-	if cur.ExpiresAt > c.nowFn().UTC().Add(RefreshSkew).Unix() {
+	if cur.ExpiresAt > c.nowFn().UTC().Add(RefreshSkew).Unix() && (rejectedToken == "" || cur.AccessToken != rejectedToken) {
 		return cur.AccessToken, nil
 	}
 	if strings.TrimSpace(cur.RefreshToken) == "" {

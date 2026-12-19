@@ -15,6 +15,8 @@ package capsule
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -384,6 +386,366 @@ func TestMaskCompactAndFTS5HistorySearch(t *testing.T) {
 	})
 	if err != nil || !recTight.BudgetExhausted || len(recTight.Excerpts) != 0 {
 		t.Fatalf("SearchHistory tight budget = (%+v, %v), want BudgetExhausted=true", recTight, err)
+	}
+}
+
+// TestRepairShardTailPreservesMidFileHistory verifies P2-4: only a trailing corrupt/incomplete JSONL line is truncated,
+// whereas a mid-file corrupt line followed by valid records never truncates subsequent history.
+// TestRepairShardTailPreservesMidFileHistory 验证 P2-4 分片尾修复：仅截断末尾残缺坏行，中间坏行绝不误删后方正常历史。
+func TestRepairShardTailPreservesMidFileHistory(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name              string
+		corruptMidFile    bool
+		appendTrailingBad bool
+		wantTailPresent   bool
+		wantSecondIntact  bool
+	}{
+		{
+			name:              "trailing_incomplete_line_truncated",
+			corruptMidFile:    false,
+			appendTrailingBad: true,
+			wantTailPresent:   false,
+			wantSecondIntact:  true,
+		},
+		{
+			name:              "mid_file_corrupt_line_preserves_subsequent_records",
+			corruptMidFile:    true,
+			appendTrailingBad: false,
+			wantTailPresent:   false,
+			wantSecondIntact:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dl, err := core.NewDataLocal(t.TempDir())
+			if err != nil {
+				t.Fatalf("NewDataLocal: %v", err)
+			}
+			if err := dl.EnsureBaseDirs(); err != nil {
+				t.Fatalf("EnsureBaseDirs: %v", err)
+			}
+			sid, err := core.NewSessionID()
+			if err != nil {
+				t.Fatalf("NewSessionID: %v", err)
+			}
+			capInst, err := New(Config{Local: dl, SessionID: sid})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			_, _, err = capInst.AppendTurn(ctx, TurnRecord{
+				TurnSeq: 1,
+				Status:  "completed",
+				Messages: []provider.Message{
+					{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "first-turn-alpha"}}},
+					{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "first-reply-alpha"}}},
+				},
+			})
+			if err != nil {
+				t.Fatalf("AppendTurn 1: %v", err)
+			}
+			_, _, err = capInst.AppendTurn(ctx, TurnRecord{
+				TurnSeq: 2,
+				Status:  "completed",
+				Messages: []provider.Message{
+					{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "second-turn-beta"}}},
+					{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "second-reply-beta"}}},
+				},
+			})
+			if err != nil {
+				t.Fatalf("AppendTurn 2: %v", err)
+			}
+			if err := capInst.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			shardPath, err := dl.SessionContextShard(sid, 0)
+			if err != nil {
+				t.Fatalf("SessionContextShard: %v", err)
+			}
+			origRaw, err := os.ReadFile(shardPath)
+			if err != nil {
+				t.Fatalf("read shard: %v", err)
+			}
+
+			if tc.corruptMidFile {
+				lines := strings.Split(strings.TrimSuffix(string(origRaw), "\n"), "\n")
+				if len(lines) < 2 {
+					t.Fatalf("expected >=2 lines in shard, got %d", len(lines))
+				}
+				injected := lines[0] + "\n{\"corrupt_mid_line_broken\n" + strings.Join(lines[1:], "\n") + "\n"
+				if err := os.WriteFile(shardPath, []byte(injected), 0o600); err != nil {
+					t.Fatalf("inject mid corrupt line: %v", err)
+				}
+			}
+			if tc.appendTrailingBad {
+				f, err := os.OpenFile(shardPath, os.O_WRONLY|os.O_APPEND, 0o600)
+				if err != nil {
+					t.Fatalf("open shard append: %v", err)
+				}
+				_, _ = f.WriteString(`{"seq":999,"truncated_tail_json`)
+				_ = f.Close()
+			}
+
+			reopened, err := New(Config{Local: dl, SessionID: sid})
+			if err != nil {
+				t.Fatalf("Reopen after shard mutation: %v", err)
+			}
+			defer func() { _ = reopened.Close() }()
+
+			afterRaw, err := os.ReadFile(shardPath)
+			if err != nil {
+				t.Fatalf("read shard after repair: %v", err)
+			}
+			afterText := string(afterRaw)
+			if tc.appendTrailingBad && strings.Contains(afterText, "truncated_tail_json") != tc.wantTailPresent {
+				t.Fatalf("trailing corrupt tail should be truncated, got:\n%s", afterText)
+			}
+			if tc.wantSecondIntact && !strings.Contains(afterText, "second-reply-beta") {
+				t.Fatalf("second valid record was lost during repair! shard content:\n%s", afterText)
+			}
+			if !strings.Contains(afterText, "first-reply-alpha") {
+				t.Fatalf("first valid record was lost during repair!")
+			}
+		})
+	}
+}
+
+// TestSessionJSONSplitAndLosslessIndexRebuild verifies session.json stores clean session metadata,
+// session_self.db stores only disposable context indexing tables (no session_header),
+// deleting session_self.db rebuilds losslessly, and legacy session_header rows migrate transparently once.
+// TestSessionJSONSplitAndLosslessIndexRebuild 验证 session.json 独占会话基本信息、session_self.db 仅作可抛弃上下文索引、删库无损重建以及旧版平滑迁移。
+func TestSessionJSONSplitAndLosslessIndexRebuild(t *testing.T) {
+	ctx := context.Background()
+	cap, dl, sid := newTestCapsule(t, nil)
+
+	if err := cap.UpdateHeader(func(h *SessionHeader) {
+		h.Title = "Split Architecture Check"
+		h.ModelID = "Fusion"
+		h.Effort = provider.EffortHigh
+		h.PermissionMode = "full"
+		h.Pinned = true
+		h.UsageLedgerJSON = `{"totalInput":1200,"totalOutput":300,"byModel":{"acp:antigravity:gemini-4-carbon":{"input":1200,"output":300}}}`
+	}); err != nil {
+		t.Fatalf("UpdateHeader: %v", err)
+	}
+	if err := cap.TouchOpened(); err != nil {
+		t.Fatalf("TouchOpened: %v", err)
+	}
+	if _, _, err := cap.AppendTurn(ctx, TurnRecord{
+		ModelID: "acp:antigravity:gemini-4-carbon",
+		Effort:  provider.EffortHigh,
+		Messages: []provider.Message{
+			{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "needle-rebuild-query"}}},
+			{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "answer-preserved"}}},
+		},
+	}); err != nil {
+		t.Fatalf("AppendTurn: %v", err)
+	}
+	if err := cap.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// 1. Verify session.json is clean human-readable JSON without shard plumbing fields.
+	metaPath, err := dl.SessionMetaFile(sid)
+	if err != nil {
+		t.Fatalf("SessionMetaFile: %v", err)
+	}
+	rawMeta, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatalf("read session.json: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(rawMeta, &parsed); err != nil {
+		t.Fatalf("unmarshal session.json: %v", err)
+	}
+	if parsed["modelId"] != "Fusion" || parsed["permissionMode"] != "full" || parsed["title"] != "Split Architecture Check" {
+		t.Fatalf("unexpected session.json basic fields: %v", parsed)
+	}
+	if _, leaked := parsed["activeShard"]; leaked {
+		t.Fatalf("session.json must not contain internal shard cursor activeShard")
+	}
+	if _, ok := parsed["usage"].(map[string]any); !ok {
+		t.Fatalf("expected structured nested usage object in session.json, got %T", parsed["usage"])
+	}
+
+	// 2. Verify session_self.db has NO legacy session_header table.
+	dbPath, _ := dl.SessionSelfDB(sid)
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	if hasLegacySessionHeaderTable(rawDB) {
+		_ = rawDB.Close()
+		t.Fatalf("new session_self.db must not contain legacy session_header table")
+	}
+	_ = rawDB.Close()
+
+	// 3. Delete session_self.db completely and reopen: Capsule MUST auto-rebuild records & FTS5 while keeping session.json 100% intact.
+	_ = os.Remove(dbPath)
+	_ = os.Remove(dbPath + "-wal")
+	_ = os.Remove(dbPath + "-shm")
+	reopened, err := New(Config{Local: dl, SessionID: sid})
+	if err != nil {
+		t.Fatalf("reopen after deleting session_self.db: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	hdr, err := reopened.Header()
+	if err != nil {
+		t.Fatalf("Header after db delete: %v", err)
+	}
+	if hdr.ModelID != "Fusion" || hdr.PermissionMode != "full" || !hdr.Pinned || hdr.TurnCount != 1 || hdr.LastTurnSeq != 1 {
+		t.Fatalf("rebuilt header lost metadata or cursors: %+v", hdr)
+	}
+	res, err := reopened.SearchHistory(ctx, HistoryQuery{Query: "needle-rebuild-query", MaxHits: 3})
+	if err != nil || len(res.Excerpts) == 0 {
+		t.Fatalf("FTS5 search after session_self.db deletion failed: (%+v, %v)", res, err)
+	}
+
+	// 4. Verify transparent one-shot migration of a legacy session_self.db (with session_header and no session.json).
+	legSID, _ := core.NewSessionID()
+	legDir, _ := dl.SessionDir(legSID)
+	if err := os.MkdirAll(legDir, 0o700); err != nil {
+		t.Fatalf("mkdir legacy: %v", err)
+	}
+	legDBPath, _ := dl.SessionSelfDB(legSID)
+	legDB, err := sql.Open("sqlite", legDBPath)
+	if err != nil {
+		t.Fatalf("create legacy db: %v", err)
+	}
+	_, err = legDB.Exec(`
+		CREATE TABLE session_header (
+			sid TEXT PRIMARY KEY, title TEXT, wid TEXT, pid TEXT, meta_id TEXT, model_id TEXT, effort TEXT,
+			turn_count BIGINT, pinned BOOLEAN, archived BOOLEAN, revision BIGINT, active_shard BIGINT,
+			last_turn_seq BIGINT, compaction_upto BIGINT, usage_ledger_json TEXT, created_at BIGINT, updated_at BIGINT, deleted_at BIGINT
+		);
+		INSERT INTO session_header VALUES (?, 'Legacy Title', '', '', '', 'Fusion', 'high', 3, 1, 0, 5, 1, 3, 0, '{"totalInput":500}', 100, 200, 0);
+	`, string(legSID))
+	_ = legDB.Close()
+	if err != nil {
+		t.Fatalf("seed legacy session_header: %v", err)
+	}
+	migrated, err := New(Config{Local: dl, SessionID: legSID})
+	if err != nil {
+		t.Fatalf("open legacy session for migration: %v", err)
+	}
+	defer func() { _ = migrated.Close() }()
+	mHdr, err := migrated.Header()
+	if err != nil || mHdr.Title != "Legacy Title" || mHdr.ModelID != "Fusion" || mHdr.TurnCount != 3 || mHdr.ActiveShard != 1 || !mHdr.Pinned {
+		t.Fatalf("migrated legacy header = (%+v, %v)", mHdr, err)
+	}
+	legMetaPath, _ := dl.SessionMetaFile(legSID)
+	if _, statErr := os.Stat(legMetaPath); statErr != nil {
+		t.Fatalf("expected session.json generated during legacy migration: %v", statErr)
+	}
+}
+
+// TestReadToolReceiptSurvivesPruneOffsetShift verifies ToolReceipt.RecordSeq resolves live shard offsets even after PruneToolOutputs shrinks earlier records in the same shard.
+// TestReadToolReceiptSurvivesPruneOffsetShift 验证分片裁剪导致物理偏移前移后，通过不可变逻辑主键 RecordSeq 仍能精确读取后续工具输出记录。
+func TestReadToolReceiptSurvivesPruneOffsetShift(t *testing.T) {
+	ctx := context.Background()
+	cap, _, _ := newTestCapsule(t, nil)
+
+	// Turn 1: bulky tool output that will be pruned.
+	bulky := strings.Repeat("OLD-BODY-LINE\n", 400)
+	receipt1, _, err := cap.StoreToolOutput(ctx, 1, "call-old", "shell", 0, true, bulky)
+	if err != nil || receipt1.RecordSeq == 0 {
+		t.Fatalf("StoreToolOutput 1 = (%+v, %v)", receipt1, err)
+	}
+	if _, _, err := cap.AppendTurn(ctx, TurnRecord{
+		TurnSeq: 1,
+		ModelID: "gpt:gpt-5",
+		Messages: []provider.Message{
+			{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "turn 1"}}},
+			{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "ok 1"}}},
+		},
+	}); err != nil {
+		t.Fatalf("AppendTurn 1: %v", err)
+	}
+
+	// Turn 2 & Turn 3: later tool output in the SAME shard whose physical byte offset will shift downward once Turn 1 is pruned.
+	recentBody := "RECENT-TOOL-OUTPUT-PRESERVED-EXACTLY"
+	receipt2, _, err := cap.StoreToolOutput(ctx, 3, "call-new", "read_file", 0, true, recentBody)
+	if err != nil || receipt2.RecordSeq == 0 {
+		t.Fatalf("StoreToolOutput 2 = (%+v, %v)", receipt2, err)
+	}
+	if _, _, err := cap.AppendTurn(ctx, TurnRecord{
+		TurnSeq: 3,
+		ModelID: "gpt:gpt-5",
+		Messages: []provider.Message{
+			{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "turn 3"}}},
+			{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "ok 3"}}},
+		},
+	}); err != nil {
+		t.Fatalf("AppendTurn 3: %v", err)
+	}
+
+	stats, err := cap.PruneToolOutputs(ctx, 1)
+	if err != nil || stats.PrunedRecords != 1 || stats.BytesSaved <= 0 {
+		t.Fatalf("PruneToolOutputs = (%+v, %v)", stats, err)
+	}
+	// Stale physical receipt2.Pointer now points past/off the shifted record, while ReadToolReceipt uses RecordSeq -> fresh DB offset.
+	rec2, err := cap.ReadToolReceipt(receipt2)
+	if err != nil {
+		t.Fatalf("ReadToolReceipt(receipt2) after prune failed: %v", err)
+	}
+	if rec2.ToolOutput == nil || rec2.ToolOutput.Body != recentBody {
+		t.Fatalf("ReadToolReceipt(receipt2) body = %+v, want %q", rec2.ToolOutput, recentBody)
+	}
+	rec1, err := cap.ReadToolReceipt(receipt1)
+	if err != nil || rec1.ToolOutput == nil || !rec1.ToolOutput.Pruned || rec1.ToolOutput.Summary == "" {
+		t.Fatalf("ReadToolReceipt(receipt1) after prune = (%+v, %v)", rec1.ToolOutput, err)
+	}
+}
+
+// TestEmptySelfDBTriggersAutoRebuild verifies a zero-byte or freshly empty session_self.db triggers RebuildIndex when session.json reports TurnCount > 0 so TurnSeq never resets to 1.
+// TestEmptySelfDBTriggersAutoRebuild 验证 session_self.db 为空文件但 session.json 已有历史回合时，自动触发索引重建防止 TurnSeq 归零撞号。
+func TestEmptySelfDBTriggersAutoRebuild(t *testing.T) {
+	ctx := context.Background()
+	cap, dl, sid := newTestCapsule(t, nil)
+	if _, _, err := cap.AppendTurn(ctx, TurnRecord{
+		ModelID: "gpt:gpt-5",
+		Messages: []provider.Message{
+			{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "turn one"}}},
+			{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "reply one"}}},
+		},
+	}); err != nil {
+		t.Fatalf("AppendTurn 1: %v", err)
+	}
+	if err := cap.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	dbPath, _ := dl.SessionSelfDB(sid)
+	_ = os.Remove(dbPath + "-wal")
+	_ = os.Remove(dbPath + "-shm")
+	if err := os.WriteFile(dbPath, nil, 0o600); err != nil {
+		t.Fatalf("truncate session_self.db: %v", err)
+	}
+
+	reopened, err := New(Config{Local: dl, SessionID: sid})
+	if err != nil {
+		t.Fatalf("New after 0-byte db: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	hdr, err := reopened.Header()
+	if err != nil || hdr.LastTurnSeq != 1 || hdr.TurnCount != 1 {
+		t.Fatalf("expected rebuilt LastTurnSeq=1 TurnCount=1, got hdr=%+v err=%v", hdr, err)
+	}
+	if _, _, err := reopened.AppendTurn(ctx, TurnRecord{
+		ModelID: "gpt:gpt-5",
+		Messages: []provider.Message{
+			{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "turn two"}}},
+			{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "reply two"}}},
+		},
+	}); err != nil {
+		t.Fatalf("AppendTurn 2: %v", err)
+	}
+	hdr2, err := reopened.Header()
+	if err != nil || hdr2.LastTurnSeq != 2 || hdr2.TurnCount != 2 {
+		t.Fatalf("expected next LastTurnSeq=2 TurnCount=2 (no collision at 1), got hdr=%+v err=%v", hdr2, err)
 	}
 }
 

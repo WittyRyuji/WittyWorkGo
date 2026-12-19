@@ -18,6 +18,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -67,6 +68,10 @@ const (
 	MinWindowHeight     = 680
 
 	MaxWallpaperBytes = 16 * 1024 * 1024
+
+	DefaultMaxAttachmentMB = 20
+	MinMaxAttachmentMB     = 5
+	MaxMaxAttachmentMB     = 80
 )
 
 //endregion -----------------------------------------------------------------
@@ -212,6 +217,8 @@ type DesktopPrefsDTO struct {
 	StartupBehavior          string                 `json:"startupBehavior"`
 	LastActiveSessionID      string                 `json:"lastActiveSessionId,omitempty"`
 	FollowUpMode             string                 `json:"followUpMode"`
+	MaxImageSide             int                    `json:"maxImageSide"`
+	MaxAttachmentMB          int                    `json:"maxAttachmentMB"`
 	CompactAuto              bool                   `json:"compactAuto"`
 	CompactAt                int                    `json:"compactAt"`
 	MaskAuto                 bool                   `json:"maskAuto"`
@@ -245,11 +252,13 @@ type DesktopPrefsDTO struct {
 	AAFEnabled               bool                   `json:"aafEnabled"`
 	AAFMode                  string                 `json:"aafMode"`
 	AAFPath                  string                 `json:"aafPath"`
+	FFmpegPath               string                 `json:"ffmpegPath,omitempty"`
 	StorageMaxGiB            int                    `json:"storageMaxGiB"`
 	StorageAlertAt           int                    `json:"storageAlertAt"`
 	StorageFullPolicy        string                 `json:"storageFullPolicy"`
 	StorageShares            StorageSharesDTO       `json:"storageShares"`
-	StorageAutoclean         []string               `json:"storageAutoclean"`
+	CleanTempCache           bool                   `json:"cleanTempCache"`
+	CleanRebuildableIndex    bool                   `json:"cleanRebuildableIndex"`
 	HiddenModels             []string               `json:"hiddenModels"`
 	ModelEfforts             map[string]string      `json:"modelEfforts,omitempty"`
 	DisabledModelEfforts     map[string][]string    `json:"disabledModelEfforts,omitempty"`
@@ -376,6 +385,9 @@ type BootstrapDTO struct {
 	DataLocalDir       string              `json:"dataLocalDir"`
 	Version            string              `json:"version"`
 	WindowMaximized    bool                `json:"windowMaximized,omitempty"`
+	SettingsCorrupt    bool                `json:"settingsCorrupt,omitempty"`
+	SettingsError      string              `json:"settingsError,omitempty"`
+	SettingsBackupPath string              `json:"settingsBackupPath,omitempty"`
 }
 
 //endregion -----------------------------------------------------------------
@@ -390,8 +402,11 @@ type Settings struct {
 	onAAFConfig func(enabled bool, mode, customPath string)
 	homeDirFunc func() (string, error)
 	httpClient  *provider.HTTPClient
+	secretBox   *provider.SecretBox
+	delegate    WindowDelegate
 	onlineCache map[string][]OnlineSkillDTO
 	onlineAt    map[string]time.Time
+	pickedFiles map[string]bool
 
 	mu sync.Mutex
 }
@@ -412,33 +427,139 @@ func NewSettings(
 		homeDirFunc: os.UserHomeDir,
 		onlineCache: make(map[string][]OnlineSkillDTO),
 		onlineAt:    make(map[string]time.Time),
+		pickedFiles: make(map[string]bool),
 	}
 }
 
-// SetHTTPClient attaches a proxy-aware HTTP client for live GitHub extension catalog fetches.
-// SetHTTPClient 注入支持系统代理的 HTTP 客户端，用于在线拉取 GitHub 技能仓库清单。
-func (s *Settings) SetHTTPClient(cli *provider.HTTPClient) {
+// setHTTPClient attaches a proxy-aware HTTP client for live GitHub extension catalog fetches (package-internal).
+// setHTTPClient 注入支持系统代理的 HTTP 客户端，用于在线拉取 GitHub 技能仓库清单（仅包内调用，绝不暴露给 Wails JS）。
+func (s *Settings) setHTTPClient(cli *provider.HTTPClient) {
 	s.mu.Lock()
 	s.httpClient = cli
 	s.mu.Unlock()
 }
 
-// Bootstrap loads normalized desktop settings, runtime preferences, and the active locale catalog in one call.
-// Bootstrap 一次性加载并规范化界面偏好、运行偏好与当前语言词表，供前端冷启动水合。
-func (s *Settings) Bootstrap() (BootstrapDTO, error) {
-	iface, err := s.Interface()
-	if err != nil {
-		return BootstrapDTO{}, err
+// setSecretBox attaches the local SecretBox for encrypting custom MCP server env/headers in auth/mcp.json.
+// setSecretBox 注入本机 SecretBox 实例，用于加密存储自定义 MCP 服务器的敏感环境变量与请求头（包内专用）。
+func (s *Settings) setSecretBox(box *provider.SecretBox) {
+	s.mu.Lock()
+	s.secretBox = box
+	s.mu.Unlock()
+}
+
+// setWindowDelegate attaches the OS WindowDelegate for native media-import confirmation dialogs (package-internal).
+// setWindowDelegate 注入操作系统窗口委托以在手填外部图片路径时弹出原生确认弹窗（仅包内调用）。
+func (s *Settings) setWindowDelegate(del WindowDelegate) {
+	s.mu.Lock()
+	s.delegate = del
+	s.mu.Unlock()
+}
+
+// confirmExternalFile prompts the user via OS native confirmation dialog to authorize importing an unpicked file path.
+// confirmExternalFile 在未通过系统原生文件选框授权时弹出原生确认框征询用户确认，无头或取消时严格 Fail-Closed。
+func (s *Settings) confirmExternalFile(ctx context.Context, absPath string) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	prefs, err := s.RuntimePrefs()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	del := s.delegate
+	s.mu.Unlock()
+	if del == nil {
+		return formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.path_outside_workspace"))
+	}
+	title := formatLocalizedString(s.router, "desktop.confirm.import_media_title")
+	body := formatLocalizedString(s.router, "desktop.confirm.import_media_body", locale.NewArg("path", absPath))
+	ok, err := del.ConfirmAction(ctx, title, body)
 	if err != nil {
-		return BootstrapDTO{}, err
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.confirm_unavailable"))
+	}
+	if !ok {
+		return formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.action_cancelled"))
+	}
+	return nil
+}
+
+// allowPickedFile records a file path explicitly chosen by the user via the OS native file dialog for wallpaper/avatar import.
+// allowPickedFile 记录用户通过系统原生文件对话框显式选中的文件路径，仅允许白名单路径导入壁纸或头像。
+func (s *Settings) allowPickedFile(absPath string) {
+	clean := filepath.Clean(strings.TrimSpace(absPath))
+	if clean == "" || clean == "." {
+		return
+	}
+	s.mu.Lock()
+	if s.pickedFiles == nil {
+		s.pickedFiles = make(map[string]bool)
+	}
+	s.pickedFiles[strings.ToLower(clean)] = true
+	s.mu.Unlock()
+}
+
+// isPickedFile reports whether absPath was explicitly authorized by a native OS file picker dialog.
+// isPickedFile 判断目标文件路径是否已由原生系统文件对话框显式授权。
+func (s *Settings) isPickedFile(absPath string) bool {
+	clean := filepath.Clean(strings.TrimSpace(absPath))
+	if clean == "" || clean == "." {
+		return false
+	}
+	s.mu.Lock()
+	ok := s.pickedFiles[strings.ToLower(clean)]
+	s.mu.Unlock()
+	return ok
+}
+
+// Bootstrap loads normalized desktop settings, runtime preferences, and the active locale catalog in one call.
+// If settings.json is corrupt, it creates a SHA-256 deduplicated backup, falls back to safe defaults, and flags SettingsCorrupt so the UI can show recovery actions.
+// Bootstrap 一次性加载界面偏好、运行偏好与当前语言词表；若 settings.json 损坏则先去重备份并返回损坏告警标志与安全默认配置，引导前端提供恢复操作。
+func (s *Settings) Bootstrap() (BootstrapDTO, error) {
+	corrupt, corruptDetail, backupPath := core.InspectSettingsCorruption(s.local.SettingsFile())
+	var iface DesktopInterfaceDTO
+	var prefs DesktopPrefsDTO
+	if corrupt {
+		iface = DefaultDesktopInterface()
+		prefs = DefaultDesktopPrefs()
+	} else {
+		var err error
+		iface, err = s.Interface()
+		if err != nil {
+			if errors.Is(err, core.ErrInvalidSettings) {
+				corrupt = true
+				corruptDetail = err.Error()
+				backupPath = core.BackupCorruptSettings(s.local.SettingsFile())
+				iface = DefaultDesktopInterface()
+			} else {
+				return BootstrapDTO{}, err
+			}
+		}
+		if corrupt {
+			prefs = DefaultDesktopPrefs()
+		} else {
+			prefs, err = s.RuntimePrefs()
+			if err != nil {
+				if errors.Is(err, core.ErrInvalidSettings) {
+					corrupt = true
+					corruptDetail = err.Error()
+					backupPath = core.BackupCorruptSettings(s.local.SettingsFile())
+					prefs = DefaultDesktopPrefs()
+				} else {
+					return BootstrapDTO{}, err
+				}
+			}
+		}
 	}
 	bundle, err := s.LocaleBundle(iface.Language)
 	if err != nil {
 		return BootstrapDTO{}, err
 	}
-	winBounds := s.WindowBounds()
+	winBounds := DefaultWindowBounds()
+	if !corrupt {
+		winBounds = WindowBounds(s)
+	}
 	return BootstrapDTO{
 		Interface:          iface,
 		Prefs:              prefs,
@@ -447,7 +568,33 @@ func (s *Settings) Bootstrap() (BootstrapDTO, error) {
 		DataLocalDir:       s.local.Root(),
 		Version:            s.version,
 		WindowMaximized:    winBounds.Maximized,
+		SettingsCorrupt:    corrupt,
+		SettingsError:      corruptDetail,
+		SettingsBackupPath: backupPath,
 	}, nil
+}
+
+// ResetCorruptSettings backs up any existing settings.json (SHA-256 deduplicated), replaces it with clean defaults, and returns a fresh BootstrapDTO.
+// ResetCorruptSettings 对当前损坏的 settings.json 执行 SHA-256 去重备份后重建干净默认配置，并返回全新的 BootstrapDTO 供前端重载。
+func (s *Settings) ResetCorruptSettings() (BootstrapDTO, error) {
+	s.mu.Lock()
+	settingsPath := s.local.SettingsFile()
+	_ = core.BackupCorruptSettings(settingsPath)
+	_ = os.Remove(settingsPath)
+	if _, err := s.saveInterfaceLocked(DefaultDesktopInterface()); err != nil {
+		s.mu.Unlock()
+		return BootstrapDTO{}, err
+	}
+	sec := desktopSectionDoc{
+		Appearance: defaultDesktopAppearanceOnly(),
+		Prefs:      DefaultDesktopPrefs(),
+	}
+	if err := core.SaveSettingsSection(settingsPath, DesktopSettingsSectionKey, sec); err != nil {
+		s.mu.Unlock()
+		return BootstrapDTO{}, err
+	}
+	s.mu.Unlock()
+	return s.Bootstrap()
 }
 
 // LocaleBundle returns the full SurfaceDesktop catalog for lang (falling back to en-US).
@@ -546,7 +693,12 @@ func (s *Settings) UpdateInterface(patch InterfacePatchDTO) (DesktopInterfaceDTO
 
 // WindowBounds returns the last saved window bounds (or default 1440x900 centered bounds when unset).
 // WindowBounds 读取上次保存的主窗口位置、尺寸与最大化状态（未记录时返回默认 1440x900 居中配置）。
-func (s *Settings) WindowBounds() WindowBoundsDTO {
+// WindowBounds loads the persisted main window geometry (package-level helper, never exposed to Wails JS).
+// WindowBounds 读取已持久化的主窗口几何坐标（包级内部函数，绝不绑定到前端 Wails JS）。
+func WindowBounds(s *Settings) WindowBoundsDTO {
+	if s == nil {
+		return DefaultWindowBounds()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -558,8 +710,11 @@ func (s *Settings) WindowBounds() WindowBoundsDTO {
 }
 
 // SaveWindowBounds atomically persists the main window's restored position, size, and maximized flag into settings.json["desktop"]["window"].
-// SaveWindowBounds 将主窗口还原几何坐标与最大化标记原子落盘至 settings.json 的桌面分区，不覆盖外观与运行偏好。
-func (s *Settings) SaveWindowBounds(bounds WindowBoundsDTO) error {
+// SaveWindowBounds 将主窗口还原几何坐标与最大化标记原子落盘至 settings.json 的桌面分区（包级函数，不暴露给前端 JS）。
+func SaveWindowBounds(s *Settings, bounds WindowBoundsDTO) error {
+	if s == nil {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -629,8 +784,11 @@ func (s *Settings) UpdateRuntimePrefs(next DesktopPrefsDTO) (DesktopPrefsDTO, er
 }
 
 // SaveAAFPrefs persists AAF companion preferences directly to settings.json["desktop"] without re-invoking onAAFConfig.
-// SaveAAFPrefs 将外部 AAF 伴侣配置直接原子落盘至 settings.json["desktop"]，且不反向触发 onAAFConfig 防止循环探活。
-func (s *Settings) SaveAAFPrefs(enabled bool, mode, customPath string) error {
+// SaveAAFPrefs 将外部 AAF 伴侣配置直接原子落盘至 settings.json["desktop"]（包级函数，绝不暴露给前端 JS）。
+func SaveAAFPrefs(s *Settings, enabled bool, mode, customPath string) error {
+	if s == nil {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -650,9 +808,24 @@ func (s *Settings) SaveAAFPrefs(enabled bool, mode, customPath string) error {
 }
 
 // ImportWallpaper validates and copies a user-selected image into <DataRoot>/cache/wallpaper/ and returns its AssetHandler URL.
-// ImportWallpaper 校验图片格式与 16 MiB 上限后拷贝至本机壁纸缓存目录，并返回 AssetHandler 零拷贝访问 URL。
-func (s *Settings) ImportWallpaper(sourcePath string) (WallpaperDTO, error) {
+// ImportWallpaper 校验原生文件框授权（未选框时弹原生确认框）、图片格式与 16 MiB 上限后拷贝至本机壁纸缓存目录，并返回 AssetHandler 零拷贝访问 URL。
+func (s *Settings) ImportWallpaper(ctx context.Context, sourcePath string) (WallpaperDTO, error) {
 	trimmed := strings.TrimSpace(sourcePath)
+	if trimmed == "" {
+		return WallpaperDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.wallpaper_invalid"))
+	}
+	absPath, absErr := filepath.Abs(trimmed)
+	if absErr != nil {
+		return WallpaperDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.wallpaper_invalid"))
+	}
+	absPath = filepath.Clean(absPath)
+	if !s.isPickedFile(trimmed) && !s.isPickedFile(absPath) {
+		if err := s.confirmExternalFile(ctx, absPath); err != nil {
+			return WallpaperDTO{}, err
+		}
+		s.allowPickedFile(absPath)
+	}
+	trimmed = absPath
 	ext := strings.ToLower(filepath.Ext(trimmed))
 	if ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".webp" && ext != ".gif" {
 		return WallpaperDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.wallpaper_invalid"))
@@ -699,9 +872,24 @@ func (s *Settings) ClearWallpaper() (DesktopInterfaceDTO, error) {
 }
 
 // ImportAvatar validates and copies a user-selected avatar image or GIF into <DataRoot>/cache/avatar/ and saves its URL.
-// ImportAvatar 校验头像图片或动态 GIF 格式与 16 MiB 上限后拷贝至本机缓存目录，并持久化 /avatar/* 零拷贝路径。
-func (s *Settings) ImportAvatar(sourcePath string) (WallpaperDTO, error) {
+// ImportAvatar 校验原生文件框授权（未选框时弹原生确认框）、头像图片格式与 16 MiB 上限后拷贝至本机缓存目录，并持久化 /avatar/* 零拷贝路径。
+func (s *Settings) ImportAvatar(ctx context.Context, sourcePath string) (WallpaperDTO, error) {
 	trimmed := strings.TrimSpace(sourcePath)
+	if trimmed == "" {
+		return WallpaperDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.wallpaper_invalid"))
+	}
+	absPath, absErr := filepath.Abs(trimmed)
+	if absErr != nil {
+		return WallpaperDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.wallpaper_invalid"))
+	}
+	absPath = filepath.Clean(absPath)
+	if !s.isPickedFile(trimmed) && !s.isPickedFile(absPath) {
+		if err := s.confirmExternalFile(ctx, absPath); err != nil {
+			return WallpaperDTO{}, err
+		}
+		s.allowPickedFile(absPath)
+	}
+	trimmed = absPath
 	ext := strings.ToLower(filepath.Ext(trimmed))
 	if ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".webp" && ext != ".gif" {
 		return WallpaperDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.wallpaper_invalid"))
@@ -924,7 +1112,7 @@ func (s *Settings) InstallMarketSkill(req InstallSkillReq) (LocalExtensionDTO, e
 		slug = sanitizeExtID(req.Name)
 	}
 	if slug == "" || strings.Contains(slug, "..") {
-		return LocalExtensionDTO{}, fmt.Errorf("invalid skill slug")
+		return LocalExtensionDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.skill_invalid_slug"))
 	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
@@ -1092,7 +1280,7 @@ func (s *Settings) FetchSkillContent(ctx context.Context, rawURL string) (string
 		return "", fmt.Errorf("skill content URL must be https://raw.githubusercontent.com/...")
 	}
 	if strings.TrimSpace(os.Getenv("WITTYCODE_OFFLINE")) == "1" {
-		return "", fmt.Errorf("offline mode enabled")
+		return "", formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.offline_mode"))
 	}
 
 	s.mu.Lock()
@@ -1125,7 +1313,7 @@ func (s *Settings) UninstallMarketSkill(slug string) error {
 	}
 	clean := sanitizeExtID(slug)
 	if clean == "" || clean == "ext" || strings.Contains(clean, "..") {
-		return fmt.Errorf("invalid skill slug")
+		return formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.skill_invalid_slug"))
 	}
 	skillsRoot := s.local.CacheSkillDir()
 	targetDir := filepath.Join(skillsRoot, clean)
@@ -1139,19 +1327,43 @@ func (s *Settings) UninstallMarketSkill(slug string) error {
 	return nil
 }
 
-// loadSectionLocked reads settings.json["desktop"] and fills canonical defaults when absent.
-// loadSectionLocked 读取 settings.json 中的 desktop 专属分区并补齐默认值。
+// loadSectionLocked reads settings.json["desktop"] resiliently by sub-section so one corrupt field never resets sibling preferences.
+// loadSectionLocked 按子区块（appearance/prefs/window）隔离读取 settings.json 的 desktop 分区，避免单字段脏数据清空整块配置。
 func (s *Settings) loadSectionLocked() (desktopSectionDoc, error) {
 	sec := desktopSectionDoc{
 		Appearance: defaultDesktopAppearanceOnly(),
 		Prefs:      DefaultDesktopPrefs(),
 	}
-	found, err := core.LoadSettingsSection(s.local.SettingsFile(), DesktopSettingsSectionKey, &sec)
+	var rawSec map[string]json.RawMessage
+	found, err := core.LoadSettingsSection(s.local.SettingsFile(), DesktopSettingsSectionKey, &rawSec)
 	if err != nil {
 		return desktopSectionDoc{}, err
 	}
-	if !found {
+	if !found || len(rawSec) == 0 {
 		return sec, nil
+	}
+	if rawApp, ok := rawSec["appearance"]; ok && len(rawApp) > 0 && string(rawApp) != "null" {
+		_ = json.Unmarshal(rawApp, &sec.Appearance)
+	}
+	if rawPrefs, ok := rawSec["prefs"]; ok && len(rawPrefs) > 0 && string(rawPrefs) != "null" {
+		if err := json.Unmarshal(rawPrefs, &sec.Prefs); err != nil {
+			// Per-field fallback: preserve every valid sibling key when one field has an incompatible schema type.
+			var kv map[string]json.RawMessage
+			if json.Unmarshal(rawPrefs, &kv) == nil {
+				for k, v := range kv {
+					if single, mErr := json.Marshal(map[string]json.RawMessage{k: v}); mErr == nil {
+						_ = json.Unmarshal(single, &sec.Prefs)
+					}
+				}
+			}
+		}
+	}
+	if rawWin, ok := rawSec["window"]; ok && len(rawWin) > 0 && string(rawWin) != "null" {
+		var wb WindowBoundsDTO
+		if json.Unmarshal(rawWin, &wb) == nil {
+			norm := normalizeWindowBounds(wb)
+			sec.Window = &norm
+		}
 	}
 	sec.Appearance = normalizeDesktopAppearanceOnly(sec.Appearance)
 	sec.Prefs = normalizeDesktopPrefs(sec.Prefs)
@@ -1313,10 +1525,12 @@ func DefaultDesktopPrefs() DesktopPrefsDTO {
 		DefaultAgentAvatar:       "",
 		DefaultModel:             "",
 		DefaultEffort:            "medium",
-		DefaultPermission:        "workspace-write",
+		DefaultPermission:        "auto",
 		StartupBehavior:          "blank-new",
 		LastActiveSessionID:      "",
 		FollowUpMode:             "queue",
+		MaxImageSide:             2048,
+		MaxAttachmentMB:          DefaultMaxAttachmentMB,
 		CompactAuto:              true,
 		CompactAt:                85,
 		MaskAuto:                 true,
@@ -1352,7 +1566,8 @@ func DefaultDesktopPrefs() DesktopPrefsDTO {
 		StorageAlertAt:           80,
 		StorageFullPolicy:        "stop",
 		StorageShares:            StorageSharesDTO{History: 60, Dump: 15, Cache: 15, Index: 10},
-		StorageAutoclean:         []string{"cache", "index"},
+		CleanTempCache:           true,
+		CleanRebuildableIndex:    true,
 		HiddenModels:             []string{},
 		ModelEfforts:             map[string]string{},
 		DisabledModelEfforts:     map[string][]string{},
@@ -1492,6 +1707,26 @@ func normalizeDesktopInterface(in DesktopInterfaceDTO) DesktopInterfaceDTO {
 // normalizeDesktopPrefs 补齐缺省切片并对数值配置项进行安全裁剪。
 func normalizeDesktopPrefs(p DesktopPrefsDTO) DesktopPrefsDTO {
 	def := DefaultDesktopPrefs()
+	switch strings.ToLower(strings.TrimSpace(p.DefaultPermission)) {
+	case "ask", "always-ask", "read-only":
+		p.DefaultPermission = "ask"
+	case "full", "full-access":
+		p.DefaultPermission = "full"
+	default:
+		p.DefaultPermission = "auto"
+	}
+	switch p.MaxImageSide {
+	case -1, 1024, 1280, 1568, 2048:
+	default:
+		p.MaxImageSide = def.MaxImageSide
+	}
+	if p.MaxAttachmentMB <= 0 {
+		p.MaxAttachmentMB = DefaultMaxAttachmentMB
+	} else if p.MaxAttachmentMB < MinMaxAttachmentMB {
+		p.MaxAttachmentMB = MinMaxAttachmentMB
+	} else if p.MaxAttachmentMB > MaxMaxAttachmentMB {
+		p.MaxAttachmentMB = MaxMaxAttachmentMB
+	}
 	if p.CompactAt < 50 || p.CompactAt > 95 {
 		p.CompactAt = def.CompactAt
 	}
@@ -1546,9 +1781,6 @@ func normalizeDesktopPrefs(p DesktopPrefsDTO) DesktopPrefsDTO {
 	}
 	if p.HiddenModels == nil {
 		p.HiddenModels = []string{}
-	}
-	if p.StorageAutoclean == nil {
-		p.StorageAutoclean = []string{}
 	}
 	if strings.TrimSpace(p.DefaultAgentName) == "" {
 		p.DefaultAgentName = "Iris"
@@ -1605,6 +1837,24 @@ func normalizeDesktopPrefs(p DesktopPrefsDTO) DesktopPrefsDTO {
 			}
 		}
 	}
+	// H3: Strip externally discovered MCP command/args/URL summaries before persisting to settings.json;
+	// keep only lightweight {id, kind, name, enabled} toggles so external credentials never land in settings.json.
+	if len(p.Connections) > 0 {
+		cleanConns := make([]LocalExtensionDTO, 0, len(p.Connections))
+		for _, c := range p.Connections {
+			if c.Kind == "mcp" {
+				// P3-7: Custom MCPs live strictly in encrypted auth/mcp.json; keep only read-only sanitized local discoveries here.
+				if !strings.HasPrefix(c.ID, "local-mcp-") {
+					continue
+				}
+				c.Command = ""
+				c.Description = ""
+			}
+			cleanConns = append(cleanConns, c)
+		}
+		p.Connections = cleanConns
+	}
+
 	if strings.TrimSpace(p.GlobalAgentsMd) == "" {
 		p.GlobalAgentsMd = defaultGlobalAgentsTemplate()
 	}
@@ -1699,25 +1949,28 @@ func readMCPConfigNames(path, sourceLabel string) []LocalExtensionDTO {
 	}
 	out := make([]LocalExtensionDTO, 0, len(doc.MCPServers))
 	for name, cfg := range doc.MCPServers {
-		cmdSummary := strings.TrimSpace(cfg.Command)
-		if cmdSummary != "" && len(cfg.Args) > 0 {
-			cmdSummary += " " + strings.Join(cfg.Args, " ")
-		}
-		if cmdSummary == "" {
-			cmdSummary = strings.TrimSpace(cfg.URL)
-		}
-		if cmdSummary == "" {
-			cmdSummary = "Local MCP Server"
+		// H3: NEVER extract or forward args, env, headers, or URL query/userinfo from external MCP configs.
+		transport := "stdio"
+		summary := "stdio"
+		if rawCmd := strings.TrimSpace(cfg.Command); rawCmd != "" {
+			summary = "stdio · " + filepath.Base(rawCmd)
+		} else if rawURL := strings.TrimSpace(cfg.URL); rawURL != "" {
+			transport = "http"
+			if parsed, pErr := url.Parse(rawURL); pErr == nil && parsed.Host != "" {
+				summary = fmt.Sprintf("%s · %s://%s", transport, parsed.Scheme, parsed.Host)
+			} else {
+				summary = "http"
+			}
 		}
 		out = append(out, LocalExtensionDTO{
 			ID:          "local-mcp-" + sanitizeExtID(name),
 			Kind:        "mcp",
 			Name:        name,
 			Source:      sourceLabel,
-			Description: cmdSummary,
+			Description: summary,
 			Enabled:     true,
 			Official:    false,
-			Command:     cmdSummary,
+			Command:     summary,
 		})
 	}
 	return out

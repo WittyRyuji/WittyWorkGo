@@ -2,6 +2,7 @@
 import { DEFAULT_RUNTIME_PREFS, resolveAssetUrl } from "./client";
 import {
   WITTY_KIND,
+  type AafInstalledPackDTO,
   type DataWittyEnvelope,
   type DesktopPrefsDTO,
   type FileTreeNodeDTO,
@@ -13,15 +14,23 @@ import {
   type WindowTurnDTO,
 } from "./events";
 import type {
+  ActivityCategory,
+  ActivityStep,
+  AgentSeat,
+  AgentTraceStep,
   ChatMessage,
+  ChatMessageBlock,
   InterfaceSettings,
   LanguageCode,
   PermissionMode,
+  PlanStepItem,
   ProviderModelConfig,
   ProviderSummary,
   RuntimePreferences,
+  SessionPlan,
   SessionRecord,
   SessionRunState,
+  TokenBreakdown,
   WorkspaceFile,
 } from "./types";
 
@@ -171,6 +180,89 @@ export function shortProviderTag(provider: ProviderSummary): string {
 
 export function normalizeModelLabelForCollision(label: string): string {
   return (label ?? "").trim().toLowerCase().replace(/[\s_-]+/g, "");
+}
+
+export interface UnifiedModelOption {
+  value: string;
+  label: string;
+}
+
+/**
+ * Formats a model identifier in the canonical Fusion selector style: "<Backend> · <ModelName>"
+ * (e.g. "GPT Plan · GPT-6.3-Astra", "Devin · SWE-2.1", "Antigravity · Gemini 4 Neon").
+ */
+export function formatModelWithBackend(
+  providers: ProviderSummary[],
+  modelKey: string,
+  ownerOverride?: ProviderSummary,
+): string {
+  const clean = (modelKey ?? "").trim();
+  if (!clean) return "";
+  if (clean === "Fusion") return "Fusion";
+  const owner = ownerOverride ?? findOwningProvider(providers, clean);
+  const cleanName = getModelDisplayLabel(providers, clean) || clean;
+  return owner ? `${shortProviderTag(owner)} · ${cleanName}` : cleanName;
+}
+
+/**
+ * Single source of truth for all model selector dropdowns across Settings (Default Model,
+ * Fusion L1/L2/L3, Team Role / Identity pinned models). Every selector renders identical
+ * "<Backend> · <ModelName>" entries ordered by connected provider.
+ */
+export function buildUnifiedModelOptions(
+  providers: ProviderSummary[],
+  options?: {
+    hiddenModels?: string[];
+    liveBackend?: boolean;
+    fallbackModels?: string[];
+  },
+): UnifiedModelOption[] {
+  const out: UnifiedModelOption[] = [];
+  const seen = new Set<string>();
+  const hidden = new Set(options?.hiddenModels ?? []);
+  for (const p of providers) {
+    if (!isProviderSelectable(p)) continue;
+    const pTag = shortProviderTag(p);
+    for (const m of p.models) {
+      if (!m.id || seen.has(m.id)) continue;
+      if (hidden.has(m.id) || (m.label && hidden.has(m.label))) continue;
+      seen.add(m.id);
+      const cleanName = m.label || getModelDisplayLabel(providers, m.id) || m.id;
+      out.push({ value: m.id, label: `${pTag} · ${cleanName}` });
+    }
+  }
+  if (out.length === 0 && !options?.liveBackend && options?.fallbackModels?.length) {
+    return options.fallbackModels
+      .filter((m) => !hidden.has(m))
+      .map((m) => ({ value: m, label: m }));
+  }
+  return out;
+}
+
+/**
+ * Wraps buildUnifiedModelOptions with the currently persisted value preserved at the top
+ * (optionally annotated with an unavailable/disabled/hidden status suffix) and a localized
+ * placeholder when no visible models exist.
+ */
+export function buildUnifiedModelOptionsWithCurrent(
+  providers: ProviderSummary[],
+  baseOptions: UnifiedModelOption[],
+  current?: string,
+  opts?: {
+    statusSuffix?: string;
+    emptyLabel?: string;
+  },
+): UnifiedModelOption[] {
+  const clean = (current ?? "").trim();
+  if (clean && !baseOptions.some((o) => o.value === clean)) {
+    const baseLabel = formatModelWithBackend(providers, clean);
+    const label = opts?.statusSuffix ? `${baseLabel} · ${opts.statusSuffix}` : baseLabel;
+    return [{ value: clean, label }, ...baseOptions];
+  }
+  if (baseOptions.length === 0 && opts?.emptyLabel) {
+    return [{ value: "", label: opts.emptyLabel }];
+  }
+  return baseOptions;
 }
 
 export function getFirstReachableModel(
@@ -821,7 +913,7 @@ export function classifySessionBackend(modelKey?: string): "WittyHarness" | "Wit
   return "WittyHarness";
 }
 
-export function detectPreviewFileKind(pathOrName: string): "code" | "markdown" | "word" | "sheet" | "slides" | "pdf" | "image" {
+export function detectPreviewFileKind(pathOrName: string): "code" | "markdown" | "word" | "sheet" | "slides" | "pdf" | "image" | "video" {
   const lower = (pathOrName || "").trim().toLowerCase();
   const dot = lower.lastIndexOf(".");
   const ext = dot >= 0 ? lower.slice(dot) : "";
@@ -830,6 +922,7 @@ export function detectPreviewFileKind(pathOrName: string): "code" | "markdown" |
   if (ext === ".pptx") return "slides";
   if (ext === ".pdf") return "pdf";
   if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"].includes(ext)) return "image";
+  if ([".mp4", ".m4v", ".webm", ".mov", ".mkv", ".avi"].includes(ext)) return "video";
   if ([".md", ".markdown", ".mdx"].includes(ext)) return "markdown";
   return "code";
 }
@@ -841,57 +934,7 @@ export function formatTelemetryModelName(
   const raw = (modelKey ?? "").trim();
   if (!raw) return "";
   if (raw === "Fusion") return "Fusion";
-
-  const matchedProvider = providers.find((p) =>
-    p.models.some((m) => m.id === raw || m.label === raw),
-  );
-  const matchedModel = matchedProvider?.models.find((m) => m.id === raw || m.label === raw);
-
-  if (raw.startsWith("gpt:")) {
-    const native = raw.slice(4);
-    return `GPT Plan: ${prettifyNativeModelName(native, matchedModel?.label)}`;
-  }
-  if (raw.startsWith("grok:")) {
-    const native = raw.slice(5);
-    const short = native.replace(/^grok-/i, "");
-    return `Grok: ${short || native}`;
-  }
-  if (raw.startsWith("acp:")) {
-    const rest = raw.slice(4);
-    const colon = rest.indexOf(":");
-    const profile = (colon >= 0 ? rest.slice(0, colon) : rest).toLowerCase();
-    const native = colon >= 0 ? rest.slice(colon + 1) : "";
-    const backendLabel =
-      profile === "factory"
-        ? "Factory"
-        : profile === "antigravity"
-          ? "Antigravity"
-          : profile === "devin"
-            ? "Devin"
-            : profile.charAt(0).toUpperCase() + profile.slice(1);
-    if (!native) {
-      return `${backendLabel}: ${matchedModel?.label || "ACP"}`;
-    }
-    return `${backendLabel}: ${matchedModel?.label || prettifyNativeModelName(native)}`;
-  }
-  if (raw.startsWith("api:")) {
-    const rest = raw.slice(4);
-    const colon = rest.indexOf(":");
-    const native = colon >= 0 ? rest.slice(colon + 1) : rest;
-    const provLabel = matchedProvider?.name?.replace(/\s*\(BYOK\)$/i, "").trim() || "API";
-    return `${provLabel}: ${matchedModel?.label || prettifyNativeModelName(native)}`;
-  }
-  if (matchedProvider) {
-    const shortProv = matchedProvider.name
-      .replace(/\s*\(OAuth\)$/i, "")
-      .replace(/\s*\(ACP\)$/i, "")
-      .replace(/^ChatGPT Plan$/i, "GPT Plan")
-      .replace(/^Grok Build$/i, "Grok")
-      .replace(/^Factory CLI$/i, "Factory")
-      .trim();
-    return `${shortProv}: ${prettifyNativeModelName(matchedModel?.id ?? raw, matchedModel?.label)}`;
-  }
-  return prettifyNativeModelName(raw, matchedModel?.label);
+  return getModelDisplayLabel(providers, raw);
 }
 
 export function getEffortsForModel(
@@ -1025,12 +1068,26 @@ export function mergeDesktopPrefsFromGo(
     defaultModel: dto.defaultModel || base.defaultModel,
     defaultEffort: dto.defaultEffort || base.defaultEffort,
     defaultPermission:
-      dto.defaultPermission === "read-only" || dto.defaultPermission === "full-access"
-        ? dto.defaultPermission
-        : "workspace-write",
+      dto.defaultPermission === "ask" || dto.defaultPermission === "read-only" || dto.defaultPermission === "always-ask"
+        ? "ask"
+        : dto.defaultPermission === "full" || dto.defaultPermission === "full-access"
+          ? "full"
+          : "auto",
     startupBehavior: dto.startupBehavior === "restore-last" ? "restore-last" : "blank-new",
     lastActiveSessionId: dto.lastActiveSessionId ?? base.lastActiveSessionId ?? "",
     followUpMode: dto.followUpMode === "steer" ? "steer" : "queue",
+    maxImageSide:
+      dto.maxImageSide === -1 ||
+      dto.maxImageSide === 1024 ||
+      dto.maxImageSide === 1280 ||
+      dto.maxImageSide === 1568 ||
+      dto.maxImageSide === 2048
+        ? dto.maxImageSide
+        : base.maxImageSide || 2048,
+    maxAttachmentMB:
+      typeof dto.maxAttachmentMB === "number" && dto.maxAttachmentMB > 0
+        ? Math.max(5, Math.min(80, Math.round(dto.maxAttachmentMB)))
+        : base.maxAttachmentMB || 20,
     compactAuto: dto.compactAuto,
     compactAt: dto.compactAt || base.compactAt,
     maskAuto: dto.maskAuto,
@@ -1071,11 +1128,16 @@ export function mergeDesktopPrefsFromGo(
     projectAgentsMd: dto.projectAgentsMd ?? base.projectAgentsMd,
     aafMode: dto.aafMode === "custom" ? "custom" : "auto",
     aafPath: dto.aafPath ?? base.aafPath,
+    ffmpegPath: dto.ffmpegPath ?? base.ffmpegPath,
     storageMaxGiB: dto.storageMaxGiB || base.storageMaxGiB,
     storageAlertAt: dto.storageAlertAt || base.storageAlertAt,
     storageFullPolicy: dto.storageFullPolicy === "autoclean" ? "autoclean" : "stop",
     storageShares: dto.storageShares?.history ? dto.storageShares : base.storageShares,
-    storageAutoclean: dto.storageAutoclean ?? base.storageAutoclean,
+    cleanTempCache: typeof dto.cleanTempCache === "boolean" ? dto.cleanTempCache : base.cleanTempCache,
+    cleanRebuildableIndex:
+      typeof dto.cleanRebuildableIndex === "boolean"
+        ? dto.cleanRebuildableIndex
+        : base.cleanRebuildableIndex,
     hiddenModels: dto.hiddenModels ?? [],
     modelEfforts: dto.modelEfforts ?? base.modelEfforts ?? {},
     disabledModelEfforts: dto.disabledModelEfforts ?? base.disabledModelEfforts ?? {},
@@ -1113,6 +1175,8 @@ export function toDesktopPrefsDTO(
     startupBehavior: prefs.startupBehavior,
     lastActiveSessionId: prefs.lastActiveSessionId,
     followUpMode: prefs.followUpMode,
+    maxImageSide: prefs.maxImageSide,
+    maxAttachmentMB: prefs.maxAttachmentMB,
     compactAuto: prefs.compactAuto,
     compactAt: prefs.compactAt,
     maskAuto: prefs.maskAuto,
@@ -1146,11 +1210,13 @@ export function toDesktopPrefsDTO(
     aafEnabled,
     aafMode: prefs.aafMode,
     aafPath: prefs.aafPath,
+    ffmpegPath: prefs.ffmpegPath,
     storageMaxGiB: prefs.storageMaxGiB,
     storageAlertAt: prefs.storageAlertAt,
     storageFullPolicy: prefs.storageFullPolicy,
     storageShares: prefs.storageShares,
-    storageAutoclean: prefs.storageAutoclean,
+    cleanTempCache: prefs.cleanTempCache,
+    cleanRebuildableIndex: prefs.cleanRebuildableIndex,
     hiddenModels: prefs.hiddenModels,
     modelEfforts: prefs.modelEfforts,
     disabledModelEfforts: prefs.disabledModelEfforts,
@@ -1341,8 +1407,143 @@ export function parseGoalCommand(raw: string): { isGoal: boolean; goalText: stri
   return { isGoal: true, goalText: (m[1] ?? "").trim() };
 }
 
-const THINK_TAG_RE = /<(think|thinking|thought)>([\s\S]*?)<\/\1>/gi;
-const OPEN_THINK_RE = /<(think|thinking|thought)>([\s\S]*)$/i;
+export type InlineThinkSegment =
+  | { kind: "text"; content: string }
+  | { kind: "thought"; content: string; open: boolean };
+
+const INLINE_OPEN_TAG_RE = /^<(think|thinking|thought)>/i;
+
+// parseInlineThinkSegments splits prose and <think>/<thinking>/<thought> tags while ignoring tags
+// inside fenced code blocks (``` / ~~~) and inline backtick code spans (`...`).
+export function parseInlineThinkSegments(raw: string): InlineThinkSegment[] {
+  if (!raw) return [];
+  const out: InlineThinkSegment[] = [];
+  let visibleBuf = "";
+  let i = 0;
+  const n = raw.length;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  const flushVisible = () => {
+    if (!visibleBuf) return;
+    const prev = out[out.length - 1];
+    if (prev && prev.kind === "text") {
+      prev.content += visibleBuf;
+    } else {
+      out.push({ kind: "text", content: visibleBuf });
+    }
+    visibleBuf = "";
+  };
+
+  while (i < n) {
+    // Track fenced code blocks at line starts (up to 3 leading spaces, 3+ backticks or tildes).
+    const atLineStart = i === 0 || raw[i - 1] === "\n";
+    if (atLineStart) {
+      let sp = i;
+      while (sp < n && sp - i < 3 && raw[sp] === " ") sp++;
+      const ch = raw[sp];
+      if (ch === "`" || ch === "~") {
+        let runEnd = sp;
+        while (runEnd < n && raw[runEnd] === ch) runEnd++;
+        const runLen = runEnd - sp;
+        if (runLen >= 3) {
+          let lineEnd = raw.indexOf("\n", runEnd);
+          if (lineEnd === -1) lineEnd = n;
+          else lineEnd += 1;
+          if (!fenceChar) {
+            // Opening fence: backtick fences cannot contain backticks in the info string.
+            const infoStr = raw.slice(runEnd, lineEnd);
+            if (ch === "~" || !infoStr.includes("`")) {
+              fenceChar = ch;
+              fenceLen = runLen;
+              visibleBuf += raw.slice(i, lineEnd);
+              i = lineEnd;
+              continue;
+            }
+          } else if (ch === fenceChar && runLen >= fenceLen) {
+            const rest = raw.slice(runEnd, lineEnd).trim();
+            if (rest === "") {
+              fenceChar = "";
+              fenceLen = 0;
+              visibleBuf += raw.slice(i, lineEnd);
+              i = lineEnd;
+              continue;
+            }
+          }
+        }
+      }
+    }
+
+    if (fenceChar) {
+      let lineEnd = raw.indexOf("\n", i);
+      if (lineEnd === -1) lineEnd = n;
+      else lineEnd += 1;
+      visibleBuf += raw.slice(i, lineEnd);
+      i = lineEnd;
+      continue;
+    }
+
+    // Skip inline backtick code spans (exact matching run length; unclosed spans while streaming
+    // consume through EOF so partial `` `<think> `` never opens a phantom thinking pill).
+    if (raw[i] === "`") {
+      let tickEnd = i;
+      while (tickEnd < n && raw[tickEnd] === "`") tickEnd++;
+      const tickLen = tickEnd - i;
+      let j = tickEnd;
+      let foundClose = -1;
+      while (j < n) {
+        if (raw[j] === "`") {
+          let closeEnd = j;
+          while (closeEnd < n && raw[closeEnd] === "`") closeEnd++;
+          if (closeEnd - j === tickLen) {
+            foundClose = closeEnd;
+            break;
+          }
+          j = closeEnd;
+        } else {
+          j++;
+        }
+      }
+      if (foundClose !== -1) {
+        visibleBuf += raw.slice(i, foundClose);
+        i = foundClose;
+      } else {
+        visibleBuf += raw.slice(i);
+        i = n;
+      }
+      continue;
+    }
+
+    if (raw[i] === "<") {
+      const m = INLINE_OPEN_TAG_RE.exec(raw.slice(i));
+      if (m) {
+        flushVisible();
+        const tag = m[1]!;
+        const innerStart = i + m[0].length;
+        const closeRe = new RegExp(`</${tag}>`, "i");
+        const tailSlice = raw.slice(innerStart);
+        const closeMatch = closeRe.exec(tailSlice);
+        if (closeMatch) {
+          const inner = tailSlice.slice(0, closeMatch.index).trim();
+          if (inner) {
+            out.push({ kind: "thought", content: inner, open: false });
+          }
+          i = innerStart + closeMatch.index + closeMatch[0].length;
+          continue;
+        }
+        const inner = tailSlice.trim();
+        out.push({ kind: "thought", content: inner, open: true });
+        i = n;
+        break;
+      }
+    }
+
+    visibleBuf += raw[i];
+    i++;
+  }
+  flushVisible();
+  return out;
+}
 
 export function splitInlineThinkTags(raw: string): {
   thoughts: string[];
@@ -1350,25 +1551,1036 @@ export function splitInlineThinkTags(raw: string): {
   inOpenThink: boolean;
 } {
   if (!raw) return { thoughts: [], visible: "", inOpenThink: false };
+  const segs = parseInlineThinkSegments(raw);
   const thoughts: string[] = [];
-  let rest = raw.replace(THINK_TAG_RE, (_, _tag, inner: string) => {
-    const clean = inner.trim();
-    if (clean) thoughts.push(clean);
-    return "";
-  });
+  const visibleParts: string[] = [];
   let inOpenThink = false;
-  const openMatch = OPEN_THINK_RE.exec(rest);
-  if (openMatch) {
-    inOpenThink = true;
-    const inner = (openMatch[2] ?? "").trim();
-    if (inner) thoughts.push(inner);
-    rest = rest.slice(0, openMatch.index);
+  for (const seg of segs) {
+    if (seg.kind === "thought") {
+      if (seg.open) inOpenThink = true;
+      if (seg.content) thoughts.push(seg.content);
+    } else {
+      visibleParts.push(seg.content);
+    }
   }
   return {
     thoughts,
-    visible: rest.replace(/^\s+/, ""),
+    visible: visibleParts.join("").replace(/^\s+/, ""),
     inOpenThink,
   };
+}
+
+export const ACTIVITY_CATEGORY_ORDER: ActivityCategory[] = [
+  "read",
+  "edit",
+  "command",
+  "plan",
+  "ask",
+  "memory",
+  "other",
+];
+
+const ACTIVITY_CATEGORY_LABELS: Record<ActivityCategory, { zh: string; en: string }> = {
+  read: { zh: "读取", en: "Read" },
+  edit: { zh: "编辑", en: "Edit" },
+  command: { zh: "命令", en: "Command" },
+  plan: { zh: "计划", en: "Plan" },
+  ask: { zh: "提问", en: "Ask" },
+  memory: { zh: "记忆", en: "Memory" },
+  other: { zh: "其他", en: "Other" },
+};
+
+export function formatActivityCategoryLabel(cat: ActivityCategory, lang: LanguageCode): string {
+  const entry = ACTIVITY_CATEGORY_LABELS[cat] ?? ACTIVITY_CATEGORY_LABELS.other;
+  return lang === "zh-CN" ? entry.zh : entry.en;
+}
+
+export function formatActivityPayload(val: unknown): string {
+  if (val === null || val === undefined) return "";
+  let out = "";
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed || trimmed === "null" || trimmed === "{}" || trimmed === "[]" || trimmed === '""') {
+      return "";
+    }
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        const pretty = JSON.stringify(parsed, null, 2);
+        if (pretty && pretty !== "{}" && pretty !== "[]") {
+          out = pretty;
+        }
+      } catch {
+        out = trimmed;
+      }
+    } else {
+      out = trimmed;
+    }
+  } else {
+    try {
+      const pretty = JSON.stringify(val, null, 2);
+      if (pretty && pretty !== "null" && pretty !== "{}" && pretty !== "[]") {
+        out = pretty;
+      }
+    } catch {
+      out = String(val);
+    }
+  }
+  if (out.length > 12000) {
+    return `${out.slice(0, 12000)}\n… (truncated)`;
+  }
+  return out;
+}
+
+export function normalizeActivityToolStatus(
+  rawStatus: string,
+  eventKind?: number,
+): ActivityStep["status"] {
+  const s = (rawStatus || "").trim().toLowerCase();
+  if (s === "completed" || s === "done" || s === "succeeded" || s === "success" || s === "ok") {
+    return "done";
+  }
+  if (s === "failed" || s === "error" || s === "errored") {
+    return "error";
+  }
+  if (s === "cancelled" || s === "canceled" || s === "aborted" || s === "denied" || s === "rejected") {
+    return "cancelled";
+  }
+  if (s === "awaiting_permission" || s === "waiting_permission" || s === "permission") {
+    return "awaiting_permission";
+  }
+  if (s === "pending" || s === "queued") {
+    return "pending";
+  }
+  if (!s && eventKind === WITTY_KIND.MODEL_TOOL_DONE) {
+    return "done";
+  }
+  return "running";
+}
+
+export function classifyToolActivity(
+  rawName: string,
+  rawTitle: string,
+): { category: ActivityCategory; name: string; title: string } {
+  const nameRaw = (rawName || "").trim();
+  const titleRaw = (rawTitle || "").trim();
+  const nameLower = nameRaw.toLowerCase();
+  const titleLower = titleRaw.toLowerCase();
+  const runMatch = /^run\s+([a-z0-9_.:/-]+)/i.exec(titleRaw);
+  const runToken = (runMatch?.[1] ?? "").toLowerCase();
+  const sig = `${nameLower} ${runToken}`.trim();
+
+  // Memory tools
+  if (
+    sig.includes("memory_") ||
+    sig.includes("wittycode-memory") ||
+    sig.includes("wittyworkgo-memory") ||
+    nameLower === "memory"
+  ) {
+    const cleanTitle = runMatch ? titleRaw.replace(/^run\s+/i, "").trim() : titleRaw;
+    return { category: "memory", name: runToken || nameRaw || "memory", title: cleanTitle };
+  }
+
+  // Plan / steps / focus / todo tools
+  if (
+    /(?:^|\b)(todowrite|todo|update_steps|update_focus|plan_init|task_budget|exitspecmode|plan)(?:\b|$)/.test(
+      sig,
+    ) ||
+    /^(?:plan|update_steps|update_focus|todowrite)\b/.test(titleLower)
+  ) {
+    const cleanTitle = runMatch ? titleRaw.replace(/^run\s+/i, "").trim() : titleRaw;
+    return { category: "plan", name: runToken || nameRaw || "plan", title: cleanTitle };
+  }
+
+  // Ask / user question tools
+  if (/(?:^|\b)(askuser|ask_question|ask_user|elicitation)(?:\b|$)/.test(sig)) {
+    const cleanTitle = runMatch ? titleRaw.replace(/^run\s+/i, "").trim() : titleRaw;
+    return { category: "ask", name: runToken || nameRaw || "ask", title: cleanTitle };
+  }
+
+  // Sub-agent / workflow delegation
+  if (
+    /(?:^|\b)(task|invoke_subagent|define_subagent|manage_subagents|subagent|swarm|run_workflow)(?:\b|$)/.test(
+      sig,
+    )
+  ) {
+    const cleanTitle = runMatch ? titleRaw.replace(/^run\s+/i, "").trim() : titleRaw;
+    return { category: "other", name: "Task", title: cleanTitle };
+  }
+
+  // Read / Search / Glob / List / Web tools
+  if (
+    /(?:^|\b)(read|read_file|readfile|view_file|read_resource|readoutput|read_output|grep|grep_search|search|glob|find_by_name|find_files|ls|list_dir|list_files|list_resources|websearch|search_web|web_search|fetch|fetchurl|fetch_url|read_url_content)(?:\b|$)/.test(
+      sig,
+    ) ||
+    /^file\s+/i.test(titleRaw)
+  ) {
+    let canonicalName = runToken || nameRaw || "Read";
+    if (/^file\s+/i.test(titleRaw) && (!nameLower || nameLower === "read" || nameLower === "other")) {
+      canonicalName = "Read";
+    }
+    const cleanTitle = /^file\s+/i.test(titleRaw)
+      ? titleRaw.replace(/^file\s+/i, "").trim()
+      : runMatch
+        ? titleRaw.replace(/^run\s+/i, "").trim()
+        : titleRaw;
+    return { category: "read", name: canonicalName, title: cleanTitle };
+  }
+
+  // Edit / Write / Create / Patch / Delete tools
+  if (
+    /(?:^|\b)(edit|edit_file|multiedit|multi_replace_file_content|replace_file_content|write|write_file|write_to_file|create|applypatch|apply_patch|patch|delete|move)(?:\b|$)/.test(
+      sig,
+    ) ||
+    /^(?:edit|write|create|patch)\s+/i.test(titleRaw)
+  ) {
+    const cleanTitle = runMatch ? titleRaw.replace(/^run\s+/i, "").trim() : titleRaw;
+    return { category: "edit", name: runToken || nameRaw || "Edit", title: cleanTitle };
+  }
+
+  // Shell / terminal / command execution
+  if (
+    /(?:^|\b)(execute|exec|bash|shell|terminal|run_command|command|powershell|pwsh|cmd)(?:\b|$)/.test(
+      sig,
+    ) ||
+    /^(?:set-location|get-childitem|get-content|git|go|npm|npx|node|python|cargo|rg|grep|ls|cat|dir)\b/i.test(
+      titleRaw,
+    )
+  ) {
+    return { category: "command", name: "Execute", title: titleRaw };
+  }
+
+  const cleanTitle = runMatch ? titleRaw.replace(/^run\s+/i, "").trim() : titleRaw;
+  return {
+    category: "other",
+    name: runToken || (nameLower && nameLower !== "other" ? nameRaw : "Tool"),
+    title: cleanTitle || nameRaw || "Tool",
+  };
+}
+
+export function formatActivityToolLabel(
+  step: Pick<ActivityStep, "kind" | "name" | "category">,
+  lang: LanguageCode,
+): string {
+  const zh = lang === "zh-CN";
+  if (step.kind === "thinking") return zh ? "思考" : "Thinking";
+  const raw = (step.name || "").trim();
+  const low = raw.toLowerCase();
+  if (low === "read" || low === "read_file" || low === "view_file" || low === "read_resource") {
+    return zh ? "读取" : "Read";
+  }
+  if (low === "readoutput" || low === "read_output") return zh ? "读取输出" : "Read Output";
+  if (low === "ls" || low === "list_dir" || low === "list_files" || low === "list_resources") {
+    return zh ? "列目录" : "List";
+  }
+  if (low === "glob" || low === "find_by_name" || low === "find_files") {
+    return zh ? "找文件" : "Glob";
+  }
+  if (low === "grep" || low === "grep_search" || low === "search") {
+    return zh ? "搜索" : "Search";
+  }
+  if (low === "execute" || low === "exec" || low === "bash" || low === "shell" || low === "run_command" || low === "command") {
+    return zh ? "命令" : "Command";
+  }
+  if (low === "edit" || low === "edit_file" || low === "replace_file_content") {
+    return zh ? "编辑" : "Edit";
+  }
+  if (low === "multiedit" || low === "multi_replace_file_content") {
+    return zh ? "多处编辑" : "Multi-Edit";
+  }
+  if (low === "create" || low === "write" || low === "write_file" || low === "write_to_file") {
+    return zh ? "创建" : "Write";
+  }
+  if (low === "applypatch" || low === "apply_patch" || low === "patch") {
+    return zh ? "补丁" : "Patch";
+  }
+  if (low === "todowrite" || low === "update_steps" || low === "plan" || low === "plan_init" || low === "task_budget") {
+    return zh ? "计划" : "Plan";
+  }
+  if (low === "update_focus") return zh ? "状态" : "Focus";
+  if (low === "exitspecmode") return zh ? "提交方案" : "Submit Plan";
+  if (low === "askuser" || low === "ask_question" || low === "ask_user" || low === "elicitation") {
+    return zh ? "提问" : "Ask";
+  }
+  if (low === "websearch" || low === "search_web" || low === "web_search") {
+    return zh ? "网络搜索" : "Web Search";
+  }
+  if (low === "fetch" || low === "fetchurl" || low === "fetch_url" || low === "read_url_content") {
+    return zh ? "抓取网页" : "Fetch";
+  }
+  if (low === "task" || low === "invoke_subagent" || low === "subagent" || low === "swarm" || low === "run_workflow") {
+    return "Sub-Agent";
+  }
+  if (low === "skill") return zh ? "技能" : "Skill";
+  if (low.endsWith("memory_search")) return zh ? "回忆" : "Recall";
+  if (low.endsWith("memory_read")) return zh ? "读取记忆" : "Read Memory";
+  if (low.endsWith("memory_write")) return zh ? "记住" : "Remember";
+  if (low.endsWith("memory_update")) return zh ? "修改记忆" : "Update Memory";
+  if (low.endsWith("memory_forget")) return zh ? "忘记" : "Forget";
+  if (step.category && step.category !== "other") {
+    return formatActivityCategoryLabel(step.category, lang);
+  }
+  return raw && low !== "tool" && low !== "other" ? raw : zh ? "工具" : "Tool";
+}
+
+export function summarizeActivitySteps(
+  steps: ActivityStep[] | undefined,
+  lang: LanguageCode,
+): {
+  toolCount: number;
+  thinkingCount: number;
+  counts: Partial<Record<ActivityCategory, number>>;
+  errors: number;
+  cancelled: number;
+  activeTool?: ActivityStep;
+  thinkingNow: boolean;
+  summaryText: string;
+} {
+  const list = steps ?? [];
+  const tools = list.filter((e) => e.kind === "tool");
+  const counts: Partial<Record<ActivityCategory, number>> = {};
+  for (const t of tools) {
+    const cat = t.category ?? "other";
+    counts[cat] = (counts[cat] ?? 0) + 1;
+  }
+  const errors = tools.filter((t) => t.status === "error").length;
+  const cancelled = tools.filter((t) => t.status === "cancelled").length;
+  const thinkingCount = list.filter((e) => e.kind === "thinking").length;
+  const activeTool =
+    tools.find((t) => t.status === "awaiting_permission") ??
+    [...tools].reverse().find((t) => t.status === "running" || t.status === "pending");
+  const thinkingNow = list.some((e) => e.kind === "thinking" && e.status === "running");
+
+  const zh = lang === "zh-CN";
+  const detail = ACTIVITY_CATEGORY_ORDER.filter((c) => counts[c])
+    .map((c) => `${formatActivityCategoryLabel(c, lang)} ${counts[c]}`)
+    .join(" · ");
+
+  let summaryText = "";
+  if (tools.length > 0) {
+    const countPart = zh ? `${tools.length} 步` : tools.length === 1 ? "1 step" : `${tools.length} steps`;
+    summaryText = detail ? `${countPart} · ${detail}` : countPart;
+  } else if (thinkingCount > 0) {
+    summaryText = zh ? "思考" : "Thinking";
+  } else {
+    summaryText = zh ? "无操作" : "No steps";
+  }
+  if (errors > 0) {
+    summaryText += zh ? ` · ${errors} 个失败` : ` · ${errors} failed`;
+  }
+  if (cancelled > 0) {
+    summaryText += zh ? ` · ${cancelled} 个已取消` : ` · ${cancelled} cancelled`;
+  }
+
+  return {
+    toolCount: tools.length,
+    thinkingCount,
+    counts,
+    errors,
+    cancelled,
+    activeTool,
+    thinkingNow,
+    summaryText,
+  };
+}
+
+function cloneActivitySteps(steps: ActivityStep[]): ActivityStep[] {
+  return steps.map((s) => ({ ...s }));
+}
+
+function cloneMessageBlocks(blocks: ChatMessageBlock[]): ChatMessageBlock[] {
+  return blocks.map((b) =>
+    b.kind === "activity"
+      ? { ...b, steps: cloneActivitySteps(b.steps) }
+      : { ...b },
+  );
+}
+
+function finalizeActivitySteps(
+  steps: ActivityStep[] | undefined,
+  nowMs: number,
+  terminalStatus: "done" | "error" | "cancelled" = "done",
+): ActivityStep[] | undefined {
+  if (!steps || steps.length === 0) return steps;
+  return steps.map((step) => {
+    if (step.status !== "running" && step.status !== "pending") {
+      return step;
+    }
+    return {
+      ...step,
+      status: terminalStatus,
+      durationMs:
+        step.durationMs ?? (step.startedAt ? Math.max(100, nowMs - step.startedAt) : undefined),
+    };
+  });
+}
+
+function finalizeMessageBlocks(
+  blocks: ChatMessageBlock[] | undefined,
+  nowMs: number,
+  terminalStatus: "done" | "error" | "cancelled" = "done",
+): ChatMessageBlock[] | undefined {
+  if (!blocks || blocks.length === 0) return blocks;
+  return blocks.map((b) => {
+    if (b.kind !== "activity") return b;
+    const finalized = finalizeActivitySteps(b.steps, nowMs, terminalStatus) ?? [];
+    return {
+      ...b,
+      steps: finalized,
+      durationMs:
+        b.durationMs ?? (b.startedAt ? Math.max(100, nowMs - b.startedAt) : undefined),
+    };
+  });
+}
+
+function flattenTextFromBlocks(blocks: ChatMessageBlock[]): string {
+  return blocks
+    .filter((b): b is Extract<ChatMessageBlock, { kind: "text" }> => b.kind === "text")
+    .map((b) => b.content.trim())
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+function flattenActivityStepsFromBlocks(blocks: ChatMessageBlock[]): ActivityStep[] {
+  const out: ActivityStep[] = [];
+  for (const b of blocks) {
+    if (b.kind === "activity") {
+      out.push(...cloneActivitySteps(b.steps));
+    }
+  }
+  return out;
+}
+
+function normalizePlanStepState(raw: unknown): PlanStepItem["state"] {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (s === "done" || s === "completed" || s === "complete" || s === "finished" || s === "skipped") {
+    return "completed";
+  }
+  if (s === "in_progress" || s === "in-progress" || s === "running" || s === "active" || s === "working") {
+    return "in_progress";
+  }
+  return "pending";
+}
+
+export function extractSessionPlanFromTool(
+  callId: string,
+  rawName: string,
+  rawTitle: string,
+  rawInput: unknown,
+  prevPlan?: SessionPlan,
+): SessionPlan | null {
+  const sig = `${callId} ${rawName} ${rawTitle}`.toLowerCase();
+  const isPlanSignal =
+    callId === "acp:plan" ||
+    /(?:^|\b)(update_steps|todowrite|todo_write|plan_init|plan)(?:\b|$)/.test(sig);
+  if (!isPlanSignal) return null;
+
+  let parsed: unknown = rawInput;
+  if (typeof rawInput === "string") {
+    const trimmed = rawInput.trim();
+    if (!trimmed || (trimmed[0] !== "{" && trimmed[0] !== "[")) return null;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+
+  let rawList: unknown[] | null = null;
+  let customTitle = "";
+  if (Array.isArray(parsed)) {
+    rawList = parsed;
+  } else {
+    const rec = parsed as Record<string, unknown>;
+    if (typeof rec.title === "string" && rec.title.trim()) {
+      customTitle = rec.title.trim();
+    }
+    const candidate = rec.steps ?? rec.entries ?? rec.todos ?? rec.items ?? rec.plan;
+    if (Array.isArray(candidate)) {
+      rawList = candidate;
+    }
+  }
+  if (!rawList || rawList.length === 0) return null;
+
+  const steps: PlanStepItem[] = [];
+  rawList.forEach((item, idx) => {
+    if (!item || typeof item !== "object") return;
+    const obj = item as Record<string, unknown>;
+    const text = String(obj.title ?? obj.content ?? obj.text ?? obj.task ?? obj.description ?? "").trim();
+    if (!text) return;
+    const id = String(obj.id ?? "").trim() || `plan-step-${idx + 1}`;
+    const state = normalizePlanStepState(obj.status ?? obj.state);
+    const owner = String(obj.owner ?? obj.assignee ?? "").trim() || undefined;
+    steps.push({ id, text, state, owner });
+  });
+  if (steps.length === 0) return null;
+
+  return {
+    title: customTitle || prevPlan?.title || "Execution Plan",
+    modeActive: true,
+    steps,
+  };
+}
+
+function parseLooseJSONObj(raw: unknown): Record<string, unknown> | null {
+  if (!raw) return null;
+  if (typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw === "string") {
+    const t = raw.trim();
+    if (!t.startsWith("{")) return null;
+    try {
+      const parsed = JSON.parse(t);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function classifySubAgentGroup(modelRaw: string, roleRaw: string, typeRaw: string): AgentSeat["group"] {
+  const m = modelRaw.toLowerCase();
+  const r = `${roleRaw} ${typeRaw}`.toLowerCase();
+  if (/verify|audit|review|security|qa|critic|sampler/.test(r)) {
+    return /sampler|pro\b/.test(`${r} ${m}`) ? "quality-samplers" : "verifiers";
+  }
+  if (m === "pro" || /opus|pro|o1|o3|r1|carbon|neon/.test(m)) {
+    return "quality-samplers";
+  }
+  if (m === "flash_lite" || /lite|mini|haiku|runner|test|bench/.test(`${m} ${r}`)) {
+    return "runners";
+  }
+  if (m === "flash" || /coder|build|impl|fix|dev|edit|write/.test(`${m} ${r}`)) {
+    return "coders";
+  }
+  return "observers";
+}
+
+function groupAccentForSubAgent(group: AgentSeat["group"]): string {
+  switch (group) {
+    case "coders":
+      return "#3B82F6";
+    case "runners":
+      return "#10B981";
+    case "quality-samplers":
+      return "#8B5CF6";
+    case "verifiers":
+      return "#F59E0B";
+    default:
+      return "#06B6D4";
+  }
+}
+
+function extractConversationID(text: string): string {
+  if (!text) return "";
+  const m =
+    /conversation(?:Id|_id)["']?\s*[:=]\s*["']?([A-Za-z0-9_-]{6,64})/i.exec(text) ||
+    /\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i.exec(text);
+  return m?.[1]?.trim() || "";
+}
+
+function makeShortCode(name: string): string {
+  const words = name
+    .replace(/[^A-Za-z0-9\u4e00-\u9fff]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length >= 2) {
+    return `${words[0]![0] ?? ""}${words[1]![0] ?? ""}`.toUpperCase();
+  }
+  return name.trim().slice(0, 2).toUpperCase() || "SA";
+}
+
+export const NON_SUBAGENT_TOOL_NAMES = new Set([
+  "execute",
+  "exec",
+  "bash",
+  "shell",
+  "run_command",
+  "command",
+  "terminal",
+  "read",
+  "read_file",
+  "view_file",
+  "edit",
+  "edit_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "write",
+  "write_file",
+  "write_to_file",
+  "grep",
+  "grep_search",
+  "glob",
+  "find",
+  "find_by_name",
+  "search",
+  "list",
+  "list_dir",
+  "fetch",
+  "http",
+  "browser",
+  "delete",
+]);
+
+const SUBAGENT_INVOKE_TOKENS = new Set([
+  "invoke_subagent",
+  "subagent",
+  "task",
+  "run_workflow",
+  "swarm",
+  "spawn_agent",
+]);
+
+export function formatAgentMentionHandle(rawName: string): string {
+  const cleaned = (rawName || "")
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/[^A-Za-z0-9_\u4e00-\u9fff-]+/g, "")
+    .trim();
+  if (cleaned) return cleaned.slice(0, 32);
+  const fallback = (rawName || "").replace(/[^A-Za-z0-9_\u4e00-\u9fff-]+/g, "").trim();
+  return (fallback || "Agent").slice(0, 32);
+}
+
+function isSuspiciousCommandName(name: string): boolean {
+  const trimmed = (name || "").trim();
+  if (!trimmed || trimmed.length > 48) return true;
+  if (/[|;"'\\/$=`<>]/.test(trimmed)) return true;
+  if (/^(get-childitem|set-location|select-string|git\s+|go\s+|npm\s+|powershell|cmd\s+)/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+type PersonaLineage =
+  | "google"
+  | "openai"
+  | "anthropic"
+  | "xai"
+  | "hunyuan"
+  | "deepseek"
+  | "kimi"
+  | "glm"
+  | "qwen"
+  | "seed"
+  | "minimax"
+  | "llama"
+  | "mistral"
+  | "perplexity"
+  | "wenxin"
+  | "doubao";
+
+const PERSONA_CLOSEUP_ASSET: Record<PersonaLineage, string> = {
+  google: "./image/iris_closeup.png",
+  openai: "./image/gpt_closeup.png",
+  anthropic: "./image/claude_closeup.png",
+  xai: "./image/grok_closeup.png",
+  hunyuan: "./image/hunyuan_closeup.png",
+  deepseek: "./image/deepseek_closeup.png",
+  kimi: "./image/kimi_closeup.png",
+  glm: "./image/glm_closeup.png",
+  qwen: "./image/qwen_closeup.png",
+  seed: "./image/seed_closeup.png",
+  minimax: "./image/minimax_closeup.png",
+  llama: "./image/llama_closeup.png",
+  mistral: "./image/mistral_closeup.png",
+  perplexity: "./image/perplexity_closeup.png",
+  wenxin: "./image/wenxin_closeup.png",
+  doubao: "./image/doubao_closeup.png",
+};
+
+const PERSONA_AAF_PACK_MATCHER: Record<PersonaLineage, RegExp> = {
+  google: /iris|gemini|google/i,
+  openai: /gpt|openai|codex/i,
+  anthropic: /claude|anthropic/i,
+  xai: /grok|xai/i,
+  hunyuan: /hunyuan|混元|tencent/i,
+  deepseek: /deepseek/i,
+  kimi: /kimi|moonshot/i,
+  glm: /glm|zhipu|chatglm/i,
+  qwen: /qwen|tongyi|千问|通义/i,
+  seed: /\bseed\b|seed-/i,
+  minimax: /minimax/i,
+  llama: /(^|[-_\s])llama/i,
+  mistral: /mistral|codestral|devstral/i,
+  perplexity: /perplexity|sonar/i,
+  wenxin: /wenxin|ernie|文心/i,
+  doubao: /doubao|豆包/i,
+};
+
+function detectPersonaLineage(effective: string): PersonaLineage | null {
+  // Stage 1: Explicit model family tokens (wins over generic BYOK gateway prefixes such as "openai-compatible:deepseek-r1").
+  if (/(^|[:/._\s-])hunyuan(?=$|[:/._\s\d-])|hunyuan-|混元/.test(effective)) return "hunyuan";
+  if (/(^|[:/._\s-])deepseek(?=$|[:/._\s\d-])|deepseek-/.test(effective)) return "deepseek";
+  if (/(^|[:/._\s-])kimi(?=$|[:/._\s\d-])|kimi-/.test(effective)) return "kimi";
+  if (/(^|[:/._\s-])(glm\d*|chatglm\d*)(?=$|[:/._\s-])|glm-/.test(effective)) return "glm";
+  if (/(^|[:/._\s-])(qwen[\d.]*|qwq|qvq)(?=$|[:/._\s-])|qwen-|通义|千问/.test(effective)) return "qwen";
+  if (/(^|[:/._\s-])seed(?=$|[:/._\s\d-])|seed-/.test(effective)) return "seed";
+  if (/(^|[:/._\s-])(minimax|abab[\d.]*)(?=$|[:/._\s-])|minimax-/.test(effective)) return "minimax";
+  if (/(^|[:/._\s-])(llama[\d.]*|meta-llama)(?=$|[:/._\s-])|llama-/.test(effective)) return "llama";
+  if (/(^|[:/._\s-])(mistral|mixtral|codestral|devstral|pixtral|magistral)(?=$|[:/._\s\d-])|mistral-/.test(effective)) return "mistral";
+  if (/(^|[:/._\s-])(perplexity|sonar)(?=$|[:/._\s-])|sonar-/.test(effective)) return "perplexity";
+  if (/(^|[:/._\s-])(ernie[\d.]*|wenxin)(?=$|[:/._\s-])|ernie-|文心/.test(effective)) return "wenxin";
+  if (/(^|[:/._\s-])doubao(?=$|[:/._\s-])|doubao-|豆包/.test(effective)) return "doubao";
+  if (/(^|[:/._\s-])(claude[\d.]*|sonnet|opus|haiku)(?=$|[:/._\s-])|claude-/.test(effective)) return "anthropic";
+  if (/(^|[:/._\s-])grok[\d.]*(?=$|[:/._\s-])|grok-/.test(effective)) return "xai";
+  if (/(^|[:/._\s-])(gpt[\d.]*|o[134](?=$|[:/._\s-])|codex|astra|chatgpt)(?=$|[:/._\s-])|gpt-/.test(effective)) return "openai";
+  if (/(^|[:/._\s-])(gemini[\d.]*|iris|carbon|neon|helium|hydrogen)(?=$|[:/._\s-])|gemini-/.test(effective)) return "google";
+
+  // Stage 2: Provider / vendor fallback when the model name itself carries no family prefix.
+  if (/(^|[:/._\s-])tencent(?=$|[:/._\s-])/.test(effective)) return "hunyuan";
+  if (/(^|[:/._\s-])moonshot(?=$|[:/._\s-])/.test(effective)) return "kimi";
+  if (/(^|[:/._\s-])(zhipu|z-ai|zai)(?=$|[:/._\s-])/.test(effective)) return "glm";
+  if (/(^|[:/._\s-])(alibaba|dashscope|tongyi)(?=$|[:/._\s-])/.test(effective)) return "qwen";
+  if (/(^|[:/._\s-])baidu(?=$|[:/._\s-])/.test(effective)) return "wenxin";
+  if (/(^|[:/._\s-])(bytedance|volcengine)(?=$|[:/._\s-])/.test(effective)) return "doubao";
+  if (/(^|[:/._\s-])anthropic(?=$|[:/._\s-])/.test(effective)) return "anthropic";
+  if (/(^|[:/._\s-])xai(?=$|[:/._\s-])/.test(effective)) return "xai";
+  if (/(^|[:/._\s-])openai(?=$|[:/._\s-])/.test(effective)) return "openai";
+  if (/(^|[:/._\s-])(antigravity|google)(?=$|[:/._\s-])/.test(effective)) return "google";
+  return null;
+}
+
+export function resolveProviderPersonaAvatar(
+  modelId: string,
+  effectiveMainModel?: string,
+  installedAafPacks?: AafInstalledPackDTO[],
+): string {
+  const raw = (modelId || "").trim();
+  const lowerRaw = raw.toLowerCase();
+  const isBareTierOrFusion =
+    !raw ||
+    lowerRaw === "fusion" ||
+    lowerRaw === "inherit" ||
+    lowerRaw === "pro" ||
+    lowerRaw === "flash" ||
+    lowerRaw === "flash_lite" ||
+    lowerRaw === "flash-lite" ||
+    lowerRaw === "l1" ||
+    lowerRaw === "l2" ||
+    lowerRaw === "l3";
+  const effective = (isBareTierOrFusion ? (effectiveMainModel || raw) : raw).trim().toLowerCase();
+  if (!effective) return "";
+
+  const lineage = detectPersonaLineage(effective);
+  if (!lineage) return "";
+
+  // Tier 1: Installed local AAF avatar packs (/aaf-pack/<packId>/avatar).
+  if (installedAafPacks && installedAafPacks.length > 0) {
+    const rx = PERSONA_AAF_PACK_MATCHER[lineage];
+    const hit = installedAafPacks.find(
+      (p) => Boolean(p.avatarUrl) && (rx.test(p.id) || rx.test(p.name)),
+    );
+    if (hit?.avatarUrl) {
+      return hit.avatarUrl;
+    }
+  }
+
+  // Tier 2: Built-in canonical AI-tan close-up portraits matching iris_closeup.png art style & orientation.
+  return PERSONA_CLOSEUP_ASSET[lineage];
+}
+
+function upsertRuntimeSubAgentFromTool(
+  prevAgents: AgentSeat[] | undefined,
+  params: {
+    callId: string;
+    rawName: string;
+    rawTitle: string;
+    rawInput: unknown;
+    rawOutput: unknown;
+    status: ActivityStep["status"];
+    clock: string;
+    fallbackModel: string;
+    historical?: boolean;
+  },
+): AgentSeat[] | undefined {
+  const seatId = `sub-${params.callId}`;
+  const hasExistingSeat = Boolean(prevAgents?.some((a) => a.id === seatId));
+  const normName = (params.rawName || "").trim().toLowerCase();
+  const titleTrim = (params.rawTitle || "").trim();
+  const runToken = /^run\s+([a-z0-9_.:/-]+)/i.exec(titleTrim)?.[1]?.toLowerCase() ?? "";
+
+  // Never misclassify shell commands or file/search tools whose command text happens to mention "subagent"/"task"/"swarm".
+  if (!hasExistingSeat && NON_SUBAGENT_TOOL_NAMES.has(normName)) {
+    return prevAgents;
+  }
+
+  const isInvoke = SUBAGENT_INVOKE_TOKENS.has(normName) || SUBAGENT_INVOKE_TOKENS.has(runToken);
+  const isSend = normName === "send_message" || runToken === "send_message";
+  const isManage = normName === "manage_subagents" || runToken === "manage_subagents";
+  if (!isInvoke && !isSend && !isManage && !hasExistingSeat) {
+    return prevAgents;
+  }
+
+  const inputObj = parseLooseJSONObj(params.rawInput);
+  const outputObj = parseLooseJSONObj(params.rawOutput);
+  const outputStr =
+    typeof params.rawOutput === "string"
+      ? params.rawOutput.trim()
+      : outputObj
+        ? JSON.stringify(outputObj)
+        : "";
+  const convId =
+    String(outputObj?.conversationId ?? outputObj?.conversation_id ?? "").trim() ||
+    extractConversationID(outputStr);
+
+  if (isInvoke && !hasExistingSeat) {
+    const hasSubagentKeys = Boolean(
+      inputObj &&
+        (inputObj.Role !== undefined ||
+          inputObj.role !== undefined ||
+          inputObj.Prompt !== undefined ||
+          inputObj.prompt !== undefined ||
+          inputObj.TypeName !== undefined ||
+          inputObj.typeName !== undefined ||
+          inputObj.subagent_type !== undefined ||
+          inputObj.Script !== undefined ||
+          inputObj.script !== undefined ||
+          inputObj.brief !== undefined ||
+          inputObj.Brief !== undefined ||
+          inputObj.action !== undefined ||
+          inputObj.Action !== undefined ||
+          inputObj.tasks !== undefined),
+    );
+    if (!hasSubagentKeys && !convId) {
+      return prevAgents;
+    }
+  }
+
+  // Drop any legacy polluted seats whose name looks like a raw shell command.
+  const list = [...(prevAgents ?? [])].filter((a) => !isSuspiciousCommandName(a.name));
+
+  if (isManage && inputObj) {
+    const action = String(inputObj.Action ?? inputObj.action ?? "").toLowerCase();
+    if (action === "kill_all" || action === "kill") {
+      const targetIds = Array.isArray(inputObj.ConversationIds ?? inputObj.conversationIds)
+        ? new Set(
+            ((inputObj.ConversationIds ?? inputObj.conversationIds) as unknown[]).map((v) =>
+              String(v ?? "").trim(),
+            ),
+          )
+        : null;
+      return list.map((ag) => {
+        if (action === "kill_all" || (targetIds && ag.conversationId && targetIds.has(ag.conversationId))) {
+          const steps: AgentTraceStep[] = [
+            ...(ag.steps ?? []),
+            {
+              id: `step-${params.callId}-kill`,
+              time: params.clock,
+              kind: "output",
+              label: "Stopped",
+              detail: action === "kill_all" ? "Stopped by coordinator" : "Terminated cleanly",
+            },
+          ];
+          return { ...ag, status: "idle", activity: "Completed", steps: steps.slice(-12) };
+        }
+        return ag;
+      });
+    }
+    return prevAgents;
+  }
+
+  if (isSend && inputObj) {
+    const recipient = String(inputObj.Recipient ?? inputObj.recipient ?? "").trim();
+    const msgBody = String(inputObj.Message ?? inputObj.message ?? "").trim();
+    if (!recipient) return prevAgents;
+    const idx = list.findIndex((a) => a.conversationId === recipient || a.id === `sub-${recipient}`);
+    if (idx < 0) return prevAgents;
+    const existing = list[idx]!;
+    const step: AgentTraceStep = {
+      id: `msg-${params.callId}`,
+      time: params.clock,
+      kind: "tool",
+      label: "Message dispatched",
+      detail: msgBody.slice(0, 260) || "Follow-up instruction sent",
+    };
+    const nextSteps = [...(existing.steps ?? []).filter((st) => st.id !== step.id), step].slice(-12);
+    list[idx] = {
+      ...existing,
+      status: params.historical ? "idle" : params.status === "error" ? "error" : "running",
+      activity: msgBody ? msgBody.slice(0, 72) : existing.activity,
+      steps: nextSteps,
+    };
+    return list;
+  }
+
+  const roleName = String(
+    inputObj?.Role ??
+      inputObj?.role ??
+      inputObj?.name ??
+      inputObj?.Name ??
+      inputObj?.subagent_type ??
+      inputObj?.TypeName ??
+      "",
+  ).trim();
+  const typeName = String(inputObj?.TypeName ?? inputObj?.typeName ?? inputObj?.subagent_type ?? "").trim();
+  const promptBrief = String(
+    inputObj?.Prompt ??
+      inputObj?.prompt ??
+      inputObj?.brief ??
+      inputObj?.Brief ??
+      inputObj?.Description ??
+      inputObj?.description ??
+      "",
+  ).trim();
+  const rawModel = String(inputObj?.Model ?? inputObj?.model ?? "").trim();
+
+  const candidateTitleName =
+    titleTrim && !/^(run\s+)?(invoke_subagent|task|swarm|run_workflow|tool)$/i.test(titleTrim)
+      ? titleTrim.replace(/^(?:Run|Sub-Agent)\s+/i, "").trim()
+      : "";
+  const safeTitleName = !isSuspiciousCommandName(candidateTitleName) ? candidateTitleName : "";
+  const initialDisplayName =
+    (!isSuspiciousCommandName(roleName) ? roleName : "") ||
+    safeTitleName ||
+    (typeName ? `${typeName} Agent` : "Sub-Agent");
+  const inferredGroup = classifySubAgentGroup(rawModel || params.fallbackModel, initialDisplayName, typeName);
+
+  // Match exact callId / conversationId first; otherwise reuse an idle historical slot in the same group so Team stays compact.
+  let existingIdx = list.findIndex(
+    (a) => a.id === seatId || (convId && a.conversationId === convId),
+  );
+  if (existingIdx < 0 && !params.historical) {
+    existingIdx = list.findIndex((a) => a.group === inferredGroup && a.status === "idle");
+  }
+  const prev = existingIdx >= 0 ? list[existingIdx]! : undefined;
+  const resolvedModel = rawModel
+    ? rawModel.toLowerCase() === "inherit"
+      ? formatTelemetryModelName(params.fallbackModel) || params.fallbackModel || "inherit"
+      : rawModel
+    : prev?.model || formatTelemetryModelName(params.fallbackModel) || params.fallbackModel || "inherit";
+
+  const displayName =
+    (!isSuspiciousCommandName(roleName) ? roleName : "") ||
+    prev?.name ||
+    safeTitleName ||
+    (typeName ? `${typeName} Agent` : "Sub-Agent");
+  const group = prev?.group || inferredGroup;
+  const accent = groupAccentForSubAgent(group);
+
+  // invoke_subagent is asynchronous: returning a conversationId means the subagent was launched in background,
+  // so keep its Team seat in "running" until turn completion/kill/error.
+  const isAsyncSpawn =
+    normName === "invoke_subagent" ||
+    runToken === "invoke_subagent" ||
+    normName === "swarm" ||
+    runToken === "swarm" ||
+    Boolean(convId);
+  let nextStatus: AgentSeat["status"];
+  if (params.historical) {
+    nextStatus = params.status === "error" ? "error" : "idle";
+  } else if (params.status === "error") {
+    nextStatus = "error";
+  } else if (params.status === "cancelled") {
+    nextStatus = "idle";
+  } else if (params.status === "done") {
+    nextStatus = isAsyncSpawn ? "running" : "idle";
+  } else {
+    nextStatus = "running";
+  }
+
+  const nextSteps: AgentTraceStep[] = [...(prev?.steps ?? [])];
+  const launchStepId = `launch-${params.callId}`;
+  if (promptBrief && !nextSteps.some((st) => st.id === launchStepId)) {
+    nextSteps.push({
+      id: launchStepId,
+      time: params.clock,
+      kind: "thought",
+      label: typeName ? `Assigned · ${typeName}` : "Task Assigned",
+      detail: promptBrief.slice(0, 360),
+    });
+  }
+  if (outputStr) {
+    const outStepId = `out-${params.callId}`;
+    const outStep: AgentTraceStep = {
+      id: outStepId,
+      time: params.clock,
+      kind: params.status === "error" ? "error" : isAsyncSpawn ? "tool" : "output",
+      label:
+        params.status === "error"
+          ? "Sub-Agent Error"
+          : isAsyncSpawn
+            ? convId
+              ? `Running · ${convId.slice(0, 8)}`
+              : "Dispatched in background"
+            : "Completed Result",
+      detail: outputStr.slice(0, 360),
+    };
+    const outIdx = nextSteps.findIndex((st) => st.id === outStepId);
+    if (outIdx >= 0) nextSteps[outIdx] = outStep;
+    else nextSteps.push(outStep);
+  }
+
+  const activityLine =
+    params.status === "error"
+      ? outputStr.slice(0, 72) || "Execution error"
+      : promptBrief
+        ? promptBrief.replace(/\s+/g, " ").slice(0, 76)
+        : prev?.activity || (nextStatus === "running" ? "Running sub-task..." : "Completed");
+
+  const resolvedAvatar = resolveProviderPersonaAvatar(resolvedModel, params.fallbackModel);
+  const updated: AgentSeat = {
+    id: prev?.id || seatId,
+    group,
+    name: displayName,
+    mentionHandle: formatAgentMentionHandle(displayName),
+    shortCode: makeShortCode(displayName),
+    roleLabel: typeName || prev?.roleLabel || "Sub-Agent",
+    status: nextStatus,
+    activity: activityLine,
+    model: resolvedModel,
+    tokensUsed: prev?.tokensUsed ?? 0,
+    brief: promptBrief || prev?.brief || activityLine,
+    conversationId: convId || prev?.conversationId,
+    steps: nextSteps.slice(-12),
+    pack: {
+      ...(prev?.pack ?? {
+        id: `pack-${seatId}`,
+        name: displayName,
+        author: "Runtime Sub-Agent",
+        accent,
+        framing: "half-body" as const,
+        alphaBackground: true,
+        avatarUrl: resolvedAvatar,
+        stageUrl: "",
+        stageKind: "image" as const,
+        motionLabel: nextStatus === "running" ? "Working" : "Standby",
+      }),
+      name: displayName,
+      avatarUrl: prev?.pack?.avatarUrl || resolvedAvatar,
+      motionLabel: nextStatus === "running" ? "Working" : "Standby",
+    },
+  };
+
+  if (existingIdx >= 0) {
+    list[existingIdx] = updated;
+  } else {
+    list.push(updated);
+  }
+  return list;
+}
+
+function settleRuntimeAgents(
+  agents: AgentSeat[] | undefined,
+  terminal: "idle" | "error",
+): AgentSeat[] | undefined {
+  if (!agents || agents.length === 0) return agents;
+  let changed = false;
+  const next = agents.map((ag) => {
+    if (ag.status !== "running" && ag.status !== "asking") return ag;
+    changed = true;
+    return {
+      ...ag,
+      status: terminal,
+      pack: { ...ag.pack, motionLabel: terminal === "error" ? "Error" : "Standby" },
+    };
+  });
+  return changed ? next : agents;
 }
 
 function mapWindowTurnsToMessages(
@@ -1376,18 +2588,39 @@ function mapWindowTurnsToMessages(
   turns: WindowTurnDTO[],
   defaultModel: string,
   avatarUrl: string,
-): { messages: ChatMessage[]; activeGoal: { text: string; updatedAt?: string } | null } {
+): {
+  messages: ChatMessage[];
+  activeGoal: { text: string; updatedAt?: string } | null;
+  plan?: SessionPlan;
+  runtimeAgents?: AgentSeat[];
+} {
   const out: ChatMessage[] = [];
   let activeGoal: { text: string; updatedAt?: string } | null = null;
+  let latestPlan: SessionPlan | undefined;
+  let runtimeAgents: AgentSeat[] | undefined;
   for (const turn of turns) {
     const ts = formatClock(turn.createdAt);
-    const userText = (turn.userBlocks ?? [])
+    const userBlocks = turn.userBlocks ?? [];
+    const userText = userBlocks
+      .filter((b) => b.kind !== "image")
       .map((b) => b.text || "")
       .filter(Boolean)
       .join("\n");
+    const userAttachments = userBlocks
+      .filter((b) => b.kind === "image" && Boolean(b.dataUrl))
+      .map((b, idx) => {
+        const mime = b.mimeType || "image/png";
+        const ext = mime.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "png";
+        return {
+          name: `image-${idx + 1}.${ext}`,
+          sizeLabel: "image",
+          mimeType: mime,
+          dataUrl: b.dataUrl,
+        };
+      });
     const blocks = turn.assistantBlocks ?? [];
     const hasAssistantReply = blocks.some((b) => (b.text || "").trim().length > 0);
-    if (userText) {
+    if (userText || userAttachments.length > 0) {
       const parsedGoal = parseGoalCommand(userText);
       if (parsedGoal.isGoal && parsedGoal.goalText && !hasAssistantReply) {
         activeGoal = { text: parsedGoal.goalText, updatedAt: ts };
@@ -1408,45 +2641,226 @@ function mapWindowTurnsToMessages(
             : "active"
           : undefined,
         content: parsedGoal.isGoal ? parsedGoal.goalText || userText : userText,
+        attachments: userAttachments.length > 0 ? userAttachments : undefined,
       });
     }
-    let lastToolIdx = -1;
-    for (let i = 0; i < blocks.length; i++) {
-      const k = (blocks[i].kind || "").toLowerCase();
-      if (k.includes("tool")) lastToolIdx = i;
-    }
     const thoughtLines: string[] = [];
-    const finalTextParts: string[] = [];
-    const preToolTexts: string[] = [];
+    const msgBlocks: ChatMessageBlock[] = [];
+    const pushActivityStep = (step: ActivityStep, idx: number) => {
+      const tail = msgBlocks[msgBlocks.length - 1];
+      if (tail && tail.kind === "activity") {
+        tail.steps.push(step);
+      } else {
+        msgBlocks.push({
+          id: `${sid}-t${turn.turnSeq}-act-${idx}`,
+          kind: "activity",
+          steps: [step],
+        });
+      }
+    };
+    const pushTextBlock = (text: string, idx: number) => {
+      const clean = text.trim();
+      if (!clean) return;
+      const tail = msgBlocks[msgBlocks.length - 1];
+      if (tail && tail.kind === "text") {
+        tail.content = `${tail.content}\n\n${clean}`;
+      } else {
+        msgBlocks.push({
+          id: `${sid}-t${turn.turnSeq}-txt-${idx}`,
+          kind: "text",
+          content: clean,
+        });
+      }
+    };
     for (let i = 0; i < blocks.length; i++) {
       const b = blocks[i];
       const k = (b.kind || "").toLowerCase();
       const txt = (b.text || "").trim();
-      if (!txt) continue;
       if (k === "reasoning" || k === "thought" || k === "thinking") {
+        if (!txt) continue;
         thoughtLines.push(txt);
-      } else if (k.includes("tool")) {
-        thoughtLines.push(txt);
-      } else {
-        const split = splitInlineThinkTags(txt);
-        if (split.thoughts.length > 0) thoughtLines.push(...split.thoughts);
-        if (split.visible) {
-          if (lastToolIdx >= 0 && i < lastToolIdx) {
-            preToolTexts.push(split.visible);
-            thoughtLines.push(split.visible);
-          } else {
-            finalTextParts.push(split.visible);
+        pushActivityStep(
+          {
+            id: `${sid}-t${turn.turnSeq}-think-${i}`,
+            kind: "thinking",
+            title: "",
+            status: "done",
+            text: txt,
+          },
+          i,
+        );
+      } else if (k === "tool_result") {
+        const rawToolName = (b.toolName || "").trim();
+        const callId = (b.callId || "").trim();
+        const stepStatus: ActivityStep["status"] = b.isError ? "error" : "done";
+        const formattedOutput = formatActivityPayload(txt);
+        let matchedStep: ActivityStep | null = null;
+        if (callId) {
+          for (let bi = msgBlocks.length - 1; bi >= 0 && !matchedStep; bi--) {
+            const blk = msgBlocks[bi];
+            if (blk.kind !== "activity") continue;
+            for (let si = blk.steps.length - 1; si >= 0; si--) {
+              const st = blk.steps[si];
+              if (st.kind === "tool" && st.id === callId) {
+                matchedStep = st;
+                break;
+              }
+            }
           }
         }
+        if (!matchedStep && rawToolName) {
+          for (let bi = msgBlocks.length - 1; bi >= 0 && !matchedStep; bi--) {
+            const blk = msgBlocks[bi];
+            if (blk.kind !== "activity") continue;
+            for (let si = blk.steps.length - 1; si >= 0; si--) {
+              const st = blk.steps[si];
+              if (st.kind === "tool" && !st.output && st.name === rawToolName) {
+                matchedStep = st;
+                break;
+              }
+            }
+          }
+        }
+        if (matchedStep) {
+          if (formattedOutput) matchedStep.output = formattedOutput;
+          matchedStep.status = stepStatus;
+          runtimeAgents = upsertRuntimeSubAgentFromTool(runtimeAgents, {
+            callId: matchedStep.id,
+            rawName: matchedStep.name || rawToolName,
+            rawTitle: matchedStep.title || rawToolName || "Tool",
+            rawInput: matchedStep.input,
+            rawOutput: txt,
+            status: stepStatus,
+            clock: ts,
+            fallbackModel: turn.modelId || defaultModel,
+            historical: true,
+          });
+        } else {
+          const rawTitle = rawToolName || "Tool";
+          const classified = classifyToolActivity(rawToolName, rawTitle);
+          runtimeAgents = upsertRuntimeSubAgentFromTool(runtimeAgents, {
+            callId: callId || `${sid}-t${turn.turnSeq}-tool-${i}`,
+            rawName: rawToolName,
+            rawTitle,
+            rawInput: undefined,
+            rawOutput: txt,
+            status: stepStatus,
+            clock: ts,
+            fallbackModel: turn.modelId || defaultModel,
+            historical: true,
+          });
+          if (txt) thoughtLines.push(txt);
+          pushActivityStep(
+            {
+              id: callId || `${sid}-t${turn.turnSeq}-tool-${i}`,
+              kind: "tool",
+              category: classified.category,
+              name: classified.name,
+              title: classified.title,
+              status: stepStatus,
+              output: formattedOutput || undefined,
+            },
+            i,
+          );
+        }
+      } else if (k.includes("tool")) {
+        const rawToolName = (b.toolName || "").trim();
+        const parsedArgsObj = parseLooseJSONObj(b.args);
+        const argDerivedTitle = parsedArgsObj
+          ? String(
+              parsedArgsObj._title ??
+                parsedArgsObj.title ??
+                parsedArgsObj.Path ??
+                parsedArgsObj.path ??
+                parsedArgsObj.CommandLine ??
+                parsedArgsObj.command ??
+                parsedArgsObj.query ??
+                parsedArgsObj.pattern ??
+                "",
+            ).trim()
+          : "";
+        const rawTitle = txt || argDerivedTitle || rawToolName || "Tool";
+        const parsedPlan = extractSessionPlanFromTool(
+          b.callId || "",
+          rawToolName,
+          rawTitle,
+          b.args,
+          latestPlan,
+        );
+        if (parsedPlan) {
+          latestPlan = parsedPlan;
+        }
+        runtimeAgents = upsertRuntimeSubAgentFromTool(runtimeAgents, {
+          callId: b.callId || `${sid}-t${turn.turnSeq}-tool-${i}`,
+          rawName: rawToolName,
+          rawTitle,
+          rawInput: b.args,
+          rawOutput: txt,
+          status: b.isError ? "error" : "done",
+          clock: ts,
+          fallbackModel: turn.modelId || defaultModel,
+          historical: true,
+        });
+        const classified = classifyToolActivity(rawToolName, rawTitle);
+        // Hide internal _title-only wrapper when formatting display Input so collapsed details stay clean.
+        let displayArgsSource: unknown = b.args;
+        if (parsedArgsObj && "_title" in parsedArgsObj) {
+          const restKeys = Object.keys(parsedArgsObj).filter((key) => key !== "_title");
+          if (restKeys.length === 0) {
+            displayArgsSource = undefined;
+          } else {
+            const stripped: Record<string, unknown> = {};
+            for (const key of restKeys) stripped[key] = parsedArgsObj[key];
+            displayArgsSource = stripped;
+          }
+        }
+        const formattedInput = formatActivityPayload(displayArgsSource);
+        if (txt) thoughtLines.push(txt);
+        else if (rawTitle && rawTitle !== rawToolName) thoughtLines.push(`↳ ${rawTitle}`);
+        else if (rawToolName) thoughtLines.push(`↳ ${rawToolName}`);
+        pushActivityStep(
+          {
+            id: b.callId || `${sid}-t${turn.turnSeq}-tool-${i}`,
+            kind: "tool",
+            category: classified.category,
+            name: classified.name,
+            title: classified.title,
+            status: b.isError ? "error" : "done",
+            input: formattedInput || undefined,
+          },
+          i,
+        );
+      } else {
+        if (!txt) continue;
+        const segs = parseInlineThinkSegments(txt);
+        let sawThought = false;
+        segs.forEach((seg, sIdx) => {
+          if (seg.kind === "thought") {
+            sawThought = true;
+            if (!seg.content) return;
+            thoughtLines.push(seg.content);
+            pushActivityStep(
+              {
+                id: `${sid}-t${turn.turnSeq}-ithink-${i}-${sIdx}`,
+                kind: "thinking",
+                title: "",
+                status: "done",
+                text: seg.content,
+              },
+              i,
+            );
+          } else {
+            const cleaned = sawThought ? seg.content.replace(/^\s+/, "") : seg.content;
+            if (cleaned.trim()) {
+              pushTextBlock(cleaned, i * 100 + sIdx);
+            }
+          }
+        });
       }
     }
-    const assistantText =
-      finalTextParts.length > 0
-        ? finalTextParts.join("\n\n")
-        : preToolTexts.length > 0
-          ? preToolTexts[preToolTexts.length - 1]
-          : "";
-    if (assistantText || thoughtLines.length > 0) {
+    const assistantText = flattenTextFromBlocks(msgBlocks);
+    const flatSteps = flattenActivityStepsFromBlocks(msgBlocks);
+    if (assistantText || thoughtLines.length > 0 || flatSteps.length > 0) {
       out.push({
         id: `${sid}-t${turn.turnSeq}-a`,
         role: "assistant",
@@ -1457,12 +2871,14 @@ function mapWindowTurnsToMessages(
         deliveryState: "delivered",
         backendConfirmed: true,
         thoughtTrace: thoughtLines.length > 0 ? thoughtLines : undefined,
+        activitySteps: flatSteps.length > 0 ? flatSteps : undefined,
+        blocks: msgBlocks.length > 0 ? msgBlocks : undefined,
         content: assistantText,
         tokens: turn.usage?.OutputTokens ?? 0,
       });
     }
   }
-  return { messages: out, activeGoal };
+  return { messages: out, activeGoal, plan: latestPlan, runtimeAgents };
 }
 
 export function mapGoSessionCatalog(
@@ -1470,6 +2886,7 @@ export function mapGoSessionCatalog(
   order: number,
   projectNameById: Map<string, string>,
   existing?: SessionRecord,
+  defaultPermissionMode: PermissionMode = "auto",
 ): SessionRecord {
   const projectId = (cat.projectId || existing?.projectId || "").trim();
   const projName =
@@ -1490,7 +2907,9 @@ export function mapGoSessionCatalog(
     turnCount: cat.turnCount ?? existing?.turnCount ?? 0,
     model,
     effort,
-    permissionMode: existing?.permissionMode ?? "auto",
+    permissionMode: cat.permissionMode
+      ? mapDefaultPermissionToMode(cat.permissionMode)
+      : existing?.permissionMode ?? defaultPermissionMode,
     runState,
     updatedAgo: formatRelativeAgo(cat.updatedAt),
     updatedOrder: order,
@@ -1525,12 +2944,14 @@ export function mapGoSessionDetail(
   projectNameById: Map<string, string>,
   avatarUrl: string,
   existing?: SessionRecord,
+  defaultPermissionMode: PermissionMode = "auto",
 ): SessionRecord {
   const base = mapGoSessionCatalog(
     detail.catalog,
     existing?.updatedOrder ?? 0,
     projectNameById,
     existing,
+    defaultPermissionMode,
   );
   const hydrated = mapWindowTurnsToMessages(
     detail.catalog.id,
@@ -1538,7 +2959,111 @@ export function mapGoSessionDetail(
     base.model,
     avatarUrl,
   );
-  const messages = hydrated.messages;
+  const messages = [...hydrated.messages];
+  let preservedInflight = false;
+  if (detail.pendingTurn?.turn) {
+    const pt = detail.pendingTurn;
+    const ptHydrated = mapWindowTurnsToMessages(
+      `${detail.catalog.id}-hot`,
+      [pt.turn],
+      pt.turn.modelId || base.model,
+      avatarUrl,
+    );
+    const isCancelled = (pt.turn.status || "").toLowerCase() === "cancelled";
+    for (const pm of ptHydrated.messages) {
+      if (pm.role === "user") {
+        messages.push({ ...pm, deliveryState: "failed", backendConfirmed: false });
+      } else {
+        messages.push({ ...pm, deliveryState: "failed", failed: true, backendConfirmed: false });
+      }
+    }
+    messages.push({
+      id: `pending-${detail.catalog.id}-t${pt.turn.turnSeq}`,
+      role: "assistant",
+      authorName: "Iris",
+      modelName: pt.turn.modelId || base.model,
+      avatarUrl,
+      timestamp: formatClock(pt.turn.createdAt),
+      deliveryState: "failed",
+      failed: true,
+      content: "",
+      specialCard: {
+        kind: "error",
+        code: isCancelled ? "ERR_TURN_CANCELLED" : "ERR_SESSION_RUNTIME",
+        title: isCancelled ? "Turn Interrupted" : "Turn Failed",
+        body:
+          (pt.turn.errorText || "").trim() ||
+          (isCancelled
+            ? "This turn was interrupted before completion. Retry in place below."
+            : "This turn failed before completion. Retry in place below."),
+        hasAttachments: pt.hasAttachments,
+        canRetryText: pt.canRetryText,
+        pendingTurn: true,
+      },
+    });
+  } else {
+    // Preserve any live uncommitted in-flight turn (user bubble + streaming assistant/interaction bubbles)
+    // whenever Session.Open runs mid-turn so clicking tabs, switching sessions, or toggling PRO mode
+    // can NEVER swallow the in-flight user message or live streaming steps.
+    const existingMsgs = existing?.messages ?? [];
+    let lastUserIdx = -1;
+    for (let i = existingMsgs.length - 1; i >= 0; i--) {
+      if (existingMsgs[i].role === "user") {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx >= 0) {
+      const lastUser = existingMsgs[lastUserIdx]!;
+      const afterLastUser = existingMsgs.slice(lastUserIdx + 1);
+      const hasLiveTail =
+        lastUser.deliveryState === "sending" ||
+        afterLastUser.some(
+          (m) =>
+            m.streaming ||
+            m.id.startsWith("stream-") ||
+            m.id.startsWith("interact-"),
+        );
+      const isOptimisticUser =
+        lastUser.id.startsWith("u-") ||
+        lastUser.id.includes("-hot-") ||
+        lastUser.deliveryState === "sending";
+      const backendInflight =
+        Boolean(detail.activeTurn) ||
+        base.runState === "working" ||
+        base.runState === "asking";
+      const detailDidNotCommitNewerTurn =
+        (detail.catalog.turnCount ?? 0) <= (existing?.turnCount ?? 0);
+      const shouldPreserveExistingTail =
+        (backendInflight && (isOptimisticUser || hasLiveTail)) ||
+        (!backendInflight &&
+          detailDidNotCommitNewerTurn &&
+          (lastUser.deliveryState === "sending" ||
+            afterLastUser.some((m) => Boolean(m.streaming))));
+      if (shouldPreserveExistingTail) {
+        messages.push(...existingMsgs.slice(lastUserIdx));
+        preservedInflight = true;
+      }
+    }
+    // Fallback when frontend had no local in-flight messages yet (e.g. cold open while Go turn is running):
+    // hydrate the running HotCache user turn from Go so the user prompt & attachments remain visible.
+    if (!preservedInflight && detail.activeTurn) {
+      const actHydrated = mapWindowTurnsToMessages(
+        `${detail.catalog.id}-active`,
+        [detail.activeTurn],
+        detail.activeTurn.modelId || base.model,
+        avatarUrl,
+      );
+      for (const am of actHydrated.messages) {
+        if (am.role === "user") {
+          messages.push({ ...am, deliveryState: "delivered", backendConfirmed: true });
+        } else {
+          messages.push({ ...am, streaming: true });
+        }
+      }
+      preservedInflight = true;
+    }
+  }
   const ledger = detail.usage;
   const totalIn = ledger?.totalInput ?? 0;
   const totalOut = ledger?.totalOutput ?? 0;
@@ -1571,9 +3096,83 @@ export function mapGoSessionDetail(
   const win = latestCtxWin > 0 ? latestCtxWin : base.contextWindowTokens || 128000;
   const pct = used > 0 ? Math.min(100, Math.max(1, Math.round((used / win) * 100))) : 0;
 
+  const byModel: Record<string, number> = {};
+  const modelDetails: Record<string, TokenBreakdown> = {};
+  if (ledger?.byModel && Object.keys(ledger.byModel).length > 0) {
+    for (const [mId, stats] of Object.entries(ledger.byModel)) {
+      if (!mId.trim() || mId.trim().toLowerCase() === "fusion") continue;
+      const mIn = stats.input ?? 0;
+      const mOut = stats.output ?? 0;
+      const mCached = stats.cached ?? 0;
+      const mCW = stats.cacheWrite ?? 0;
+      const mTotal = mIn + mOut + mCached + mCW;
+      if (mTotal <= 0) continue;
+      byModel[mId] = mTotal;
+      modelDetails[mId] = {
+        input: mIn,
+        output: mOut,
+        cacheWrite: stats.hasCacheWrite || mCW > 0 ? mCW : null,
+        cacheRead: mCached,
+      };
+    }
+  } else if (turns.length > 0) {
+    for (const turn of turns) {
+      const tu = turn.usage;
+      if (!tu) continue;
+      const mId = (turn.modelId || base.model || "").trim();
+      if (!mId || mId.toLowerCase() === "fusion") continue;
+      const mIn = tu.InputTokens ?? 0;
+      const mOut = tu.OutputTokens ?? 0;
+      const mCached = tu.CachedTokens ?? 0;
+      const hasCW = tu.CacheWriteTokens !== null && tu.CacheWriteTokens !== undefined;
+      const mCW = hasCW ? (tu.CacheWriteTokens ?? 0) : 0;
+      const mTotal = mIn + mOut + mCached + mCW;
+      if (mTotal <= 0) continue;
+      byModel[mId] = (byModel[mId] ?? 0) + mTotal;
+      const prev = modelDetails[mId];
+      modelDetails[mId] = {
+        input: (prev?.input ?? 0) + mIn,
+        output: (prev?.output ?? 0) + mOut,
+        cacheWrite: hasCW ? (prev?.cacheWrite ?? 0) + mCW : (prev?.cacheWrite ?? null),
+        cacheRead: (prev?.cacheRead ?? 0) + mCached,
+      };
+    }
+  }
+  if (
+    Object.keys(byModel).length === 0 &&
+    ledgerTotal > 0 &&
+    base.model &&
+    base.model.trim().toLowerCase() !== "fusion"
+  ) {
+    byModel[base.model] = ledgerTotal;
+    modelDetails[base.model] = {
+      input: totalIn,
+      output: totalOut,
+      cacheWrite: ledger?.hasCacheWrite || totalCacheWrite > 0 ? totalCacheWrite : null,
+      cacheRead: totalCached,
+    };
+  }
+
+  const effectiveRunState =
+    base.runState === "working" || base.runState === "asking"
+      ? base.runState
+      : preservedInflight &&
+          (existing?.runState === "working" || existing?.runState === "asking")
+        ? existing.runState
+        : base.runState;
+
   return {
     ...base,
-    activeGoal: hydrated.activeGoal ?? existing?.activeGoal ?? null,
+    runState: effectiveRunState,
+    plan: preservedInflight ? (existing?.plan ?? hydrated.plan ?? base.plan) : (hydrated.plan ?? base.plan),
+    runtimeAgents: preservedInflight
+      ? (existing?.runtimeAgents && existing.runtimeAgents.length > 0
+          ? existing.runtimeAgents
+          : hydrated.runtimeAgents)
+      : (hydrated.runtimeAgents ?? existing?.runtimeAgents),
+    activeGoal: preservedInflight
+      ? (existing?.activeGoal ?? hydrated.activeGoal ?? null)
+      : (hydrated.activeGoal ?? existing?.activeGoal ?? null),
     contextWindowTokens: win,
     contextUsedTokens: used,
     contextPercent: pct,
@@ -1581,20 +3180,10 @@ export function mapGoSessionDetail(
     usage: {
       input: totalIn,
       output: totalOut,
-      cacheWrite: totalCacheWrite > 0 ? totalCacheWrite : null,
+      cacheWrite: ledger?.hasCacheWrite || totalCacheWrite > 0 ? totalCacheWrite : null,
       cacheRead: totalCached,
-      byModel: ledgerTotal > 0 ? { [base.model]: ledgerTotal } : {},
-      modelDetails:
-        ledgerTotal > 0
-          ? {
-              [base.model]: {
-                input: totalIn,
-                output: totalOut,
-                cacheWrite: totalCacheWrite > 0 ? totalCacheWrite : null,
-                cacheRead: totalCached,
-              },
-            }
-          : {},
+      byModel,
+      modelDetails,
     },
     messages:
       messages.length > 0
@@ -1607,6 +3196,8 @@ export function mapGoSessionDetail(
 
 interface LiveTurnTelemetry {
   startedAt: number;
+  modelId?: string;
+  clientMessageId?: string;
   firstTextAt?: number;
   reasonStartedAt?: number;
   reasonDurationMs?: number;
@@ -1617,13 +3208,29 @@ interface LiveTurnTelemetry {
   reasonBuf: string;
   archivedThoughts: string[];
   toolStepMap: Map<string, string>;
+  blocks: ChatMessageBlock[];
+  activeTextBlockId?: string;
+  activeThinkingLoc?: { blockId: string; stepId: string };
+  inlineRunStartIdx?: number;
+  inlineRunSeq?: number;
+  stepIndex: number;
+  stepStartedAt: number;
+  stepReasonStartedAt?: number;
+  stepReasonDurationMs?: number;
+  stepAwaitingNewBubble?: boolean;
 }
 
 const liveTurnTelemetryMap = new Map<string, LiveTurnTelemetry>();
 
-function createEmptyTelemetry(nowMs: number): LiveTurnTelemetry {
+function createEmptyTelemetry(
+  nowMs: number,
+  modelId?: string,
+  clientMessageId?: string,
+): LiveTurnTelemetry {
   return {
     startedAt: nowMs,
+    modelId: modelId?.trim() || undefined,
+    clientMessageId: clientMessageId?.trim() || undefined,
     streamedTextChars: 0,
     streamedReasonChars: 0,
     reportedOutTokens: 0,
@@ -1631,7 +3238,228 @@ function createEmptyTelemetry(nowMs: number): LiveTurnTelemetry {
     reasonBuf: "",
     archivedThoughts: [],
     toolStepMap: new Map(),
+    blocks: [],
+    stepIndex: 0,
+    stepStartedAt: nowMs,
   };
+}
+
+function beginNextSubStep(tel: LiveTurnTelemetry, nowMs: number): void {
+  tel.stepIndex += 1;
+  tel.stepStartedAt = nowMs;
+  tel.stepReasonStartedAt = undefined;
+  tel.stepReasonDurationMs = undefined;
+  tel.rawTextBuf = "";
+  tel.reasonBuf = "";
+  tel.archivedThoughts = [];
+  tel.toolStepMap = new Map();
+  tel.blocks = [];
+  tel.activeTextBlockId = undefined;
+  tel.activeThinkingLoc = undefined;
+  tel.inlineRunStartIdx = undefined;
+  tel.inlineRunSeq = undefined;
+  tel.stepAwaitingNewBubble = false;
+}
+
+function ensureTailActivityBlock(
+  tel: LiveTurnTelemetry,
+  nowMs: number,
+  seq: number,
+  preserveRawTextBuf = false,
+): Extract<ChatMessageBlock, { kind: "activity" }> {
+  const tail = tel.blocks[tel.blocks.length - 1];
+  if (tail && tail.kind === "activity") {
+    if (!preserveRawTextBuf) {
+      tel.rawTextBuf = "";
+      tel.inlineRunStartIdx = undefined;
+      tel.inlineRunSeq = undefined;
+    }
+    return tail;
+  }
+  // Freeze the current visible text block cleanly in place — NEVER retract or swallow visible text into Thinking!
+  tel.activeTextBlockId = undefined;
+  if (!preserveRawTextBuf) {
+    tel.rawTextBuf = "";
+    tel.inlineRunStartIdx = undefined;
+    tel.inlineRunSeq = undefined;
+  }
+  const fresh: Extract<ChatMessageBlock, { kind: "activity" }> = {
+    id: `act-${tel.stepIndex}-${seq}`,
+    kind: "activity",
+    steps: [],
+    startedAt: nowMs,
+  };
+  tel.blocks.push(fresh);
+  return fresh;
+}
+
+function settleActivityBlockDuration(
+  blk: Extract<ChatMessageBlock, { kind: "activity" }>,
+  nowMs: number,
+): void {
+  const hasActive = blk.steps.some(
+    (s) => s.status === "running" || s.status === "pending" || s.status === "awaiting_permission",
+  );
+  if (!hasActive && blk.startedAt) {
+    blk.durationMs = Math.max(100, nowMs - blk.startedAt);
+  }
+}
+
+function closeActiveThinkingStep(tel: LiveTurnTelemetry, nowMs: number): void {
+  if (!tel.activeThinkingLoc) return;
+  const { blockId, stepId } = tel.activeThinkingLoc;
+  const blk = tel.blocks.find(
+    (b): b is Extract<ChatMessageBlock, { kind: "activity" }> =>
+      b.kind === "activity" && b.id === blockId,
+  );
+  if (blk) {
+    const target = blk.steps.find((e) => e.kind === "thinking" && e.id === stepId);
+    if (target) {
+      target.status = "done";
+      target.durationMs = Math.max(100, nowMs - (target.startedAt ?? nowMs));
+    }
+    // Keep tail activity block duration open until visible text starts or the bubble freezes/completes.
+    const isTailBlock = tel.blocks[tel.blocks.length - 1]?.id === blk.id;
+    if (!isTailBlock) {
+      settleActivityBlockDuration(blk, nowMs);
+    }
+  }
+  tel.activeThinkingLoc = undefined;
+}
+
+function syncInlineTextRunBlocks(
+  tel: LiveTurnTelemetry,
+  segs: InlineThinkSegment[],
+  nowMs: number,
+  seq: number,
+): void {
+  if (tel.inlineRunStartIdx === undefined) {
+    tel.inlineRunStartIdx = tel.blocks.length;
+    tel.inlineRunSeq = seq;
+  }
+  const startIdx = tel.inlineRunStartIdx;
+  const runSeq = tel.inlineRunSeq ?? seq;
+  const prevRun = tel.blocks.slice(startIdx);
+  const nextRun: ChatMessageBlock[] = [];
+  let sawThought = false;
+
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i]!;
+    if (seg.kind === "thought") {
+      sawThought = true;
+      const clean = seg.content.trim();
+      const status: ActivityStep["status"] = seg.open ? "running" : "done";
+      const blkId = `iact-${tel.stepIndex}-${runSeq}-${i}`;
+      const stepId = `ithink-${tel.stepIndex}-${runSeq}-${i}`;
+      const prevBlk = prevRun.find(
+        (b): b is Extract<ChatMessageBlock, { kind: "activity" }> =>
+          b.kind === "activity" && b.id === blkId,
+      );
+      const prevStep = prevBlk?.steps.find((e) => e.kind === "thinking" && e.id === stepId);
+      const startedAt = prevStep?.startedAt ?? prevBlk?.startedAt ?? nowMs;
+      const durationMs =
+        status === "done"
+          ? prevStep?.durationMs ?? Math.max(100, nowMs - startedAt)
+          : undefined;
+      const steps: ActivityStep[] = clean
+        ? [
+            {
+              id: stepId,
+              kind: "thinking",
+              title: "",
+              status,
+              startedAt,
+              durationMs,
+              text: clean,
+            },
+          ]
+        : [];
+      if (steps.length > 0 || seg.open) {
+        const hasVisibleAfter = segs
+          .slice(i + 1)
+          .some((nextSeg) => nextSeg.kind === "text" && nextSeg.content.trim().length > 0);
+        const blk: Extract<ChatMessageBlock, { kind: "activity" }> = {
+          id: blkId,
+          kind: "activity",
+          steps,
+          startedAt: prevBlk?.startedAt ?? startedAt,
+          durationMs:
+            status === "done" && hasVisibleAfter
+              ? prevBlk?.durationMs ?? durationMs
+              : undefined,
+        };
+        if (steps.length === 0 && seg.open) {
+          blk.steps.push({
+            id: stepId,
+            kind: "thinking",
+            title: "",
+            status: "running",
+            startedAt,
+            text: "",
+          });
+        }
+        nextRun.push(blk);
+      }
+    } else {
+      const textContent = sawThought ? seg.content.replace(/^\s+/, "") : seg.content;
+      if (!textContent) continue;
+      const txtId = `itxt-${tel.stepIndex}-${runSeq}-${i}`;
+      nextRun.push({
+        id: txtId,
+        kind: "text",
+        content: textContent,
+      });
+    }
+  }
+
+  tel.blocks.splice(startIdx, tel.blocks.length - startIdx, ...nextRun);
+  const tail = tel.blocks[tel.blocks.length - 1];
+  tel.activeTextBlockId = tail && tail.kind === "text" ? tail.id : undefined;
+}
+
+function findExistingToolInBlocks(
+  tel: LiveTurnTelemetry,
+  callId: string,
+): { blk: Extract<ChatMessageBlock, { kind: "activity" }>; idx: number } | null {
+  for (let i = tel.blocks.length - 1; i >= 0; i--) {
+    const b = tel.blocks[i];
+    if (b.kind !== "activity") continue;
+    const idx = b.steps.findIndex((s) => s.kind === "tool" && s.id === callId);
+    if (idx >= 0) {
+      return { blk: b, idx };
+    }
+  }
+  return null;
+}
+
+function freezeStreamingAssistantMessages(
+  msgs: ChatMessage[],
+  nowMs: number,
+  fallbackClock: string,
+  tel?: LiveTurnTelemetry,
+): ChatMessage[] {
+  let changed = false;
+  const next = msgs.map((m) => {
+    if (m.role !== "assistant" || !m.streaming) return m;
+    changed = true;
+    const stepDuration =
+      m.failed || m.specialCard?.kind === "error"
+        ? undefined
+        : m.thoughtDurationMs ??
+          tel?.stepReasonDurationMs ??
+          (m.thoughtStartedAt ? Math.max(100, nowMs - m.thoughtStartedAt) : 100);
+    return {
+      ...m,
+      streaming: false,
+      deliveryState: "delivered" as const,
+      backendConfirmed: true,
+      timestamp: m.timestamp || fallbackClock,
+      thoughtDurationMs: stepDuration,
+      activitySteps: finalizeActivitySteps(m.activitySteps, nowMs, "done"),
+      blocks: finalizeMessageBlocks(m.blocks, nowMs, "done"),
+    };
+  });
+  return changed ? next : msgs;
 }
 
 function ensureTurnTelemetry(sid: string, nowMs: number): LiveTurnTelemetry {
@@ -1683,6 +3511,47 @@ function buildLiveSpeed(tel: LiveTurnTelemetry, outTokens: number, nowMs: number
   };
 }
 
+function markLatestSendingUserMessage(
+  msgs: ChatMessage[],
+  patch: Partial<ChatMessage>,
+  preferredId?: string,
+): ChatMessage[] {
+  let targetIdx = -1;
+  if (preferredId) {
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i]!;
+      if (m.role === "user" && m.id === preferredId) {
+        targetIdx = i;
+        break;
+      }
+    }
+  }
+  if (targetIdx < 0) {
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i]!;
+      // Protect queued Steer bubbles: only strict preferredId === m.id may resolve steeringPending.
+      if (m.role === "user" && m.deliveryState === "sending" && !m.steeringPending) {
+        targetIdx = i;
+        break;
+      }
+    }
+  }
+  if (targetIdx < 0) return msgs;
+  return msgs.map((m, idx) => (idx === targetIdx ? { ...m, ...patch } : m));
+}
+
+function findActiveStreamingAssistantIndex(msgs: ChatMessage[]): number {
+  let idx = msgs.length - 1;
+  // Skip trailing Steer-queued user bubbles waiting for the old turn's in-flight sub-step to settle.
+  while (idx >= 0 && msgs[idx]!.role === "user" && msgs[idx]!.steeringPending) {
+    idx--;
+  }
+  if (idx >= 0 && msgs[idx]!.role === "assistant" && msgs[idx]!.streaming) {
+    return idx;
+  }
+  return -1;
+}
+
 export function applyDataWittyFrame(
   sessions: SessionRecord[],
   env: DataWittyEnvelope,
@@ -1697,17 +3566,34 @@ export function applyDataWittyFrame(
     if (s.id !== sid) return s;
 
     if (env.kind === WITTY_KIND.SESSION_TURN_START) {
-      liveTurnTelemetryMap.set(sid, createEmptyTelemetry(nowMs));
-      return { ...s, updatedAgo: "now" };
+      const turnModelId = String(payload.modelId ?? payload.ModelID ?? "").trim();
+      const clientMessageId = String(payload.clientMessageId ?? payload.ClientMessageID ?? "").trim();
+      liveTurnTelemetryMap.set(sid, createEmptyTelemetry(nowMs, turnModelId, clientMessageId));
+      const msgs = markLatestSendingUserMessage(
+        s.messages,
+        { steeringPending: false },
+        clientMessageId || undefined,
+      );
+      return { ...s, updatedAgo: "now", messages: msgs };
     }
 
     if (env.kind === WITTY_KIND.MODEL_STARTED) {
-      liveTurnTelemetryMap.set(sid, createEmptyTelemetry(nowMs));
+      const prevTel = liveTurnTelemetryMap.get(sid);
+      const startedModelId =
+        String(payload.modelId ?? payload.ModelID ?? "").trim() || prevTel?.modelId;
+      const clientMessageId = prevTel?.clientMessageId;
+      liveTurnTelemetryMap.set(sid, createEmptyTelemetry(nowMs, startedModelId, clientMessageId));
       const deliveredClock = formatClock(env.ts);
-      const msgs = s.messages.map((m, idx) =>
-        idx === s.messages.length - 1 && m.role === "user" && m.deliveryState === "sending"
-          ? { ...m, deliveryState: "delivered" as const, backendConfirmed: true, timestamp: deliveredClock }
-          : m,
+      const frozen = freezeStreamingAssistantMessages(s.messages, nowMs, deliveredClock);
+      const msgs = markLatestSendingUserMessage(
+        frozen,
+        {
+          deliveryState: "delivered",
+          steeringPending: false,
+          backendConfirmed: true,
+          timestamp: deliveredClock,
+        },
+        clientMessageId,
       );
       return { ...s, runState: "working", updatedAgo: "now", messages: msgs };
     }
@@ -1739,16 +3625,25 @@ export function applyDataWittyFrame(
 
     if (env.kind === WITTY_KIND.MODEL_REASON_DONE) {
       const tel = ensureTurnTelemetry(sid, nowMs);
+      closeActiveThinkingStep(tel, nowMs);
+      if (tel.stepReasonStartedAt && !tel.stepReasonDurationMs) {
+        tel.stepReasonDurationMs = Math.max(100, nowMs - tel.stepReasonStartedAt);
+      }
       if (tel.reasonStartedAt && !tel.reasonDurationMs) {
         tel.reasonDurationMs = Math.max(100, nowMs - tel.reasonStartedAt);
       }
+      const nextBlocks = tel.blocks.length > 0 ? cloneMessageBlocks(tel.blocks) : undefined;
+      const nextSteps = tel.blocks.length > 0 ? flattenActivityStepsFromBlocks(tel.blocks) : undefined;
+      const reasonTargetIdx = findActiveStreamingAssistantIndex(s.messages);
       const msgs = s.messages.map((m, idx) =>
-        idx === s.messages.length - 1 && m.role === "assistant" && m.streaming
+        idx === reasonTargetIdx
           ? {
               ...m,
               thoughtDurationMs:
-                tel.reasonDurationMs ??
+                tel.stepReasonDurationMs ??
                 (m.thoughtStartedAt ? Math.max(100, nowMs - m.thoughtStartedAt) : m.thoughtDurationMs),
+              activitySteps: nextSteps && nextSteps.length > 0 ? nextSteps : m.activitySteps,
+              blocks: nextBlocks ?? m.blocks,
             }
           : m,
       );
@@ -1760,63 +3655,155 @@ export function applyDataWittyFrame(
       env.kind === WITTY_KIND.MODEL_TOOL_DONE ||
       env.kind === WITTY_KIND.MODEL_TOOL_PROGRESS
     ) {
-      const tel = ensureTurnTelemetry(sid, nowMs);
-      tel.reasonStartedAt ??= tel.startedAt;
-      // Fold any intermediate pre-tool commentary (e.g. Claude "I'll check X first...") into hidden ThoughtTrace!
-      if (tel.rawTextBuf.trim()) {
-        const pre = splitInlineThinkTags(tel.rawTextBuf);
-        if (pre.thoughts.length > 0) tel.archivedThoughts.push(...pre.thoughts);
-        if (pre.visible.trim()) tel.archivedThoughts.push(pre.visible.trim());
-        tel.rawTextBuf = "";
-      }
-      if (tel.reasonBuf.trim()) {
-        tel.archivedThoughts.push(tel.reasonBuf.trim());
-        tel.reasonBuf = "";
-      }
       const tp = (payload.ToolProgress ??
         payload.toolProgress ??
         payload.ToolCall ??
         payload.toolCall ??
         payload) as Record<string, unknown>;
       const callId = String(tp.CallID ?? tp.callId ?? tp.ID ?? tp.id ?? `tool-${env.seq}`);
-      const title = String(tp.Title ?? tp.title ?? tp.Name ?? tp.name ?? "Tool").trim();
-      const status = String(tp.Status ?? tp.status ?? "").trim();
-      const stepLabel = status ? `↳ ${title} (${status})` : `↳ ${title}`;
+      const rawName = String(tp.Name ?? tp.name ?? tp.Kind ?? tp.kind ?? "").trim();
+      const rawTitle = String(tp.Title ?? tp.title ?? rawName ?? "Tool").trim();
+      const rawStatus = String(tp.Status ?? tp.status ?? "").trim();
+      const rawInputVal = tp.Input ?? tp.input ?? tp.RawInput ?? tp.rawInput ?? tp.Arguments ?? tp.arguments;
+      const extractedPlan = extractSessionPlanFromTool(callId, rawName, rawTitle, rawInputVal, s.plan);
+
+      // Native ACP sessionUpdate="plan" updates the Right Panel Plan checklist without adding synthetic tool rows.
+      if (callId === "acp:plan") {
+        if (!extractedPlan) return s;
+        return { ...s, plan: extractedPlan, updatedAgo: "now" };
+      }
+
+      const tel = ensureTurnTelemetry(sid, nowMs);
+      const activeStreamIdxBefore = findActiveStreamingAssistantIndex(s.messages);
+      const needsNewBubble = Boolean(tel.stepAwaitingNewBubble) || activeStreamIdxBefore < 0;
+      if (needsNewBubble) {
+        beginNextSubStep(tel, nowMs);
+      }
+      closeActiveThinkingStep(tel, nowMs);
+      tel.stepReasonStartedAt ??= tel.stepStartedAt;
+      tel.reasonStartedAt ??= tel.startedAt;
+      if (tel.reasonBuf.trim()) {
+        tel.archivedThoughts.push(tel.reasonBuf.trim());
+        tel.reasonBuf = "";
+      }
+
+      const normStatus = normalizeActivityToolStatus(rawStatus, env.kind);
+      const formattedInput = formatActivityPayload(rawInputVal);
+      const formattedOutput = formatActivityPayload(
+        tp.Output ?? tp.output ?? tp.RawOutput ?? tp.rawOutput,
+      );
+      const stepLabel = rawStatus ? `↳ ${rawTitle} (${rawStatus})` : `↳ ${rawTitle}`;
       tel.toolStepMap.set(callId, stepLabel);
 
+      const isTerminal = normStatus === "done" || normStatus === "error" || normStatus === "cancelled";
+      const existingLoc = findExistingToolInBlocks(tel, callId);
+      if (existingLoc) {
+        const prevStep = existingLoc.blk.steps[existingLoc.idx]!;
+        const effectiveName = rawName || prevStep.name || "";
+        const effectiveTitle = rawTitle && rawTitle !== "Tool" ? rawTitle : prevStep.title || rawTitle;
+        const classified = classifyToolActivity(effectiveName, effectiveTitle);
+        const nextDuration = isTerminal
+          ? prevStep.durationMs ?? Math.max(100, nowMs - (prevStep.startedAt ?? nowMs))
+          : prevStep.durationMs;
+        existingLoc.blk.steps[existingLoc.idx] = {
+          ...prevStep,
+          category: rawName || (rawTitle && rawTitle !== "Tool") ? classified.category : prevStep.category,
+          name: rawName ? classified.name : prevStep.name || classified.name,
+          title: rawTitle && rawTitle !== "Tool" ? classified.title : prevStep.title || classified.title,
+          status: normStatus,
+          durationMs: nextDuration,
+          input: formattedInput || prevStep.input,
+          output: formattedOutput || prevStep.output,
+        };
+        // Only settle non-tail activity blocks here; the live tail block stays open while the model continues thinking between steps.
+        if (tel.blocks[tel.blocks.length - 1]?.id !== existingLoc.blk.id) {
+          settleActivityBlockDuration(existingLoc.blk, nowMs);
+        }
+      } else {
+        // New tool call: if visible text was already emitted, keep that text block permanently visible and open a new activity block right below it!
+        const actBlk = ensureTailActivityBlock(tel, nowMs, env.seq);
+        const classified = classifyToolActivity(rawName, rawTitle);
+        actBlk.steps.push({
+          id: callId,
+          kind: "tool",
+          category: classified.category,
+          name: classified.name,
+          title: classified.title,
+          status: normStatus,
+          startedAt: nowMs,
+          durationMs: isTerminal ? 100 : undefined,
+          input: formattedInput || undefined,
+          output: formattedOutput || undefined,
+        });
+        actBlk.durationMs = undefined;
+      }
+
       const combinedTrace = buildCombinedThoughtTrace(tel, []);
-      const msgs = s.messages.map((m, idx) =>
-        idx === s.messages.length - 1 && m.role === "user" && m.deliveryState === "sending"
-          ? { ...m, deliveryState: "delivered" as const, backendConfirmed: true }
-          : m,
+      const snapshotBlocks = cloneMessageBlocks(tel.blocks);
+      const snapshotSteps = flattenActivityStepsFromBlocks(tel.blocks);
+      const combinedText = flattenTextFromBlocks(tel.blocks);
+      const clock = formatClock(env.ts);
+      const baseMsgs = needsNewBubble
+        ? freezeStreamingAssistantMessages(s.messages, nowMs, clock, tel)
+        : s.messages;
+      const msgs = markLatestSendingUserMessage(
+        baseMsgs,
+        { deliveryState: "delivered", steeringPending: false, backendConfirmed: true },
+        tel.clientMessageId,
       );
-      const last = msgs[msgs.length - 1];
-      if (last && last.role === "assistant" && last.streaming) {
-        msgs[msgs.length - 1] = {
-          ...last,
+      const activeStreamIdx = findActiveStreamingAssistantIndex(msgs);
+      if (!needsNewBubble && activeStreamIdx >= 0) {
+        const target = msgs[activeStreamIdx]!;
+        msgs[activeStreamIdx] = {
+          ...target,
           backendConfirmed: true,
-          thoughtStartedAt: last.thoughtStartedAt ?? tel.startedAt,
+          stepIndex: target.stepIndex ?? (tel.stepIndex || 1),
+          stepToolCount: tel.toolStepMap.size,
+          thoughtStartedAt: target.thoughtStartedAt ?? tel.stepStartedAt,
           thoughtDurationMs: undefined,
           thoughtTrace: combinedTrace,
-          content: "",
+          activitySteps: snapshotSteps,
+          blocks: snapshotBlocks,
+          content: combinedText,
         };
       } else {
         msgs.push({
           id: `stream-${sid}-${env.seq}`,
           role: "assistant",
           authorName: "Iris",
-          modelName: s.model,
+          modelName: tel.modelId || s.model,
           avatarUrl,
-          timestamp: formatClock(env.ts),
+          timestamp: clock,
           deliveryState: "sending",
           backendConfirmed: true,
-          thoughtStartedAt: tel.startedAt,
+          stepIndex: tel.stepIndex || 1,
+          stepToolCount: tel.toolStepMap.size,
+          thoughtStartedAt: tel.stepStartedAt,
           thoughtTrace: combinedTrace,
-          content: "",
+          activitySteps: snapshotSteps,
+          blocks: snapshotBlocks,
+          content: combinedText,
           streaming: true,
         });
       }
-      return { ...s, runState: "working", updatedAgo: "now", messages: msgs };
+      const updatedRuntimeAgents = upsertRuntimeSubAgentFromTool(s.runtimeAgents, {
+        callId,
+        rawName,
+        rawTitle,
+        rawInput: rawInputVal,
+        rawOutput: tp.Output ?? tp.output ?? tp.RawOutput ?? tp.rawOutput,
+        status: normStatus,
+        clock,
+        fallbackModel: tel.modelId || s.model,
+      });
+      return {
+        ...s,
+        plan: extractedPlan ?? s.plan,
+        runtimeAgents: updatedRuntimeAgents,
+        runState: "working",
+        updatedAgo: "now",
+        messages: msgs,
+      };
     }
 
     if (env.kind === WITTY_KIND.MODEL_TEXT_DELTA || env.kind === WITTY_KIND.MODEL_REASON_DELTA) {
@@ -1824,40 +3811,136 @@ export function applyDataWittyFrame(
       if (!delta) return s;
       const isReason = env.kind === WITTY_KIND.MODEL_REASON_DELTA;
       const tel = ensureTurnTelemetry(sid, nowMs);
+      const activeStreamIdxBefore = findActiveStreamingAssistantIndex(s.messages);
+      const needsNewBubble = Boolean(tel.stepAwaitingNewBubble) || activeStreamIdxBefore < 0;
+      if (needsNewBubble) {
+        beginNextSubStep(tel, nowMs);
+      }
       if (isReason) {
+        tel.stepReasonStartedAt ??= nowMs;
         tel.reasonStartedAt ??= nowMs;
         tel.streamedReasonChars += delta.length;
         tel.reasonBuf += delta;
+        const tail = tel.blocks[tel.blocks.length - 1];
+        if (
+          tel.activeThinkingLoc &&
+          tail &&
+          tail.kind === "activity" &&
+          tail.id === tel.activeThinkingLoc.blockId
+        ) {
+          const curThink = tail.steps.find(
+            (e) => e.kind === "thinking" && e.id === tel.activeThinkingLoc!.stepId,
+          );
+          if (curThink) {
+            curThink.text = `${curThink.text ?? ""}${delta}`;
+          }
+        } else {
+          const actBlk = ensureTailActivityBlock(tel, nowMs, env.seq);
+          const thinkId = `think-${tel.stepIndex}-${env.seq}`;
+          tel.activeThinkingLoc = { blockId: actBlk.id, stepId: thinkId };
+          actBlk.durationMs = undefined;
+          actBlk.steps.push({
+            id: thinkId,
+            kind: "thinking",
+            title: "",
+            status: "running",
+            startedAt: nowMs,
+            text: delta,
+          });
+        }
       } else {
         tel.streamedTextChars += delta.length;
         tel.rawTextBuf += delta;
       }
-      const split = splitInlineThinkTags(tel.rawTextBuf);
-      const visibleContent = split.visible;
-      if (!isReason && visibleContent && !split.inOpenThink) {
-        tel.firstTextAt ??= nowMs;
-        if (tel.reasonStartedAt && !tel.reasonDurationMs) {
-          tel.reasonDurationMs = Math.max(100, nowMs - tel.reasonStartedAt);
+      const segs = !isReason ? parseInlineThinkSegments(tel.rawTextBuf) : [];
+      const hasInlineThink = segs.some((seg) => seg.kind === "thought");
+      const split = !isReason
+        ? splitInlineThinkTags(tel.rawTextBuf)
+        : { thoughts: [], visible: "", inOpenThink: false };
+      if (!isReason) {
+        if (hasInlineThink) {
+          closeActiveThinkingStep(tel, nowMs);
+          if (tel.inlineRunStartIdx === undefined && tel.activeTextBlockId) {
+            const prevIdx = tel.blocks.findIndex(
+              (b) => b.kind === "text" && b.id === tel.activeTextBlockId,
+            );
+            if (prevIdx >= 0) {
+              tel.inlineRunStartIdx = prevIdx;
+              tel.inlineRunSeq = env.seq;
+            }
+          }
+          syncInlineTextRunBlocks(tel, segs, nowMs, env.seq);
+          if (split.inOpenThink || split.thoughts.length > 0) {
+            tel.stepReasonStartedAt ??= nowMs;
+            tel.reasonStartedAt ??= nowMs;
+          }
+          if (!split.inOpenThink && split.visible) {
+            tel.firstTextAt ??= nowMs;
+            if (tel.stepReasonStartedAt && !tel.stepReasonDurationMs) {
+              tel.stepReasonDurationMs = Math.max(100, nowMs - tel.stepReasonStartedAt);
+            }
+            if (tel.reasonStartedAt && !tel.reasonDurationMs) {
+              tel.reasonDurationMs = Math.max(100, nowMs - tel.reasonStartedAt);
+            }
+          }
+        } else if (split.visible) {
+          closeActiveThinkingStep(tel, nowMs);
+          tel.firstTextAt ??= nowMs;
+          if (tel.stepReasonStartedAt && !tel.stepReasonDurationMs) {
+            tel.stepReasonDurationMs = Math.max(100, nowMs - tel.stepReasonStartedAt);
+          }
+          if (tel.reasonStartedAt && !tel.reasonDurationMs) {
+            tel.reasonDurationMs = Math.max(100, nowMs - tel.reasonStartedAt);
+          }
+          const tail = tel.blocks[tel.blocks.length - 1];
+          if (tail && tail.kind === "text" && tail.id === tel.activeTextBlockId) {
+            tail.content = split.visible;
+          } else {
+            if (tail && tail.kind === "activity") {
+              settleActivityBlockDuration(tail, nowMs);
+            }
+            if (tel.inlineRunStartIdx === undefined) {
+              tel.inlineRunStartIdx = tel.blocks.length;
+              tel.inlineRunSeq = env.seq;
+            }
+            const txtId = `txt-${tel.stepIndex}-${env.seq}`;
+            tel.activeTextBlockId = txtId;
+            tel.blocks.push({
+              id: txtId,
+              kind: "text",
+              content: split.visible,
+            });
+          }
         }
-      } else if (split.inOpenThink || split.thoughts.length > 0) {
-        tel.reasonStartedAt ??= nowMs;
       }
       const combinedTrace = buildCombinedThoughtTrace(tel, split.thoughts);
+      const snapshotBlocks = tel.blocks.length > 0 ? cloneMessageBlocks(tel.blocks) : undefined;
+      const snapshotSteps = tel.blocks.length > 0 ? flattenActivityStepsFromBlocks(tel.blocks) : [];
+      const combinedText = flattenTextFromBlocks(tel.blocks);
       const liveSpeed = buildLiveSpeed(tel, tel.reportedOutTokens, nowMs);
-      const msgs = s.messages.map((m, idx) =>
-        idx === s.messages.length - 1 && m.role === "user" && m.deliveryState === "sending"
-          ? { ...m, deliveryState: "delivered" as const, backendConfirmed: true }
-          : m,
+      const clock = formatClock(env.ts);
+      const baseMsgs = needsNewBubble
+        ? freezeStreamingAssistantMessages(s.messages, nowMs, clock, tel)
+        : s.messages;
+      const msgs = markLatestSendingUserMessage(
+        baseMsgs,
+        { deliveryState: "delivered", steeringPending: false, backendConfirmed: true },
+        tel.clientMessageId,
       );
-      const last = msgs[msgs.length - 1];
-      if (last && last.role === "assistant" && last.streaming) {
-        msgs[msgs.length - 1] = {
-          ...last,
+      const activeStreamIdx = findActiveStreamingAssistantIndex(msgs);
+      if (!needsNewBubble && activeStreamIdx >= 0) {
+        const target = msgs[activeStreamIdx]!;
+        msgs[activeStreamIdx] = {
+          ...target,
           backendConfirmed: true,
-          thoughtStartedAt: last.thoughtStartedAt ?? tel.reasonStartedAt ?? tel.startedAt,
-          thoughtTrace: combinedTrace.length > 0 ? combinedTrace : last.thoughtTrace,
-          content: visibleContent,
-          thoughtDurationMs: visibleContent ? (last.thoughtDurationMs ?? tel.reasonDurationMs) : undefined,
+          stepIndex: target.stepIndex ?? (tel.stepIndex || 1),
+          stepToolCount: tel.toolStepMap.size || target.stepToolCount,
+          thoughtStartedAt: target.thoughtStartedAt ?? tel.stepReasonStartedAt ?? tel.stepStartedAt,
+          thoughtTrace: combinedTrace.length > 0 ? combinedTrace : target.thoughtTrace,
+          activitySteps: snapshotSteps.length > 0 ? snapshotSteps : target.activitySteps,
+          blocks: snapshotBlocks ?? target.blocks,
+          content: combinedText,
+          thoughtDurationMs: combinedText ? (target.thoughtDurationMs ?? tel.stepReasonDurationMs) : undefined,
           tokens: liveSpeed.outputTokens,
           tps: liveSpeed.tokensPerSecond,
         };
@@ -1866,14 +3949,18 @@ export function applyDataWittyFrame(
           id: `stream-${sid}-${env.seq}`,
           role: "assistant",
           authorName: "Iris",
-          modelName: s.model,
+          modelName: tel.modelId || s.model,
           avatarUrl,
-          timestamp: formatClock(env.ts),
+          timestamp: clock,
           deliveryState: "sending",
           backendConfirmed: true,
-          thoughtStartedAt: tel.reasonStartedAt ?? tel.startedAt,
+          stepIndex: tel.stepIndex || 1,
+          stepToolCount: tel.toolStepMap.size || undefined,
+          thoughtStartedAt: tel.stepReasonStartedAt ?? tel.stepStartedAt,
           thoughtTrace: combinedTrace.length > 0 ? combinedTrace : undefined,
-          content: visibleContent,
+          activitySteps: snapshotSteps.length > 0 ? snapshotSteps : undefined,
+          blocks: snapshotBlocks,
+          content: combinedText,
           tokens: liveSpeed.outputTokens,
           tps: liveSpeed.tokensPerSecond,
           streaming: true,
@@ -1919,8 +4006,18 @@ export function applyDataWittyFrame(
       const pct =
         used > 0 ? Math.min(100, Math.max(1, Math.round((used / nextWindow) * 100))) : 0;
 
+      let usageTargetIdx = findActiveStreamingAssistantIndex(s.messages);
+      if (usageTargetIdx < 0) {
+        let idx = s.messages.length - 1;
+        while (idx >= 0 && s.messages[idx]!.role === "user" && s.messages[idx]!.steeringPending) {
+          idx--;
+        }
+        if (idx >= 0 && s.messages[idx]!.role === "assistant") {
+          usageTargetIdx = idx;
+        }
+      }
       const msgs = s.messages.map((m, idx) =>
-        idx === s.messages.length - 1 && m.role === "assistant"
+        idx === usageTargetIdx
           ? {
               ...m,
               tokens: nextSpeed.outputTokens,
@@ -1928,6 +4025,41 @@ export function applyDataWittyFrame(
             }
           : m,
       );
+
+      // Attribute live usage strictly to the concrete executed model ID (never "Fusion").
+      const usageModelKey =
+        String(
+          payload.ModelID ??
+            payload.modelId ??
+            usageObj.ModelID ??
+            usageObj.modelId ??
+            "",
+        ).trim() ||
+        tel.modelId ||
+        (s.model && s.model.trim().toLowerCase() !== "fusion" ? s.model.trim() : "");
+
+      const nextByModel =
+        usageModelKey && usageModelKey.toLowerCase() !== "fusion"
+          ? {
+              ...s.usage.byModel,
+              [usageModelKey]: (s.usage.byModel[usageModelKey] ?? 0) + callDeltaTotal,
+            }
+          : s.usage.byModel;
+      const nextModelDetails =
+        usageModelKey && usageModelKey.toLowerCase() !== "fusion"
+          ? {
+              ...s.usage.modelDetails,
+              [usageModelKey]: {
+                input: (s.usage.modelDetails[usageModelKey]?.input ?? 0) + inTok,
+                output: (s.usage.modelDetails[usageModelKey]?.output ?? 0) + outTok,
+                cacheWrite:
+                  cw !== null
+                    ? (s.usage.modelDetails[usageModelKey]?.cacheWrite ?? 0) + cw
+                    : (s.usage.modelDetails[usageModelKey]?.cacheWrite ?? null),
+                cacheRead: (s.usage.modelDetails[usageModelKey]?.cacheRead ?? 0) + cachedTok,
+              },
+            }
+          : s.usage.modelDetails;
 
       return {
         ...s,
@@ -1943,22 +4075,8 @@ export function applyDataWittyFrame(
           output: nextOut,
           cacheRead: nextCached,
           cacheWrite: nextCW,
-          byModel: {
-            ...s.usage.byModel,
-            [s.model]: (s.usage.byModel[s.model] ?? 0) + callDeltaTotal,
-          },
-          modelDetails: {
-            ...s.usage.modelDetails,
-            [s.model]: {
-              input: (s.usage.modelDetails[s.model]?.input ?? 0) + inTok,
-              output: (s.usage.modelDetails[s.model]?.output ?? 0) + outTok,
-              cacheWrite:
-                cw !== null
-                  ? (s.usage.modelDetails[s.model]?.cacheWrite ?? 0) + cw
-                  : (s.usage.modelDetails[s.model]?.cacheWrite ?? null),
-              cacheRead: (s.usage.modelDetails[s.model]?.cacheRead ?? 0) + cachedTok,
-            },
-          },
+          byModel: nextByModel,
+          modelDetails: nextModelDetails,
         },
         messages: msgs,
       };
@@ -1967,10 +4085,10 @@ export function applyDataWittyFrame(
     if (env.kind === WITTY_KIND.SESSION_TURN_DONE || env.kind === WITTY_KIND.MODEL_FINISHED) {
       const tel = liveTurnTelemetryMap.get(sid);
       let finalSpeed = s.speed;
-      let finalReasonMs = tel?.reasonDurationMs;
+      let finalStepReasonMs = tel?.stepReasonDurationMs;
       if (tel) {
-        if (tel.reasonStartedAt && !finalReasonMs) {
-          finalReasonMs = Math.max(100, nowMs - tel.reasonStartedAt);
+        if (tel.stepReasonStartedAt && !finalStepReasonMs) {
+          finalStepReasonMs = Math.max(100, nowMs - tel.stepReasonStartedAt);
         }
         if (tel.reportedOutTokens > 0 || tel.streamedTextChars > 0 || tel.streamedReasonChars > 0) {
           finalSpeed = buildLiveSpeed(tel, tel.reportedOutTokens, nowMs);
@@ -1980,10 +4098,14 @@ export function applyDataWittyFrame(
         }
       }
       const deliveredClock = formatClock(env.ts);
-      const totalTurnMs = tel ? Math.max(100, nowMs - tel.startedAt) : undefined;
+      const stepTurnMs = tel ? Math.max(100, nowMs - tel.stepStartedAt) : undefined;
+      const hasSteeredFollowUpPending = s.messages.some(
+        (m) => m.role === "user" && (m.steeringPending || m.deliveryState === "sending"),
+      );
       return {
         ...s,
-        runState: "done",
+        runState: hasSteeredFollowUpPending ? "working" : "done",
+        runtimeAgents: settleRuntimeAgents(s.runtimeAgents, "idle"),
         activeGoal: null,
         updatedAgo: "now",
         lastTps: finalSpeed.tokensPerSecond || s.lastTps,
@@ -1999,6 +4121,9 @@ export function applyDataWittyFrame(
               : tel && tel.archivedThoughts.length > 0
                 ? tel.archivedThoughts[tel.archivedThoughts.length - 1]
                 : m.content;
+          const ownElapsedMs = m.thoughtStartedAt
+            ? Math.max(100, nowMs - m.thoughtStartedAt)
+            : stepTurnMs;
           return {
             ...m,
             content: recoveredContent,
@@ -2006,14 +4131,15 @@ export function applyDataWittyFrame(
             deliveryState: "delivered",
             backendConfirmed: true,
             timestamp: deliveredClock,
+            activitySteps: finalizeActivitySteps(m.activitySteps, nowMs, "done"),
+            blocks: finalizeMessageBlocks(m.blocks, nowMs, "done"),
             thoughtDurationMs:
               m.failed || m.specialCard?.kind === "error"
                 ? undefined
                 : m.thoughtDurationMs ??
-                  finalReasonMs ??
-                  (recoveredContent.trim().length > 0 || Boolean(m.thoughtTrace?.length)
-                    ? totalTurnMs ??
-                      (m.thoughtStartedAt ? Math.max(100, nowMs - m.thoughtStartedAt) : undefined)
+                  finalStepReasonMs ??
+                  (recoveredContent.trim().length > 0 || Boolean(m.thoughtTrace?.length) || Boolean(m.activitySteps?.length)
+                    ? ownElapsedMs
                     : undefined),
             tokens: finalSpeed.outputTokens || m.tokens,
             tps: finalSpeed.tokensPerSecond || m.tps,
@@ -2025,34 +4151,38 @@ export function applyDataWittyFrame(
     if (env.kind === WITTY_KIND.SYSTEM_ERROR) {
       liveTurnTelemetryMap.delete(sid);
       const msgText = String(payload.message ?? payload.Message ?? "Provider error");
+      const lastUser = [...s.messages].reverse().find((m) => m.role === "user");
+      const hasAttachments = Boolean(lastUser?.attachments && lastUser.attachments.length > 0);
+      const canRetryText = Boolean((lastUser?.content || "").trim().length > 0);
+      const isCancelled = /cancel|interrupt/i.test(msgText);
       return {
         ...s,
-        runState: "error",
+        runState: isCancelled ? "idle" : "error",
+        runtimeAgents: settleRuntimeAgents(s.runtimeAgents, isCancelled ? "idle" : "error"),
         activeGoal: null,
         subtitle: [formatTelemetryModelName(s.model) || s.model, msgText].filter(Boolean).join(" · "),
         messages: [
-          ...s.messages.map((m, idx) => {
-            if (m.streaming) {
-              return {
-                ...m,
-                streaming: false,
-                failed: true,
-                deliveryState: "failed" as const,
-                thoughtDurationMs: undefined,
-              };
-            }
-            if (idx === s.messages.length - 1 && m.role === "user" && m.deliveryState === "sending") {
-              return {
-                ...m,
-                deliveryState: "failed" as const,
-                goalState: m.goalMode ? ("failed" as const) : m.goalState,
-              };
-            }
-            if (m.role === "user" && m.goalMode && m.goalState === "active") {
-              return { ...m, goalState: "failed" as const };
-            }
-            return m;
-          }),
+          ...markLatestSendingUserMessage(
+            s.messages.map((m) => {
+              if (m.streaming) {
+                const term = isCancelled ? "cancelled" : "error";
+                return {
+                  ...m,
+                  streaming: false,
+                  failed: true,
+                  deliveryState: "failed" as const,
+                  thoughtDurationMs: undefined,
+                  activitySteps: finalizeActivitySteps(m.activitySteps, nowMs, term),
+                  blocks: finalizeMessageBlocks(m.blocks, nowMs, term),
+                };
+              }
+              if (m.role === "user" && m.goalMode && m.goalState === "active") {
+                return { ...m, goalState: "failed" as const };
+              }
+              return m;
+            }),
+            { deliveryState: "failed", steeringPending: false },
+          ),
           {
             id: `err-${sid}-${env.seq}`,
             role: "assistant",
@@ -2065,9 +4195,12 @@ export function applyDataWittyFrame(
             content: "",
             specialCard: {
               kind: "error",
-              code: "ERR_SESSION_RUNTIME",
-              title: "Runtime Error",
+              code: isCancelled ? "ERR_TURN_CANCELLED" : "ERR_SESSION_RUNTIME",
+              title: isCancelled ? "Turn Interrupted" : "Runtime Error",
               body: msgText,
+              hasAttachments,
+              canRetryText,
+              pendingTurn: true,
             },
           },
         ],
@@ -2083,20 +4216,28 @@ export function applyInteractionEvent(
   ev: InteractionEventDTO,
   avatarUrl: string,
 ): SessionRecord[] {
+  const nowMs = Date.now();
+  const clock = new Date(nowMs).toTimeString().slice(0, 5);
   return sessions.map((s) => {
     if (s.id !== ev.sid) return s;
+    const tel = liveTurnTelemetryMap.get(ev.sid);
+    // Freeze any in-flight sub-step bubble immediately so completed steps above an interaction card never stay stuck in "Streaming… / Working…".
+    const frozenMsgs = freezeStreamingAssistantMessages(s.messages, nowMs, clock, tel);
+    if (tel) {
+      tel.stepAwaitingNewBubble = true;
+    }
     return {
       ...s,
       runState: "asking",
       messages: [
-        ...s.messages,
+        ...frozenMsgs,
         {
           id: `interact-${ev.callId}`,
           role: "assistant",
           authorName: "Iris",
           modelName: s.model,
           avatarUrl,
-          timestamp: new Date().toTimeString().slice(0, 5),
+          timestamp: clock,
           content: "",
           specialCard: {
             kind:

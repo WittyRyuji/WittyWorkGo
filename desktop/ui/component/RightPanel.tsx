@@ -32,6 +32,7 @@ import {
 } from "lucide-react";
 import type {
   AgentSeat,
+  ChatAttachment,
   ComposerContextChip,
   DiffAttachment,
   FusionGroupSpec,
@@ -48,7 +49,12 @@ import type {
 import type { BinaryFileDTO, EmbeddedBrowserSyncReq, WebProbeDTO } from "../bridge/client";
 import { t } from "../bridge/locale";
 import { formatCompactTokens } from "../bridge/format";
-import { formatTelemetryModelName, getModelDisplayLabel, type FusionConfigSlice } from "../bridge/mappers";
+import {
+  formatAgentMentionHandle,
+  formatTelemetryModelName,
+  getModelDisplayLabel,
+  type FusionConfigSlice,
+} from "../bridge/mappers";
 import { ChatStream } from "./ChatStream";
 import { SubAgentAvatar } from "./AnimeSilhouetteAvatar";
 import { SessionAgentFlow, type TeamGroupBucket } from "./SessionAgentFlow";
@@ -165,9 +171,55 @@ function buildWorkingContext(
 ): { brief: string; steps: SubAgentTraceStep[] } {
   const zh = lang === "zh-CN";
   if (liveBackend) {
+    if (agent.group !== "main" && (agent.brief || (agent.steps && agent.steps.length > 0))) {
+      const metaHeader = [
+        agent.model,
+        agent.conversationId ? `ID ${agent.conversationId.slice(0, 8)}` : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      const steps: SubAgentTraceStep[] =
+        agent.steps && agent.steps.length > 0
+          ? agent.steps
+          : [
+              {
+                id: `${agent.id}-status`,
+                time: session.updatedAgo || "now",
+                kind: agent.status === "error" ? "error" : "tool",
+                label: agent.roleLabel || agent.name,
+                detail: metaHeader || agent.activity,
+              },
+            ];
+      return {
+        brief: agent.brief || agent.activity,
+        steps,
+      };
+    }
     const modelLine = [activeModelLabel || session.model, session.project]
       .filter(Boolean)
       .join(" · ");
+    const latestAssistant = [...session.messages]
+      .reverse()
+      .find((m) => m.role === "assistant" && m.activitySteps && m.activitySteps.length > 0);
+    const liveActivitySteps: SubAgentTraceStep[] = (latestAssistant?.activitySteps ?? [])
+      .slice(-6)
+      .map((st, idx) => ({
+        id: `main-act-${st.id || idx}`,
+        time: latestAssistant?.timestamp || session.updatedAgo || "now",
+        kind:
+          st.kind === "thinking"
+            ? "thought"
+            : st.status === "error"
+              ? "error"
+              : st.status === "awaiting_permission"
+                ? "asking"
+                : "tool",
+        label: st.kind === "thinking" ? (zh ? "推理思考" : "Thinking") : st.title || st.name || "Tool",
+        detail:
+          st.kind === "thinking"
+            ? (st.text || "").slice(0, 220)
+            : (st.output || st.input || modelLine || st.status).slice(0, 220),
+      }));
     return {
       brief:
         session.runState === "working"
@@ -182,33 +234,35 @@ function buildWorkingContext(
               ? `当前会话「${session.title}」已就绪，待发起对话或派工。`
               : `Session "${session.title}" is standing by with a clean working context.`,
       steps:
-        session.messages.length === 0
-          ? [
-              {
-                id: "live-standby",
-                time: "—",
-                kind: "output",
-                label: zh ? "待命 · 干净上下文" : "Standby · Clean Context",
-                detail:
-                  modelLine ||
-                  (zh
-                    ? "发起对话后，实时推理与子代理执行轨迹将同步显示于此。"
-                    : "Live reasoning and sub-agent execution traces will stream here once a turn starts."),
-              },
-            ]
-          : [
-              {
-                id: "live-turns",
-                time: session.updatedAgo || "now",
-                kind: session.runState === "error" ? "error" : "output",
-                label: zh
-                  ? `会话消息数 · ${session.messages.length}`
-                  : `Session Messages · ${session.messages.length}`,
-                detail:
-                  modelLine ||
-                  (zh ? "已与本地 Capsule 同步" : "Synced with local Capsule"),
-              },
-            ],
+        liveActivitySteps.length > 0
+          ? liveActivitySteps
+          : session.messages.length === 0
+            ? [
+                {
+                  id: "live-standby",
+                  time: "—",
+                  kind: "output",
+                  label: zh ? "待命 · 干净上下文" : "Standby · Clean Context",
+                  detail:
+                    modelLine ||
+                    (zh
+                      ? "发起对话后，实时推理与子代理执行轨迹将同步显示于此。"
+                      : "Live reasoning and sub-agent execution traces will stream here once a turn starts."),
+                },
+              ]
+            : [
+                {
+                  id: "live-turns",
+                  time: session.updatedAgo || "now",
+                  kind: session.runState === "error" ? "error" : "output",
+                  label: zh
+                    ? `会话消息数 · ${session.messages.length}`
+                    : `Session Messages · ${session.messages.length}`,
+                  detail:
+                    modelLine ||
+                    (zh ? "已与本地 Capsule 同步" : "Synced with local Capsule"),
+                },
+              ],
     };
   }
   if (agent.status === "error") {
@@ -384,6 +438,8 @@ interface RightPanelProps {
   disabledModelEfforts?: Record<string, string[]>;
   compactAt: number;
   compactAuto: boolean;
+  maxImageSide?: number;
+  maxAttachmentMB?: number;
   workspaceMode: WorkspaceMode;
   activeTab: RightPanelTab;
   modules: RightPaneModule[];
@@ -410,12 +466,12 @@ interface RightPanelProps {
   onStopTurn?: () => void;
   onQueueMessage?: (
     text: string,
-    attachments?: Array<{ name: string; sizeLabel: string }>,
+    attachments?: ChatAttachment[],
     contextChips?: ComposerContextChip[],
   ) => void;
   onSteerMessage?: (
     text: string,
-    attachments?: Array<{ name: string; sizeLabel: string }>,
+    attachments?: ChatAttachment[],
     contextChips?: ComposerContextChip[],
   ) => void;
   onRemoveQueuedMessage?: (queueId: string) => void;
@@ -430,10 +486,12 @@ interface RightPanelProps {
   onOpenLocalFileDialog?: () => void;
   onOpenModuleKind?: (kind: "plan" | "review") => void;
   onRetryLoadFile?: (mod: Extract<RightPaneModule, { kind: "file" }>) => void;
+  onSubmitMarkdownComments?: (filePath: string, formattedPrompt: string) => void;
   onCollapse: () => void;
   onFocusAgent: (id: string) => void;
   onMentionAgent: (tag: string) => void;
-  onSelectFile: (path: string) => void;
+  onSelectFile: (path: string, highlightLines?: { start: number; end: number }) => void;
+  onPreviewAttachment?: (att: ChatAttachment) => void;
   onOpenInPro: (path: string) => void;
   onOpenProviderSettings: () => void;
   onOpenFusionSettings?: () => void;
@@ -441,7 +499,7 @@ interface RightPanelProps {
   fusionConfig?: FusionConfigSlice;
   onSendMessage: (
     text: string,
-    attachments?: Array<{ name: string; sizeLabel: string }>,
+    attachments?: ChatAttachment[],
     contextChips?: ComposerContextChip[],
   ) => void;
   onApproveDiff: (diffId: string) => void;
@@ -473,6 +531,8 @@ export function RightPanel({
   disabledModelEfforts,
   compactAt,
   compactAuto,
+  maxImageSide = 2048,
+  maxAttachmentMB = 20,
   workspaceMode,
   activeTab,
   modules,
@@ -508,9 +568,12 @@ export function RightPanel({
   onOpenLocalFileDialog,
   onOpenModuleKind,
   onRetryLoadFile,
+  onSubmitMarkdownComments,
   onCollapse,
   onFocusAgent,
   onMentionAgent,
+  onSelectFile,
+  onPreviewAttachment,
   onOpenInPro,
   onOpenProviderSettings,
   onOpenFusionSettings,
@@ -729,7 +792,7 @@ export function RightPanel({
   const normalizeBrowserInput = (raw: string): string => {
     const trimmed = raw.trim();
     if (!trimmed) return "wittyworkgo://preview";
-    if (trimmed === "wittyworkgo://preview" || /^https?:\/\//i.test(trimmed)) {
+    if (trimmed === "wittyworkgo://preview" || /^https?:\/\//i.test(trimmed) || /^file:\/\/\/.*\.html?([?#].*)?$/i.test(trimmed)) {
       return trimmed;
     }
     if (/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(trimmed)) {
@@ -741,6 +804,14 @@ export function RightPanel({
   const deriveBrowserTitle = (urlStr: string): string => {
     if (urlStr === "wittyworkgo://preview") {
       return lang === "zh-CN" ? "本地预览" : "Preview";
+    }
+    if (/^file:\/\//i.test(urlStr)) {
+      const base = urlStr.replace(/[?#].*$/, "").split("/").filter(Boolean).pop();
+      try {
+        return base ? decodeURIComponent(base) : lang === "zh-CN" ? "本地网页" : "Local HTML";
+      } catch {
+        return base || (lang === "zh-CN" ? "本地网页" : "Local HTML");
+      }
     }
     try {
       const u = new URL(urlStr);
@@ -772,8 +843,9 @@ export function RightPanel({
   };
 
   const isHttpBrowserUrl = /^https?:\/\//i.test(currentBrowserUrl);
+  const isLocalHtmlBrowserUrl = /^file:\/\/\/.*\.html?([?#].*)?$/i.test(currentBrowserUrl);
   const useNativeDockedBrowser = Boolean(
-    isNativeWails && onSyncEmbeddedBrowser && isHttpBrowserUrl,
+    isNativeWails && onSyncEmbeddedBrowser && (isHttpBrowserUrl || isLocalHtmlBrowserUrl),
   );
   const shouldShowNativeBrowser = Boolean(
     activeModule.kind === "browser" &&
@@ -1344,10 +1416,26 @@ export function RightPanel({
           liveBackend,
           telemetryModel,
         );
-        const totalTok = focusedAgent.tokensUsed ?? 0;
-        const inTok = Math.round(totalTok * 0.52);
-        const outTok = Math.round(totalTok * 0.18);
-        const cacheTok = Math.max(0, totalTok - inTok - outTok);
+        const isMainFocused = focusedAgent.group === "main" || focusedAgent.id === mainScoped.id;
+        const inTok = liveBackend
+          ? isMainFocused
+            ? session.usage.input || 0
+            : 0
+          : Math.round((focusedAgent.tokensUsed ?? 0) * 0.52);
+        const outTok = liveBackend
+          ? isMainFocused
+            ? session.usage.output || 0
+            : 0
+          : Math.round((focusedAgent.tokensUsed ?? 0) * 0.18);
+        const cacheTok = liveBackend
+          ? isMainFocused
+            ? (session.usage.cacheRead || 0) + (session.usage.cacheWrite || 0)
+            : 0
+          : Math.max(0, (focusedAgent.tokensUsed ?? 0) - inTok - outTok);
+        const totalTok =
+          liveBackend && isMainFocused
+            ? inTok + outTok + cacheTok
+            : (focusedAgent.tokensUsed ?? 0);
         return (
         <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden px-3.5 pt-3 pb-3">
           {/* 1. Active Session Scope Banner */}
@@ -1515,7 +1603,11 @@ export function RightPanel({
                 <div className="flex shrink-0 items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => onMentionAgent(`@${focusedAgent.name} `)}
+                    onClick={() =>
+                      onMentionAgent(
+                        `@${focusedAgent.mentionHandle || formatAgentMentionHandle(focusedAgent.name)} `,
+                      )
+                    }
                     className="calm-ctl inline-flex cursor-pointer items-center gap-1 rounded-[7px] border px-2 py-1 text-[11px] font-medium"
                     style={{
                       background: "var(--accent-tint)",
@@ -1817,11 +1909,14 @@ export function RightPanel({
                 isDark={resolvedTheme === "dark"}
                 filePath={activeModule.filePath}
                 fileKind={activeModule.fileKind}
+                highlightLines={activeModule.highlightLines}
                 workspaceFile={wsMatch}
                 binaryPayload={payloadEntry?.data ?? null}
+                inlineAttachment={activeModule.inlineAttachment ?? null}
                 loading={Boolean(payloadEntry?.loading)}
                 errorText={payloadEntry?.error || ""}
                 onRetry={onRetryLoadFile ? () => onRetryLoadFile(activeModule) : undefined}
+                onSubmitMarkdownComments={onSubmitMarkdownComments}
               />
             </div>
           );
@@ -2294,6 +2389,8 @@ export function RightPanel({
               fusionConfig={fusionConfig}
               compactAt={compactAt}
               compactAuto={compactAuto}
+              maxImageSide={maxImageSide}
+              maxAttachmentMB={maxAttachmentMB}
               compact
               liveBackend={liveBackend}
               composerSeed={composerSeed}
@@ -2314,6 +2411,9 @@ export function RightPanel({
               onApproveDiff={onApproveDiff}
               onResolveSpecialCard={onResolveSpecialCard}
               onOpenFileReview={onOpenInPro}
+              onOpenLocalFile={onSelectFile}
+              onOpenInEmbeddedBrowser={onAddBrowserTab}
+              onPreviewAttachment={onPreviewAttachment}
               onOpenTeamPanel={() => onChangeTab("team")}
               onOpenPlanPanel={() => (onOpenModuleKind ? onOpenModuleKind("plan") : onChangeTab("plan"))}
               onOpenProviderSettings={onOpenProviderSettings}

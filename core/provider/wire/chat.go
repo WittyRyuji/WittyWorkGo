@@ -349,15 +349,47 @@ func encodeChatMessage(msg provider.Message, supportsImages bool) []chatMessage 
 	var plainText strings.Builder
 	var reasoning strings.Builder
 	var toolCalls []chatToolCall
+	var pendingToolResults []chatMessage
 	hasImage := false
+
+	flushSegment := func() {
+		if hasImage || plainText.Len() > 0 || len(toolCalls) > 0 || reasoning.Len() > 0 {
+			cm := chatMessage{
+				Role:             string(msg.Role),
+				ReasoningContent: reasoning.String(),
+				ToolCalls:        toolCalls,
+			}
+			if hasImage {
+				cm.Content = textParts
+			} else if plainText.Len() > 0 {
+				cm.Content = plainText.String()
+			}
+			out = append(out, cm)
+			textParts = nil
+			plainText.Reset()
+			reasoning.Reset()
+			toolCalls = nil
+			hasImage = false
+		}
+		if len(pendingToolResults) > 0 {
+			out = append(out, pendingToolResults...)
+			pendingToolResults = nil
+		}
+	}
 
 	for _, p := range msg.Parts {
 		switch p.Kind {
 		case provider.PartText:
+			if len(pendingToolResults) > 0 {
+				flushSegment()
+			}
 			plainText.WriteString(p.Text)
 			textParts = append(textParts, chatContentPart{Type: "text", Text: p.Text})
 		case provider.PartImage:
 			if supportsImages && p.Image != nil && p.Image.DataURL != "" {
+				if len(pendingToolResults) > 0 {
+					flushSegment()
+				}
 				hasImage = true
 				textParts = append(textParts, chatContentPart{
 					Type:     "image_url",
@@ -366,10 +398,16 @@ func encodeChatMessage(msg provider.Message, supportsImages bool) []chatMessage 
 			}
 		case provider.PartReasoning:
 			if p.Reasoning != nil && p.Reasoning.Text != "" {
+				if len(pendingToolResults) > 0 {
+					flushSegment()
+				}
 				reasoning.WriteString(p.Reasoning.Text)
 			}
 		case provider.PartToolCall:
 			if p.ToolCall != nil {
+				if len(pendingToolResults) > 0 {
+					flushSegment()
+				}
 				toolCalls = append(toolCalls, chatToolCall{
 					ID:   p.ToolCall.ID,
 					Type: "function",
@@ -381,7 +419,7 @@ func encodeChatMessage(msg provider.Message, supportsImages bool) []chatMessage 
 			}
 		case provider.PartToolResult:
 			if p.ToolResult != nil {
-				out = append(out, chatMessage{
+				pendingToolResults = append(pendingToolResults, chatMessage{
 					Role:       "tool",
 					ToolCallID: p.ToolResult.CallID,
 					Content:    p.ToolResult.Output,
@@ -390,19 +428,7 @@ func encodeChatMessage(msg provider.Message, supportsImages bool) []chatMessage 
 		}
 	}
 
-	if hasImage || plainText.Len() > 0 || len(toolCalls) > 0 || reasoning.Len() > 0 {
-		cm := chatMessage{
-			Role:             string(msg.Role),
-			ReasoningContent: reasoning.String(),
-			ToolCalls:        toolCalls,
-		}
-		if hasImage {
-			cm.Content = textParts
-		} else if plainText.Len() > 0 {
-			cm.Content = plainText.String()
-		}
-		out = append([]chatMessage{cm}, out...)
-	}
+	flushSegment()
 	return out
 }
 

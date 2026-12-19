@@ -175,9 +175,37 @@ func (c *Client) Models(ctx context.Context) ([]provider.ModelInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	models, err := c.fetchModels(ctx, token)
-	if err != nil {
-		return nil, err
+	var models []provider.ModelInfo
+	for attempt := 0; attempt < 2; attempt++ {
+		reqCtx := ctx
+		var reqCancel context.CancelFunc
+		var stopParentCancel func() bool
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < 5*time.Second && ctx.Err() == nil {
+			reqCtx, reqCancel = context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
+			stopParentCancel = context.AfterFunc(ctx, func() {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					reqCancel()
+				}
+			})
+		}
+		models, err = c.fetchModels(reqCtx, token)
+		if stopParentCancel != nil {
+			stopParentCancel()
+		}
+		if reqCancel != nil {
+			reqCancel()
+		}
+		if err == nil {
+			break
+		}
+		var provErr *provider.Error
+		if !errors.As(err, &provErr) || provErr.StatusCode != http.StatusUnauthorized || attempt > 0 {
+			return nil, err
+		}
+		token, err = c.accessTokenWithRejected(ctx, token)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	c.mu.Lock()
@@ -208,9 +236,37 @@ func (c *Client) FetchLiveModels(ctx context.Context) ([]provider.ModelInfo, err
 	if err != nil {
 		return nil, err
 	}
-	models, err := c.fetchModels(ctx, token)
-	if err != nil {
-		return nil, err
+	var models []provider.ModelInfo
+	for attempt := 0; attempt < 2; attempt++ {
+		reqCtx := ctx
+		var reqCancel context.CancelFunc
+		var stopParentCancel func() bool
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < 5*time.Second && ctx.Err() == nil {
+			reqCtx, reqCancel = context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
+			stopParentCancel = context.AfterFunc(ctx, func() {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					reqCancel()
+				}
+			})
+		}
+		models, err = c.fetchModels(reqCtx, token)
+		if stopParentCancel != nil {
+			stopParentCancel()
+		}
+		if reqCancel != nil {
+			reqCancel()
+		}
+		if err == nil {
+			break
+		}
+		var provErr *provider.Error
+		if !errors.As(err, &provErr) || provErr.StatusCode != http.StatusUnauthorized || attempt > 0 {
+			return nil, err
+		}
+		token, err = c.accessTokenWithRejected(ctx, token)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(models) == 0 {
 		return nil, &provider.Error{

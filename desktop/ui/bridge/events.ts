@@ -53,6 +53,8 @@ export interface DesktopPrefsDTO {
   startupBehavior?: string;
   lastActiveSessionId?: string;
   followUpMode: string;
+  maxImageSide?: number;
+  maxAttachmentMB?: number;
   compactAuto: boolean;
   compactAt: number;
   maskAuto: boolean;
@@ -86,11 +88,13 @@ export interface DesktopPrefsDTO {
   aafEnabled: boolean;
   aafMode: string;
   aafPath: string;
+  ffmpegPath?: string;
   storageMaxGiB: number;
   storageAlertAt: number;
   storageFullPolicy: string;
   storageShares: { history: number; dump: number; cache: number; index: number };
-  storageAutoclean: string[];
+  cleanTempCache: boolean;
+  cleanRebuildableIndex: boolean;
   hiddenModels: string[];
   modelEfforts?: Record<string, string>;
   disabledModelEfforts?: Record<string, string[]>;
@@ -114,6 +118,9 @@ export interface BootstrapDTO {
   dataLocalDir: string;
   version: string;
   windowMaximized?: boolean;
+  settingsCorrupt?: boolean;
+  settingsError?: string;
+  settingsBackupPath?: string;
 }
 
 export interface WallpaperDTO {
@@ -139,6 +146,35 @@ export interface LocalExtensionDTO {
   enabled: boolean;
   official: boolean;
   command?: string;
+}
+
+export interface MCPServerDTO {
+  id: string;
+  name: string;
+  transport: "stdio" | "http" | "sse" | string;
+  enabled: boolean;
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  url?: string;
+  envKeys?: string[];
+  headerKeys?: string[];
+  updatedAt?: number;
+}
+
+export interface SaveMCPServerReq {
+  id?: string;
+  name: string;
+  transport: "stdio" | "http" | "sse";
+  enabled: boolean;
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  url?: string;
+  env?: Record<string, string>;
+  headers?: Record<string, string>;
+  keepKeys?: string[];
+  keepHeaderKeys?: string[];
 }
 
 export interface InstallSkillReq {
@@ -179,6 +215,13 @@ export interface AafActivePackDTO {
   version: string;
 }
 
+export interface AafInstalledPackDTO {
+  id: string;
+  name: string;
+  version: string;
+  avatarUrl: string;
+}
+
 export interface AafStatusDTO {
   serviceState: "online" | "unconfigured" | "error";
   enabled: boolean;
@@ -188,6 +231,7 @@ export interface AafStatusDTO {
   addr?: string;
   pid?: number;
   activePack?: AafActivePackDTO;
+  installedPacks?: AafInstalledPackDTO[];
   errorText?: string;
 }
 
@@ -372,13 +416,23 @@ export interface FileContentDTO {
   lang: string;
   content: string;
   originalContent: string;
+  hash?: string;
+  encoding?: string;
+  hasBom?: boolean;
   readOnly: boolean;
+  isBinary?: boolean;
 }
 
 export interface FileSaveDTO {
   bytes: number;
   formatted: boolean;
   content: string;
+  hash?: string;
+  encoding?: string;
+  conflict?: boolean;
+  diskContent?: string;
+  diskHash?: string;
+  diskEncoding?: string;
 }
 
 export interface FormatContentDTO {
@@ -396,20 +450,34 @@ export interface SessionCatalogDTO {
   projectId?: string;
   modelId?: string;
   effort?: string;
+  permissionMode?: string;
   turnCount: number;
   pinned: boolean;
   archived: boolean;
   runState: string;
   createdAt: number;
   updatedAt: number;
+  lastOpenedAt?: number;
 }
 
 export interface WindowBlockDTO {
   kind: string;
   text?: string;
+  mimeType?: string;
+  dataUrl?: string;
   callId?: string;
   toolName?: string;
   args?: string;
+  isError?: boolean;
+}
+
+export interface SendAttachmentDTO {
+  name: string;
+  mimeType?: string;
+  sizeLabel?: string;
+  dataUrl?: string;
+  frames?: Array<{ label: string; dataUrl: string }>;
+  textContent?: string;
 }
 
 export interface ProviderUsageDTO {
@@ -426,10 +494,18 @@ export interface WindowTurnDTO {
   turnSeq: number;
   modelId?: string;
   effort?: string;
+  status?: string;
+  errorText?: string;
   userBlocks?: WindowBlockDTO[];
   assistantBlocks?: WindowBlockDTO[];
   usage?: ProviderUsageDTO;
   createdAt: number;
+}
+
+export interface PendingTurnViewDTO {
+  turn: WindowTurnDTO;
+  hasAttachments: boolean;
+  canRetryText: boolean;
 }
 
 export interface WindowPageDTO {
@@ -438,11 +514,21 @@ export interface WindowPageDTO {
   oldestTurnSeq: number;
 }
 
+export interface ModelTokenTotalsDTO {
+  input: number;
+  output: number;
+  cached: number;
+  cacheWrite: number;
+  hasCacheWrite?: boolean;
+}
+
 export interface TokenLedgerDTO {
   totalInput: number;
   totalOutput: number;
   totalCached: number;
   totalCacheWrite: number;
+  hasCacheWrite?: boolean;
+  byModel?: Record<string, ModelTokenTotalsDTO>;
   seen?: Record<string, ProviderUsageDTO>;
 }
 
@@ -450,6 +536,8 @@ export interface SessionDetailDTO {
   catalog: SessionCatalogDTO;
   window: WindowPageDTO;
   usage: TokenLedgerDTO;
+  activeTurn?: WindowTurnDTO | null;
+  pendingTurn?: PendingTurnViewDTO | null;
 }
 
 export interface DataWittyEnvelope {
@@ -515,13 +603,68 @@ function isLoopbackUrl(raw: string): boolean {
   }
 }
 
+const DEV_API_TOKEN_KEY = "wittyworkgo.devapi.token";
+const DEV_API_BASE_KEY = "wittyworkgo.devapi.base";
+
+function scrubSensitiveQueryParams(): void {
+  if (typeof window === "undefined" || !window.history?.replaceState) return;
+  try {
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has("token")) return;
+    url.searchParams.delete("token");
+    const clean = `${url.pathname}${url.search}${url.hash}`;
+    window.history.replaceState(window.history.state, "", clean);
+  } catch {
+    // Ignore history API restrictions.
+  }
+}
+
+export function getDevApiToken(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const fromQuery = params.get("token")?.trim() ?? "";
+    if (fromQuery) {
+      const apiParam = params.get("api")?.trim() ?? "";
+      try {
+        sessionStorage.setItem(DEV_API_TOKEN_KEY, fromQuery);
+        if (apiParam && isLoopbackUrl(apiParam)) {
+          sessionStorage.setItem(DEV_API_BASE_KEY, apiParam.replace(/\/+$/, ""));
+        }
+      } catch {
+        // Ignore sessionStorage restrictions.
+      }
+      scrubSensitiveQueryParams();
+      return fromQuery;
+    }
+    const stored = sessionStorage.getItem(DEV_API_TOKEN_KEY)?.trim() ?? "";
+    if (stored) return stored;
+  } catch {
+    // Ignore malformed query string.
+  }
+  return (
+    ((import.meta as unknown as { env?: Record<string, string | undefined> }).env
+      ?.VITE_DESKTOP_API_TOKEN ?? "").trim()
+  );
+}
+
 export function getDevApiBase(): string {
   if (typeof window === "undefined") return "";
   try {
     const params = new URLSearchParams(window.location.search);
     const fromQuery = params.get("api")?.trim() ?? "";
-    if (fromQuery && isLoopbackUrl(fromQuery)) {
+    const hasQueryToken = Boolean(params.get("token")?.trim());
+    const hasStoredToken = Boolean(sessionStorage.getItem(DEV_API_TOKEN_KEY)?.trim());
+    if (fromQuery && isLoopbackUrl(fromQuery) && (hasQueryToken || hasStoredToken)) {
+      // Persist token + base and scrub ?token= from address bar/history cleanly.
+      if (hasQueryToken) {
+        getDevApiToken();
+      }
       return fromQuery.replace(/\/+$/, "");
+    }
+    const storedBase = sessionStorage.getItem(DEV_API_BASE_KEY)?.trim() ?? "";
+    if (storedBase && hasStoredToken && isLoopbackUrl(storedBase)) {
+      return storedBase.replace(/\/+$/, "");
     }
   } catch {
     // Ignore malformed query string.
@@ -572,7 +715,9 @@ export function resolveAssetUrl(rawUrl: string): string {
     (trimmed.startsWith("/wallpaper/") || trimmed.startsWith("/avatar/")) &&
     detectTransportMode() === "dev-api"
   ) {
-    return `${getDevApiBase()}${trimmed}`;
+    const tok = getDevApiToken();
+    const suffix = tok ? `?token=${encodeURIComponent(tok)}` : "";
+    return `${getDevApiBase()}${trimmed}${suffix}`;
   }
   return trimmed;
 }
@@ -593,7 +738,11 @@ export function ensureWailsRuntime(): Promise<WailsRuntimeModule | null> {
         loadedWailsRuntime = mod as WailsRuntimeModule;
         return loadedWailsRuntime;
       })
-      .catch(() => null);
+      .catch(() => {
+        // Clear cached rejected promise so subsequent retries can succeed once runtime is ready.
+        wailsRuntimePromise = null;
+        return null;
+      });
   }
   return wailsRuntimePromise;
 }
@@ -660,14 +809,30 @@ async function parseJsonOrError<T>(resp: Response): Promise<T> {
 }
 
 export async function invokeGo<T>(fqn: string, ...args: unknown[]): Promise<T> {
+  return invokeGoWithOptions<T>(fqn, {}, ...args);
+}
+
+async function invokeGoWithOptions<T>(
+  fqn: string,
+  opts: { devConfirmed?: boolean },
+  ...args: unknown[]
+): Promise<T> {
   const mode = detectTransportMode();
   if (mode === "mock") {
     throw new Error(`No live Go backend active for ${fqn}`);
   }
   if (mode === "dev-api") {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const tok = getDevApiToken();
+    if (tok) {
+      headers.Authorization = `Bearer ${tok}`;
+    }
+    if (opts.devConfirmed) {
+      headers["X-Witty-Confirmed"] = "1";
+    }
     const resp = await fetch(`${getDevApiBase()}/api/call`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ method: fqn, args }),
     });
     return parseJsonOrError<T>(resp);
@@ -700,6 +865,29 @@ export async function invokeGo<T>(fqn: string, ...args: unknown[]): Promise<T> {
 
 // ---- Unified Event Subscription (Wails native + Dev-API SSE) --------------
 
+type EarlyWailsDispatchListener = (ev: { name: string; data?: unknown; sender?: string }) => void;
+
+let wailsEarlyHookInstalled = false;
+const wailsEarlyListeners = new Set<EarlyWailsDispatchListener>();
+
+function ensureWailsEarlyDispatchHook(): void {
+  if (wailsEarlyHookInstalled || typeof window === "undefined") return;
+  const w = window as WailsInternalWindow;
+  w._wails = w._wails || {};
+  const origDispatch = w._wails.dispatchWailsEvent;
+  w._wails.dispatchWailsEvent = (ev: { name: string; data?: unknown; sender?: string }) => {
+    origDispatch?.(ev);
+    for (const listener of wailsEarlyListeners) {
+      try {
+        listener(ev);
+      } catch {
+        // Isolate subscriber exceptions so sibling listeners always receive the frame.
+      }
+    }
+  };
+  wailsEarlyHookInstalled = true;
+}
+
 export function subscribeBackendEvents(handlers: BackendEventHandlers): () => void {
   const mode = detectTransportMode();
   if (mode === "mock") {
@@ -723,7 +911,9 @@ export function subscribeBackendEvents(handlers: BackendEventHandlers): () => vo
   };
 
   if (mode === "dev-api") {
-    const es = new EventSource(`${getDevApiBase()}/api/events`);
+    const tok = getDevApiToken();
+    const qs = tok ? `?token=${encodeURIComponent(tok)}` : "";
+    const es = new EventSource(`${getDevApiBase()}/api/events${qs}`);
     es.onmessage = (ev) => {
       try {
         const parsed = JSON.parse(ev.data) as { name?: string; data?: unknown };
@@ -737,25 +927,24 @@ export function subscribeBackendEvents(handlers: BackendEventHandlers): () => vo
     return () => es.close();
   }
 
-  // Native Wails v3 mode: attach via official Events.On once loaded, and bridge early dispatchWailsEvent calls.
+  // Native Wails v3 mode: use a single singleton Set dispatcher for early frames (no nested wrapper leaks)
+  // and switch cleanly to official Events.On once /wails/runtime.js resolves.
   let disposed = false;
   const cleanups: Array<() => void> = [];
   let usingOfficialEvents = false;
 
-  const w = window as WailsInternalWindow;
-  w._wails = w._wails || {};
-  const prevDispatch = w._wails.dispatchWailsEvent;
-  const wrappedDispatch = (ev: { name: string; data?: unknown; sender?: string }) => {
-    prevDispatch?.(ev);
+  ensureWailsEarlyDispatchHook();
+  const earlyListener: EarlyWailsDispatchListener = (ev) => {
     if (!usingOfficialEvents && !disposed && ev?.name) {
       route(ev.name, ev.data);
     }
   };
-  w._wails.dispatchWailsEvent = wrappedDispatch;
+  wailsEarlyListeners.add(earlyListener);
 
   void ensureWailsRuntime().then((rt) => {
     if (disposed || !rt?.Events?.On) return;
     usingOfficialEvents = true;
+    wailsEarlyListeners.delete(earlyListener);
     for (const evName of Object.values(BACKEND_EVENTS)) {
       const off = rt.Events.On(evName, (ev) => {
         if (!disposed) route(ev.name, ev.data);
@@ -766,6 +955,7 @@ export function subscribeBackendEvents(handlers: BackendEventHandlers): () => vo
 
   return () => {
     disposed = true;
+    wailsEarlyListeners.delete(earlyListener);
     for (const fn of cleanups) {
       try {
         fn();
@@ -773,10 +963,22 @@ export function subscribeBackendEvents(handlers: BackendEventHandlers): () => vo
         // Ignore teardown errors.
       }
     }
-    if (w._wails?.dispatchWailsEvent === wrappedDispatch) {
-      w._wails.dispatchWailsEvent = prevDispatch;
-    }
   };
+}
+
+async function invokePathWithDevConfirm<T>(
+  fqn: string,
+  promptMessage: string,
+  ...args: unknown[]
+): Promise<T> {
+  if (detectTransportMode() === "dev-api") {
+    const confirmed = typeof window !== "undefined" ? window.confirm(promptMessage) : false;
+    if (!confirmed) {
+      throw new Error("Operation cancelled by user.");
+    }
+    return invokeGoWithOptions<T>(fqn, { devConfirmed: true }, ...args);
+  }
+  return invokeGo<T>(fqn, ...args);
 }
 
 // ---- Strongly-Typed Service Facades (6 Go Services) -----------------------
@@ -800,6 +1002,8 @@ export const desktopApi = {
       invokeGo<void>("wittycode/desktop/service.Window.RevealPath", kind, projectId),
     openExternalURL: (url: string) =>
       invokeGo<void>("wittycode/desktop/service.Window.OpenExternalURL", url),
+    openLocalPath: (path: string) =>
+      invokeGo<void>("wittycode/desktop/service.Window.OpenLocalPath", path),
     syncEmbeddedBrowser: (req: EmbeddedBrowserSyncReq) =>
       invokeGo<void>("wittycode/desktop/service.Window.SyncEmbeddedBrowser", req),
     embeddedBrowserNav: (tabId: string, action: "back" | "forward" | "reload") =>
@@ -820,16 +1024,26 @@ export const desktopApi = {
       invokeGo<InterfaceSettings>("wittycode/desktop/service.Settings.UpdateInterface", patch),
     resetInterface: () =>
       invokeGo<InterfaceSettings>("wittycode/desktop/service.Settings.ResetInterface"),
+    resetCorruptSettings: () =>
+      invokeGo<BootstrapDTO>("wittycode/desktop/service.Settings.ResetCorruptSettings"),
     runtimePrefs: () =>
       invokeGo<DesktopPrefsDTO>("wittycode/desktop/service.Settings.RuntimePrefs"),
     updateRuntimePrefs: (prefs: DesktopPrefsDTO) =>
       invokeGo<DesktopPrefsDTO>("wittycode/desktop/service.Settings.UpdateRuntimePrefs", prefs),
     importWallpaper: (srcPath: string) =>
-      invokeGo<WallpaperDTO>("wittycode/desktop/service.Settings.ImportWallpaper", srcPath),
+      invokePathWithDevConfirm<WallpaperDTO>(
+        "wittycode/desktop/service.Settings.ImportWallpaper",
+        `Allow WittyWorkGo to import this local image?\n\n${srcPath}`,
+        srcPath,
+      ),
     clearWallpaper: () =>
       invokeGo<InterfaceSettings>("wittycode/desktop/service.Settings.ClearWallpaper"),
     importAvatar: (srcPath: string) =>
-      invokeGo<WallpaperDTO>("wittycode/desktop/service.Settings.ImportAvatar", srcPath),
+      invokePathWithDevConfirm<WallpaperDTO>(
+        "wittycode/desktop/service.Settings.ImportAvatar",
+        `Allow WittyWorkGo to import this local image?\n\n${srcPath}`,
+        srcPath,
+      ),
     checkForUpdates: () =>
       invokeGo<UpdateStatusDTO>("wittycode/desktop/service.Settings.CheckForUpdates"),
     storageStats: () =>
@@ -844,6 +1058,12 @@ export const desktopApi = {
       invokeGo<OnlineSkillDTO[]>("wittycode/desktop/service.Settings.FetchOnlineSkills", repo),
     fetchSkillContent: (rawUrl: string) =>
       invokeGo<string>("wittycode/desktop/service.Settings.FetchSkillContent", rawUrl),
+    listMcpServers: () =>
+      invokeGo<MCPServerDTO[]>("wittycode/desktop/service.Settings.ListMCPServers"),
+    saveMcpServer: (req: SaveMCPServerReq) =>
+      invokeGo<MCPServerDTO>("wittycode/desktop/service.Settings.SaveMCPServer", req),
+    deleteMcpServer: (id: string) =>
+      invokeGo<void>("wittycode/desktop/service.Settings.DeleteMCPServer", id),
   },
   provider: {
     listProviders: () =>
@@ -874,8 +1094,15 @@ export const desktopApi = {
   session: {
     listCatalog: (req: { workspaceId?: string; projectId?: string; includeArchived?: boolean; limit?: number } = {}) =>
       invokeGo<SessionCatalogDTO[]>("wittycode/desktop/service.Session.ListCatalog", req),
-    create: (req: { title?: string; workspaceId?: string; projectId?: string; modelId: string; effort?: string; contextWindow?: number }) =>
-      invokeGo<SessionDetailDTO>("wittycode/desktop/service.Session.Create", req),
+    create: (req: {
+      title?: string;
+      workspaceId?: string;
+      projectId?: string;
+      modelId: string;
+      effort?: string;
+      permissionMode?: string;
+      contextWindow?: number;
+    }) => invokeGo<SessionDetailDTO>("wittycode/desktop/service.Session.Create", req),
     open: (sid: string) =>
       invokeGo<SessionDetailDTO>("wittycode/desktop/service.Session.Open", sid),
     loadPageBefore: (req: { sid: string; beforeTurnSeq: number; pageSize: number }) =>
@@ -892,14 +1119,58 @@ export const desktopApi = {
       invokeGo<SessionCatalogDTO>("wittycode/desktop/service.Session.SetProject", req),
     fork: (req: { sid: string; uptoTurnSeq?: number; title?: string }) =>
       invokeGo<SessionDetailDTO>("wittycode/desktop/service.Session.Fork", req),
-    selectModel: (req: { sid: string; modelId: string; origin?: string; effort?: string; contextWindow?: number }) =>
-      invokeGo<void>("wittycode/desktop/service.Session.SelectModel", req),
-    send: (req: { sid: string; text: string; instructions?: string; workingDir?: string; modelId?: string; effort?: string }) =>
-      invokeGo<{ sid: string; accepted: boolean }>("wittycode/desktop/service.Session.Send", req),
+    selectModel: (req: {
+      sid: string;
+      modelId: string;
+      origin?: string;
+      effort?: string;
+      contextWindow?: number;
+      permissionMode?: string;
+    }) => invokeGo<void>("wittycode/desktop/service.Session.SelectModel", req),
+    send: (req: {
+      sid: string;
+      text: string;
+      clientMessageId?: string;
+      attachments?: SendAttachmentDTO[];
+      maxImageSide?: number;
+      instructions?: string;
+      workingDir?: string;
+      modelId?: string;
+      sessionModelId?: string;
+      effort?: string;
+      permissionMode?: string;
+    }) => invokeGo<{ sid: string; accepted: boolean }>("wittycode/desktop/service.Session.Send", req),
+    steer: (req: {
+      sid: string;
+      text: string;
+      clientMessageId?: string;
+      attachments?: SendAttachmentDTO[];
+      maxImageSide?: number;
+      instructions?: string;
+      workingDir?: string;
+      modelId?: string;
+      sessionModelId?: string;
+      effort?: string;
+      permissionMode?: string;
+    }) => invokeGo<{ sid: string; accepted: boolean }>("wittycode/desktop/service.Session.Steer", req),
+    retry: (req: {
+      sid: string;
+      stripAttachments?: boolean;
+      modelId?: string;
+      sessionModelId?: string;
+      effort?: string;
+      permissionMode?: string;
+    }) => invokeGo<{ sid: string; accepted: boolean }>("wittycode/desktop/service.Session.Retry", req),
     cancel: (sid: string) =>
       invokeGo<void>("wittycode/desktop/service.Session.Cancel", sid),
-    resolveInteraction: (req: { sid: string; callId: string; action: string; optionId?: string; answers?: Record<string, string> }) =>
-      invokeGo<void>("wittycode/desktop/service.Session.ResolveInteraction", req),
+    resolveInteraction: (req: {
+      sid: string;
+      callId: string;
+      action: string;
+      optionId?: string;
+      scope?: "once" | "session" | "all_projects";
+      answers?: Record<string, string>;
+    }) => invokeGo<void>("wittycode/desktop/service.Session.ResolveInteraction", req),
   },
   workspace: {
     listWorkspaces: () =>
@@ -911,9 +1182,17 @@ export const desktopApi = {
     listProjects: () =>
       invokeGo<ProjectDTO[]>("wittycode/desktop/service.Workspace.ListProjects"),
     addProject: (localPath: string) =>
-      invokeGo<ProjectDTO>("wittycode/desktop/service.Workspace.AddProject", localPath),
+      invokePathWithDevConfirm<ProjectDTO>(
+        "wittycode/desktop/service.Workspace.AddProject",
+        `Allow WittyWorkGo to mount and access this directory?\n\n${localPath}`,
+        localPath,
+      ),
     addProjectToWorkspace: (req: { workspaceId: string; localPath: string; createIfMissing: boolean }) =>
-      invokeGo<ProjectDTO>("wittycode/desktop/service.Workspace.AddProjectToWorkspace", req),
+      invokePathWithDevConfirm<ProjectDTO>(
+        "wittycode/desktop/service.Workspace.AddProjectToWorkspace",
+        `Allow WittyWorkGo to mount and access this directory?\n\n${req.localPath}`,
+        req,
+      ),
     removeProject: (projectId: string) =>
       invokeGo<void>("wittycode/desktop/service.Workspace.RemoveProject", projectId),
     removeProjectFromWorkspace: (workspaceId: string, projectId: string) =>
@@ -922,12 +1201,27 @@ export const desktopApi = {
       invokeGo<FileTreeNodeDTO[]>("wittycode/desktop/service.Workspace.ListFiles", projectId, maxDepth),
     readFile: (projectId: string, relPath: string) =>
       invokeGo<FileContentDTO>("wittycode/desktop/service.Workspace.ReadFile", projectId, relPath),
+    readFileWithEncoding: (projectId: string, relPath: string, encoding: string) =>
+      invokeGo<FileContentDTO>(
+        "wittycode/desktop/service.Workspace.ReadFileWithEncoding",
+        projectId,
+        relPath,
+        encoding,
+      ),
     readBinaryFile: (projectId: string, relPath: string) =>
       invokeGo<BinaryFileDTO>("wittycode/desktop/service.Workspace.ReadBinaryFile", projectId, relPath),
     readPickedFile: (absPath: string) =>
       invokeGo<BinaryFileDTO>("wittycode/desktop/service.Workspace.ReadPickedFile", absPath),
-    writeFile: (req: { projectId: string; relPath: string; content: string; formatGo: boolean }) =>
-      invokeGo<FileSaveDTO>("wittycode/desktop/service.Workspace.WriteFile", req),
+    readChatLinkFile: (absPath: string) =>
+      invokeGo<BinaryFileDTO>("wittycode/desktop/service.Workspace.ReadChatLinkFile", absPath),
+    writeFile: (req: {
+      projectId: string;
+      relPath: string;
+      content: string;
+      expectedHash?: string;
+      encoding?: string;
+      formatGo: boolean;
+    }) => invokeGo<FileSaveDTO>("wittycode/desktop/service.Workspace.WriteFile", req),
     formatContent: (req: { path: string; content: string }) =>
       invokeGo<FormatContentDTO>("wittycode/desktop/service.Workspace.FormatContent", req),
     createEntry: (req: { projectId: string; relPath: string; kind: "file" | "folder" }) =>
