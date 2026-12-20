@@ -1399,11 +1399,19 @@ func TestAntigravitySidecarAllowlistHalfLineAndSubModels(t *testing.T) {
 	}
 	_ = os.WriteFile(forgedSettings, []byte(`{"secret":true}`), 0o600)
 
+	toFileURI := func(p string) string {
+		s := filepath.ToSlash(p)
+		if strings.HasPrefix(s, "/") {
+			return "file://" + s
+		}
+		return "file:///" + s
+	}
+
 	const subUUID = "8777a859-b6cf-4807-8264-d62d92e173bd"
 	const rootUUID = "11111111-2222-3333-4444-555555555555"
 	badPaths := []string{
 		forgedSettings,
-		"file:///" + filepath.ToSlash(forgedSettings),
+		toFileURI(forgedSettings),
 		filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", subUUID, "..", "..", "settings.json"),
 		filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", "not-a-uuid", ".system_generated", "logs", "transcript.jsonl"),
 		filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", subUUID, ".system_generated", "logs", "other.jsonl"),
@@ -1429,7 +1437,7 @@ func TestAntigravitySidecarAllowlistHalfLineAndSubModels(t *testing.T) {
 	if err := os.WriteFile(subLogPath, []byte(step1+toolNoise+step2+step3PartA), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	subURI := "file:///" + filepath.ToSlash(subLogPath)
+	subURI := toFileURI(subLogPath)
 	verifiedSub, ok := resolveAntigravityTranscriptPath(subURI)
 	if !ok {
 		t.Fatalf("expected valid subagent URI %q to pass allowlist", subURI)
@@ -1663,6 +1671,11 @@ func TestAntigravitySidecarV6Hardening(t *testing.T) {
 	gotOff := h2.lookupTranscriptOffset(subLogPath)
 	if gotOff != turn1Cursor.offset || snap.Input != 5000 || snap.Cached != 20000 || snap.Steps != 1 {
 		t.Fatalf("reloaded subagent snapshot mismatch: off=%d (want %d) snap=%+v", gotOff, turn1Cursor.offset, snap)
+	}
+	// Verify canonicalTranscriptOffsetKey matches across uncleaned / resolved / alternate-case paths.
+	uncleanSubPath := filepath.Join(filepath.Dir(subLogPath), ".", filepath.Base(subLogPath))
+	if gotAlt := h2.lookupTranscriptOffset(uncleanSubPath); gotAlt != turn1Cursor.offset {
+		t.Fatalf("lookupTranscriptOffset(%q) = %d, want %d", uncleanSubPath, gotAlt, turn1Cursor.offset)
 	}
 
 	// Turn 2: append step 1 to subagent transcript and wake via send_message with failed status + plain text summary.

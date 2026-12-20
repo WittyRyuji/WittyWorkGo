@@ -19,8 +19,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -281,6 +283,14 @@ func normalizeACPCWD(raw string) string {
 			return "."
 		}
 	}
+	if runtime.GOOS != "windows" && len(cwd) >= 2 && isASCIIAlpha(cwd[0]) && cwd[1] == ':' {
+		cleaned := path.Clean(strings.ReplaceAll(cwd, `\`, `/`))
+		cleaned = strings.ReplaceAll(cleaned, `/`, `\`)
+		if len(cleaned) == 2 && cleaned[1] == ':' {
+			cleaned += `\`
+		}
+		return cleaned
+	}
 	return filepath.Clean(cwd)
 }
 
@@ -416,8 +426,8 @@ func (h *Host) loadRemoteSessionsFromDisk() {
 			}
 		}
 		for k, v := range wrapped.TranscriptOffsets {
-			if strings.TrimSpace(k) != "" && v > 0 {
-				h.transcriptOffsets[k] = v
+			if normKey := canonicalTranscriptOffsetKey(k); normKey != "" && v > 0 {
+				h.transcriptOffsets[normKey] = v
 			}
 		}
 		for k, v := range wrapped.SubagentTotals {
@@ -483,14 +493,32 @@ func persistRemoteSessionsAtomic(path string, snap acpSessionCacheDoc) {
 	_ = os.Remove(tmpPath)
 }
 
+// canonicalTranscriptOffsetKey normalizes a transcript path into a stable cache key across Windows 8.3 short paths, symlinks, and casing.
+// canonicalTranscriptOffsetKey 将侧车日志路径规范为稳定缓存键，消除 Windows 8.3 短路径、符号链接与大小写差异导致的偏移失配。
+func canonicalTranscriptOffsetKey(rawPath string) string {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return ""
+	}
+	key := filepath.Clean(trimmed)
+	if resolved, err := evalSymlinksNearest(key); err == nil && resolved != "" {
+		key = resolved
+	}
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	return key
+}
+
 // lookupTranscriptOffset returns the last consumed byte offset for a previously polled subagent transcript path.
 // lookupTranscriptOffset 查询某个子代理侧车日志上次消费到的字节偏移，防止跨回合通过 send_message 续跑时重复计费。
 func (h *Host) lookupTranscriptOffset(path string) int64 {
-	if h == nil || strings.TrimSpace(path) == "" {
+	key := canonicalTranscriptOffsetKey(path)
+	if h == nil || key == "" {
 		return 0
 	}
 	h.mu.RLock()
-	off := h.transcriptOffsets[path]
+	off := h.transcriptOffsets[key]
 	h.mu.RUnlock()
 	return off
 }
@@ -515,7 +543,7 @@ func (h *Host) saveSubagentTelemetry(convID, path string, off int64, snap acpSub
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	normPath := strings.TrimSpace(path)
+	normPath := canonicalTranscriptOffsetKey(path)
 	key := strings.ToLower(strings.TrimSpace(convID))
 	evictLinkedByConv := func(evictConv string) {
 		delete(h.subagentTotals, evictConv)

@@ -100,6 +100,10 @@ func TestEvaluateShellPermissionMatrix(t *testing.T) {
 		{name: "git bash outside drive mount rejected", policy: "auto", workDir: workDir, command: `ls /c/Windows/System32`, explicit: false, wantApprove: false},
 		{name: "wsl outside drive mount rejected", policy: "auto", workDir: workDir, command: `ls /mnt/c/Windows/System32`, explicit: false, wantApprove: false},
 		{name: "quoted path inside workspace allowed", policy: "auto", workDir: workDir, command: `type "D:\WittyWorkGoTestProject\sub dir\notes.txt"`, explicit: false, wantApprove: true},
+		{name: "sibling prefix collision rejected", policy: "auto", workDir: workDir, command: `type D:\WittyWorkGoTestProject2\secret.txt`, explicit: false, wantApprove: false},
+		{name: "posix workspace rejects windows drive path", policy: "auto", workDir: "/home/dev/project", command: `type C:\Windows\System32\drivers\etc\hosts`, explicit: false, wantApprove: false},
+		{name: "windows drive root allows same drive", policy: "auto", workDir: `D:\`, command: `go test D:\repo\...`, explicit: false, wantApprove: true},
+		{name: "windows drive root rejects other drive", policy: "auto", workDir: `D:\`, command: `go test C:\repo\...`, explicit: false, wantApprove: false},
 	}
 	for _, tc := range extraCases {
 		t.Run(tc.name, func(t *testing.T) {

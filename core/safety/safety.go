@@ -14,6 +14,7 @@
 package safety
 
 import (
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -268,14 +269,30 @@ func IsOutsideWorkspaceCommand(command, workDir string) bool {
 	if outsideWorkspaceTraversalPattern.MatchString(cmd) {
 		return true
 	}
-	cleanRoot := filepath.Clean(strings.TrimSpace(workDir))
-	hasWorkspace := cleanRoot != "" && cleanRoot != "."
-	rootLower := ""
+	isWinDrivePath := func(p string) bool {
+		return len(p) >= 2 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':'
+	}
+	normalizeWinSlash := func(p string) string {
+		s := strings.ReplaceAll(strings.TrimSpace(p), `\`, `/`)
+		s = path.Clean(s)
+		if len(s) == 2 && s[1] == ':' {
+			s += "/"
+		}
+		return strings.ToLower(s)
+	}
+	rawRoot := strings.TrimSpace(workDir)
+	cleanRoot := filepath.Clean(rawRoot)
+	hasWorkspace := rawRoot != "" && cleanRoot != "" && cleanRoot != "."
+	rootWinBase := ""
+	rootWinPrefix := ""
 	rootSlash := ""
 	if hasWorkspace {
-		rootLower = strings.ToLower(cleanRoot)
-		if !strings.HasSuffix(rootLower, string(filepath.Separator)) {
-			rootLower += string(filepath.Separator)
+		if isWinDrivePath(rawRoot) {
+			rootWinBase = normalizeWinSlash(rawRoot)
+			rootWinPrefix = rootWinBase
+			if !strings.HasSuffix(rootWinPrefix, "/") {
+				rootWinPrefix += "/"
+			}
 		}
 		rootSlash = strings.ToLower(filepath.ToSlash(cleanRoot))
 		if !strings.HasSuffix(rootSlash, "/") {
@@ -287,14 +304,14 @@ func IsOutsideWorkspaceCommand(command, workDir string) bool {
 		if cand == "" {
 			return false
 		}
-		if !hasWorkspace {
+		if !hasWorkspace || rootWinBase == "" {
 			return true
 		}
-		candClean := strings.ToLower(filepath.Clean(cand))
-		if candClean == strings.TrimSuffix(rootLower, string(filepath.Separator)) {
+		candClean := normalizeWinSlash(cand)
+		if candClean == rootWinBase {
 			return false
 		}
-		return !strings.HasPrefix(candClean, rootLower)
+		return !strings.HasPrefix(candClean, rootWinPrefix)
 	}
 	// First inspect quote-preserved shell tokens so quoted paths with spaces (e.g., "C:\Program Files\...") and adjacent unquoted paths are checked individually.
 	for _, tok := range SplitShellTokens(cmd) {

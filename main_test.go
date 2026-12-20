@@ -299,7 +299,21 @@ func TestMainElectronServiceEntryEndToEnd(t *testing.T) {
 		"WITTYCODE_OFFLINE=1",
 	)
 
-	var inBuf bytes.Buffer
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("cmd.StdinPipe: %v", err)
+	}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("cmd.StdoutPipe: %v", err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start service binary: %v", err)
+	}
+
 	callBytes, err := json.Marshal(struct {
 		Kind   string   `json:"kind"`
 		ID     int64    `json:"id"`
@@ -313,23 +327,23 @@ func TestMainElectronServiceEntryEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := temp.WriteFrame(&inBuf, callBytes); err != nil {
-		t.Fatal(err)
-	}
-	cmd.Stdin = &inBuf
-
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("service binary exited with error: %v\nstderr:\n%s", err, stderr.String())
+	if err := temp.WriteFrame(stdinPipe, callBytes); err != nil {
+		_ = stdinPipe.Close()
+		_ = cmd.Wait()
+		t.Fatalf("WriteFrame to service stdin: %v (stderr=%s)", err, stderr.String())
 	}
 
-	rawReply, err := temp.ReadFrame(&stdout)
+	rawReply, err := temp.ReadFrame(stdoutPipe)
 	if err != nil {
+		_ = stdinPipe.Close()
+		_ = cmd.Wait()
 		t.Fatalf("ReadFrame from service stdout: %v (stderr=%s)", err, stderr.String())
+	}
+
+	// Keep stdin open until the reply frame arrives so Bridge.Serve does not race EOF shutdown against Python startup.
+	_ = stdinPipe.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("service binary exited with error: %v\nstderr:\n%s", err, stderr.String())
 	}
 
 	var reply struct {
