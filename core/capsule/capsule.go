@@ -168,16 +168,20 @@ type ToolReceipt struct {
 }
 
 // TurnRecord stores one complete user-to-assistant conversational turn verbatim in a shard.
-// TurnRecord 在分片中完整逐字记录一轮用户到助手的对话内容与用量。
+// Optional ContextMessages (not persisted to shards) lets callers store a compact, immutable view in current_context.jsonl
+// while keeping full verbatim tool traces in cold shards and current_window.jsonl.
+// TurnRecord 在分片中完整逐字记录一轮用户到助手的对话内容与用量；可选 ContextMessages（不落盘至分片）用于向 current_context.jsonl 写入轻量不可变活跃上下文。
 type TurnRecord struct {
-	TurnSeq   uint32             `json:"turnSeq"`
-	ModelID   string             `json:"modelId,omitempty"`
-	Effort    provider.Effort    `json:"effort,omitempty"`
-	Status    string             `json:"status,omitempty"`
-	ErrorText string             `json:"errorText,omitempty"`
-	Messages  []provider.Message `json:"messages"`
-	Usage     *provider.Usage    `json:"usage,omitempty"`
-	CreatedAt int64              `json:"createdAt"`
+	TurnSeq             uint32             `json:"turnSeq"`
+	ModelID             string             `json:"modelId,omitempty"`
+	Effort              provider.Effort    `json:"effort,omitempty"`
+	Status              string             `json:"status,omitempty"`
+	ErrorText           string             `json:"errorText,omitempty"`
+	Messages            []provider.Message `json:"messages"`
+	ContextMessages     []provider.Message `json:"-"`
+	PreserveHeaderModel bool               `json:"-"`
+	Usage               *provider.Usage    `json:"usage,omitempty"`
+	CreatedAt           int64              `json:"createdAt"`
 }
 
 // ToolOutputRecord stores a >4K-token tool output inline in context.XXXX.jsonl (capped at 4 MB).
@@ -198,24 +202,26 @@ type ToolOutputRecord struct {
 // CompactionRecord logs one committed context compaction boundary and synthesized summary.
 // CompactionRecord 记录一次已提交的上下文压缩边界、模型档位及生成的摘要正文。
 type CompactionRecord struct {
-	UpToTurnSeq  uint32          `json:"upToTurnSeq"`
-	ModelID      string          `json:"modelId,omitempty"`
-	Effort       provider.Effort `json:"effort,omitempty"`
-	Summary      string          `json:"summary"`
-	TokensBefore int             `json:"tokensBefore"`
-	TokensAfter  int             `json:"tokensAfter"`
-	CreatedAt    int64           `json:"createdAt"`
+	UpToTurnSeq  uint32             `json:"upToTurnSeq"`
+	ModelID      string             `json:"modelId,omitempty"`
+	Effort       provider.Effort    `json:"effort,omitempty"`
+	Summary      string             `json:"summary"`
+	KeptMessages []provider.Message `json:"keptMessages,omitempty"`
+	TokensBefore int                `json:"tokensBefore"`
+	TokensAfter  int                `json:"tokensAfter"`
+	CreatedAt    int64              `json:"createdAt"`
 }
 
 // SwitchRecord logs an effective lazy A->B cross-model switch event inside the session history.
 // SwitchRecord 记录会话内实际生效的一次 A->B 跨模型切换事件。
 type SwitchRecord struct {
-	TurnSeq   uint32          `json:"turnSeq"`
-	FromModel string          `json:"fromModel,omitempty"`
-	ToModel   string          `json:"toModel"`
-	ToEffort  provider.Effort `json:"toEffort,omitempty"`
-	Compacted bool            `json:"compacted,omitempty"`
-	CreatedAt int64           `json:"createdAt"`
+	TurnSeq             uint32          `json:"turnSeq"`
+	FromModel           string          `json:"fromModel,omitempty"`
+	ToModel             string          `json:"toModel"`
+	ToEffort            provider.Effort `json:"toEffort,omitempty"`
+	Compacted           bool            `json:"compacted,omitempty"`
+	PreserveHeaderModel bool            `json:"-"`
+	CreatedAt           int64           `json:"createdAt"`
 }
 
 // Record is the strongly-typed envelope written as one line inside context.XXXX.jsonl.
@@ -487,7 +493,7 @@ func (c *Capsule) AppendTurn(ctx context.Context, turn TurnRecord) (ShardPointer
 		hdr.LastTurnSeq = turn.TurnSeq
 	}
 	hdr.TurnCount++
-	if turn.ModelID != "" && !strings.EqualFold(strings.TrimSpace(hdr.ModelID), "Fusion") {
+	if turn.ModelID != "" && !turn.PreserveHeaderModel {
 		hdr.ModelID = turn.ModelID
 	}
 	if turn.Effort != "" {
@@ -503,7 +509,11 @@ func (c *Capsule) AppendTurn(ctx context.Context, turn TurnRecord) (ShardPointer
 	if err != nil {
 		return ShardPointer{}, false, err
 	}
-	activeMsgs = append(activeMsgs, turn.Messages...)
+	contextMsgs := turn.ContextMessages
+	if len(contextMsgs) == 0 {
+		contextMsgs = turn.Messages
+	}
+	activeMsgs = append(activeMsgs, contextMsgs...)
 	if err := c.writeCurrentContextLocked(activeMsgs); err != nil {
 		return ShardPointer{}, false, err
 	}
@@ -648,7 +658,7 @@ func (c *Capsule) AppendSwitch(ctx context.Context, sw SwitchRecord) (ShardPoint
 	}
 
 	hdr.ActiveShard = nextShard
-	if !strings.EqualFold(strings.TrimSpace(hdr.ModelID), "Fusion") {
+	if sw.ToModel != "" && !sw.PreserveHeaderModel {
 		hdr.ModelID = sw.ToModel
 	}
 	hdr.Effort = sw.ToEffort

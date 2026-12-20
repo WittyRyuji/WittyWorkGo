@@ -1,6 +1,6 @@
 # WittyWorkGo — Locked Directory, `package core` & Storage Specification
 
-> Status: **LOCKED** (Updated 2026-12-17)  
+> Status: **LOCKED** (Updated 2026-12-21)  
 > Scope: Complete **Local UserData (`core.DataLocal`)** on-disk layout, **`package core` API contract**, **Tier 0–2 Cloud Sync model**, and **Go Repository (`WittyWorkGo/`)** package layout across Phases 1–8.  
 > Hard Scope Rule: **Phases 1–8 contain ZERO experimental feature implementations.** Any experimental ideas (including PGV-dependent $Q/K/\text{Warm}$ dynamic scoring, Weekly Dreaming procedural skills, `HyperMemory`, and `WittyFabric`) are parked strictly in the Appendix outside the 8-phase roadmap.
 
@@ -19,7 +19,7 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 
 ```text
 <DataRoot>/
-├── settings.json                       # Global app preferences (interface: language/theme/fontFamily/monoFontFamily/fontSize/zoom, proxy, networkPolicy, default model/permission; zero secrets)
+├── settings.json                       # Global app preferences (interface: language/theme/fontFamily/monoFontFamily/fontSize/zoom, proxy, default model/permission; Phase 5 adds networkPolicy; zero secrets)
 ├── workspace.json                      # Logical Workspace definitions (wid, name, mounted [pid_1, pid_2...] pointers; 0 projects allowed)
 ├── auth/                               # [LOCAL ONLY — NEVER SYNC] Machine-bound SecretBox encrypted credentials, CLI paths & sealed security policies
 │   ├── master.key                      # 256-bit random AES-GCM MasterKey wrapped via local host+user HKDF (default) or optional Phase 5 Argon2id Master Passphrase (0600; zero OS DPAPI/Keychain dependency)
@@ -29,12 +29,12 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 │   ├── grok.json                       # xAI Grok Build device-code OAuth sealed credential
 │   ├── acp.json                        # Local ACP CLI binary paths, (path, mtime, size) fingerprints (P4) & toggles (Antigravity / Devin / Factory)
 │   ├── mcp.json                        # [Phase 3.5/5] Custom MCP servers (SecretBox encrypted env/headers + Phase 5 SHA-256 pinned tool schemas)
-│   ├── permissions.json                # [Phase 5] SecretBox AEAD-sealed AST-node persistent command & repo-config authorizations (anti-tamper)
+│   ├── permissions.json                # [Phase 3.5 baseline / Phase 5 Layer 1 migration] SecretBox AEAD-sealed persistent command & repo-config authorizations (anti-tamper)
 │   └── account.json                    # [Phase 8] WittyCode cloud account token (UserID: 8-char case-sensitive Base62)
 ├── cache/                              # [LOCAL ONLY — NEVER SYNC] Local caches (NOTE: wallpaper/, avatar/, skill/ are PERMANENTLY EXEMPT from StorageAutoclean)
 │   ├── model_spec.json                 # 24h TTL public OpenRouter model specs cache (lazy-fetched on demand in Personal mode; disabled in Strict/Offline mode)
 │   ├── provider_models.json            # <1ms cold-start discovered provider/ACP model catalog snapshot
-│   ├── acp_sessions.json               # Local-only ACP remote sessionId mapping across restarts (rebuildable)
+│   ├── acp_sessions.json               # Local-only v2 ACP cache: remote sessionId mapping + bounded (512) sidecar transcript offsets & cumulative subagent seat baselines (rebuildable)
 │   ├── wallpaper/                      # User-imported custom desktop wallpapers (protected from auto-clean)
 │   ├── avatar/                         # User-imported custom agent avatars (protected from auto-clean)
 │   ├── skill/                          # Locally installed / cached market SKILL.md packages (protected from auto-clean)
@@ -144,13 +144,15 @@ WittyWorkGo/
 ├── LICENSE / .gitignore / .gitattributes
 ├── .github/workflows/                  # ci.yml & release.yml (actions/checkout@v7 for Git SHA-256)
 ├── docs/                               # Architecture & design docs (non-build)
+│   ├── asset/                          # Persona reference artwork referenced by AGENTS.md (non-build; never embedded)
 │   ├── guideline.md                    # Authoritative project engineering rules, security & pre-push checks
 │   ├── go_style_guide.md               # Go style, no-stutter snake_case.go & New<Type>/<Type><Action> naming rules
 │   ├── layout_spec.md                  # This locked DataLocal + package core + Repository layout spec
 │   ├── HANDOFF.md                      # Cross-machine status & next phase handoff
 │   ├── provider_design.md              # Phase 1 design spec
 │   ├── session_design.md               # Phase 2 design spec
-│   ├── desktop_design.md               # Phase 3 design spec
+│   ├── desktop_design.md               # Phase 3 & 3.5 design spec
+│   ├── fusion_discussion.md            # Phase 7 core/fusion pending discussion draft (to be locked as fusion_design.md)
 │   └── ...                             # One <phase>_design.md per phase
 ├── core/                               # Domain kernel & packages (NO internal/, all single lowercase singular words)
 │   ├── core.go                         # [Phase 2 — DONE] .h-style header: WittyDomain (0..8, DomainCloud=8, DomainPlan=64), WittyKind, DataEmitter
@@ -160,27 +162,30 @@ WittyWorkGo/
 │   ├── id_codec.go                     # [Phase 2 — DONE] SessionID / ProjectID / WorkspaceID / MemoryID / UserID + New*ID / *IDParse / *IDValidate + Day*
 │   ├── settings.go                     # [Phase 2/3 — DONE] Strongly-typed settings.json, Load/SaveSettingsSection, workspace.json & project meta.json IO
 │   ├── locale/                         # [Phase 1 — DONE] Layer 0 multi-surface localization router (locale.go, router.go, cli/*.md, desktop/*.md; default en-US)
-│   ├── provider/                       # [Phase 1 — DONE] Switcher, ModelData, SecretBox, Discovery, message.go (stdlib only; safety hooks injected at Layer 4)
+│   ├── provider/                       # [Phase 1/3.5 — DONE] Switcher, ModelData, SecretBox, Discovery, message.go, proxy_*.go (stdlib only; safety hooks injected at Layer 4)
 │   │   ├── wire/                       # 5 streaming codecs + shared SSE frame reader (responses, chat, anthropic, bedrock, gemini, sse)
 │   │   ├── api/                        # BYOK API backend & encrypted key store
 │   │   ├── gpt/                        # ChatGPT Plan OAuth PKCE multi-account backend
 │   │   ├── grok/                       # xAI Grok Build device-code OAuth backend
-│   │   └── acp/                        # Stateless ACP CLI host (Antigravity / Devin / Factory) + binary fingerprint & handshake guard (P4)
-│   ├── capsule/                        # [Phase 2 — DONE] Context engineering (capsule.go, index.go, shard.go, window.go, history.go)
-│   ├── session/                        # [Phase 2/3.5 — DONE] Session runtime, HotCache recovery & sync state machine
+│   │   └── acp/                        # ACP CLI host (acp.go, protocol.go, probe.go, stream_decode.go, subagent_log.go, locate_*.go); P3.5 sidecar telemetry; P4 binary fingerprint; P5 stateless remoteSessionID move to SessionHeader
+│   ├── capsule/                        # [Phase 2/3.5 — DONE] Context engineering (capsule.go, index.go w/ session.json truth + immutable=1 legacy read, shard.go, window.go, history.go)
+│   ├── session/                        # [Phase 2/3.5 — DONE] Session runtime, HotCache, Steer, TokenLedger (incl. Sub* conservation), sidebar catalog & sync state machine
 │   ├── harness/                        # [Phase 4] Single-model Agent Engine (harness.go, router.go, loop.go, ask.go, fallback.go, plan.go)
-│   ├── safety/                         # [Phase 5 — Planned] Security & compliance boundaries (egress gate, optional Argon2id passphrase, bidirectional scrubbing, AST command/config pinning)
+│   ├── safety/                         # [Phase 3.5 baseline DONE — safety.go; Phase 5 expansion] Shell tokenizer & Ask/Auto/Full boundary (P3.5); egress gate, Argon2id passphrase, scrubber, Layer-1 permissions store & SHA-256 pinning (P5)
 │   ├── sandbox/                        # [Phase 5 — Planned] Standalone OS-level sandbox isolation, <DataRoot>/auth/ read-block & System Memory Safe guards
-│   ├── tool/                           # [Phase 3.5 DONE — encoding.go; Phase 4–5] Lossless text encoding (P3.5 DONE), stateless incremental edit & WriteScope (P4), PermissionRouter, IO/Shell (4MB cap)
+│   ├── tool/                           # [Phase 3.5 DONE — encoding.go, media.go, proc_*.go; Phase 4–5] Lossless text codec, media budget/GIF/ffmpeg & console guards (P3.5); stateless incremental edit & WriteScope (P4), PermissionRouter, IO/Shell (4MB cap)
 │   │   ├── browser/                    # [Phase 5 — Planned] Off-screen Web-Browser automation
 │   │   └── screen/                     # [Phase 5 — Planned] Computer Use & Off-Screen Testing
 │   ├── memory/                         # [Phase 6 — Planned] Simplified deterministic local cross-provider shared memory & per-package SQLite dual-handle store
 │   ├── fusion/                         # [Phase 7 — Planned] Local multi-model seat orchestration (built ON TOP OF core/harness) & local Fusion Drive
 │   └── cloud/                          # [Phase 8 — Planned] Layer 1 cloud client driven by session runtime SyncDriver (cloud.go, auth.go, drive.go, meta.go, pgv.go, qos.go)
 ├── desktop/                            # [Phase 3–8] Wails v3 desktop host + UX-Reborn (P3 native base -> P4–P8 vertical UI per domain)
-│   ├── desktop.go                      # Go desktop shell assembly, AssetHandler, lifecycle Close()
-│   ├── assets.go                       # Safe /wallpaper/* & /avatar/* streaming + embedded SPA fallback
+│   ├── desktop.go                      # Go desktop shell assembly, AssetHandler, lifecycle Close() (incl. SecretBox zeroing)
+│   ├── assets.go                       # Safe /wallpaper/*, /avatar/* & custom-aafPath /aaf-pack/*/avatar streaming + embedded SPA fallback
+│   ├── logger.go                       # [Phase 3.5 — DONE] Sanitized 2 MiB rolling file logger under <DataRoot>/log/{info,error}.YYYYMMDD.XXXX.log
 │   ├── launch_windows.go               # Sole file importing Wails v3.1.0 & //go:embed all:ui/dist
+│   ├── win32_windows.go                # Pure-Go Win32 frameless resize, taskbar badge & window geometry helpers
+│   ├── lock_windows.go / lock_unix.go  # Single-instance DataRoot & Windows GUI mutex guards
 │   ├── launch_stub.go                  # Headless CI stub (non-desktop builds)
 │   ├── desktop_test.go                 # Consolidated desktop shell & asset security tests
 │   ├── aaf/                            # package aaf — external AAF companion bridge
@@ -208,7 +213,7 @@ Naming convention across `package core` (and future value-type helpers):
 | :--- | :--- | :--- | :--- |
 | **`core/core.go`** | `WittyDomain` (`0=System`, `1=Model`, `2=Session`, `3=Capsule`, `4=Harness`, `5=Tool`, `6=Memory`, `7=Fusion`, `8=Cloud`, `64=Plan`), `WittyKind`, `DataEmitter`, `DataEmitterFunc` | — | `WittyDomainValidate(d) error`<br>`WittyKindToDomain(k) WittyDomain`<br>`WittyKindValidate(k) error` |
 | **`core/data_witty.go`** | `DataWitty`, `DataSequence` | `NewDataWitty(kind, sid, seq, payload)`<br>`NewDataSequence()` | `DataWittyValidate(d) error`<br>`(*DataSequence).Next(kind, sid, payload)`<br>`(*DataSequence).NextSeq() uint32` |
-| **`core/data_local.go`** | `DataLocal` | `NewDataLocal(root)` | `DataLocalDefaultDir() (string, error)`<br>`(*DataLocal)` typed path & `EnsureBaseDirs()` methods (`SessionIndexDB`, `SessionSelfDB`, `SessionCurrentContext`, `SessionCurrentWindow`, `SessionHotCache` *[P3.5]*, `SessionContextShard`, `ProjectMetaFile`, `MemoryIndexDB`, `MemoryJournalFile`, `MemoryNoteFile`, `MemoryAssetDir`, `CacheWallpaperDir`, `CacheAvatarDir`, `CacheSkillDir`, `CacheProviderModelsFile`, `LogErrorFile`, `LogInfoFile`) |
+| **`core/data_local.go`** | `DataLocal` | `NewDataLocal(root)` | `DataLocalDefaultDir() (string, error)`<br>`(*DataLocal)` typed path & `EnsureBaseDirs()` methods (`AuthGPTDir`, `AuthMCPFile`, `AuthPermissionsFile`, `SessionIndexDB`, `SessionMetaFile`, `SessionSelfDB`, `SessionCurrentContext`, `SessionCurrentWindow`, `SessionHotCache` *[P3.5]*, `SessionContextShard`, `ProjectMetaFile`, `MemoryIndexDB`, `MemoryJournalFile`, `MemoryNoteFile`, `MemoryAssetDir`, `CacheWallpaperDir`, `CacheAvatarDir`, `CacheSkillDir`, `CacheProviderModelsFile`, `CacheACPSessionsFile`, `LogErrorFile`, `LogInfoFile`) |
 | **`core/id_codec.go`** | `SessionID` (`xxxx-xxxx-xxxx` Base36)<br>`ProjectID` (`xxxx-xxxx` Base36)<br>`WorkspaceID` (`xxxx-xxxx` Base36)<br>`MemoryID` (`xxxx` Base36)<br>`UserID` (`xxxxxxxx` Base62) | `NewSessionID()`<br>`NewProjectID()`<br>`NewWorkspaceID()`<br>`NewMemoryID()` | `SessionIDParse` / `SessionIDValidate`<br>`ProjectIDParse` / `ProjectIDValidate`<br>`WorkspaceIDParse` / `WorkspaceIDValidate`<br>`MemoryIDParse` / `MemoryIDValidate`<br>`UserIDParse` / `UserIDValidate`<br>`DayFormat(t)` / `DayValidate(day)` |
 | **`core/core_test.go`** | — | — | Consolidated white-box unit tests |
 

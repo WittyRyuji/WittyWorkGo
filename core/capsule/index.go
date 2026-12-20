@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -140,10 +141,29 @@ type shardPointerUpdate struct {
 // sqliteConnDSN 构造带 connection-level PRAGMA 参数的 SQLite file: DSN，保证任意连接创建时即具备 WAL 与 5s busy_timeout。
 func sqliteConnDSN(dbPath string) string {
 	slashed := filepath.ToSlash(filepath.Clean(dbPath))
+	encoded := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(slashed)
 	u := url.URL{
 		Scheme:   "file",
-		Opaque:   slashed,
+		Opaque:   encoded,
 		RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)",
+	}
+	return u.String()
+}
+
+// sqliteReadOnlyDSN builds a strictly read-only SQLite file: URI (mode=ro, query_only=ON), appending immutable=1
+// when no -wal sidecar exists so cleanly closed legacy WAL DBs are read without materializing orphan -wal/-shm files.
+// sqliteReadOnlyDSN 构造纯只读 SQLite file: DSN；当磁盘无未合并 -wal 时附加 immutable=1，彻底杜绝扫描旧 WAL 库后残留 -wal/-shm 侧文件。
+func sqliteReadOnlyDSN(dbPath string) string {
+	slashed := filepath.ToSlash(filepath.Clean(dbPath))
+	encoded := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(slashed)
+	rawQuery := "mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(ON)"
+	if _, err := os.Stat(dbPath + "-wal"); errors.Is(err, os.ErrNotExist) {
+		rawQuery += "&immutable=1"
+	}
+	u := url.URL{
+		Scheme:   "file",
+		Opaque:   encoded,
+		RawQuery: rawQuery,
 	}
 	return u.String()
 }
@@ -452,14 +472,17 @@ func writeSessionMetaAtomic(metaPath string, doc sessionMetaDoc) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp session.json: %w", err)
 	}
-	if err := os.Rename(tmpPath, metaPath); err != nil {
-		_ = os.Remove(metaPath)
-		if err2 := os.Rename(tmpPath, metaPath); err2 != nil {
-			return fmt.Errorf("rename session.json: %w", err2)
+	var renameErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if renameErr = os.Rename(tmpPath, metaPath); renameErr == nil {
+			cleanup = false
+			return nil
+		}
+		if attempt < 2 {
+			time.Sleep(time.Duration(attempt+1) * 15 * time.Millisecond)
 		}
 	}
-	cleanup = false
-	return nil
+	return fmt.Errorf("rename session.json: %w", renameErr)
 }
 
 // nextRecordSeq returns max(seq)+1 so record sequences stay monotonic without SQLite AUTOINCREMENT.
@@ -553,6 +576,27 @@ func (s *selfIndex) updateShardPointers(shardNo uint32, updates []shardPointerUp
 		return fmt.Errorf("commit pointer updates: %w", err)
 	}
 	return nil
+}
+
+// latestCompactionPointer returns the shard pointer for the most recent compaction record in session_self.db.
+// latestCompactionPointer 返回 session_self.db 中最新一条上下文压缩记录的分片偏移指针，供启动崩溃恢复校验使用。
+func (s *selfIndex) latestCompactionPointer() (ShardPointer, bool, error) {
+	var shardNo, byteOffset, byteLen int64
+	err := s.db.QueryRow(
+		`SELECT shard_no, byte_offset, byte_len FROM records WHERE kind = ? ORDER BY seq DESC LIMIT 1`,
+		string(RecordCompaction),
+	).Scan(&shardNo, &byteOffset, &byteLen)
+	if err == sql.ErrNoRows {
+		return ShardPointer{}, false, nil
+	}
+	if err != nil {
+		return ShardPointer{}, false, fmt.Errorf("lookup latest compaction pointer: %w", err)
+	}
+	return ShardPointer{
+		ShardNo:    uint32(max(shardNo, 0)),
+		ByteOffset: byteOffset,
+		ByteLen:    uint32(max(byteLen, 0)),
+	}, true, nil
 }
 
 // lookupRecordPointer resolves an immutable record seq to its current physical ShardPointer in O(1) via PRIMARY KEY.
@@ -791,7 +835,7 @@ func (c *Capsule) RebuildIndex(ctx context.Context) (int, error) {
 	hdr.TurnCount = turnCount
 	hdr.LastTurnSeq = lastTurnSeq
 	hdr.CompactionUpTo = compactUpTo
-	if lastModelID != "" && !strings.EqualFold(strings.TrimSpace(hdr.ModelID), "Fusion") {
+	if lastModelID != "" && strings.TrimSpace(hdr.ModelID) == "" {
 		hdr.ModelID = lastModelID
 	}
 	if lastEffort != "" {
@@ -818,7 +862,10 @@ func ReadHeaderFromDir(sessionDir string, sid core.SessionID) (SessionHeader, er
 		return metaDocToHeader(doc), nil
 	}
 	dbPath := filepath.Join(sessionDir, "session_self.db")
-	db, err := sql.Open("sqlite", sqliteConnDSN(dbPath))
+	if info, err := os.Stat(dbPath); err != nil || info.IsDir() || info.Size() == 0 {
+		return SessionHeader{}, fmt.Errorf("session metadata not found in %s", sessionDir)
+	}
+	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
 	if err != nil {
 		return SessionHeader{}, err
 	}
@@ -828,12 +875,6 @@ func ReadHeaderFromDir(sessionDir string, sid core.SessionID) (SessionHeader, er
 		return legacy, nil
 	}
 	return SessionHeader{}, fmt.Errorf("session metadata not found in %s", sessionDir)
-}
-
-// ReadHeaderFromDB reads SessionHeader for the session owning dbPath (preferring its sibling session.json).
-// ReadHeaderFromDB 读取指定会话路径的会话头信息（优先读取同目录 session.json，兼容旧调用方）。
-func ReadHeaderFromDB(dbPath string, sid core.SessionID) (SessionHeader, error) {
-	return ReadHeaderFromDir(filepath.Dir(dbPath), sid)
 }
 
 //endregion -----------------------------------------------------------------

@@ -34,6 +34,17 @@ export function ShortcutsTab({
       if (e.altKey) parts.push("Alt");
       if (e.shiftKey) parts.push("Shift");
       const k = e.key.length === 1 ? e.key.toUpperCase() : e.key;
+      const isFunctionKey = /^F(?:[1-9]|1[0-2])$/i.test(k);
+      // Require at least one modifier for non-function keys so users cannot bind bare letters ("K") and hijack typing.
+      if (parts.length === 0 && !isFunctionKey) {
+        notify(
+          lang === "zh-CN"
+            ? "请配合 Ctrl / Alt / Shift 组合键（或功能键 F1–F12），避免单字母拦截输入。"
+            : "Include Ctrl, Alt, or Shift (or use F1–F12) so single letters do not hijack typing.",
+          "error",
+        );
+        return;
+      }
       parts.push(k);
       const combo = parts.join("+");
       onChangePrefs({

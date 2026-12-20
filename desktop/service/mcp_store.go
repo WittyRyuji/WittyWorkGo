@@ -19,9 +19,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -136,7 +138,7 @@ func (s *Settings) SaveMCPServer(req SaveMCPServerReq) (MCPServerDTO, error) {
 	}
 	if transport == "http" || transport == "sse" {
 		u, uErr := url.Parse(rawURL)
-		if uErr != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+		if uErr != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || isCloudMetadataHost(u.Hostname()) {
 			return MCPServerDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.invalid_url"))
 		}
 		rawURL = u.String()
@@ -177,15 +179,28 @@ func (s *Settings) SaveMCPServer(req SaveMCPServerReq) (MCPServerDTO, error) {
 				break
 			}
 		}
+		if existing == nil && !safeCustomMCPIDRe.MatchString(id) {
+			return MCPServerDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "provider.config.invalid_format"))
+		}
 	}
 
-	sealedEnv, err := s.sealSecretMapLocked("mcp:env:"+id, req.Env, req.KeepKeys, existingEnvOf(existing))
-	if err != nil {
-		return MCPServerDTO{}, err
+	var sealedEnv map[string]string
+	if existing != nil && existing.Transport == transport && req.Env == nil && req.KeepKeys == nil {
+		sealedEnv = cloneStringMap(existing.SealedEnv)
+	} else {
+		sealedEnv, err = s.sealSecretMapLocked("mcp:env:"+id, req.Env, req.KeepKeys, existingEnvOf(existing))
+		if err != nil {
+			return MCPServerDTO{}, err
+		}
 	}
-	sealedHeaders, err := s.sealSecretMapLocked("mcp:hdr:"+id, req.Headers, req.KeepHeader, existingHeadersOf(existing))
-	if err != nil {
-		return MCPServerDTO{}, err
+	var sealedHeaders map[string]string
+	if existing != nil && existing.Transport == transport && req.Headers == nil && req.KeepHeader == nil {
+		sealedHeaders = cloneStringMap(existing.SealedHeaders)
+	} else {
+		sealedHeaders, err = s.sealSecretMapLocked("mcp:hdr:"+id, req.Headers, req.KeepHeader, existingHeadersOf(existing))
+		if err != nil {
+			return MCPServerDTO{}, err
+		}
 	}
 
 	cleanArgs := make([]string, 0, len(req.Args))
@@ -403,6 +418,44 @@ func sortedMapKeys(m map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// safeCustomMCPIDRe restricts caller-supplied non-existing MCP server IDs to safe ASCII slugs without AAD delimiter characters.
+// safeCustomMCPIDRe 约束前端传入的自定义 MCP ID 格式，仅允许安全 ASCII 标识并禁止冒号等 AAD 分隔符。
+var safeCustomMCPIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$`)
+
+// isCloudMetadataHost blocks cloud instance metadata endpoints (AWS/GCP/ECS IMDS) from being saved as remote HTTP/SSE MCP targets.
+// isCloudMetadataHost 拦截 AWS/GCP/ECS 云元数据服务地址，防止通过远程 MCP URL 触发云主机 SSRF 凭据窃取。
+func isCloudMetadataHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(host, ".")))
+	switch h {
+	case "169.254.169.254", "169.254.170.2", "metadata.google.internal", "metadata.goog", "fd00:ec2::254":
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			if ip4[0] == 169 && ip4[1] == 254 && (ip4[2] == 169 && ip4[3] == 254 || ip4[2] == 170 && ip4[3] == 2) {
+				return true
+			}
+		}
+		if ip.Equal(net.ParseIP("fd00:ec2::254")) {
+			return true
+		}
+	}
+	return false
+}
+
+// cloneStringMap returns a shallow copy of src (or nil when empty) so preserved secret maps do not alias stored slices.
+// cloneStringMap 深拷贝字符串映射（为空时返回 nil），用于部分字段更新时无损保留存量密文。
+func cloneStringMap(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	cp := make(map[string]string, len(src))
+	for k, v := range src {
+		cp[k] = v
+	}
+	return cp
 }
 
 // existingEnvOf safely extracts SealedEnv from an optional existing server pointer.

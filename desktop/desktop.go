@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -74,10 +75,12 @@ type App struct {
 	Services *service.Bundle
 	AAF      *aaf.Bridge
 
-	distFS   fs.FS
-	dataLock *dataRootLock
-	mu       sync.Mutex
-	closed   bool
+	distFS    fs.FS
+	dataLock  *dataRootLock
+	secretBox *provider.SecretBox
+	fileLog   *rollingFileLogger
+	mu        sync.Mutex
+	closed    bool
 }
 
 //endregion -----------------------------------------------------------------
@@ -125,18 +128,42 @@ func NewApp(cfg Config) (*App, error) {
 		return nil, err
 	}
 
+	// Wire sanitized 2 MiB rolling diagnostic logger under <DataRoot>/log/{info,error}.YYYYMMDD.0000.log so -H=windowsgui builds keep full black-box diagnostics.
+	appLog := newRollingFileLogger(local)
+	appLog.AttachCrashOutput()
+	log.SetOutput(newBestEffortLogWriter(appLog, os.Stderr))
+	var box *provider.SecretBox
+	defer func() {
+		if releaseLockOnErr {
+			if box != nil {
+				box.Close()
+			}
+			_ = appLog.Close()
+			log.SetOutput(os.Stderr)
+		}
+	}()
+
 	// Single unified credential root decision (D7): never split master.key and models.json across root vs auth/.
 	credRoot := resolveCredentialRoot(local)
-	box, err := provider.NewSecretBox(credRoot)
+	box, err = provider.NewSecretBox(credRoot)
 	if err != nil {
 		return nil, fmt.Errorf("init secret box: %w", err)
 	}
 
-	httpCli := provider.NewHTTPClient(cfg.HTTPConfig)
+	httpCfg := cfg.HTTPConfig
+	if strings.TrimSpace(coreSet.Proxy) != "" {
+		httpCfg.Proxy = provider.ProxyFuncFromSetting(coreSet.Proxy)
+	} else if httpCfg.Proxy == nil {
+		httpCfg.Proxy = provider.SystemProxyFunc()
+	}
+	httpCli := provider.NewHTTPClient(httpCfg)
 	modelsFile := filepath.Join(credRoot, "models.json")
 	providersFile := filepath.Join(credRoot, "providers.json")
-	gptDir := filepath.Join(credRoot, "chatgpt")
+	gptDir := resolveGPTStoreDir(local, credRoot)
 	grokFile := filepath.Join(credRoot, "grok.json")
+	if credRoot == local.AuthDir() {
+		grokFile = local.AuthGrokFile()
+	}
 
 	apiCli := api.New(api.Config{
 		ModelsFile:  modelsFile,
@@ -210,7 +237,7 @@ func NewApp(cfg Config) (*App, error) {
 		ACP:        acpHost,
 		SecretBox:  box,
 		HTTPClient: httpCli,
-		ProxyFunc:  cfg.HTTPConfig.Proxy,
+		ProxyFunc:  httpCfg.Proxy,
 		Events:     cfg.Events,
 		Window:     cfg.Window,
 		Companion:  aaf.NewSessionNotifier(aafBridge),
@@ -230,14 +257,16 @@ func NewApp(cfg Config) (*App, error) {
 
 	releaseLockOnErr = false
 	return &App{
-		Local:    local,
-		Router:   router,
-		Switcher: switcher,
-		Sessions: sessMgr,
-		Services: bundle,
-		AAF:      aafBridge,
-		distFS:   cfg.DistFS,
-		dataLock: dataLock,
+		Local:     local,
+		Router:    router,
+		Switcher:  switcher,
+		Sessions:  sessMgr,
+		Services:  bundle,
+		AAF:       aafBridge,
+		distFS:    cfg.DistFS,
+		dataLock:  dataLock,
+		secretBox: box,
+		fileLog:   appLog,
 	}, nil
 }
 
@@ -272,6 +301,15 @@ func (a *App) Close() error {
 			errs = append(errs, err)
 		}
 	}
+	if a.secretBox != nil {
+		a.secretBox.Close()
+		a.secretBox = nil
+	}
+	if a.fileLog != nil {
+		log.SetOutput(os.Stderr)
+		_ = a.fileLog.Close()
+		a.fileLog = nil
+	}
 	if a.dataLock != nil {
 		if err := a.dataLock.Release(); err != nil {
 			errs = append(errs, err)
@@ -279,6 +317,27 @@ func (a *App) Close() error {
 		a.dataLock = nil
 	}
 	return errors.Join(errs...)
+}
+
+// resolveGPTStoreDir resolves ChatGPT OAuth storage strictly to DataLocal.AuthGPTDir() (<DataRoot>/auth/gpt/) when using modern auth/,
+// preserving read-compatible migration if a legacy <DataRoot>/auth/chatgpt directory already contains credentials.
+// resolveGPTStoreDir 在新版 auth/ 目录下默认使用锁定的 DataLocal.AuthGPTDir()（<DataRoot>/auth/gpt/），并平滑兼容已存在的旧版 chatgpt/ 目录。
+func resolveGPTStoreDir(local *core.DataLocal, credRoot string) string {
+	if credRoot != local.AuthDir() {
+		return filepath.Join(credRoot, "chatgpt")
+	}
+	canonical := local.AuthGPTDir()
+	if _, err := os.Stat(canonical); err == nil {
+		return canonical
+	}
+	legacy := filepath.Join(credRoot, "chatgpt")
+	if info, err := os.Stat(legacy); err == nil && info.IsDir() {
+		if err := os.Rename(legacy, canonical); err == nil {
+			return canonical
+		}
+		return legacy
+	}
+	return canonical
 }
 
 // resolveCredentialRoot makes a single unified decision between legacy Phase 1 <DataRoot> and modern <DataRoot>/auth/

@@ -186,8 +186,8 @@ interface ProEditorProps {
 }
 
 function buildQuickDiff(file: WorkspaceFile): DiffAttachment {
-  const orig = file.originalContent.split("\n");
-  const curr = file.content.split("\n");
+  const orig = file.originalContent.replace(/\r\n/g, "\n").split("\n");
+  const curr = file.content.replace(/\r\n/g, "\n").split("\n");
   const lines = [];
   let added = 0;
   let removed = 0;
@@ -250,6 +250,15 @@ export function ProEditor({
     detail?: string;
   }>({ kind: "idle" });
   const formatTimerRef = useRef<number>(0);
+  const activePathRef = useRef<string>(file?.path ?? "");
+  activePathRef.current = file?.path ?? "";
+
+  useEffect(() => {
+    setConflictModal(null);
+    setSaveError(null);
+    setEncodingMenuOpen(false);
+    setFormatState({ kind: "idle" });
+  }, [file?.path]);
 
   useEffect(() => {
     return () => {
@@ -310,7 +319,21 @@ export function ProEditor({
     };
   }, [ctxMenu]);
 
-  const dirty = file ? file.content !== file.originalContent : false;
+  useEffect(() => {
+    if (!encodingMenuOpen && !conflictModal) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (conflictModal) {
+        setConflictModal(null);
+      } else if (encodingMenuOpen) {
+        setEncodingMenuOpen(false);
+      }
+    };
+    document.addEventListener("keydown", onEsc);
+    return () => document.removeEventListener("keydown", onEsc);
+  }, [encodingMenuOpen, conflictModal]);
+
+  const dirty = file ? file.content !== (file.savedContent ?? file.originalContent) : false;
 
   const syncSearchQuery = (
     nextSearch: string,
@@ -696,14 +719,21 @@ export function ProEditor({
 
   const handleSave = async (opts?: { encoding?: string; forceOverwrite?: boolean }) => {
     if (isReadOnlyFile) return;
+    const targetPath = file.path;
+    const targetEncoding = file.encoding ?? "utf-8";
     setSaveError(null);
+    const liveContent = viewRef.current ? viewRef.current.state.doc.toString() : file.content;
+    if (liveContent !== file.content) {
+      onUpdateFileContent(targetPath, liveContent);
+    }
     try {
-      const saved = await onSaveFile?.(file.path, file.content, false, opts);
+      const saved = await onSaveFile?.(targetPath, liveContent, false, opts);
+      if (activePathRef.current !== targetPath) return;
       if (saved && typeof saved === "object" && "conflict" in saved && saved.conflict) {
         setConflictModal({
           diskContent: saved.diskContent ?? "",
           diskHash: saved.diskHash ?? "",
-          diskEncoding: saved.diskEncoding ?? file.encoding ?? "utf-8",
+          diskEncoding: saved.diskEncoding ?? targetEncoding,
         });
         return;
       }
@@ -714,9 +744,9 @@ export function ProEditor({
           : saved && typeof saved === "object" && typeof saved.content === "string"
             ? saved.content
             : undefined;
-      if (typeof savedContent === "string" && savedContent !== file.content) {
-        onUpdateFileContent(file.path, savedContent);
-        if (viewRef.current) {
+      if (typeof savedContent === "string" && savedContent !== liveContent) {
+        onUpdateFileContent(targetPath, savedContent);
+        if (viewRef.current && activePathRef.current === targetPath) {
           viewRef.current.dispatch({
             changes: { from: 0, to: viewRef.current.state.doc.length, insert: savedContent },
           });
@@ -725,6 +755,7 @@ export function ProEditor({
       setSavedFlash(true);
       setTimeout(() => setSavedFlash(false), 1400);
     } catch (err) {
+      if (activePathRef.current !== targetPath) return;
       setSaveError(err instanceof Error ? err.message : String(err));
     }
   };
@@ -733,16 +764,19 @@ export function ProEditor({
   };
 
   const handleReopenWithEncoding = async (enc: string) => {
+    const targetPath = file.path;
     setEncodingMenuOpen(false);
     setSaveError(null);
     try {
-      const dto = await onReopenEncoding?.(file.path, enc);
+      const dto = await onReopenEncoding?.(targetPath, enc);
+      if (activePathRef.current !== targetPath) return;
       if (dto && viewRef.current) {
         viewRef.current.dispatch({
           changes: { from: 0, to: viewRef.current.state.doc.length, insert: dto.content },
         });
       }
     } catch (err) {
+      if (activePathRef.current !== targetPath) return;
       setSaveError(err instanceof Error ? err.message : String(err));
     }
   };
@@ -902,19 +936,22 @@ export function ProEditor({
   };
 
   const handleFormat = async () => {
+    if (isReadOnlyFile) return;
+    const targetPath = file.path;
     const currentText = viewRef.current ? viewRef.current.state.doc.toString() : file.content;
-    const lowerPath = file.path.toLowerCase();
+    const lowerPath = targetPath.toLowerCase();
     let result: FormatContentDTO | null = null;
 
     if (onFormatFile && (lowerPath.endsWith(".go") || lowerPath.endsWith(".json"))) {
       try {
-        result = await onFormatFile(file.path, currentText);
+        result = await onFormatFile(targetPath, currentText);
       } catch {
         result = null;
       }
+      if (activePathRef.current !== targetPath) return;
     }
     if (!result) {
-      result = formatLocalTextBuffer(file.path, currentText);
+      result = formatLocalTextBuffer(targetPath, currentText);
     }
 
     if (!result.formatted) {
@@ -927,8 +964,8 @@ export function ProEditor({
     }
 
     if (result.content !== currentText) {
-      onUpdateFileContent(file.path, result.content);
-      if (viewRef.current) {
+      onUpdateFileContent(targetPath, result.content);
+      if (viewRef.current && activePathRef.current === targetPath) {
         const prevAnchor = Math.min(viewRef.current.state.selection.main.anchor, result.content.length);
         viewRef.current.dispatch({
           changes: { from: 0, to: viewRef.current.state.doc.length, insert: result.content },
@@ -973,7 +1010,7 @@ export function ProEditor({
               <span
                 className="h-2 w-2 rounded-full"
                 style={{ background: "var(--accent)" }}
-                title="Modified"
+                title={lang === "zh-CN" ? "已修改（未保存）" : "Modified (unsaved)"}
               />
             )}
           </span>
@@ -1030,9 +1067,10 @@ export function ProEditor({
           <button
             type="button"
             data-pro-format-btn="true"
+            disabled={isReadOnlyFile}
             title={formatHint}
             onClick={() => void handleFormat()}
-            className="calm-ctl inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition-colors"
+            className="calm-ctl inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45"
             style={{
               background:
                 formatState.kind === "formatted"
@@ -1102,6 +1140,7 @@ export function ProEditor({
             {encodingMenuOpen && !isReadOnlyFile && (
               <div
                 data-pro-encoding-menu="true"
+                data-witty-overlay="true"
                 className="absolute right-0 top-full z-40 mt-1.5 w-[236px] rounded-[10px] border p-2 text-[11.5px] shadow-xl"
                 style={{
                   background: "var(--bg-card)",
@@ -1569,6 +1608,7 @@ export function ProEditor({
           <div
             ref={ctxMenuRef}
             data-pro-context-menu="true"
+            data-witty-overlay="true"
             onContextMenu={(e) => e.preventDefault()}
             className="fixed z-[160] w-[236px] rounded-[9px] border p-1 text-[12px] select-none"
             style={{
@@ -1725,11 +1765,12 @@ export function ProEditor({
 
             <button
               type="button"
+              disabled={isReadOnlyFile}
               onClick={() => {
                 setCtxMenu(null);
                 void handleSave();
               }}
-              className="calm-ctl flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left"
+              className="calm-ctl flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left disabled:cursor-not-allowed disabled:opacity-40"
               style={{ color: "var(--text-body)" }}
             >
               <span className="flex items-center gap-2">
@@ -1743,11 +1784,12 @@ export function ProEditor({
 
             <button
               type="button"
+              disabled={isReadOnlyFile}
               onClick={() => {
                 setCtxMenu(null);
                 void handleFormat();
               }}
-              className="calm-ctl flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left"
+              className="calm-ctl flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left disabled:cursor-not-allowed disabled:opacity-40"
               style={{ color: "var(--text-body)" }}
             >
               <span className="flex items-center gap-2">
@@ -1771,6 +1813,7 @@ export function ProEditor({
         createPortal(
           <div
             data-pro-conflict-modal="true"
+            data-witty-overlay="true"
             className="fixed inset-0 z-[170] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
           >
             <div

@@ -302,25 +302,45 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 		return err
 	}
 
-	headers := http.Header{
-		"Authorization":         []string{"Bearer " + token},
-		"X-XAI-Token-Auth":      []string{ProxyTokenAuthValue},
-		"x-grok-client-version": []string{ProxyClientVersion},
-		"x-grok-model-override": []string{native},
+	runOnce := func(accessTok string) (bool, error) {
+		emittedAny := false
+		wrappedEmit := func(d provider.ModelData) error {
+			emittedAny = true
+			return emit(d)
+		}
+		headers := http.Header{
+			"Authorization":         []string{"Bearer " + accessTok},
+			"X-XAI-Token-Auth":      []string{ProxyTokenAuthValue},
+			"x-grok-client-version": []string{ProxyClientVersion},
+			"x-grok-model-override": []string{native},
+		}
+		streamErr := wire.StreamResponses(ctx, c.httpClient, wire.Options{
+			ProviderName:     "grok",
+			BaseURL:          c.proxyBaseURL,
+			NativeModel:      native,
+			Headers:          headers,
+			SupportsImages:   true,
+			StripCacheKey:    true,
+			StripServiceTier: true,
+			SendNoneEffort:   true,
+		}, req, wrappedEmit)
+		return emittedAny, streamErr
 	}
 
-	err = wire.StreamResponses(ctx, c.httpClient, wire.Options{
-		ProviderName:     "grok",
-		BaseURL:          c.proxyBaseURL,
-		NativeModel:      native,
-		Headers:          headers,
-		SupportsImages:   true,
-		StripCacheKey:    true,
-		StripServiceTier: true,
-		SendNoneEffort:   true,
-	}, req, emit)
+	emittedAny, err := runOnce(token)
 	if err == nil {
 		return nil
+	}
+	// If the upstream rejected a stale token with 401 before emitting any frames, force-refresh once and retry cleanly.
+	var pErr *provider.Error
+	if !emittedAny && errors.As(err, &pErr) && (pErr.StatusCode == http.StatusUnauthorized || pErr.Kind == provider.ErrAuth) {
+		if refreshed, rErr := c.accessTokenWithRejected(ctx, token); rErr == nil && refreshed != "" {
+			_, retryErr := runOnce(refreshed)
+			if retryErr == nil {
+				return nil
+			}
+			err = retryErr
+		}
 	}
 	return annotateProxyError(err)
 }

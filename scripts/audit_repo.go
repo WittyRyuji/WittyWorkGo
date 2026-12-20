@@ -131,7 +131,7 @@ var allowedWailsMethods = map[string]map[string]bool{
 		"ListCatalog": true, "Create": true, "Open": true, "LoadPageBefore": true,
 		"Rename": true, "SetPinned": true, "SetArchived": true, "SetProject": true,
 		"Fork": true, "Delete": true, "SelectModel": true, "Send": true, "Steer": true,
-		"Retry": true, "Cancel": true, "ResolveInteraction": true,
+		"Retry": true, "Compact": true, "Cancel": true, "ResolveInteraction": true,
 	},
 	"Workspace": {
 		"ListWorkspaces": true, "CreateWorkspace": true, "DeleteWorkspace": true,
@@ -279,8 +279,14 @@ func checkLayerImport(filePath, impPkg string) string {
 		if isThirdParty && impPkg != "modernc.org/sqlite" {
 			return fmt.Sprintf("Third-party allowlist violation in %s: %s not permitted in %s", filePath, impPkg, dir)
 		}
-	case dir == "desktop" || dir == ".":
-		// desktop/launch_windows.go Wails isolation is audited separately by auditGoTree.
+	case dir == "desktop":
+		if isThirdParty && !strings.HasPrefix(impPkg, "github.com/wailsapp/wails/v3") {
+			return fmt.Sprintf("Third-party allowlist violation in %s: desktop may only import Wails v3 (in launch_windows.go), got %s", filePath, impPkg)
+		}
+	case dir == ".":
+		if isThirdParty {
+			return fmt.Sprintf("Third-party allowlist violation in %s: root package main must not import third-party %s", filePath, impPkg)
+		}
 	default:
 		return fmt.Sprintf("Unregistered Go package directory %q in %s: add explicit Layer 0->4 DAG rule to scripts/audit_repo.go", dir, filePath)
 	}

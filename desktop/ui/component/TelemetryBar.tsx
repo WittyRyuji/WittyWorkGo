@@ -183,20 +183,19 @@ export function TelemetryBar({
   const displaySessionModel = formatTelemetryModelName(session.model, providers) || session.model;
 
   // Dynamically switch bottom breakdown table to hovered model slice, reverting to session total on leave!
+  // Never fabricate synthetic percentages when per-model detail is unavailable.
   const hoveredSlice = hoveredSliceId ? slices.find((s) => s.id === hoveredSliceId) ?? null : null;
-  const activeBreakdown: TokenBreakdown = hoveredSlice
-    ? (hoveredSlice.breakdown ?? {
-        input: Math.round(hoveredSlice.tokens * 0.28),
-        output: Math.round(hoveredSlice.tokens * 0.10),
-        cacheWrite: null,
-        cacheRead: Math.max(0, hoveredSlice.tokens - Math.round(hoveredSlice.tokens * 0.38)),
-      })
+  const activeBreakdown: TokenBreakdown | null = hoveredSlice
+    ? (hoveredSlice.breakdown ?? null)
     : u;
   const activeTotal = hoveredSlice ? hoveredSlice.tokens : totalTokens;
-  const activeCacheDenom =
-    activeBreakdown.input + activeBreakdown.cacheRead + (activeBreakdown.cacheWrite ?? 0);
+  const activeCacheDenom = activeBreakdown
+    ? activeBreakdown.input + activeBreakdown.cacheRead + (activeBreakdown.cacheWrite ?? 0)
+    : 0;
   const activeCacheHitPct =
-    activeCacheDenom > 0 ? (activeBreakdown.cacheRead / activeCacheDenom) * 100 : null;
+    activeBreakdown && activeCacheDenom > 0
+      ? (activeBreakdown.cacheRead / activeCacheDenom) * 100
+      : null;
 
   const ringStroke =
     usedPct >= compactAt
@@ -527,40 +526,51 @@ export function TelemetryBar({
                   </div>
                   <div className="flex items-center justify-between">
                     <dt style={{ color: "var(--text-secondary)" }}>{t(lang, "telemetry.token.input")}</dt>
-                    <dd title={activeBreakdown.input.toLocaleString()} style={{ color: "var(--text-primary)" }}>
-                      {formatCompactTokens(activeBreakdown.input)}
+                    <dd
+                      title={activeBreakdown ? activeBreakdown.input.toLocaleString() : "Unavailable"}
+                      style={{ color: activeBreakdown ? "var(--text-primary)" : "var(--text-faint)" }}
+                    >
+                      {activeBreakdown ? formatCompactTokens(activeBreakdown.input) : "—"}
                     </dd>
                   </div>
                   <div className="flex items-center justify-between">
                     <dt style={{ color: "var(--text-secondary)" }}>{t(lang, "telemetry.token.output")}</dt>
-                    <dd title={activeBreakdown.output.toLocaleString()} style={{ color: "var(--text-primary)" }}>
-                      {formatCompactTokens(activeBreakdown.output)}
+                    <dd
+                      title={activeBreakdown ? activeBreakdown.output.toLocaleString() : "Unavailable"}
+                      style={{ color: activeBreakdown ? "var(--text-primary)" : "var(--text-faint)" }}
+                    >
+                      {activeBreakdown ? formatCompactTokens(activeBreakdown.output) : "—"}
                     </dd>
                   </div>
                   <div className="flex items-center justify-between">
                     <dt style={{ color: "var(--text-secondary)" }}>{t(lang, "telemetry.token.cache_write")}</dt>
                     <dd
                       title={
-                        activeBreakdown.cacheWrite === null
+                        !activeBreakdown || activeBreakdown.cacheWrite === null
                           ? "Unknown"
                           : activeBreakdown.cacheWrite.toLocaleString()
                       }
                       style={{
                         color:
-                          activeBreakdown.cacheWrite === null
+                          !activeBreakdown || activeBreakdown.cacheWrite === null
                             ? "var(--text-faint)"
                             : "var(--text-primary)",
                       }}
                     >
-                      {activeBreakdown.cacheWrite === null
-                        ? t(lang, "telemetry.unknown")
-                        : formatCompactTokens(activeBreakdown.cacheWrite)}
+                      {!activeBreakdown
+                        ? "—"
+                        : activeBreakdown.cacheWrite === null
+                          ? t(lang, "telemetry.unknown")
+                          : formatCompactTokens(activeBreakdown.cacheWrite)}
                     </dd>
                   </div>
                   <div className="flex items-center justify-between">
                     <dt style={{ color: "var(--text-secondary)" }}>{t(lang, "telemetry.token.cache_read")}</dt>
-                    <dd title={activeBreakdown.cacheRead.toLocaleString()} style={{ color: "var(--text-primary)" }}>
-                      {formatCompactTokens(activeBreakdown.cacheRead)}
+                    <dd
+                      title={activeBreakdown ? activeBreakdown.cacheRead.toLocaleString() : "Unavailable"}
+                      style={{ color: activeBreakdown ? "var(--text-primary)" : "var(--text-faint)" }}
+                    >
+                      {activeBreakdown ? formatCompactTokens(activeBreakdown.cacheRead) : "—"}
                     </dd>
                   </div>
                   <div className="flex items-center justify-between">

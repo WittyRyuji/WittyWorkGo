@@ -1,14 +1,14 @@
 /*
     WITTYCODE APPLICATION
 
-	Stateless standard ACP (Agent Client Protocol) host and presets for external CLI agents
+	Standard ACP (Agent Client Protocol) host and presets for external CLI agents
 
     File    : core/provider/acp/acp.go
 	Author	: Ryuji
 	GitHub	: ryuji@wittyloong.com
 	Version	: 0.0.1 alpha
-	Update	: 2026/12/11 - 16:05
-	Note	: Strictly stateless translator (zero session store, zero approval policy); delegates interactions to core/session.
+	Update	: 2026/12/20 - 08:20
+	Note	: Delegates approvals to core/session; holds transitional remoteSessionID cache (planned migration to SessionHeader in Phase 5).
 */
 
 package acp
@@ -120,6 +120,32 @@ type acpRemoteSessionState struct {
 	KnownMsgCount int    `json:"knownMsgCount"`
 }
 
+// acpBinaryCacheEntry caches one profile's FindBinary lookup result for a short TTL to avoid redundant PATH/Registry scans during startup bursts.
+// acpBinaryCacheEntry 短周期缓存单个 ACP 档案的可执行文件查找结果，避免冷启动阶段重复扫描 PATH 与注册表。
+type acpBinaryCacheEntry struct {
+	found   bool
+	binPath string
+	err     error
+	at      time.Time
+}
+
+// acpSessionCacheDoc persists remote ACP session bindings along with bounded sidecar transcript offsets and cumulative subagent baselines.
+// acpSessionCacheDoc 在 cache/acp_sessions.json 中持久化远端 ACP 会话映射、有界侧车日志偏移与子代理累计基线（向下兼容旧扁平格式）。
+type acpSessionCacheDoc struct {
+	Version           int                                `json:"version"`
+	Sessions          map[string]acpRemoteSessionState   `json:"sessions,omitempty"`
+	TranscriptOffsets map[string]int64                   `json:"transcriptOffsets,omitempty"`
+	SubagentTotals    map[string]acpSubagentSeatSnapshot `json:"subagentTotals,omitempty"`
+}
+
+// maxPersistedTranscriptEntries caps cached sidecar transcript offsets and subagent totals in cache/acp_sessions.json.
+// maxPersistedTranscriptEntries 限制 cache/acp_sessions.json 中持久化侧车游标与子代理累计条目的最大规模（512 条）。
+const maxPersistedTranscriptEntries = 512
+
+// acpBinaryCacheTTL controls how long Host caches FindBinary lookups before re-probing PATH.
+// acpBinaryCacheTTL 控制 ACP 宿主缓存 FindBinary 探测结果的过期时间。
+const acpBinaryCacheTTL = 10 * time.Second
+
 // Host implements provider.AgentBackend by launching stateless standard ACP subprocesses.
 // Host 实现 provider.AgentBackend，按需拉起外部标准 ACP 子进程并将事件翻译为统一 ModelData。
 type Host struct {
@@ -128,14 +154,17 @@ type Host struct {
 	initTimeout       time.Duration
 	remoteSessionFile string
 
-	mu             sync.RWMutex
-	persistMu      sync.Mutex
-	profiles       map[string]Profile
-	order          []string
-	cachedModels   map[string][]provider.ModelInfo
-	effortVariants map[string]map[string]map[provider.Effort]string
-	devinInProcess map[string]bool
-	remoteSessions map[string]acpRemoteSessionState
+	mu                sync.RWMutex
+	persistMu         sync.Mutex
+	profiles          map[string]Profile
+	order             []string
+	cachedModels      map[string][]provider.ModelInfo
+	effortVariants    map[string]map[string]map[provider.Effort]string
+	devinInProcess    map[string]bool
+	remoteSessions    map[string]acpRemoteSessionState
+	binCache          map[string]acpBinaryCacheEntry
+	transcriptOffsets map[string]int64
+	subagentTotals    map[string]acpSubagentSeatSnapshot
 }
 
 //endregion -----------------------------------------------------------------
@@ -230,12 +259,29 @@ func New(cfg Config) *Host {
 		effortVariants:    make(map[string]map[string]map[provider.Effort]string),
 		devinInProcess:    make(map[string]bool),
 		remoteSessions:    make(map[string]acpRemoteSessionState),
+		binCache:          make(map[string]acpBinaryCacheEntry),
+		transcriptOffsets: make(map[string]int64),
+		subagentTotals:    make(map[string]acpSubagentSeatSnapshot),
 	}
 	for _, p := range profiles {
 		h.RegisterProfile(p)
 	}
 	h.loadRemoteSessionsFromDisk()
 	return h
+}
+
+// normalizeACPCWD canonicalizes a working directory path so trailing slashes or mixed separators never break ACP resume matching.
+// normalizeACPCWD 规整工作目录路径格式，避免末尾斜杠或路径写法差异导致远端 ACP 会话误判失效。
+func normalizeACPCWD(raw string) string {
+	cwd := strings.TrimSpace(raw)
+	if cwd == "" {
+		if wd, err := os.Getwd(); err == nil && strings.TrimSpace(wd) != "" {
+			cwd = wd
+		} else {
+			return "."
+		}
+	}
+	return filepath.Clean(cwd)
 }
 
 // lookupRemoteSession returns a reusable remote ACP session UUID only when profileID, cwd, and prior message count match exactly.
@@ -245,13 +291,14 @@ func (h *Host) lookupRemoteSession(localSID, profileID, cwd string, priorMsgCoun
 	if sid == "" {
 		return "", false
 	}
+	normCWD := normalizeACPCWD(cwd)
 	h.mu.RLock()
 	st, ok := h.remoteSessions[sid]
 	h.mu.RUnlock()
 	if !ok || st.RemoteID == "" {
 		return "", false
 	}
-	if !strings.EqualFold(st.ProfileID, profileID) || !strings.EqualFold(st.CWD, cwd) {
+	if !strings.EqualFold(st.ProfileID, profileID) || !strings.EqualFold(normalizeACPCWD(st.CWD), normCWD) {
 		return "", false
 	}
 	if st.KnownMsgCount != priorMsgCount {
@@ -268,6 +315,7 @@ func (h *Host) saveRemoteSession(localSID, profileID, cwd, remoteID string, know
 	if sid == "" || rid == "" {
 		return
 	}
+	normCWD := normalizeACPCWD(cwd)
 	h.persistMu.Lock()
 	defer h.persistMu.Unlock()
 	h.mu.Lock()
@@ -277,10 +325,10 @@ func (h *Host) saveRemoteSession(localSID, profileID, cwd, remoteID string, know
 	h.remoteSessions[sid] = acpRemoteSessionState{
 		ProfileID:     profileID,
 		RemoteID:      rid,
-		CWD:           cwd,
+		CWD:           normCWD,
 		KnownMsgCount: knownMsgCount,
 	}
-	snap := h.snapshotRemoteSessionsLocked()
+	snap := h.snapshotSessionCacheLocked()
 	path := h.remoteSessionFile
 	h.mu.Unlock()
 	persistRemoteSessionsAtomic(path, snap)
@@ -298,10 +346,10 @@ func (h *Host) clearRemoteSession(localSID string) {
 	h.mu.Lock()
 	_, existed := h.remoteSessions[sid]
 	delete(h.remoteSessions, sid)
-	var snap map[string]acpRemoteSessionState
+	var snap acpSessionCacheDoc
 	path := h.remoteSessionFile
 	if existed && path != "" {
-		snap = h.snapshotRemoteSessionsLocked()
+		snap = h.snapshotSessionCacheLocked()
 	}
 	h.mu.Unlock()
 	if existed && path != "" {
@@ -309,18 +357,48 @@ func (h *Host) clearRemoteSession(localSID string) {
 	}
 }
 
-// snapshotRemoteSessionsLocked returns a shallow copy of h.remoteSessions while holding h.mu.
-// snapshotRemoteSessionsLocked 在持锁状态下生成远端 ACP 会话绑定表的副本供锁外原子写盘。
-func (h *Host) snapshotRemoteSessionsLocked() map[string]acpRemoteSessionState {
-	out := make(map[string]acpRemoteSessionState, len(h.remoteSessions))
-	for k, v := range h.remoteSessions {
-		out[k] = v
+// snapshotSessionCacheLocked returns a bounded deep copy of remoteSessions, transcriptOffsets, and subagentTotals while holding h.mu.
+// snapshotSessionCacheLocked 在持锁状态下生成远端 ACP 会话、侧车偏移与子代理累计基线的有界副本供锁外原子写盘。
+func (h *Host) snapshotSessionCacheLocked() acpSessionCacheDoc {
+	doc := acpSessionCacheDoc{
+		Version:  2,
+		Sessions: make(map[string]acpRemoteSessionState, len(h.remoteSessions)),
 	}
-	return out
+	for k, v := range h.remoteSessions {
+		doc.Sessions[k] = v
+	}
+	if len(h.transcriptOffsets) > 0 {
+		doc.TranscriptOffsets = make(map[string]int64, len(h.transcriptOffsets))
+		for k, v := range h.transcriptOffsets {
+			doc.TranscriptOffsets[k] = v
+		}
+	}
+	if len(h.subagentTotals) > 0 {
+		doc.SubagentTotals = make(map[string]acpSubagentSeatSnapshot, len(h.subagentTotals))
+		for k, v := range h.subagentTotals {
+			doc.SubagentTotals[k] = v
+		}
+	}
+	return doc
 }
 
-// loadRemoteSessionsFromDisk restores persisted local->remote ACP session bindings from h.remoteSessionFile if present.
-// loadRemoteSessionsFromDisk 启动时从本机缓存文件恢复本地会话到远端 ACP 会话 UUID 的绑定映射。
+// persistSessionCache writes the current in-memory ACP session & sidecar offset cache atomically to disk.
+// persistSessionCache 将当前远端 ACP 会话与侧车日志偏移缓存原子写盘，确保重启后跨轮续跑不重复计费。
+func (h *Host) persistSessionCache() {
+	if h == nil || strings.TrimSpace(h.remoteSessionFile) == "" {
+		return
+	}
+	h.persistMu.Lock()
+	defer h.persistMu.Unlock()
+	h.mu.RLock()
+	snap := h.snapshotSessionCacheLocked()
+	path := h.remoteSessionFile
+	h.mu.RUnlock()
+	persistRemoteSessionsAtomic(path, snap)
+}
+
+// loadRemoteSessionsFromDisk restores persisted local->remote ACP session bindings and sidecar offsets from h.remoteSessionFile (supporting both v2 wrapped and legacy flat schemas).
+// loadRemoteSessionsFromDisk 启动时从本机缓存文件恢复远端 ACP 会话映射与侧车日志偏移（兼容新版包装格式与旧版扁平字典）。
 func (h *Host) loadRemoteSessionsFromDisk() {
 	if h.remoteSessionFile == "" {
 		return
@@ -329,12 +407,33 @@ func (h *Host) loadRemoteSessionsFromDisk() {
 	if err != nil || len(raw) == 0 {
 		return
 	}
-	var doc map[string]acpRemoteSessionState
-	if json.Unmarshal(raw, &doc) != nil || len(doc) == 0 {
+	var wrapped acpSessionCacheDoc
+	if json.Unmarshal(raw, &wrapped) == nil && (wrapped.Version >= 2 || len(wrapped.Sessions) > 0 || len(wrapped.TranscriptOffsets) > 0 || len(wrapped.SubagentTotals) > 0) {
+		h.mu.Lock()
+		for k, v := range wrapped.Sessions {
+			if strings.TrimSpace(k) != "" && strings.TrimSpace(v.RemoteID) != "" {
+				h.remoteSessions[strings.TrimSpace(k)] = v
+			}
+		}
+		for k, v := range wrapped.TranscriptOffsets {
+			if strings.TrimSpace(k) != "" && v > 0 {
+				h.transcriptOffsets[k] = v
+			}
+		}
+		for k, v := range wrapped.SubagentTotals {
+			if strings.TrimSpace(k) != "" {
+				h.subagentTotals[strings.ToLower(strings.TrimSpace(k))] = v
+			}
+		}
+		h.mu.Unlock()
+		return
+	}
+	var legacy map[string]acpRemoteSessionState
+	if json.Unmarshal(raw, &legacy) != nil || len(legacy) == 0 {
 		return
 	}
 	h.mu.Lock()
-	for k, v := range doc {
+	for k, v := range legacy {
 		if strings.TrimSpace(k) != "" && strings.TrimSpace(v.RemoteID) != "" {
 			h.remoteSessions[strings.TrimSpace(k)] = v
 		}
@@ -342,9 +441,9 @@ func (h *Host) loadRemoteSessionsFromDisk() {
 	h.mu.Unlock()
 }
 
-// persistRemoteSessionsAtomic atomically writes the local-only ACP session binding map to path.
-// persistRemoteSessionsAtomic 采用 CreateTemp -> Sync -> Close -> Rename 原子写入远端 ACP 会话绑定缓存。
-func persistRemoteSessionsAtomic(path string, snap map[string]acpRemoteSessionState) {
+// persistRemoteSessionsAtomic atomically writes the local-only ACP session & sidecar offset cache document to path.
+// persistRemoteSessionsAtomic 采用 CreateTemp -> Sync -> Close -> 3 次退避 Rename 原子写入远端 ACP 会话与侧车偏移缓存。
+func persistRemoteSessionsAtomic(path string, snap acpSessionCacheDoc) {
 	if strings.TrimSpace(path) == "" {
 		return
 	}
@@ -366,16 +465,102 @@ func persistRemoteSessionsAtomic(path string, snap map[string]acpRemoteSessionSt
 		_ = os.Remove(tmpPath)
 		return
 	}
-	_ = tmp.Sync()
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(path)
-		if err2 := os.Rename(tmpPath, path); err2 != nil {
-			_ = os.Remove(tmpPath)
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := os.Rename(tmpPath, path); err == nil {
+			return
 		}
+		time.Sleep(time.Duration(attempt+1) * 20 * time.Millisecond)
+	}
+	_ = os.Remove(tmpPath)
+}
+
+// lookupTranscriptOffset returns the last consumed byte offset for a previously polled subagent transcript path.
+// lookupTranscriptOffset 查询某个子代理侧车日志上次消费到的字节偏移，防止跨回合通过 send_message 续跑时重复计费。
+func (h *Host) lookupTranscriptOffset(path string) int64 {
+	if h == nil || strings.TrimSpace(path) == "" {
+		return 0
+	}
+	h.mu.RLock()
+	off := h.transcriptOffsets[path]
+	h.mu.RUnlock()
+	return off
+}
+
+// lookupSubagentSnapshot returns the persisted cumulative seat telemetry baseline for convID across turns.
+// lookupSubagentSnapshot 查询指定子代理 UUID 在先前轮次已累计的席位统计基线。
+func (h *Host) lookupSubagentSnapshot(convID string) acpSubagentSeatSnapshot {
+	if h == nil || strings.TrimSpace(convID) == "" {
+		return acpSubagentSeatSnapshot{}
+	}
+	h.mu.RLock()
+	snap := h.subagentTotals[strings.ToLower(strings.TrimSpace(convID))]
+	h.mu.RUnlock()
+	return snap
+}
+
+// saveSubagentTelemetry updates both the consumed transcript byte offset and cumulative seat snapshot in memory with linked bounded eviction.
+// saveSubagentTelemetry 同步更新子代理侧车日志偏移与累计席位统计，超 512 条上限时按同一子代理联动淘汰双表，防止偏移与累计基线脱节。
+func (h *Host) saveSubagentTelemetry(convID, path string, off int64, snap acpSubagentSeatSnapshot) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	normPath := strings.TrimSpace(path)
+	key := strings.ToLower(strings.TrimSpace(convID))
+	evictLinkedByConv := func(evictConv string) {
+		delete(h.subagentTotals, evictConv)
+		for p := range h.transcriptOffsets {
+			if strings.Contains(strings.ToLower(p), evictConv) {
+				delete(h.transcriptOffsets, p)
+			}
+		}
+	}
+	evictLinkedByPath := func(evictPath string) {
+		delete(h.transcriptOffsets, evictPath)
+		lowPath := strings.ToLower(evictPath)
+		for cid := range h.subagentTotals {
+			if strings.Contains(lowPath, cid) {
+				delete(h.subagentTotals, cid)
+			}
+		}
+	}
+	if normPath != "" && off >= 0 {
+		if h.transcriptOffsets == nil {
+			h.transcriptOffsets = make(map[string]int64)
+		}
+		if len(h.transcriptOffsets) >= maxPersistedTranscriptEntries {
+			if _, exists := h.transcriptOffsets[normPath]; !exists {
+				for p := range h.transcriptOffsets {
+					evictLinkedByPath(p)
+					break
+				}
+			}
+		}
+		h.transcriptOffsets[normPath] = off
+	}
+	if key != "" {
+		if h.subagentTotals == nil {
+			h.subagentTotals = make(map[string]acpSubagentSeatSnapshot)
+		}
+		if len(h.subagentTotals) >= maxPersistedTranscriptEntries {
+			if _, exists := h.subagentTotals[key]; !exists {
+				for cid := range h.subagentTotals {
+					evictLinkedByConv(cid)
+					break
+				}
+			}
+		}
+		h.subagentTotals[key] = snap
 	}
 }
 
@@ -404,6 +589,7 @@ func (h *Host) RegisterProfile(p Profile) {
 	h.profiles[id] = p
 	delete(h.cachedModels, id)
 	delete(h.effortVariants, id)
+	delete(h.binCache, id)
 	h.mu.Unlock()
 }
 
@@ -425,7 +611,35 @@ func (h *Host) SetProfilePath(id, explicitPath string) bool {
 	h.profiles[norm] = p
 	delete(h.cachedModels, norm)
 	delete(h.effortVariants, norm)
+	delete(h.binCache, norm)
 	return true
+}
+
+// findBinaryCached returns a short-TTL cached FindBinary result for profile p.
+// findBinaryCached 返回档案 p 带 10 秒短 TTL 缓存的可执行文件查找结果，加速并发与冷启动查询。
+func (h *Host) findBinaryCached(p Profile) (string, error) {
+	h.mu.RLock()
+	entry, ok := h.binCache[p.ID]
+	h.mu.RUnlock()
+	if ok && time.Since(entry.at) < acpBinaryCacheTTL {
+		if entry.found {
+			return entry.binPath, nil
+		}
+		return "", entry.err
+	}
+	bin, err := FindBinary(p)
+	h.mu.Lock()
+	if h.binCache == nil {
+		h.binCache = make(map[string]acpBinaryCacheEntry)
+	}
+	h.binCache[p.ID] = acpBinaryCacheEntry{
+		found:   err == nil,
+		binPath: bin,
+		err:     err,
+		at:      time.Now(),
+	}
+	h.mu.Unlock()
+	return bin, err
 }
 
 // ProfileStatus checks whether the CLI executable for profileID is currently discoverable.
@@ -439,7 +653,7 @@ func (h *Host) ProfileStatus(profileID string) (found bool, binaryPath string, e
 			Message:  fmt.Sprintf("unknown acp profile %q", profileID),
 		}
 	}
-	bin, findErr := FindBinary(p)
+	bin, findErr := h.findBinaryCached(p)
 	if findErr != nil {
 		return false, "", p.ExplicitPath, findErr
 	}
@@ -453,7 +667,7 @@ func (h *Host) CachedProfileModels(profileID string) []provider.ModelInfo {
 	if !ok {
 		return nil
 	}
-	if _, err := FindBinary(p); err != nil {
+	if _, err := h.findBinaryCached(p); err != nil {
 		return nil
 	}
 	h.mu.RLock()
@@ -522,6 +736,72 @@ func (h *Host) setEffortVariants(profileID string, variants map[string]map[provi
 	h.mu.Unlock()
 }
 
+// ProfileEffortVariants returns a defensive copy of the baseNativeID -> effort -> rawWireModelID map for profileID so disk caches can persist it across restarts.
+// ProfileEffortVariants 返回指定 ACP 档案的思考档位底层映射拷贝，供桌面端持久化至 provider_models.json 以免冷启动丢失档位变体。
+func (h *Host) ProfileEffortVariants(profileID string) map[string]map[string]string {
+	norm := strings.ToLower(strings.TrimSpace(profileID))
+	h.mu.RLock()
+	src := h.effortVariants[norm]
+	if len(src) == 0 {
+		h.mu.RUnlock()
+		return nil
+	}
+	out := make(map[string]map[string]string, len(src))
+	for baseKey, effMap := range src {
+		cp := make(map[string]string, len(effMap))
+		for eff, wireID := range effMap {
+			cp[string(eff)] = wireID
+		}
+		out[baseKey] = cp
+	}
+	h.mu.RUnlock()
+	return out
+}
+
+// SeedEffortVariants restores persisted baseNativeID -> effort -> rawWireModelID mappings from disk cache on cold start.
+// SeedEffortVariants 在冷启动从 provider_models.json 恢复已折叠模型时同步回填底层思考档位映射表。
+func (h *Host) SeedEffortVariants(profileID string, raw map[string]map[string]string) {
+	if len(raw) == 0 {
+		return
+	}
+	norm := strings.ToLower(strings.TrimSpace(profileID))
+	converted := make(map[string]map[provider.Effort]string, len(raw))
+	for baseKey, effMap := range raw {
+		bk := strings.ToLower(strings.TrimSpace(baseKey))
+		if bk == "" || len(effMap) == 0 {
+			continue
+		}
+		inner := make(map[provider.Effort]string, len(effMap))
+		for effStr, wireID := range effMap {
+			eff := provider.NormalizeEffort(effStr)
+			wire := strings.TrimSpace(wireID)
+			if eff != "" && wire != "" {
+				inner[eff] = wire
+			}
+		}
+		if len(inner) > 0 {
+			converted[bk] = inner
+		}
+	}
+	if len(converted) == 0 {
+		return
+	}
+	h.mu.Lock()
+	if h.effortVariants == nil {
+		h.effortVariants = make(map[string]map[string]map[provider.Effort]string)
+	}
+	if h.effortVariants[norm] == nil {
+		h.effortVariants[norm] = converted
+	} else {
+		for bk, inner := range converted {
+			if len(h.effortVariants[norm][bk]) == 0 {
+				h.effortVariants[norm][bk] = inner
+			}
+		}
+	}
+	h.mu.Unlock()
+}
+
 // resolveWireModel maps a canonical folded ACP modelOverride + requested effort back to the exact raw ACP modelId expected on the wire.
 // resolveWireModel 将归并后的逻辑模型名与思考等级反向解析为外部 ACP 代理实际识别的底层 modelId（并兼容非变体模型与旧后缀 ID）。
 func (h *Host) resolveWireModel(
@@ -537,8 +817,8 @@ func (h *Host) resolveWireModel(
 	variants := liveVariants
 	if len(variants) == 0 {
 		h.mu.RLock()
+		defer h.mu.RUnlock()
 		variants = h.effortVariants[strings.ToLower(strings.TrimSpace(profileID))]
-		h.mu.RUnlock()
 	}
 	if len(variants) == 0 {
 		return trimmed
@@ -639,6 +919,24 @@ func (h *Host) Models(_ context.Context) ([]provider.ModelInfo, error) {
 		out = append(out, h.CachedProfileModels(p.ID)...)
 	}
 	return out, nil
+}
+
+// HasRemoteSession reports whether h already holds a live remote ACP session matching localSessionID, modelID's profile, workingDir, and priorMsgCount.
+// HasRemoteSession 判断本地会话是否已绑定可直接 session/resume 的远端 ACP 会话，避免对远端已存上下文误触发超载本地压缩。
+func (h *Host) HasRemoteSession(localSessionID, modelID, workingDir string, priorMsgCount int) bool {
+	profileID, _ := parseACPModelID(modelID)
+	profile, ok := h.lookupProfile(profileID)
+	if !ok {
+		return false
+	}
+	_, matched := h.lookupRemoteSession(localSessionID, profile.ID, normalizeACPCWD(workingDir), priorMsgCount)
+	return matched
+}
+
+// ClearRemoteSession drops any cached remote ACP session binding for localSessionID (e.g. after explicit /compact).
+// ClearRemoteSession 显式移除本地会话对应的远端 ACP 会话绑定（如手动 /compact 后确保下轮从精简摘要开启新远端会话）。
+func (h *Host) ClearRemoteSession(localSessionID string) {
+	h.clearRemoteSession(localSessionID)
 }
 
 // RunAgent spawns the matching ACP CLI subprocess, runs one stateless ACP turn, and translates all updates into ModelData.
@@ -836,13 +1134,14 @@ func probeDevinSupportsInProcess(ctx context.Context, profile Profile, binPath s
 	go func() { done <- cmd.Wait() }()
 	select {
 	case err := <-done:
-		releaseChildGuard(cmd, guard)
+		terminateChildGuard(nil, guard)
 		if err != nil {
 			return false
 		}
 		return devinVersionAtLeast(out.String(), 3000, 13, 4)
 	case <-vCtx.Done():
-		releaseChildGuard(cmd, guard)
+		terminateChildGuard(cmd, guard)
+		<-done
 		return false
 	}
 }
@@ -898,13 +1197,14 @@ func fetchDevinCLIMetadata(ctx context.Context, profile Profile, binPath string)
 	go func() { done <- cmd.Wait() }()
 	select {
 	case err := <-done:
-		releaseChildGuard(cmd, guard)
+		terminateChildGuard(nil, guard)
 		if err != nil {
 			return nil
 		}
 		return parseDevinModelsJSON(out.Bytes())
 	case <-cCtx.Done():
-		releaseChildGuard(cmd, guard)
+		terminateChildGuard(cmd, guard)
+		<-done
 		return nil
 	}
 }
@@ -1026,7 +1326,9 @@ func (h *Host) lookupProfile(id string) (Profile, bool) {
 // parseACPModelID 将 "acp:<档案名>" 或 "acp:<档案名>:<指定模型>" 拆解为档案 ID 与可选模型覆盖名。
 func parseACPModelID(modelID string) (string, string) {
 	trimmed := strings.TrimSpace(modelID)
-	trimmed = strings.TrimPrefix(trimmed, "acp:")
+	if len(trimmed) >= 4 && strings.EqualFold(trimmed[:4], "acp:") {
+		trimmed = trimmed[4:]
+	}
 	profileID, override, _ := strings.Cut(trimmed, ":")
 	return strings.ToLower(strings.TrimSpace(profileID)), strings.TrimSpace(override)
 }

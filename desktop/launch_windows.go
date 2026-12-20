@@ -9,25 +9,23 @@
 	Author	: Ryuji
 	GitHub	: ryuji@wittyloong.com
 	Version	: 0.0.1 alpha
-	Update	: 2026/12/15 - 21:00
+	Update	: 2026/12/20 - 04:45
 	Note	: Sole file in the entire repository permitted to import github.com/wailsapp/wails/v3 and embed desktop/ui/dist.
 */
 
 package desktop
 
 import (
-	"bytes"
 	"context"
 	"embed"
 	"fmt"
-	"image"
-	"image/color"
-	"image/png"
 	"io/fs"
 	"math"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,136 +43,6 @@ import (
 	"wittycode/desktop/aaf"
 	"wittycode/desktop/service"
 )
-
-// region Win32 Native Resize & Docked Child Bindings -----------------------
-
-// Win32 non-client hit-test and child-window docking constants used via pure-Go syscall (CGO_ENABLED=0).
-// 用于原生无边框窗口拖拽缩放以及右侧栏嵌入式 WebView2 子窗口停靠的 Win32 常量集合。
-const (
-	wmNCLButtonDown = 0x00A1
-	htLeft          = 10
-	htRight         = 11
-	htTop           = 12
-	htTopLeft       = 13
-	htTopRight      = 14
-	htBottom        = 15
-	htBottomLeft    = 16
-	htBottomRight   = 17
-
-	gwlStyle   int = -16
-	gwlExStyle int = -20
-
-	wsOverlappedWindow = 0x00CF0000
-	wsPopup            = 0x80000000
-	wsChild            = 0x40000000
-	wsVisible          = 0x10000000
-	wsClipSiblings     = 0x04000000
-	wsClipChildren     = 0x02000000
-
-	wsExDlgModalFrame = 0x00000001
-	wsExWindowEdge    = 0x00000100
-	wsExClientEdge    = 0x00000200
-	wsExAppWindow     = 0x00040000
-	wsExLayered       = 0x00080000
-
-	hwndTop         = uintptr(0)
-	swpNoSize       = 0x0001
-	swpNoMove       = 0x0002
-	swpNoActivate   = 0x0010
-	swpFrameChanged = 0x0020
-
-	gwChild    = 5
-	gwHwndNext = 2
-
-	wmSetIcon = 0x0080
-	iconSmall = 0
-	iconBig   = 1
-)
-
-// win32Rect mirrors Win32 RECT for GetClientRect physical pixel calculations.
-// win32Rect 对应 Win32 RECT 结构，用于获取主窗口客户区物理像素尺寸。
-type win32Rect struct {
-	Left   int32
-	Top    int32
-	Right  int32
-	Bottom int32
-}
-
-// user32DLL and its procedures invoke Win32 APIs purely via syscall (CGO_ENABLED=0).
-// user32DLL 及其入口通过纯 Go syscall 延迟加载，实现零 CGO 的缩放拖拽与子窗口停靠。
-var (
-	user32DLL             = syscall.NewLazyDLL("user32.dll")
-	procReleaseCapture    = user32DLL.NewProc("ReleaseCapture")
-	procPostMessageW      = user32DLL.NewProc("PostMessageW")
-	procSendMessageW      = user32DLL.NewProc("SendMessageW")
-	procGetClientRect     = user32DLL.NewProc("GetClientRect")
-	procSetParent         = user32DLL.NewProc("SetParent")
-	procSetWindowPos      = user32DLL.NewProc("SetWindowPos")
-	procGetWindow         = user32DLL.NewProc("GetWindow")
-	procGetWindowLongPtrW = user32DLL.NewProc("GetWindowLongPtrW")
-	procSetWindowLongPtrW = user32DLL.NewProc("SetWindowLongPtrW")
-	procGetWindowLongW    = user32DLL.NewProc("GetWindowLongW")
-	procSetWindowLongW    = user32DLL.NewProc("SetWindowLongW")
-	procIsWindow          = user32DLL.NewProc("IsWindow")
-	procIsWindowVisible   = user32DLL.NewProc("IsWindowVisible")
-)
-
-// getWindowLongPtr reads a window style or extended style word across 64-bit and 32-bit Windows.
-// getWindowLongPtr 读取窗口样式位（自动兼容 64 位与 32 位 user32 导出符号）。
-func getWindowLongPtr(hwnd uintptr, index int) uintptr {
-	if procGetWindowLongPtrW.Find() == nil {
-		v, _, _ := procGetWindowLongPtrW.Call(hwnd, uintptr(index))
-		return v
-	}
-	v, _, _ := procGetWindowLongW.Call(hwnd, uintptr(index))
-	return v
-}
-
-// setWindowLongPtr writes a window style or extended style word across 64-bit and 32-bit Windows.
-// setWindowLongPtr 设置窗口样式位（自动兼容 64 位与 32 位 user32 导出符号）。
-func setWindowLongPtr(hwnd uintptr, index int, value uintptr) uintptr {
-	if procSetWindowLongPtrW.Find() == nil {
-		v, _, _ := procSetWindowLongPtrW.Call(hwnd, uintptr(index), value)
-		return v
-	}
-	v, _, _ := procSetWindowLongW.Call(hwnd, uintptr(index), value)
-	return v
-}
-
-// ensureSiblingClipping enables WS_CLIPCHILDREN on the host and WS_CLIPSIBLINGS on its immediate children so docked WebView2 never flickers.
-// ensureSiblingClipping 为宿主窗口开启 WS_CLIPCHILDREN 并为直接子窗口开启 WS_CLIPSIBLINGS，防止主 WebView2 覆盖内嵌子浏览器导致闪烁。
-func ensureSiblingClipping(hostHWND uintptr) {
-	if hostHWND == 0 {
-		return
-	}
-	hostStyle := getWindowLongPtr(hostHWND, gwlStyle)
-	if hostStyle&wsClipChildren == 0 {
-		setWindowLongPtr(hostHWND, gwlStyle, hostStyle|wsClipChildren)
-	}
-	child, _, _ := procGetWindow.Call(hostHWND, gwChild)
-	for child != 0 {
-		st := getWindowLongPtr(child, gwlStyle)
-		if st&wsClipSiblings == 0 {
-			setWindowLongPtr(child, gwlStyle, st|wsClipSiblings)
-		}
-		child, _, _ = procGetWindow.Call(child, gwHwndNext)
-	}
-}
-
-// resizeEdgeHitTest maps normalized frontend edge names onto Win32 HT* hit-test codes.
-// resizeEdgeHitTest 将前端传入的边缘与角落标识映射为 Win32 HT* 缩放方向常量。
-var resizeEdgeHitTest = map[string]uintptr{
-	"w":  htLeft,
-	"e":  htRight,
-	"n":  htTop,
-	"nw": htTopLeft,
-	"ne": htTopRight,
-	"s":  htBottom,
-	"sw": htBottomLeft,
-	"se": htBottomRight,
-}
-
-//endregion -----------------------------------------------------------------
 
 // region Embedded Production Assets ----------------------------------------
 
@@ -197,151 +65,7 @@ var embeddedFaviconICO []byte
 var embeddedAppIconPNG []byte
 
 //endregion -----------------------------------------------------------------
-// region Taskbar Badge PNG Renderer ----------------------------------------
 
-// badgeGlyphs defines a crisp 5x7 bitmap font for rendering anti-aliased taskbar overlay numbers (0-9 and +) without external font dependencies.
-// badgeGlyphs 定义零依赖的 5x7 清晰位图字形表，用于 2 倍超采样绘制任务栏红点通知数字（0-9 与 +）。
-var badgeGlyphs = map[rune][7]uint8{
-	'0': {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E},
-	'1': {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},
-	'2': {0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F},
-	'3': {0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E},
-	'4': {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02},
-	'5': {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},
-	'6': {0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E},
-	'7': {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},
-	'8': {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E},
-	'9': {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C},
-	'+': {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00},
-}
-
-// renderTaskbarBadgePNG renders a 2x-supersampled (64x64 -> 32x32) crisp red circular notification badge PNG with bold white digits.
-// renderTaskbarBadgePNG 以 64x64 超采样下采样至 32x32 绘制带细白描边的红底白字圆形任务栏角标 PNG。
-func renderTaskbarBadgePNG(count int) ([]byte, error) {
-	label := strconv.Itoa(count)
-	if count > 99 {
-		label = "99+"
-	}
-
-	const ss = 64
-	const outSize = 32
-	hi := image.NewNRGBA(image.Rect(0, 0, ss, ss))
-
-	cx, cy := float64(ss-1)/2.0, float64(ss-1)/2.0
-	const outerR = 30.8
-	const innerR = 27.6
-
-	for y := 0; y < ss; y++ {
-		for x := 0; x < ss; x++ {
-			dx := float64(x) - cx
-			dy := float64(y) - cy
-			dist := math.Hypot(dx, dy)
-			if dist > outerR+1.0 {
-				continue
-			}
-
-			// Subtle vertical shading on vibrant crimson circle (#EF4444 -> #D91E36).
-			t := float64(y) / float64(ss-1)
-			redR := uint8(239.0 - 22.0*t)
-			redG := uint8(56.0 - 26.0*t)
-			redB := uint8(66.0 - 12.0*t)
-
-			if dist <= innerR-0.6 {
-				hi.SetNRGBA(x, y, color.NRGBA{R: redR, G: redG, B: redB, A: 255})
-			} else if dist <= innerR+0.6 {
-				// Smooth blend between crimson fill and crisp white halo rim.
-				mix := (dist - (innerR - 0.6)) / 1.2
-				hi.SetNRGBA(x, y, color.NRGBA{
-					R: uint8(float64(redR)*(1-mix) + 255.0*mix),
-					G: uint8(float64(redG)*(1-mix) + 255.0*mix),
-					B: uint8(float64(redB)*(1-mix) + 255.0*mix),
-					A: 255,
-				})
-			} else if dist <= outerR-0.6 {
-				hi.SetNRGBA(x, y, color.NRGBA{R: 255, G: 255, B: 255, A: 238})
-			} else {
-				alpha := math.Max(0, math.Min(1, (outerR+0.8-dist)/1.4))
-				hi.SetNRGBA(x, y, color.NRGBA{R: 255, G: 255, B: 255, A: uint8(alpha * 238.0)})
-			}
-		}
-	}
-
-	// Select glyph scale cleanly for 1-digit, 2-digit, and 99+ badges.
-	runes := []rune(label)
-	scale := 5
-	gap := 3
-	if len(runes) == 2 {
-		scale = 4
-		gap = 3
-	} else if len(runes) >= 3 {
-		scale = 3
-		gap = 2
-	}
-	glyphW := 5 * scale
-	glyphH := 7 * scale
-	totalW := len(runes)*glyphW + (len(runes)-1)*gap
-	startX := (ss - totalW) / 2
-	startY := (ss - glyphH) / 2
-
-	white := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
-	for idx, ch := range runes {
-		bits, ok := badgeGlyphs[ch]
-		if !ok {
-			continue
-		}
-		gx0 := startX + idx*(glyphW+gap)
-		for row := 0; row < 7; row++ {
-			mask := bits[row]
-			for col := 0; col < 5; col++ {
-				if (mask & (1 << (4 - col))) == 0 {
-					continue
-				}
-				px0 := gx0 + col*scale
-				py0 := startY + row*scale
-				for dy := 0; dy < scale; dy++ {
-					for dx := 0; dx < scale; dx++ {
-						hi.SetNRGBA(px0+dx, py0+dy, white)
-					}
-				}
-			}
-		}
-	}
-
-	// 2x2 box-filter downsample from 64x64 -> 32x32 for smooth anti-aliased edges.
-	out := image.NewNRGBA(image.Rect(0, 0, outSize, outSize))
-	for y := 0; y < outSize; y++ {
-		for x := 0; x < outSize; x++ {
-			var rSum, gSum, bSum, aSum uint32
-			for sy := 0; sy < 2; sy++ {
-				for sx := 0; sx < 2; sx++ {
-					c := hi.NRGBAAt(x*2+sx, y*2+sy)
-					a := uint32(c.A)
-					rSum += uint32(c.R) * a
-					gSum += uint32(c.G) * a
-					bSum += uint32(c.B) * a
-					aSum += a
-				}
-			}
-			if aSum == 0 {
-				continue
-			}
-			out.SetNRGBA(x, y, color.NRGBA{
-				R: uint8(rSum / aSum),
-				G: uint8(gSum / aSum),
-				B: uint8(bSum / aSum),
-				A: uint8(aSum / 4),
-			})
-		}
-	}
-
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, out); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
-//endregion -----------------------------------------------------------------
 // region Wails Adapter Bridges ---------------------------------------------
 
 // wailsEventSink forwards desktop/service and desktop/aaf events strictly to the trusted main WebView2 window.
@@ -393,7 +117,9 @@ type wailsWindowDelegate struct {
 	events service.EventSink
 	router *locale.Router
 
+	embedOpMu      sync.Mutex
 	embedMu        sync.Mutex
+	embedClosing   atomic.Bool
 	embeddedTabs   map[string]*embeddedBrowserTab
 	activeEmbedTab string
 
@@ -405,6 +131,7 @@ type wailsWindowDelegate struct {
 	iconsApplied   bool
 	pendingBadge   int
 	lastBadgeCount int
+	geo            *windowGeometryTracker
 }
 
 // attach binds the Wails application, main frameless window handles, event sink, and locale router.
@@ -416,6 +143,27 @@ func (d *wailsWindowDelegate) attach(a *application.App, w *application.WebviewW
 	d.events = events
 	d.router = router
 	d.mu.Unlock()
+}
+
+// attachGeometry binds the windowGeometryTracker so custom titlebar Close can snapshot bounds and hide immediately.
+// attachGeometry 绑定主窗口几何追踪器，使自定义标题栏关闭按钮在毫秒级隐藏窗口前先完成坐标采样。
+func (d *wailsWindowDelegate) attachGeometry(geo *windowGeometryTracker) {
+	d.mu.Lock()
+	d.geo = geo
+	d.mu.Unlock()
+}
+
+// bringToFront restores and focuses the main frameless window safely under lock (used by SingleInstance launch hook).
+// bringToFront 在持锁状态下安全读取主窗口句柄并置前聚焦，供单实例二次拉起回调调用以消除数据竞争。
+func (d *wailsWindowDelegate) bringToFront() {
+	d.mu.RLock()
+	w := d.win
+	d.mu.RUnlock()
+	if w != nil {
+		w.UnMinimise()
+		w.Show()
+		w.Focus()
+	}
 }
 
 // Minimize minimizes the main frameless WebView2 window.
@@ -442,21 +190,29 @@ func (d *wailsWindowDelegate) ToggleMaximize() bool {
 	return w.IsMaximised()
 }
 
-// Close closes the docked embedded browser (if active) and the main window to initiate clean Wails shutdown.
-// Close 先释放停靠的内置子浏览器再关闭主窗口，触发 Wails 优雅退出。
+// Close snapshots final bounds, hides the main window immediately (<1ms), closes docked child browsers, and initiates clean Wails shutdown.
+// Close 在毫秒级隐藏主窗口前先采样最终坐标，随后关闭停靠子浏览器并触发 Wails 后台优雅退出，彻底消除点关闭按钮后的视觉卡顿。
 func (d *wailsWindowDelegate) Close() {
-	d.closeEmbeddedBrowser()
 	d.mu.RLock()
 	w := d.win
+	geo := d.geo
 	d.mu.RUnlock()
+	if geo != nil {
+		geo.captureLiveBounds()
+	}
+	if w != nil {
+		w.Hide()
+	}
+	d.closeEmbeddedBrowser()
 	if w != nil {
 		w.Close()
 	}
 }
 
-// closeEmbeddedBrowser closes and clears all docked child WebView2 browser tabs so Wails exits cleanly with no lingering child windows.
-// closeEmbeddedBrowser 关闭并清理全部停靠在右侧栏中的子 WebView2 浏览器标签，确保应用退出时无残留进程。
+// closeEmbeddedBrowser closes and clears all docked child WebView2 browser tabs so Wails exits cleanly without risking a UI-thread AB-BA deadlock.
+// closeEmbeddedBrowser 仅通过 embedClosing 原子标志与 embedMu 短锁摘除全部停靠子 WebView2 标签（绝不在 UI 线程持 embedOpMu，彻底杜绝与 SyncEmbeddedBrowser InvokeSync 的 AB-BA 死锁）。
 func (d *wailsWindowDelegate) closeEmbeddedBrowser() {
+	d.embedClosing.Store(true)
 	d.embedMu.Lock()
 	tabs := make([]*embeddedBrowserTab, 0, len(d.embeddedTabs))
 	for _, tab := range d.embeddedTabs {
@@ -480,23 +236,6 @@ func (d *wailsWindowDelegate) emitBrowserEvent(ev service.BrowserEventDTO) {
 	d.mu.RUnlock()
 	if sink != nil {
 		sink.Emit(service.EventBrowser, ev)
-	}
-}
-
-// hideAllEmbeddedLocked hides every currently visible child WebView2 tab while holding d.embedMu.
-// hideAllEmbeddedLocked 在持锁状态下隐藏全部当前可见的内置浏览器子窗口。
-func (d *wailsWindowDelegate) hideAllEmbeddedLocked(exceptTabID string) {
-	for id, tab := range d.embeddedTabs {
-		if id == exceptTabID {
-			continue
-		}
-		if tab.win != nil && tab.visible {
-			tab.win.Hide()
-			tab.visible = false
-		}
-	}
-	if exceptTabID == "" {
-		d.activeEmbedTab = ""
 	}
 }
 
@@ -667,11 +406,37 @@ func (d *wailsWindowDelegate) ConfirmAction(ctx context.Context, title, message 
 	}
 }
 
-// RevealPath opens an already-allowlisted directory in Windows Explorer.
-// RevealPath 使用系统资源管理器打开已经白名单校验的目录路径。
+// RevealPath reveals an allowlisted directory or highlights a file inside Windows Explorer without executing it.
+// Uses explicit SysProcAttr.CmdLine quoting for /select,"<path>" so paths with spaces highlight cleanly in explorer.exe.
+// RevealPath 使用系统资源管理器打开目录或在文件夹中高亮选中指定文件（含空格路径通过 /select,"..." 精确转义，绝不执行文件）。
 func (d *wailsWindowDelegate) RevealPath(absPath string) error {
 	clean := filepath.Clean(absPath)
-	cmd := exec.Command("explorer.exe", clean)
+	if strings.Contains(clean, `"`) {
+		return fmt.Errorf("invalid path containing quote")
+	}
+	var cmd *exec.Cmd
+	if info, err := os.Stat(clean); err == nil && !info.IsDir() {
+		cmd = exec.Command("explorer.exe")
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			CmdLine: `explorer.exe /select,"` + clean + `"`,
+		}
+	} else {
+		cmd = exec.Command("explorer.exe", clean)
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Release()
+	}
+	return nil
+}
+
+// OpenLocalPath opens a validated non-executable local file or directory using its OS default associated handler.
+// OpenLocalPath 使用操作系统默认关联程序打开已经安全扩展名与敏感路径校验的本地文件或目录。
+func (d *wailsWindowDelegate) OpenLocalPath(absPath string) error {
+	clean := filepath.Clean(absPath)
+	cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", clean)
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -694,13 +459,33 @@ func (d *wailsWindowDelegate) OpenURL(rawURL string) error {
 }
 
 // SyncEmbeddedBrowser lazily creates, reparents, positions, switches, and navigates per-tab frameless WS_CHILD WebView2 browsers docked inside Right Panel.
-// SyncEmbeddedBrowser 按 tabId 懒创建并管理多标签停靠式子 WebView2 浏览器，切换标签零重载并实时汇报页面导航进度。
+// Serializes browser operations with embedOpMu while keeping embedMu strictly for short map updates so WebView2 UI callbacks never deadlock.
+// SyncEmbeddedBrowser 按 tabId 懒创建并管理多标签停靠式子 WebView2 浏览器；通过 embedOpMu 串行化操作且绝不在持 embedMu 时调用 Wails UI 同步方法以防重入死锁。
 func (d *wailsWindowDelegate) SyncEmbeddedBrowser(req service.EmbeddedBrowserSyncReq) error {
-	d.embedMu.Lock()
-	defer d.embedMu.Unlock()
+	d.embedOpMu.Lock()
+	defer d.embedOpMu.Unlock()
+
+	hideOtherTabs := func(exceptTabID string) {
+		d.embedMu.Lock()
+		var toHide []*application.WebviewWindow
+		for id, tab := range d.embeddedTabs {
+			if id == exceptTabID || tab == nil || tab.win == nil || !tab.visible {
+				continue
+			}
+			tab.visible = false
+			toHide = append(toHide, tab.win)
+		}
+		if exceptTabID == "" {
+			d.activeEmbedTab = ""
+		}
+		d.embedMu.Unlock()
+		for _, w := range toHide {
+			w.Hide()
+		}
+	}
 
 	if !req.Visible {
-		d.hideAllEmbeddedLocked("")
+		hideOtherTabs("")
 		return nil
 	}
 
@@ -745,7 +530,7 @@ func (d *wailsWindowDelegate) SyncEmbeddedBrowser(req service.EmbeddedBrowserSyn
 		physY = 0
 	}
 	if physX >= clientW || physY >= clientH {
-		d.hideAllEmbeddedLocked("")
+		hideOtherTabs("")
 		return nil
 	}
 	if physX+physW > clientW {
@@ -755,7 +540,7 @@ func (d *wailsWindowDelegate) SyncEmbeddedBrowser(req service.EmbeddedBrowserSyn
 		physH = clientH - physY
 	}
 	if physW < 16 || physH < 16 {
-		d.hideAllEmbeddedLocked("")
+		hideOtherTabs("")
 		return nil
 	}
 
@@ -766,14 +551,20 @@ func (d *wailsWindowDelegate) SyncEmbeddedBrowser(req service.EmbeddedBrowserSyn
 		Bottom: int32(physY + physH),
 	}
 
+	hideOtherTabs(tabID)
+
+	d.embedMu.Lock()
+	if d.embedClosing.Load() {
+		d.embedMu.Unlock()
+		return nil
+	}
 	if d.embeddedTabs == nil {
 		d.embeddedTabs = make(map[string]*embeddedBrowserTab)
 	}
-	// Hide all other browser tabs before showing or creating the active tab.
-	d.hideAllEmbeddedLocked(tabID)
 	d.activeEmbedTab = tabID
-
 	tab := d.embeddedTabs[tabID]
+	d.embedMu.Unlock()
+
 	if tab == nil {
 		initW := int(math.Round(req.Width))
 		if initW < 240 {
@@ -874,7 +665,14 @@ func (d *wailsWindowDelegate) SyncEmbeddedBrowser(req service.EmbeddedBrowserSyn
 			url:     req.URL,
 			rect:    targetRect,
 		}
+		d.embedMu.Lock()
+		if d.embedClosing.Load() || d.embeddedTabs == nil {
+			d.embedMu.Unlock()
+			child.Close()
+			return nil
+		}
 		d.embeddedTabs[tabID] = tab
+		d.embedMu.Unlock()
 
 		child.Show()
 		application.InvokeSync(func() {
@@ -896,8 +694,14 @@ func (d *wailsWindowDelegate) SyncEmbeddedBrowser(req service.EmbeddedBrowserSyn
 		return nil
 	}
 
+	d.embedMu.Lock()
 	child := tab.win
-	if req.URL != "" && req.URL != tab.url {
+	prevURL := tab.url
+	prevRect := tab.rect
+	wasVisible := tab.visible
+	d.embedMu.Unlock()
+
+	if req.URL != "" && req.URL != prevURL {
 		d.emitBrowserEvent(service.BrowserEventDTO{
 			TabID:    tabID,
 			URL:      req.URL,
@@ -905,10 +709,12 @@ func (d *wailsWindowDelegate) SyncEmbeddedBrowser(req service.EmbeddedBrowserSyn
 			Progress: 20,
 		})
 		child.SetURL(req.URL)
+		d.embedMu.Lock()
 		tab.url = req.URL
+		d.embedMu.Unlock()
 	}
 
-	if targetRect != tab.rect || !tab.visible {
+	if targetRect != prevRect || !wasVisible {
 		application.InvokeSync(func() {
 			childHWND := uintptr(child.NativeWindow())
 			if childHWND == 0 {
@@ -925,10 +731,12 @@ func (d *wailsWindowDelegate) SyncEmbeddedBrowser(req service.EmbeddedBrowserSyn
 				uintptr(swpNoActivate),
 			)
 		})
+		d.embedMu.Lock()
 		tab.rect = targetRect
+		d.embedMu.Unlock()
 	}
 
-	if !tab.visible {
+	if !wasVisible {
 		child.Show()
 		application.InvokeSync(func() {
 			childHWND := uintptr(child.NativeWindow())
@@ -946,7 +754,9 @@ func (d *wailsWindowDelegate) SyncEmbeddedBrowser(req service.EmbeddedBrowserSyn
 				uintptr(swpNoMove|swpNoSize|swpNoActivate),
 			)
 		})
+		d.embedMu.Lock()
 		tab.visible = true
+		d.embedMu.Unlock()
 	}
 
 	return nil
@@ -1136,7 +946,7 @@ func (d *wailsWindowDelegate) cleanupTaskbarAndIcons() {
 	d.mu.RLock()
 	w := d.win
 	d.mu.RUnlock()
-	application.InvokeAsync(func() {
+	application.InvokeSync(func() {
 		d.taskbarMu.Lock()
 		tb := d.taskbar
 		ov := d.overlayIcon
@@ -1184,8 +994,10 @@ type windowGeometryTracker struct {
 	maximized    bool
 	wantMaximize bool
 	armed        bool
+	captured     bool
 	closed       bool
 	saveTimer    *time.Timer
+	persistDone  chan struct{}
 	showOnce     sync.Once
 }
 
@@ -1335,19 +1147,27 @@ func (t *windowGeometryTracker) onFirstShow() {
 				t.mu.Unlock()
 			}
 		}
-		if wantMax && !t.win.IsMaximised() {
-			t.win.Maximise()
-		}
-		t.mu.Lock()
-		if !t.win.IsMaximised() && !t.win.IsMinimised() {
-			b := t.win.Bounds()
-			if b.Width >= service.MinWindowWidth && b.Height >= service.MinWindowHeight {
-				t.normalBounds = b
-				t.hasPosition = true
+		var (
+			maxNow    bool
+			minNow    bool
+			curBounds application.Rect
+		)
+		application.InvokeSync(func() {
+			if wantMax && !t.win.IsMaximised() {
+				t.win.Maximise()
 			}
+			maxNow = t.win.IsMaximised()
+			minNow = t.win.IsMinimised()
+			if !maxNow && !minNow {
+				curBounds = t.win.Bounds()
+			}
+		})
+		t.mu.Lock()
+		if !maxNow && !minNow && curBounds.Width >= service.MinWindowWidth && curBounds.Height >= service.MinWindowHeight {
+			t.normalBounds = curBounds
+			t.hasPosition = true
 		}
-		t.maximized = t.win.IsMaximised()
-		maxNow := t.maximized
+		t.maximized = maxNow
 		t.armed = true
 		t.mu.Unlock()
 
@@ -1355,31 +1175,40 @@ func (t *windowGeometryTracker) onFirstShow() {
 	})
 }
 
-// onGeometryChanged samples live bounds after move/resize/maximize transitions and schedules a debounced save.
-// onGeometryChanged 在窗口移动、缩放或最大化切换后采样最新坐标并触发 350ms 防抖落盘。
+// onGeometryChanged samples live bounds in a single UI-thread hop after move/resize/maximize transitions and schedules a debounced save.
+// onGeometryChanged 在窗口移动、缩放或最大化切换后通过单次 UI 线程采样最新坐标并触发 350ms 防抖落盘。
 func (t *windowGeometryTracker) onGeometryChanged() {
 	if t.win == nil {
 		return
 	}
 	t.mu.Lock()
-	if !t.armed || t.closed {
+	if !t.armed || t.closed || t.captured {
 		t.mu.Unlock()
 		return
 	}
 	t.mu.Unlock()
 
-	minimised := t.win.IsMinimised()
+	var (
+		minimised bool
+		maximized bool
+		sampled   application.Rect
+	)
+	application.InvokeSync(func() {
+		minimised = t.win.IsMinimised()
+		if minimised {
+			return
+		}
+		maximized = t.win.IsMaximised()
+		if !maximized {
+			sampled = t.win.Bounds()
+		}
+	})
 	if minimised {
 		return
 	}
-	maximized := t.win.IsMaximised()
-	var sampled application.Rect
-	if !maximized {
-		sampled = t.win.Bounds()
-	}
 
 	t.mu.Lock()
-	if t.closed {
+	if t.closed || t.captured {
 		t.mu.Unlock()
 		return
 	}
@@ -1402,32 +1231,97 @@ func (t *windowGeometryTracker) onGeometryChanged() {
 	}
 }
 
-// flushSynchronously captures final live bounds (if window is still alive) and persists them immediately during close/shutdown.
-// flushSynchronously 在窗口关闭前同步采样有效几何状态并落盘；窗口已销毁后（OnShutdown 重入时）不再访问 HWND 避免写入零值。
+// captureLiveBounds captures final live bounds once in memory (zero disk I/O) before the main window is hidden for shutdown.
+// captureLiveBounds 在隐藏主窗口前于内存中一次性采样最终有效坐标（零磁盘 I/O），供关闭钩子与自定义关闭按钮毫秒级调用。
+func (t *windowGeometryTracker) captureLiveBounds() {
+	t.mu.Lock()
+	if t.captured || t.closed {
+		t.mu.Unlock()
+		return
+	}
+	t.captured = true
+	win := t.win
+	t.mu.Unlock()
+
+	if win == nil {
+		return
+	}
+	var (
+		minimised bool
+		maximized bool
+		sampled   application.Rect
+	)
+	application.InvokeSync(func() {
+		minimised = win.IsMinimised()
+		if minimised {
+			return
+		}
+		maximized = win.IsMaximised()
+		if !maximized {
+			sampled = win.Bounds()
+		}
+	})
+	if minimised {
+		return
+	}
+	t.mu.Lock()
+	t.maximized = maximized
+	if !maximized && sampled.Width >= service.MinWindowWidth && sampled.Height >= service.MinWindowHeight {
+		t.normalBounds = sampled
+		t.hasPosition = true
+	}
+	t.mu.Unlock()
+}
+
+// flushAsync starts persisting the already-captured bounds snapshot off the UI thread so window hiding never blocks on disk fsync.
+// flushAsync 在隐藏窗口后异步落盘已采样的几何快照（并与 OnShutdown 汇合等待），避免关闭时在 UI 线程阻塞等待磁盘写入。
+func (t *windowGeometryTracker) flushAsync() {
+	t.captureLiveBounds()
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return
+	}
+	t.closed = true
+	if t.saveTimer != nil {
+		t.saveTimer.Stop()
+		t.saveTimer = nil
+	}
+	done := make(chan struct{})
+	t.persistDone = done
+	snap := service.WindowBoundsDTO{
+		HasPosition: t.hasPosition,
+		X:           t.normalBounds.X,
+		Y:           t.normalBounds.Y,
+		Width:       t.normalBounds.Width,
+		Height:      t.normalBounds.Height,
+		Maximized:   t.maximized,
+	}
+	settings := t.settings
+	t.mu.Unlock()
+
+	go func() {
+		defer close(done)
+		if settings != nil {
+			_ = service.SaveWindowBounds(settings, snap)
+		}
+	}()
+}
+
+// flushSynchronously captures final live bounds (if not yet captured) and ensures disk persistence has completed before process exit.
+// flushSynchronously 确保最终窗口坐标在进程退出前完成落盘；若关闭钩子已启动异步落盘则直接等待完成，绝不重复访问已销毁的 HWND。
 func (t *windowGeometryTracker) flushSynchronously() {
 	t.mu.Lock()
+	done := t.persistDone
 	alreadyClosed := t.closed
 	t.mu.Unlock()
 	if alreadyClosed {
+		if done != nil {
+			<-done
+		}
 		return
 	}
-	if t.win != nil {
-		minimised := t.win.IsMinimised()
-		if !minimised {
-			maximized := t.win.IsMaximised()
-			var sampled application.Rect
-			if !maximized {
-				sampled = t.win.Bounds()
-			}
-			t.mu.Lock()
-			t.maximized = maximized
-			if !maximized && sampled.Width >= service.MinWindowWidth && sampled.Height >= service.MinWindowHeight {
-				t.normalBounds = sampled
-				t.hasPosition = true
-			}
-			t.mu.Unlock()
-		}
-	}
+	t.captureLiveBounds()
 	t.persistSnapshot(true)
 }
 
@@ -1528,11 +1422,7 @@ func Launch(ctx context.Context, cfg LaunchConfig) error {
 		SingleInstance: &application.SingleInstanceOptions{
 			UniqueID: guiInstanceID(rootForMutex),
 			OnSecondInstanceLaunch: func(_ application.SecondInstanceData) {
-				if mainWin != nil {
-					mainWin.UnMinimise()
-					mainWin.Show()
-					mainWin.Focus()
-				}
+				winDel.bringToFront()
 			},
 		},
 		Services: []application.Service{
@@ -1606,6 +1496,7 @@ func Launch(ctx context.Context, cfg LaunchConfig) error {
 	sink.attach(mainWin)
 	winDel.attach(wailsApp, mainWin, sink, desktopApp.Router)
 	geoTracker = newWindowGeometryTracker(wailsApp, mainWin, desktopApp.Services.Settings, sink, savedBounds)
+	winDel.attachGeometry(geoTracker)
 
 	mainWin.OnWindowEvent(events.Common.WindowShow, func(_ *application.WindowEvent) {
 		winDel.applyWindowIcons()
@@ -1629,10 +1520,28 @@ func Launch(ctx context.Context, cfg LaunchConfig) error {
 	mainWin.OnWindowEvent(events.Common.WindowFocus, func(_ *application.WindowEvent) {
 		mainWin.Flash(false)
 	})
-	mainWin.OnWindowEvent(events.Common.WindowClosing, func(_ *application.WindowEvent) {
-		geoTracker.flushSynchronously()
+	var shutdownOnce sync.Once
+	shutdownDone := make(chan struct{})
+	beginAsyncShutdown := func() {
+		shutdownOnce.Do(func() {
+			go func() {
+				defer close(shutdownDone)
+				desktopApp.Services.Close()
+				_ = aaf.Close(desktopApp.AAF)
+			}()
+		})
+	}
+	// RegisterHook executes strictly BEFORE Wails v3's internal WindowClosing listener destroys WebView2:
+	// capture bounds in memory (<1ms), hide the window immediately so closing feels instant, and run disk/cleanup work synchronized with shutdown.
+	mainWin.RegisterHook(events.Common.WindowClosing, func(_ *application.WindowEvent) {
+		geoTracker.captureLiveBounds()
+		if mainWin != nil {
+			mainWin.Hide()
+		}
+		geoTracker.flushAsync()
 		winDel.closeEmbeddedBrowser()
 		winDel.cleanupTaskbarAndIcons()
+		beginAsyncShutdown()
 	})
 
 	go func() {
@@ -1645,23 +1554,18 @@ func Launch(ctx context.Context, cfg LaunchConfig) error {
 		wailsApp.Quit()
 	}()
 
+	defer func() {
+		if r := recover(); r != nil {
+			if desktopApp != nil && desktopApp.fileLog != nil {
+				desktopApp.fileLog.RecordPanic(r, debug.Stack())
+			}
+			panic(r)
+		}
+	}()
+
 	runErr := wailsApp.Run()
+	beginAsyncShutdown()
+	<-shutdownDone
 	_ = desktopApp.Close()
 	return runErr
 }
-
-// showNativeFatalError displays a Win32 MessageBoxW when fatal startup errors occur under -H=windowsgui (no console attached).
-// showNativeFatalError 在 -H=windowsgui 无控制台模式下遇到致命启动失败（如锁冲突/配置损坏）时弹出原生 Windows 错误提示框。
-func showNativeFatalError(title, message string) {
-	u32 := syscall.NewLazyDLL("user32.dll")
-	msgBox := u32.NewProc("MessageBoxW")
-	tPtr, err1 := syscall.UTF16PtrFromString(title)
-	mPtr, err2 := syscall.UTF16PtrFromString(message)
-	if err1 != nil || err2 != nil {
-		return
-	}
-	const mbOKError = 0x00000010
-	_, _, _ = msgBox.Call(0, uintptr(unsafe.Pointer(mPtr)), uintptr(unsafe.Pointer(tPtr)), mbOKError)
-}
-
-//endregion -----------------------------------------------------------------

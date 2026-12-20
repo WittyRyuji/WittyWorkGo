@@ -72,10 +72,10 @@ type rpcRequestMsg struct {
 // rpcResponseMsg encodes a reply sent back for an incoming reverse JSON-RPC request.
 // rpcResponseMsg 编码回传给对端反向请求的 JSON-RPC 响应帧。
 type rpcResponseMsg struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id"`
-	Result  any             `json:"result,omitempty"`
-	Error   *RPCError       `json:"error,omitempty"`
+	JSONRPC string           `json:"jsonrpc"`
+	ID      json.RawMessage  `json:"id"`
+	Result  *json.RawMessage `json:"result,omitempty"`
+	Error   *RPCError        `json:"error,omitempty"`
 }
 
 // rpcInboundMsg decodes any incoming JSON-RPC request, notification, or response line.
@@ -326,10 +326,16 @@ func (c *RPCClient) dispatchIncomingRequest(rawID json.RawMessage, method string
 			return
 		}
 
+		rawResult := json.RawMessage("null")
+		if result != nil {
+			if encoded, mErr := json.Marshal(result); mErr == nil {
+				rawResult = encoded
+			}
+		}
 		_ = c.writeLine(rpcResponseMsg{
 			JSONRPC: jsonRPCVersion,
 			ID:      idCopy,
-			Result:  result,
+			Result:  &rawResult,
 		})
 	}()
 }

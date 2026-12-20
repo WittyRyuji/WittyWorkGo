@@ -1,5 +1,3 @@
-import JSZip from "jszip";
-import { read as readXlsx, utils as xlsxUtils } from "xlsx";
 import type { ChatAttachment, LanguageCode } from "../bridge/types";
 
 export const MAX_ATTACHMENTS_PER_MESSAGE = 10;
@@ -139,10 +137,18 @@ function clampExtractedText(raw: string, fileSize: number): string {
   return `${cleaned.slice(0, MAX_TEXT_CHARS)}\n\n... [truncated to ${MAX_TEXT_CHARS.toLocaleString()} chars from ${formatBytesShort(fileSize)}] ...`;
 }
 
+const MAX_OFFICE_XML_BYTES = 32 * 1024 * 1024;
+
 async function extractDocxText(bytes: Uint8Array): Promise<string> {
+  const { default: JSZip } = await import("jszip");
   const zip = await JSZip.loadAsync(bytes);
-  const docXml = await zip.file("word/document.xml")?.async("string");
-  if (!docXml) return "";
+  const entry = zip.file("word/document.xml");
+  if (!entry) return "";
+  const docBytes = await entry.async("uint8array");
+  if (docBytes.byteLength > MAX_OFFICE_XML_BYTES) {
+    throw new Error("Office document exceeds safe uncompressed XML size limit.");
+  }
+  const docXml = new TextDecoder("utf-8", { fatal: false }).decode(docBytes);
   const doc = new DOMParser().parseFromString(docXml, "application/xml");
   const paragraphs = Array.from(doc.getElementsByTagNameNS("*", "p"));
   const lines: string[] = [];
@@ -156,6 +162,7 @@ async function extractDocxText(bytes: Uint8Array): Promise<string> {
 }
 
 async function extractPptxText(bytes: Uint8Array): Promise<string> {
+  const { default: JSZip } = await import("jszip");
   const zip = await JSZip.loadAsync(bytes);
   const slidePaths = Object.keys(zip.files)
     .filter((p) => /^ppt\/slides\/slide\d+\.xml$/i.test(p))
@@ -165,9 +172,14 @@ async function extractPptxText(bytes: Uint8Array): Promise<string> {
       return na - nb;
     });
   const out: string[] = [];
+  let totalXmlBytes = 0;
   for (let i = 0; i < slidePaths.length; i++) {
-    const xml = await zip.file(slidePaths[i])?.async("string");
-    if (!xml) continue;
+    const entry = zip.file(slidePaths[i]);
+    if (!entry) continue;
+    const rawSlide = await entry.async("uint8array");
+    totalXmlBytes += rawSlide.byteLength;
+    if (totalXmlBytes > MAX_OFFICE_XML_BYTES) break;
+    const xml = new TextDecoder("utf-8", { fatal: false }).decode(rawSlide);
     const doc = new DOMParser().parseFromString(xml, "application/xml");
     const texts = Array.from(doc.getElementsByTagNameNS("*", "t"))
       .map((n) => n.textContent ?? "")
@@ -179,7 +191,8 @@ async function extractPptxText(bytes: Uint8Array): Promise<string> {
   return out.join("\n\n");
 }
 
-function extractXlsxText(bytes: Uint8Array): string {
+async function extractXlsxText(bytes: Uint8Array): Promise<string> {
+  const { read: readXlsx, utils: xlsxUtils } = await import("xlsx");
   const wb = readXlsx(bytes, { type: "array", cellFormula: false, cellHTML: false, bookVBA: false });
   const sections: string[] = [];
   for (const sheetName of wb.SheetNames) {
@@ -566,7 +579,7 @@ export async function prepareComposerAttachments(
         const bytes = new Uint8Array(await f.arrayBuffer());
         let extracted = "";
         if (lower.endsWith(".docx")) extracted = await extractDocxText(bytes);
-        else if (lower.endsWith(".xlsx") || lower.endsWith(".xls")) extracted = extractXlsxText(bytes);
+        else if (lower.endsWith(".xlsx") || lower.endsWith(".xls")) extracted = await extractXlsxText(bytes);
         else if (lower.endsWith(".pptx")) extracted = await extractPptxText(bytes);
         else if (lower.endsWith(".pdf")) extracted = await extractPdfText(bytes);
 

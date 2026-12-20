@@ -14,6 +14,10 @@
 
 ## How We Work (Methods, Not Handcuffs)
 - **Design Before Building**: Sketch and align on architecture and boundaries before coding new subsystems or refactoring core seams.
+- **Patch Discipline (Anti-Regression)**:
+  - *Trace full read/write invariants first*: Before altering any state field, protocol boundary, or control flow, locate every upstream/downstream reader and writer across the repo so a local fix cannot be silently overridden elsewhere.
+  - *Adversarial self-audit & falsification tests*: Before claiming a fix is done, formulate concrete counterexamples that could break the patch and encode them as real runtime tests (not just happy-path assertions).
+  - *Probe engine behavior, never assume*: When touching underlying engine semantics (e.g., SQLite WAL/read-only locks, multi-byte codecs, OS paths, WebView event capture/bubbling), verify actual disk/runtime side effects in an isolated temp sandbox rather than reasoning from memory.
 - **Working With Memory (L0 → L1)**:
   - *Read lean*: Check compact context first (`docs/HANDOFF.md`, skill summaries, `transcript.jsonl` slices, or targeted doc sections) and expand only what the task actually needs—staying sharp without bloating context.
   - *Write what compounds*: When an architectural decision, non-obvious root cause, or environment quirk will save future sessions hours, distill it into repo docs (`docs/HANDOFF.md`, specs) or invite Ryuji to persist behavioral lessons via `/learn`.

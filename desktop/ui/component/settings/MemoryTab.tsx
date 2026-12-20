@@ -1,10 +1,14 @@
-import { useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { BellOff, Brain, CheckCheck, Pencil, Trash2, X } from "lucide-react";
 import type { LanguageCode, MemoryNoteItem, RuntimePreferences } from "../../bridge/types";
-import { MemoryStarMap } from "../MemoryStarMap";
 import { SelectField } from "../SelectField";
 import { type NotifyFn, SettingRow, ToggleSwitch } from "./shared";
+
+const LazyMemoryStarMap = lazy(() =>
+  import("../MemoryStarMap").then((m) => ({ default: m.MemoryStarMap })),
+);
+import { LazyErrorBoundary } from "../LazyErrorBoundary";
 
 interface MemoryTabProps {
   lang: LanguageCode;
@@ -33,6 +37,20 @@ export function MemoryTab({
     content: string;
   } | null>(null);
 
+  useEffect(() => {
+    if (!editingNoteId || !editNoteDraft) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (document.querySelector('[role="listbox"], [data-global-edit-menu="true"]')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setEditingNoteId(null);
+      setEditNoteDraft(null);
+    };
+    window.addEventListener("keydown", onEsc, true);
+    return () => window.removeEventListener("keydown", onEsc, true);
+  }, [editingNoteId, editNoteDraft]);
+
   const filteredNotes = useMemo(() => {
     const q = memSearch.trim().toLowerCase();
     if (!q) return prefs.memoryNotes;
@@ -49,6 +67,21 @@ export function MemoryTab({
   return (
     <>
       <div>
+        <div
+          className="mb-3 rounded-[9px] border px-3 py-2 text-[11.5px] leading-relaxed"
+          style={{
+            background: "var(--accent-tint)",
+            borderColor: "var(--border-active)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          <span className="font-semibold" style={{ color: "var(--accent-ink)" }}>
+            {lang === "zh-CN" ? "Phase 6 预览界面 · " : "Phase 6 Preview · "}
+          </span>
+          {lang === "zh-CN"
+            ? "共享本地记忆库（core/memory：L0/L1 与 FTS5 检索）将在 Phase 6 正式接线持久化，当前页面仅用于预览交互布局，改动不会跨重启持久化。"
+            : "Local shared memory persistence (core/memory L0/L1 & FTS5 recall) activates in Phase 6; controls here are preview-only in P3.5 and changes will not persist across restarts."}
+        </div>
         <SettingRow
           label={lang === "zh-CN" ? "启用共享记忆" : "Enable Shared Memory"}
           hint={
@@ -154,14 +187,36 @@ export function MemoryTab({
               </div>
             </div>
 
-            <MemoryStarMap
+            <LazyErrorBoundary
               lang={lang}
-              resolvedTheme={resolvedTheme}
-              notes={prefs.memoryNotes}
-              selectedId={selectedNoteId}
-              matchIds={matchIds}
-              onSelect={setSelectedNoteId}
-            />
+              fallbackLabel={
+                lang === "zh-CN" ? "3D 记忆星图加载失败" : "Failed to load 3D Memory Star Map"
+              }
+            >
+              <Suspense
+                fallback={
+                  <div
+                    className="mb-3 flex h-[220px] items-center justify-center rounded-[10px] border text-[12px]"
+                    style={{
+                      background: "var(--bg-card-soft)",
+                      borderColor: "var(--border)",
+                      color: "var(--text-faint)",
+                    }}
+                  >
+                    {lang === "zh-CN" ? "正在加载 3D 记忆星图..." : "Loading 3D Memory Star Map..."}
+                  </div>
+                }
+              >
+                <LazyMemoryStarMap
+                  lang={lang}
+                  resolvedTheme={resolvedTheme}
+                  notes={prefs.memoryNotes}
+                  selectedId={selectedNoteId}
+                  matchIds={matchIds}
+                  onSelect={setSelectedNoteId}
+                />
+              </Suspense>
+            </LazyErrorBoundary>
 
             <input
               type="text"
@@ -286,6 +341,10 @@ export function MemoryTab({
         editNoteDraft &&
         createPortal(
           <div
+            role="dialog"
+            aria-modal="true"
+            data-witty-overlay="true"
+            data-settings-submodal="true"
             className="fixed inset-0 z-[130] flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs select-none"
             onClick={() => {
               setEditingNoteId(null);

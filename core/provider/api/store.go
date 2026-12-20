@@ -166,19 +166,56 @@ func (c *Client) SaveSidecar(records []SidecarRecord) error {
 	}
 	encoded = append(encoded, '\n')
 
-	tmp := c.sidecarFile + ".tmp"
-	if err := os.WriteFile(tmp, encoded, 0o600); err != nil {
-		return fmt.Errorf("write sidecar temp file: %w", err)
-	}
-	if err := os.Rename(tmp, c.sidecarFile); err != nil {
-		_ = os.Remove(tmp)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := writeAPIFileAtomic(c.sidecarFile, encoded); err != nil {
 		return fmt.Errorf("replace providers.json: %w", err)
 	}
-
-	c.mu.Lock()
 	c.loadedOnce = false
-	c.mu.Unlock()
 	return nil
+}
+
+// writeAPIFileAtomic writes payload to a unique fsynced temp sibling file and atomically renames it over target with brief retry backoff.
+// writeAPIFileAtomic 使用唯一临时文件 + Sync 原子替换目标配置文件（带退避重试且绝不先删原文件），防止并发覆写损坏。
+func writeAPIFileAtomic(target string, payload []byte) error {
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, filepath.Base(target)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	_ = tmp.Chmod(0o600)
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	var renameErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if renameErr = os.Rename(tmpPath, target); renameErr == nil {
+			cleanup = false
+			return nil
+		}
+		if attempt < 2 {
+			time.Sleep(time.Duration(attempt+1) * 15 * time.Millisecond)
+		}
+	}
+	return renameErr
 }
 
 // LoadSidecarList returns all valid SidecarRecord entries from providers.json.
@@ -268,18 +305,12 @@ func (c *Client) SaveModels(doc ModelsDocument) error {
 	}
 	encoded = append(encoded, '\n')
 
-	tmp := c.modelsFile + ".tmp"
-	if err := os.WriteFile(tmp, encoded, 0o600); err != nil {
-		return fmt.Errorf("write models temp file: %w", err)
-	}
-	if err := os.Rename(tmp, c.modelsFile); err != nil {
-		_ = os.Remove(tmp)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := writeAPIFileAtomic(c.modelsFile, encoded); err != nil {
 		return fmt.Errorf("replace models.json: %w", err)
 	}
-
-	c.mu.Lock()
 	c.loadedOnce = false
-	c.mu.Unlock()
 	return nil
 }
 

@@ -320,11 +320,50 @@ func (e *StreamEmitter) EmitToolProgress(progress ToolProgress) error {
 	})
 }
 
+// cloneUsageDeep returns a deep copy of u including its CacheWriteTokens pointer and SubModels breakdown map.
+// cloneUsageDeep 深拷贝 Usage 结构体、CacheWriteTokens 指针以及 SubModels 子模型用量字典，杜绝流式并发写读竞态。
+func cloneUsageDeep(u Usage) Usage {
+	out := u
+	if u.CacheWriteTokens != nil {
+		v := *u.CacheWriteTokens
+		out.CacheWriteTokens = &v
+	}
+	if len(u.SubModels) > 0 {
+		out.SubModels = make(map[string]ModelUsage, len(u.SubModels))
+		for k, v := range u.SubModels {
+			cp := v
+			if v.CacheWriteTokens != nil {
+				cw := *v.CacheWriteTokens
+				cp.CacheWriteTokens = &cw
+			}
+			out.SubModels[k] = cp
+		}
+	}
+	return out
+}
+
 // SetUsage records or updates the token usage snapshot emitted before DataFinished.
 // SetUsage 记录或更新将在 DataFinished 前发射的 Token 用量快照。
 func (e *StreamEmitter) SetUsage(u Usage) {
-	copied := u
+	copied := cloneUsageDeep(u)
 	e.usage = &copied
+}
+
+// EmitUsage updates the stored usage snapshot and immediately emits a live DataUsage frame when the stream is still active.
+// EmitUsage 更新内部用量快照并在流尚未结束时立即向前端发射一条实时 DataUsage 帧，让长耗时 ACP 子代理回合可实时刷新底部计量条。
+func (e *StreamEmitter) EmitUsage(u Usage) error {
+	e.SetUsage(u)
+	if e.finished {
+		return nil
+	}
+	if err := e.MarkStarted(); err != nil {
+		return err
+	}
+	usageCopy := cloneUsageDeep(*e.usage)
+	return e.emit(ModelData{
+		Kind:  DataUsage,
+		Usage: &usageCopy,
+	})
 }
 
 // Finish flushes all still-open text, reasoning, and tool blocks, then emits Usage and DataFinished.
@@ -338,21 +377,24 @@ func (e *StreamEmitter) Finish(info FinishInfo) error {
 		return err
 	}
 
+	var finishUsage *Usage
 	if e.usage != nil {
-		usageCopy := *e.usage
+		usageCopy := cloneUsageDeep(*e.usage)
 		if err := e.emit(ModelData{
 			Kind:  DataUsage,
 			Usage: &usageCopy,
 		}); err != nil {
 			return err
 		}
+		finalCopy := cloneUsageDeep(*e.usage)
+		finishUsage = &finalCopy
 	}
 
 	e.finished = true
 	finishCopy := info
 	return e.emit(ModelData{
 		Kind:   DataFinished,
-		Usage:  e.usage,
+		Usage:  finishUsage,
 		Finish: &finishCopy,
 	})
 }

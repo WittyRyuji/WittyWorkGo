@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -535,8 +536,9 @@ func TestSessionJSONSplitAndLosslessIndexRebuild(t *testing.T) {
 		t.Fatalf("TouchOpened: %v", err)
 	}
 	if _, _, err := cap.AppendTurn(ctx, TurnRecord{
-		ModelID: "acp:antigravity:gemini-4-carbon",
-		Effort:  provider.EffortHigh,
+		ModelID:             "acp:antigravity:gemini-4-carbon",
+		PreserveHeaderModel: true,
+		Effort:              provider.EffortHigh,
 		Messages: []provider.Message{
 			{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "needle-rebuild-query"}}},
 			{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "answer-preserved"}}},
@@ -746,6 +748,421 @@ func TestEmptySelfDBTriggersAutoRebuild(t *testing.T) {
 	hdr2, err := reopened.Header()
 	if err != nil || hdr2.LastTurnSeq != 2 || hdr2.TurnCount != 2 {
 		t.Fatalf("expected next LastTurnSeq=2 TurnCount=2 (no collision at 1), got hdr=%+v err=%v", hdr2, err)
+	}
+}
+
+// TestBuildActiveContextAndFoldCompletedToolOutputs verifies hot/cold separation:
+// full ACP tool traces stay intact in cold shards & current_window.jsonl while current_context.jsonl stays lean and heals legacy bloat.
+// TestBuildActiveContextAndFoldCompletedToolOutputs 验证冷热分离：冷分片与 UI 渲染窗口保留完整工具详情，current_context.jsonl 保持轻量不可变且可自愈旧膨胀会话。
+func TestBuildActiveContextAndFoldCompletedToolOutputs(t *testing.T) {
+	capInst, _, _ := newTestCapsule(t, nil)
+	ctx := context.Background()
+
+	var hugeParts []provider.Part
+	for i := 0; i < 60; i++ {
+		hugeParts = append(hugeParts,
+			provider.Part{Kind: provider.PartToolCall, ToolCall: &provider.ToolCall{
+				ID:        fmt.Sprintf("call-%d", i),
+				Name:      "read_file",
+				Arguments: fmt.Sprintf(`{"path":"core/file_%d.go","_title":"Read core/file_%d.go"}`, i, i),
+				Origin:    "acp",
+			}},
+			provider.Part{Kind: provider.PartToolResult, ToolResult: &provider.ToolResult{
+				CallID: fmt.Sprintf("call-%d", i),
+				Name:   "read_file",
+				Output: strings.Repeat("source code line content\n", 400),
+			}},
+		)
+	}
+	conclusion := "Final audit verdict: all invariants verified cleanly."
+	hugeParts = append(hugeParts, provider.Part{Kind: provider.PartText, Text: conclusion})
+
+	turnMsgs := []provider.Message{
+		{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "Review entire repo"}}},
+		{Role: provider.RoleAssistant, Parts: hugeParts},
+	}
+
+	// 1. AppendTurn with ContextMessages keeps current_context.jsonl tiny while preserving full steps in window & shard.
+	if _, _, err := capInst.AppendTurn(ctx, TurnRecord{
+		TurnSeq:         1,
+		ModelID:         "acp:antigravity:gemini-4-carbon",
+		Messages:        turnMsgs,
+		ContextMessages: BuildActiveContextMessages(turnMsgs),
+	}); err != nil {
+		t.Fatalf("AppendTurn: %v", err)
+	}
+	active, err := capInst.Messages()
+	if err != nil || len(active) != 2 {
+		t.Fatalf("Messages = (len=%d, err=%v), want 2", len(active), err)
+	}
+	if activeTok := EstimateMessagesTokens(active); activeTok > 1000 {
+		t.Fatalf("active context tokens = %d, expected < 1000 after folding 60 ACP tool steps", activeTok)
+	}
+	var gotText strings.Builder
+	for _, p := range active[1].Parts {
+		if p.Kind == provider.PartText {
+			gotText.WriteString(p.Text)
+		}
+		if p.Kind == provider.PartToolResult {
+			t.Fatalf("completed ACP PartToolResult must not remain raw in current_context.jsonl")
+		}
+	}
+	if !strings.Contains(gotText.String(), conclusion) || !strings.Contains(gotText.String(), "Completed 60 tool step(s)") {
+		t.Fatalf("folded active message missing manifest or conclusion: %q", gotText.String())
+	}
+	win, err := capInst.LoadWindow()
+	if err != nil || len(win.Turns) != 1 || len(win.Turns[0].AssistantBlocks) < 60 {
+		t.Fatalf("current_window.jsonl must retain full tool blocks for UI inspection, got turns=%d blocks=%d err=%v", len(win.Turns), len(win.Turns[0].AssistantBlocks), err)
+	}
+
+	// 2. Simulate a legacy bloated current_context.jsonl and verify FoldCompletedToolOutputs heals it in place with same line count.
+	if err := capInst.WriteCurrentContext(turnMsgs); err != nil {
+		t.Fatalf("WriteCurrentContext bloated: %v", err)
+	}
+	foldRes, err := capInst.FoldCompletedToolOutputs()
+	if err != nil || foldRes.MaskedCount == 0 || foldRes.SavedTokens < 50_000 {
+		t.Fatalf("FoldCompletedToolOutputs = (%+v, %v), expected huge token savings", foldRes, err)
+	}
+	healed, err := capInst.Messages()
+	if err != nil || len(healed) != len(turnMsgs) {
+		t.Fatalf("healed message count = %d, want exact %d (preserving ACP KnownMsgCount)", len(healed), len(turnMsgs))
+	}
+
+	// 3. Verify P1-B2: Compact aligns splitAt to a RoleUser boundary and never strands an orphan RoleTool message.
+	nativeSeq := []provider.Message{
+		{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "turn 1"}}},
+		{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "reply 1"}}},
+		{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "turn 2"}}},
+		{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartToolCall, ToolCall: &provider.ToolCall{ID: "tc-1", Name: "grep", Arguments: `{}`}}}},
+		{Role: provider.RoleTool, Parts: []provider.Part{{Kind: provider.PartToolResult, ToolResult: &provider.ToolResult{CallID: "tc-1", Name: "grep", Output: "match"}}}},
+		{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "reply 2"}}},
+	}
+	if err := capInst.WriteCurrentContext(nativeSeq); err != nil {
+		t.Fatalf("WriteCurrentContext nativeSeq: %v", err)
+	}
+	// keep=2 would naively cut at index 4 (RoleTool); Compact must rewind to index 2 (RoleUser "turn 2").
+	if _, err := capInst.Compact(ctx, CompactRequest{
+		ModelID:            "gpt:gpt-5",
+		Effort:             provider.EffortHigh,
+		KeepRecentMessages: 2,
+		TargetTokens:       500,
+	}, SummarizerFunc(func(_ context.Context, _ SummarizeRequest) (string, error) {
+		return "Summary of turn 1.", nil
+	})); err != nil {
+		t.Fatalf("Compact RoleUser alignment: %v", err)
+	}
+	aligned, err := capInst.Messages()
+	if err != nil || len(aligned) != 5 {
+		t.Fatalf("aligned messages after Compact = (len=%d, err=%v), want 5 ([compacted_context] + turn 2's 4 msgs)", len(aligned), err)
+	}
+	if aligned[1].Role != provider.RoleUser {
+		t.Fatalf("aligned[1].Role = %q, want RoleUser (must never start recent tail with orphan RoleTool)", aligned[1].Role)
+	}
+}
+
+func TestTrimWindowPageClampsOversizedToolOutputsPreservesPlanAndShard(t *testing.T) {
+	capInst, _, _ := newTestCapsule(t, nil)
+	hugeOutput := strings.Repeat("line-of-source-code-0123456789\n", 1500) // ~46 KiB
+	planArgs := `{"steps":[{"title":"` + strings.Repeat("a", 8000) + `","status":"done"}]}`
+
+	if _, _, err := capInst.AppendTurn(context.Background(), TurnRecord{
+		TurnSeq: 1,
+		ModelID: "acp:antigravity:gemini-4-carbon",
+		Status:  "completed",
+		Messages: []provider.Message{
+			{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "inspect repo"}}},
+			{Role: provider.RoleAssistant, Parts: []provider.Part{
+				{Kind: provider.PartToolCall, ToolCall: &provider.ToolCall{ID: "c1", Name: "read_file", Arguments: `{"path":"a.go"}`}},
+				{Kind: provider.PartToolResult, ToolResult: &provider.ToolResult{CallID: "c1", Name: "read_file", Output: hugeOutput}},
+				{Kind: provider.PartToolCall, ToolCall: &provider.ToolCall{ID: "c2", Name: "update_steps", Arguments: planArgs}},
+				{Kind: provider.PartText, Text: "Final concise answer."},
+			}},
+		},
+		CreatedAt: 1700000000,
+	}); err != nil {
+		t.Fatalf("AppendTurn: %v", err)
+	}
+
+	win, err := capInst.LoadWindow()
+	if err != nil || len(win.Turns) != 1 {
+		t.Fatalf("LoadWindow = (%d, %v), want 1 turn", len(win.Turns), err)
+	}
+	var gotToolRes, gotPlanArgs, gotFinalText string
+	for _, blk := range win.Turns[0].AssistantBlocks {
+		switch {
+		case blk.Kind == "tool_result" && blk.CallID == "c1":
+			gotToolRes = blk.Text
+		case blk.Kind == "tool_call" && blk.CallID == "c2":
+			gotPlanArgs = blk.Args
+		case blk.Kind == "text":
+			gotFinalText = blk.Text
+		}
+	}
+	if len(gotToolRes) > MaxWindowToolOutputBytes+160 || !strings.Contains(gotToolRes, "preview truncated") {
+		t.Fatalf("tool_result preview not clamped: len=%d", len(gotToolRes))
+	}
+	if gotPlanArgs != planArgs {
+		t.Fatalf("update_steps args truncated prematurely: got len=%d want len=%d", len(gotPlanArgs), len(planArgs))
+	}
+	if gotFinalText != "Final concise answer." {
+		t.Fatalf("assistant final text altered: %q", gotFinalText)
+	}
+
+	// Cold shard must remain 100% verbatim.
+	exported, err := capInst.ExportTurnsUpTo(0)
+	if err != nil || len(exported) != 1 {
+		t.Fatalf("ExportTurnsUpTo: (%d, %v)", len(exported), err)
+	}
+	if exported[0].Messages[1].Parts[1].ToolResult.Output != hugeOutput {
+		t.Fatalf("cold shard verbatim tool output was modified")
+	}
+}
+
+// TestCatchUpCachesAfterCompactAndMidFileCorruptShard verifies P1-7 and P1-8:
+// rebuilding current_context.jsonl after Compact preserves RoleUser [compacted_context] plus kept recent messages,
+// and scanShardFileLocked / RebuildIndex tolerate isolated mid-file corrupt lines preserved by repairShardTailLocked.
+// TestCatchUpCachesAfterCompactAndMidFileCorruptShard 验证压缩后重建上下文完整保留 RoleUser 摘要与近期保留消息，且分片扫描与索引重建容忍单个中间坏行。
+func TestCatchUpCachesAfterCompactAndMidFileCorruptShard(t *testing.T) {
+	capInst, local, sid := newTestCapsule(t, nil)
+	ctx := context.Background()
+
+	for i := 1; i <= 3; i++ {
+		_, _, err := capInst.AppendTurn(ctx, TurnRecord{
+			ModelID: "gpt:gpt-5",
+			Messages: []provider.Message{
+				{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: fmt.Sprintf("user turn %d", i)}}},
+				{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: fmt.Sprintf("assistant reply %d", i)}}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("AppendTurn %d: %v", i, err)
+		}
+	}
+
+	if _, err := capInst.Compact(ctx, CompactRequest{
+		ModelID:            "gpt:gpt-5",
+		Effort:             provider.EffortHigh,
+		KeepRecentMessages: 2,
+		TargetTokens:       500,
+	}, SummarizerFunc(func(context.Context, SummarizeRequest) (string, error) {
+		return "Key facts from turns 1-2.", nil
+	})); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+
+	// Simulate crash/loss of current_context.jsonl and verify reopen faithfully rebuilds RoleUser summary + kept turn 3.
+	ctxPath, err := local.SessionCurrentContext(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(ctxPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := capInst.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := New(Config{Local: local, SessionID: sid})
+	if err != nil {
+		t.Fatalf("reopen after ctx delete: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	rebuilt, err := reopened.Messages()
+	if err != nil {
+		t.Fatalf("Messages after catchUp: %v", err)
+	}
+	if len(rebuilt) != 3 {
+		t.Fatalf("rebuilt context len = %d, want 3 ([compacted_context] + kept user/assistant turn 3)", len(rebuilt))
+	}
+	if rebuilt[0].Role != provider.RoleUser || !strings.Contains(rebuilt[0].Parts[0].Text, "[compacted_context]") {
+		t.Fatalf("rebuilt[0] = (role=%q, text=%q), want RoleUser [compacted_context]", rebuilt[0].Role, rebuilt[0].Parts[0].Text)
+	}
+	if rebuilt[1].Parts[0].Text != "user turn 3" || rebuilt[2].Parts[0].Text != "assistant reply 3" {
+		t.Fatalf("kept recent turn lost on catchUp: %+v", rebuilt[1:])
+	}
+
+	// Inject an isolated mid-file corrupt line into shard 0 and verify RebuildIndex still recovers all valid records.
+	shardPath, err := local.SessionContextShard(sid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawShard, err := os.ReadFile(shardPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(rawShard), "\n"), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected >= 2 lines in shard 0, got %d", len(lines))
+	}
+	corrupted := lines[0] + "\n{broken_mid_line_json\n" + strings.Join(lines[1:], "\n") + "\n"
+	if err := os.WriteFile(shardPath, []byte(corrupted), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reopened.RebuildIndex(ctx); err != nil {
+		t.Fatalf("RebuildIndex must recover intact records around mid-file corrupt line, got: %v", err)
+	}
+	exported, err := reopened.ExportTurnsUpTo(0)
+	if err != nil || len(exported) != 3 {
+		t.Fatalf("ExportTurnsUpTo after mid-file corrupt recovery = (%d, %v), want 3 turns", len(exported), err)
+	}
+}
+
+// TestSQLiteHashPathAndMidFileOversizedLine verifies Round 4 P1 regressions:
+// (1) SQLite URI DSNs percent-encode '#', '?', and '%' so DataRoot paths with those characters preserve WAL and DB filenames;
+// (2) repairShardTailLocked skips mid-file lines exceeding MaxReadBytes without truncating intact subsequent turns.
+// TestSQLiteHashPathAndMidFileOversizedLine 验证含 #/?/% 的路径下 SQLite WAL 正常生效，且分片中段超长行不会被误截断导致后续历史丢失。
+func TestSQLiteHashPathAndMidFileOversizedLine(t *testing.T) {
+	ctx := context.Background()
+	// Verify URI encoding directly for all three SQLite URI metacharacters ('#', '?', '%').
+	gotDSN := sqliteConnDSN("/tmp/proj#1?v=2%20data/session_self.db")
+	if !strings.Contains(gotDSN, "proj%231%3Fv=2%2520data/session_self.db?") {
+		t.Fatalf("sqliteConnDSN failed to escape #/?/%%: %q", gotDSN)
+	}
+	// Use Windows/POSIX-valid '#' and '%' characters for the live SQLite WAL open check.
+	specialRoot := filepath.Join(t.TempDir(), "proj#1%20data")
+	dl, err := core.NewDataLocal(specialRoot)
+	if err != nil {
+		t.Fatalf("NewDataLocal(specialRoot): %v", err)
+	}
+	if err := dl.EnsureBaseDirs(); err != nil {
+		t.Fatalf("EnsureBaseDirs: %v", err)
+	}
+	sid, err := core.NewSessionID()
+	if err != nil {
+		t.Fatalf("NewSessionID: %v", err)
+	}
+	capInst, err := New(Config{
+		Local:        dl,
+		SessionID:    sid,
+		MaxReadBytes: 1024,
+	})
+	if err != nil {
+		t.Fatalf("New Capsule in #/?/%% path: %v", err)
+	}
+	defer func() { _ = capInst.Close() }()
+
+	dbPath, err := dl.SessionSelfDB(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		t.Fatalf("expected session_self.db at exact special path %s: %v", dbPath, err)
+	}
+	var journalMode string
+	if err := capInst.idx.db.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err != nil {
+		t.Fatalf("PRAGMA journal_mode: %v", err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		t.Fatalf("journal_mode = %q, want wal (URI query params were dropped!)", journalMode)
+	}
+
+	// Append turn 1, then inject a mid-file oversized line (> 512 bytes) followed by intact turn 2.
+	if _, _, err := capInst.AppendTurn(ctx, makeTurn(1, "gpt:gpt-5", "turn one", "reply one")); err != nil {
+		t.Fatalf("AppendTurn 1: %v", err)
+	}
+	if _, _, err := capInst.AppendTurn(ctx, makeTurn(2, "gpt:gpt-5", "turn two", "reply two")); err != nil {
+		t.Fatalf("AppendTurn 2: %v", err)
+	}
+	shardPath, err := dl.SessionContextShard(sid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(shardPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected 2 lines in shard 0, got %d", len(lines))
+	}
+	oversizedMid := `{"oversized":"` + strings.Repeat("x", 2048) + `"}`
+	rebuiltShard := lines[0] + "\n" + oversizedMid + "\n" + lines[1] + "\n"
+	if err := os.WriteFile(shardPath, []byte(rebuiltShard), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := capInst.repairShardTailLocked(0); err != nil {
+		t.Fatalf("repairShardTailLocked: %v", err)
+	}
+	afterRaw, err := os.ReadFile(shardPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(afterRaw), "reply two") {
+		t.Fatalf("repairShardTailLocked truncated intact turn 2 after mid-file oversized line!")
+	}
+	if _, err := capInst.RebuildIndex(ctx); err != nil {
+		t.Fatalf("RebuildIndex after mid-file oversized line: %v", err)
+	}
+	turns, err := capInst.ExportTurnsUpTo(0)
+	if err != nil || len(turns) != 2 {
+		t.Fatalf("ExportTurnsUpTo = (%d, %v), want 2 intact turns", len(turns), err)
+	}
+
+	// ReadHeaderFromDir on an empty/corrupt session dir must fail without materializing an empty session_self.db.
+	emptyDir := filepath.Join(t.TempDir(), "empty-sess")
+	if err := os.MkdirAll(emptyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadHeaderFromDir(emptyDir, sid); err == nil {
+		t.Fatalf("expected error from ReadHeaderFromDir on empty directory")
+	}
+	if _, err := os.Stat(filepath.Join(emptyDir, "session_self.db")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadHeaderFromDir unexpectedly created empty session_self.db: stat err=%v", err)
+	}
+
+	// Adversarial v8 P2-B: ReadHeaderFromDir on a cleanly closed legacy WAL session_self.db (without session.json)
+	// must read the legacy title cleanly WITHOUT creating orphan -wal or -shm sidecar files.
+	legacyDir := filepath.Join(t.TempDir(), "legacy-wal-sess")
+	if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyDBPath := filepath.Join(legacyDir, "session_self.db")
+	legacyDB, err := sql.Open("sqlite", sqliteConnDSN(legacyDBPath))
+	if err != nil {
+		t.Fatalf("open legacy WAL db: %v", err)
+	}
+	if _, err := legacyDB.Exec(`
+		CREATE TABLE session_header (
+			sid TEXT PRIMARY KEY,
+			title TEXT NOT NULL DEFAULT '',
+			wid TEXT NOT NULL DEFAULT '',
+			pid TEXT NOT NULL DEFAULT '',
+			meta_id TEXT NOT NULL DEFAULT '',
+			model_id TEXT NOT NULL DEFAULT '',
+			effort TEXT NOT NULL DEFAULT '',
+			permission_mode TEXT NOT NULL DEFAULT '',
+			active_shard BIGINT NOT NULL DEFAULT 0,
+			last_turn_seq BIGINT NOT NULL DEFAULT 0,
+			compaction_upto BIGINT NOT NULL DEFAULT 0,
+			turn_count BIGINT NOT NULL DEFAULT 0,
+			pinned BOOLEAN NOT NULL DEFAULT FALSE,
+			archived BOOLEAN NOT NULL DEFAULT FALSE,
+			revision BIGINT NOT NULL DEFAULT 1,
+			usage_ledger_json TEXT NOT NULL DEFAULT '',
+			created_at BIGINT NOT NULL DEFAULT 0,
+			updated_at BIGINT NOT NULL DEFAULT 0,
+			last_opened_at BIGINT NOT NULL DEFAULT 0,
+			deleted_at BIGINT NOT NULL DEFAULT 0
+		);
+		INSERT INTO session_header (sid, title, model_id, turn_count) VALUES (?, 'Legacy WAL Title', 'gpt:gpt-5', 2);
+	`, string(sid)); err != nil {
+		_ = legacyDB.Close()
+		t.Fatalf("seed legacy WAL session_header: %v", err)
+	}
+	if err := legacyDB.Close(); err != nil {
+		t.Fatalf("close legacy WAL db: %v", err)
+	}
+	// Clean close leaves no -wal/-shm; verify ReadHeaderFromDir reads title and leaves ZERO -wal/-shm sidecars.
+	_ = os.Remove(legacyDBPath + "-wal")
+	_ = os.Remove(legacyDBPath + "-shm")
+	gotLegacy, err := ReadHeaderFromDir(legacyDir, sid)
+	if err != nil || gotLegacy.Title != "Legacy WAL Title" {
+		t.Fatalf("ReadHeaderFromDir(legacy WAL) = (%+v, %v), want Title='Legacy WAL Title'", gotLegacy, err)
+	}
+	for _, sidecar := range []string{legacyDBPath + "-wal", legacyDBPath + "-shm"} {
+		if _, statErr := os.Stat(sidecar); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("ReadHeaderFromDir left orphan WAL sidecar %s (statErr=%v)", sidecar, statErr)
+		}
 	}
 }
 

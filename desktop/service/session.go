@@ -14,23 +14,8 @@
 package service
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
-	"fmt"
-	"image"
-	"image/color"
-	"image/draw"
-	"image/gif"
-	"image/jpeg"
-	_ "image/png"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"regexp"
-	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -102,7 +87,7 @@ type SessionDetailDTO struct {
 }
 
 // RetryTurnReq requests an in-place retry of the session's uncommitted failed or cancelled HotCache.
-// RetryTurnReq 请求原地重跑指定会话当前未下沉的失败或中断热回合（支持去附件纯文本重试、模型覆盖、Fusion 持久模式与权限档位）。
+// RetryTurnReq 请求原地重跑指定会话当前未下沉的失败或中断热回合（支持去附件纯文本重试、最新指令/压缩偏好、模型覆盖与权限档位）。
 type RetryTurnReq struct {
 	SessionID        string `json:"sid"`
 	StripAttachments bool   `json:"stripAttachments,omitempty"`
@@ -110,6 +95,10 @@ type RetryTurnReq struct {
 	SessionModelID   string `json:"sessionModelId,omitempty"`
 	Effort           string `json:"effort,omitempty"`
 	PermissionMode   string `json:"permissionMode,omitempty"`
+	Instructions     string `json:"instructions,omitempty"`
+	CompactAuto      *bool  `json:"compactAuto,omitempty"`
+	CompactAt        int    `json:"compactAt,omitempty"`
+	MaxImageSide     int    `json:"maxImageSide,omitempty"`
 }
 
 // LoadPageReq requests an older 3-turn page via session_self.db shard byte offsets.
@@ -179,6 +168,8 @@ type SendTurnReq struct {
 	SessionModelID  string          `json:"sessionModelId,omitempty"`
 	Effort          string          `json:"effort,omitempty"`
 	PermissionMode  string          `json:"permissionMode,omitempty"`
+	CompactAuto     *bool           `json:"compactAuto,omitempty"`
+	CompactAt       int             `json:"compactAt,omitempty"`
 }
 
 // SendAckDTO confirms that a streaming turn has been accepted onto the session's single execution slot.
@@ -186,6 +177,24 @@ type SendTurnReq struct {
 type SendAckDTO struct {
 	SessionID string `json:"sid"`
 	Accepted  bool   `json:"accepted"`
+}
+
+// CompactSessionReq triggers an explicit /compact operation on an idle session using the target model.
+// CompactSessionReq 请求对指定空闲会话执行主动 /compact 上下文瘦身与摘要压缩。
+type CompactSessionReq struct {
+	SessionID string `json:"sid"`
+	ModelID   string `json:"modelId,omitempty"`
+	Effort    string `json:"effort,omitempty"`
+}
+
+// CompactResultDTO reports token counts before and after an explicit /compact operation.
+// CompactResultDTO 返回主动 /compact 执行前后的活跃上下文估算 Token 数与生效状态。
+type CompactResultDTO struct {
+	SessionID      string `json:"sid"`
+	Compacted      bool   `json:"compacted"`
+	TokensBefore   int    `json:"tokensBefore"`
+	TokensAfter    int    `json:"tokensAfter"`
+	ActiveMessages int    `json:"activeMessages"`
 }
 
 // InteractionOptionDTO mirrors provider.InteractionOption for frontend Asking/Approval cards.
@@ -218,12 +227,6 @@ type ResolveInteractionReq struct {
 	Answers   map[string]string `json:"answers,omitempty"`
 }
 
-// persistedPermissionRulesDoc stores user-approved cross-project tool/command allow rules under settings.json["permissions"].
-// persistedPermissionRulesDoc 保存在 settings.json["permissions"] 中的跨项目工具/命令放行规则列表。
-type persistedPermissionRulesDoc struct {
-	AllowedToolRules []string `json:"allowedToolRules,omitempty"`
-}
-
 //endregion -----------------------------------------------------------------
 // region Session Service ---------------------------------------------------
 
@@ -238,9 +241,11 @@ type Session struct {
 	companion      CompanionNotifier
 	workspace      *Workspace
 	provider       *Provider
+	secretBox      *provider.SecretBox
 	coalesceWindow time.Duration
 
 	mu                 sync.Mutex
+	permWriteMu        sync.Mutex
 	runStates          map[core.SessionID]string
 	selectedModels     map[core.SessionID]session.SwitchTarget
 	sessionPermissions map[core.SessionID]string
@@ -249,6 +254,7 @@ type Session struct {
 	sessionAllowRules  map[core.SessionID]map[string]bool
 	globalAllowRules   map[string]bool
 	globalRulesLoaded  bool
+	ownsSecretBox      bool
 }
 
 // NewSession constructs a Session service backed by core/session.Manager.
@@ -584,6 +590,7 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 		}
 		s.selectedModels[sid] = displayTarget
 	}
+	prevRunState := s.runStates[sid]
 	s.runStates[sid] = "working"
 	s.mu.Unlock()
 	if permToPersist != "" {
@@ -596,11 +603,15 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 	}
 
 	// M16: Derive WorkingDir strictly from the session's bound ProjectID on the Go backend (ignore untrusted client WorkingDir).
+	// For unbound sessions, anchor WorkingDir to DataLocal.Root() so ACP resume CWD never drifts across launch directories.
 	derivedWorkDir := ""
 	if s.workspace != nil && strings.TrimSpace(string(hdr.ProjectID)) != "" {
 		if p, pErr := s.workspace.projectPath(string(hdr.ProjectID)); pErr == nil {
 			derivedWorkDir = p
 		}
+	}
+	if derivedWorkDir == "" && s.local != nil {
+		derivedWorkDir = s.local.Root()
 	}
 
 	coalescer := newDeltaCoalescer(s.coalesceWindow, func(env core.DataWitty) {
@@ -610,13 +621,16 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 	go func() {
 		defer coalescer.Flush()
 
+		autoCompactDisabled := req.CompactAuto != nil && !*req.CompactAuto
 		curSendReq := session.SendRequest{
-			Text:            req.Text,
-			Parts:           buildSendTurnPartsWithConfig(turnCtx, req.Text, req.Attachments, req.MaxImageSide, s.loadConfiguredFFmpegPath(), s.router),
-			HasAttachments:  len(req.Attachments) > 0,
-			ClientMessageID: strings.TrimSpace(req.ClientMessageID),
-			Instructions:    req.Instructions,
-			WorkingDir:      derivedWorkDir,
+			Text:                req.Text,
+			Parts:               buildSendTurnPartsWithConfig(turnCtx, req.Text, req.Attachments, req.MaxImageSide, s.loadConfiguredFFmpegPath(), s.router),
+			HasAttachments:      len(req.Attachments) > 0,
+			ClientMessageID:     strings.TrimSpace(req.ClientMessageID),
+			Instructions:        req.Instructions,
+			WorkingDir:          derivedWorkDir,
+			AutoCompactDisabled: autoCompactDisabled,
+			AutoCompactPercent:  req.CompactAt,
 			Shape: provider.Shape{
 				ReasoningSummary:   "auto",
 				EncryptedReasoning: true,
@@ -638,11 +652,34 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 
 			if sendErr != nil {
 				if errors.Is(sendErr, session.ErrSessionBusy) {
+					if sess.State() == session.StateIdle {
+						fallback := prevRunState
+						if fallback == "" || fallback == "working" {
+							fallback = "idle"
+						}
+						s.setRunState(context.Background(), sid, fallback, curTitle, "")
+					}
 					return
 				}
+				// Drain any queued steer so an aborted/errored turn never leaks a stale pendingSteer into a later unrelated turn.
+				nextReq, nextTarget, hasPendingSteer := sess.TakePendingSteer()
 				if errors.Is(sendErr, context.Canceled) {
+					if hasPendingSteer {
+						if nextTarget != nil {
+							sess.SelectModel(*nextTarget)
+						}
+						curSendReq = nextReq
+						continue
+					}
 					s.setRunState(context.Background(), sid, "idle", curTitle, "Cancelled")
 					return
+				}
+				if errors.Is(sendErr, session.ErrEmptyInput) ||
+					errors.Is(sendErr, session.ErrInvalidConfig) ||
+					errors.Is(sendErr, session.ErrSessionClosed) {
+					if env, envErr := core.NewDataWitty(core.KindSystemError, sid, 0, session.ErrorPayload{Message: sendErr.Error()}); envErr == nil {
+						emitEvent(s.events, EventDataWitty, env)
+					}
 				}
 				s.setRunState(context.Background(), sid, "error", curTitle, sendErr.Error())
 				return
@@ -723,6 +760,9 @@ func (s *Session) Steer(ctx context.Context, req SendTurnReq) (SendAckDTO, error
 			derivedWorkDir = p
 		}
 	}
+	if derivedWorkDir == "" && s.local != nil {
+		derivedWorkDir = s.local.Root()
+	}
 	var targetPtr *session.SwitchTarget
 	if strings.TrimSpace(req.ModelID) != "" {
 		sessionMode := strings.TrimSpace(req.SessionModelID)
@@ -738,13 +778,16 @@ func (s *Session) Steer(ctx context.Context, req SendTurnReq) (SendAckDTO, error
 	}
 
 	turnCtx := context.WithoutCancel(ctx)
+	steerAutoCompactDisabled := req.CompactAuto != nil && !*req.CompactAuto
 	steerReq := session.SendRequest{
-		Text:            req.Text,
-		Parts:           buildSendTurnPartsWithConfig(turnCtx, req.Text, req.Attachments, req.MaxImageSide, s.loadConfiguredFFmpegPath(), s.router),
-		HasAttachments:  len(req.Attachments) > 0,
-		ClientMessageID: strings.TrimSpace(req.ClientMessageID),
-		Instructions:    req.Instructions,
-		WorkingDir:      derivedWorkDir,
+		Text:                req.Text,
+		Parts:               buildSendTurnPartsWithConfig(turnCtx, req.Text, req.Attachments, req.MaxImageSide, s.loadConfiguredFFmpegPath(), s.router),
+		HasAttachments:      len(req.Attachments) > 0,
+		ClientMessageID:     strings.TrimSpace(req.ClientMessageID),
+		Instructions:        req.Instructions,
+		WorkingDir:          derivedWorkDir,
+		AutoCompactDisabled: steerAutoCompactDisabled,
+		AutoCompactPercent:  req.CompactAt,
 		Shape: provider.Shape{
 			ReasoningSummary:   "auto",
 			EncryptedReasoning: true,
@@ -761,7 +804,22 @@ func (s *Session) Steer(ctx context.Context, req SendTurnReq) (SendAckDTO, error
 		return SendAckDTO{}, steerErr
 	}
 	if !queued {
-		return s.Send(ctx, req)
+		// Reconcile the microsecond handoff window where executeTurn returned StateIdle before the outer goroutine wrote runStates="done".
+		s.mu.Lock()
+		if s.runStates[sid] == "working" || s.runStates[sid] == "asking" {
+			if sess.State() == session.StateIdle {
+				s.runStates[sid] = "idle"
+			}
+		}
+		s.mu.Unlock()
+		ack, sendErr := s.Send(ctx, req)
+		if sendErr != nil && strings.Contains(strings.ToLower(sendErr.Error()), "busy") {
+			// Another concurrent Send/Steer won the microsecond idle slot; retry queueing as a Steer instead of dropping.
+			if retryQueued, retryErr := sess.Steer(steerReq, targetPtr); retryErr == nil && retryQueued {
+				return SendAckDTO{SessionID: string(sid), Accepted: true}, nil
+			}
+		}
+		return ack, sendErr
 	}
 	return SendAckDTO{SessionID: string(sid), Accepted: true}, nil
 }
@@ -801,6 +859,7 @@ func (s *Session) Retry(ctx context.Context, req RetryTurnReq) (SendAckDTO, erro
 		}
 		s.selectedModels[sid] = displayTarget
 	}
+	prevRunState := s.runStates[sid]
 	s.runStates[sid] = "working"
 	s.mu.Unlock()
 	if permToPersist != "" {
@@ -812,6 +871,9 @@ func (s *Session) Retry(ctx context.Context, req RetryTurnReq) (SendAckDTO, erro
 		if p, pErr := s.workspace.projectPath(string(hdr.ProjectID)); pErr == nil {
 			derivedWorkDir = p
 		}
+	}
+	if derivedWorkDir == "" && s.local != nil {
+		derivedWorkDir = s.local.Root()
 	}
 
 	turnCtx := context.WithoutCancel(ctx)
@@ -826,11 +888,16 @@ func (s *Session) Retry(ctx context.Context, req RetryTurnReq) (SendAckDTO, erro
 	go func() {
 		defer coalescer.Flush()
 
+		autoCompactDisabled := req.CompactAuto != nil && !*req.CompactAuto
 		retryOpts := session.RetryOptions{
-			StripAttachments: req.StripAttachments,
-			ModelID:          strings.TrimSpace(req.ModelID),
-			SessionModelID:   strings.TrimSpace(req.SessionModelID),
-			Effort:           provider.NormalizeEffort(req.Effort),
+			StripAttachments:    req.StripAttachments,
+			ModelID:             strings.TrimSpace(req.ModelID),
+			SessionModelID:      strings.TrimSpace(req.SessionModelID),
+			Effort:              provider.NormalizeEffort(req.Effort),
+			Instructions:        req.Instructions,
+			HasInstructions:     strings.TrimSpace(req.Instructions) != "",
+			AutoCompactDisabled: autoCompactDisabled,
+			AutoCompactPercent:  req.CompactAt,
 			OnInteract: func(iCtx context.Context, ir provider.InteractionRequest) (provider.InteractionDecision, error) {
 				return s.awaitInteraction(iCtx, sid, hdr.Title, derivedWorkDir, ir)
 			},
@@ -845,9 +912,25 @@ func (s *Session) Retry(ctx context.Context, req RetryTurnReq) (SendAckDTO, erro
 			}
 			if turnErr != nil {
 				if errors.Is(turnErr, session.ErrSessionBusy) {
+					if sess.State() == session.StateIdle {
+						fallback := prevRunState
+						if fallback == "" || fallback == "working" {
+							fallback = "idle"
+						}
+						s.setRunState(context.Background(), sid, fallback, curTitle, "")
+					}
 					return
 				}
+				nextReq, nextTarget, hasPendingSteer := sess.TakePendingSteer()
 				if errors.Is(turnErr, context.Canceled) {
+					if hasPendingSteer {
+						if nextTarget != nil {
+							sess.SelectModel(*nextTarget)
+						}
+						turnErr = sess.Send(turnCtx, nextReq, coalescer)
+						coalescer.Flush()
+						continue
+					}
 					s.setRunState(context.Background(), sid, "idle", curTitle, "Cancelled")
 					return
 				}
@@ -870,6 +953,60 @@ func (s *Session) Retry(ctx context.Context, req RetryTurnReq) (SendAckDTO, erro
 	return SendAckDTO{SessionID: string(sid), Accepted: true}, nil
 }
 
+// Compact executes an explicit /compact fold-and-summarize pass on an idle session and resets any bloated remote ACP binding.
+// Compact 对空闲会话执行主动 /compact 折叠与摘要压缩，清理膨胀的远端 ACP 绑定并返回压缩前后 Token 估算值。
+func (s *Session) Compact(ctx context.Context, req CompactSessionReq) (CompactResultDTO, error) {
+	sess, err := s.openValidated(ctx, req.SessionID)
+	if err != nil {
+		return CompactResultDTO{}, err
+	}
+	sid := sess.ID()
+	hdr, _ := sess.Header()
+
+	s.mu.Lock()
+	curState := s.runStates[sid]
+	if curState == "working" || curState == "asking" || sess.State() != session.StateIdle {
+		s.mu.Unlock()
+		return CompactResultDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.session_busy"))
+	}
+	s.runStates[sid] = "working"
+	s.mu.Unlock()
+	defer s.setRunState(context.Background(), sid, "idle", hdr.Title, "Idle")
+
+	modelID := strings.TrimSpace(req.ModelID)
+	effort := provider.NormalizeEffort(req.Effort)
+	if modelID != "" {
+		target := s.buildSwitchTarget(modelID, "", "", effort, 0)
+		modelID = target.ModelID
+		if effort == "" {
+			effort = target.Effort
+		}
+	}
+
+	coalescer := newDeltaCoalescer(s.coalesceWindow, func(env core.DataWitty) {
+		emitEvent(s.events, EventDataWitty, env)
+	})
+	res, cErr := sess.CompactNow(ctx, session.CompactOptions{
+		ModelID: modelID,
+		Effort:  effort,
+	}, coalescer)
+	coalescer.Flush()
+	if cErr != nil {
+		return CompactResultDTO{}, cErr
+	}
+	activeCount := 0
+	if msgs, mErr := sess.Capsule().Messages(); mErr == nil {
+		activeCount = len(msgs)
+	}
+	return CompactResultDTO{
+		SessionID:      string(sid),
+		Compacted:      res.Compacted,
+		TokensBefore:   res.TokensBefore,
+		TokensAfter:    res.TokensAfter,
+		ActiveMessages: activeCount,
+	}, nil
+}
+
 // Cancel aborts an in-progress turn on sidStr immediately.
 // Cancel 立即中止指定会话当前正在执行中的推理回合。
 func (s *Session) Cancel(ctx context.Context, sidStr string) error {
@@ -879,280 +1016,6 @@ func (s *Session) Cancel(ctx context.Context, sidStr string) error {
 	}
 	sess.Cancel()
 	return nil
-}
-
-// ResolveInteraction wakes a blocked provider.InteractFunc waiting on callId with the user's choice or answer.
-// ResolveInteraction 用前端提交的审批或回答结果唤醒对应 callId 的阻塞交互通道，并按 scope 持久化当前会话或跨项目放行规则。
-func (s *Session) ResolveInteraction(req ResolveInteractionReq) error {
-	key := interactionKey(req.SessionID, req.CallID)
-	s.mu.Lock()
-	ch, ok := s.pending[key]
-	meta := s.pendingMeta[key]
-	if ok {
-		delete(s.pending, key)
-		delete(s.pendingMeta, key)
-	}
-	s.mu.Unlock()
-	if !ok {
-		return formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.interaction_not_found", locale.NewArg("id", req.CallID)))
-	}
-
-	action := provider.InteractionAction(strings.TrimSpace(req.Action))
-	scope := strings.ToLower(strings.TrimSpace(req.Scope))
-	if (action == provider.ActionApprove || action == provider.ActionApproveAlways) && meta.Kind == provider.InteractionPermission {
-		if ruleKey := extractPermissionRuleKey(meta); ruleKey != "" {
-			switch scope {
-			case "session":
-				if sid, err := core.SessionIDParse(strings.TrimSpace(req.SessionID)); err == nil {
-					s.recordSessionAllowRule(sid, ruleKey)
-				}
-			case "all_projects":
-				s.recordGlobalAllowRule(ruleKey)
-			}
-		}
-	}
-
-	decision := provider.InteractionDecision{
-		Action:   action,
-		OptionID: strings.TrimSpace(req.OptionID),
-		Answers:  req.Answers,
-	}
-	select {
-	case ch <- decision:
-	default:
-	}
-	return nil
-}
-
-// awaitInteraction evaluates session permission policy (Full/Auto/Ask) and allow rules before emitting EventInteract and blocking for user confirmation.
-// awaitInteraction 先校验极端高危拦截、会话/跨项目放行规则与当前权限策略（Full/Auto/Ask），仅在需要审批时推送 EventInteract 等待用户确认。
-func (s *Session) awaitInteraction(
-	ctx context.Context,
-	sid core.SessionID,
-	title string,
-	workDir string,
-	ir provider.InteractionRequest,
-) (provider.InteractionDecision, error) {
-	if ir.Kind == provider.InteractionPermission && s.shouldAutoApprovePermission(sid, workDir, ir) {
-		return provider.InteractionDecision{Action: provider.ActionApprove}, nil
-	}
-
-	callID := strings.TrimSpace(ir.CallID)
-	if callID == "" {
-		callID = fmt.Sprintf("ask-%d", time.Now().UnixNano())
-	}
-	key := interactionKey(string(sid), callID)
-	ch := make(chan provider.InteractionDecision, 1)
-
-	s.mu.Lock()
-	s.pending[key] = ch
-	s.pendingMeta[key] = ir
-	s.mu.Unlock()
-
-	defer func() {
-		s.mu.Lock()
-		delete(s.pending, key)
-		delete(s.pendingMeta, key)
-		s.mu.Unlock()
-	}()
-
-	opts := make([]InteractionOptionDTO, 0, len(ir.Options))
-	for _, o := range ir.Options {
-		opts = append(opts, InteractionOptionDTO{ID: o.ID, Label: o.Label, Description: o.Description})
-	}
-	s.setRunState(ctx, sid, "asking", title, ir.Title)
-	emitEvent(s.events, EventInteract, InteractionEventDTO{
-		SessionID: string(sid),
-		CallID:    callID,
-		Kind:      string(ir.Kind),
-		Title:     ir.Title,
-		Detail:    ir.Detail,
-		Options:   opts,
-	})
-
-	select {
-	case dec := <-ch:
-		s.setRunState(ctx, sid, "working", title, "Resumed")
-		return dec, nil
-	case <-ctx.Done():
-		return provider.InteractionDecision{Action: provider.ActionCancel}, ctx.Err()
-	}
-}
-
-// splitShellTokens splits a shell command line into tokens while respecting single and double quotes.
-// splitShellTokens 按空白切分命令行并保留单/双引号内的含空格路径（如 'C:\Program Files\...\git.exe'）。
-func splitShellTokens(raw string) []string {
-	var out []string
-	var cur strings.Builder
-	var quote rune
-	flush := func() {
-		if cur.Len() > 0 {
-			out = append(out, cur.String())
-			cur.Reset()
-		}
-	}
-	for _, r := range raw {
-		switch {
-		case quote != 0:
-			if r == quote {
-				quote = 0
-			} else {
-				cur.WriteRune(r)
-			}
-		case r == '\'' || r == '"':
-			quote = r
-		case r == ' ' || r == '\t' || r == '\r' || r == '\n':
-			flush()
-		default:
-			cur.WriteRune(r)
-		}
-	}
-	flush()
-	return out
-}
-
-// shellCompoundMetacharPattern rejects shell pipelines, chaining, redirection, command substitution, and newlines in allowlist keys.
-// shellCompoundMetacharPattern 识别包含管道、串联、重定向、子命令替换或换行的复合命令，禁止将其归入自动放行规则键。
-var shellCompoundMetacharPattern = regexp.MustCompile(`[;|&><` + "`" + `\r\n]|\$\(`)
-
-// multiSubcommandTools lists multi-purpose CLIs whose allowlist rule keys must bind to a concrete subcommand (e.g., execute:git:status).
-// multiSubcommandTools 列出必须在规则键中绑定子命令的多功能 CLI 工具，避免放行 git status 后意外放行 git push --force。
-var multiSubcommandTools = map[string]bool{
-	"git": true, "npm": true, "pnpm": true, "yarn": true, "go": true,
-	"cargo": true, "docker": true, "kubectl": true, "pip": true, "pip3": true,
-	"python": true, "python3": true, "node": true, "deno": true, "bun": true,
-}
-
-// extractPermissionRuleKey derives a canonical "<kind>:<commandHead>[:<subcommand>]" key from a single simple tool permission request.
-// Compound shell commands and raw script interpreters without a safe subcommand return "" so they can never be blanket-allowlisted.
-// extractPermissionRuleKey 仅对单一简单命令提取 "<类别>:<主命令>[:<子命令>]" 规则键；复合命令或裸脚本解释器返回空串禁止通配放行。
-func extractPermissionRuleKey(ir provider.InteractionRequest) string {
-	kind := strings.ToLower(strings.TrimSpace(ir.Detail))
-	if kind == "" {
-		kind = "tool"
-	}
-	raw := strings.TrimSpace(ir.Title)
-	if raw == "" {
-		return ""
-	}
-	// Strip a single leading PowerShell call operator "& " before rejecting compound operators.
-	checkRaw := raw
-	if strings.HasPrefix(checkRaw, "& ") || strings.HasPrefix(checkRaw, "&\t") {
-		checkRaw = strings.TrimSpace(checkRaw[1:])
-	}
-	if shellCompoundMetacharPattern.MatchString(checkRaw) {
-		return ""
-	}
-	fields := splitShellTokens(checkRaw)
-	if len(fields) == 0 {
-		return ""
-	}
-	normBase := func(tok string) string {
-		clean := strings.Trim(strings.TrimSpace(tok), `"'`)
-		clean = strings.ReplaceAll(clean, `\`, `/`)
-		if slash := strings.LastIndexByte(clean, '/'); slash >= 0 {
-			clean = clean[slash+1:]
-		}
-		return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(clean)), ".exe")
-	}
-	cmdTokens := fields
-	base := normBase(cmdTokens[0])
-	if base == "powershell" || base == "pwsh" || base == "cmd" || base == "bash" || base == "sh" {
-		extracted := false
-		for j := 1; j+1 < len(cmdTokens); j++ {
-			flag := strings.ToLower(cmdTokens[j])
-			if flag == "-c" || flag == "/c" || flag == "-command" {
-				innerRaw := strings.TrimSpace(cmdTokens[j+1])
-				if strings.HasPrefix(innerRaw, "& ") || strings.HasPrefix(innerRaw, "&\t") {
-					innerRaw = strings.TrimSpace(innerRaw[1:])
-				}
-				if shellCompoundMetacharPattern.MatchString(innerRaw) {
-					return ""
-				}
-				inner := splitShellTokens(innerRaw)
-				if len(inner) > 0 {
-					cmdTokens = inner
-					base = normBase(cmdTokens[0])
-					extracted = true
-				}
-				break
-			}
-		}
-		if !extracted || base == "powershell" || base == "pwsh" || base == "cmd" || base == "bash" || base == "sh" {
-			return ""
-		}
-	}
-	if base == "" {
-		return ""
-	}
-	if multiSubcommandTools[base] {
-		sub := ""
-		for _, tok := range cmdTokens[1:] {
-			cleanTok := strings.TrimSpace(tok)
-			if cleanTok == "" {
-				continue
-			}
-			if strings.HasPrefix(cleanTok, "-") {
-				// Inline script flags (-c / -e / --eval) execute arbitrary code and must never be allowlisted.
-				lowFlag := strings.ToLower(cleanTok)
-				if lowFlag == "-c" || lowFlag == "-e" || lowFlag == "--eval" || lowFlag == "-m" {
-					return ""
-				}
-				continue
-			}
-			sub = strings.ToLower(cleanTok)
-			break
-		}
-		if sub == "" || strings.ContainsAny(sub, `/\:.`) {
-			return ""
-		}
-		return kind + ":" + base + ":" + sub
-	}
-	return kind + ":" + base
-}
-
-// recordSessionAllowRule remembers a command permission rule for the lifetime of sid.
-// recordSessionAllowRule 在当前会话生命周期内记录已批准的命令放行规则。
-func (s *Session) recordSessionAllowRule(sid core.SessionID, ruleKey string) {
-	if ruleKey == "" {
-		return
-	}
-	s.mu.Lock()
-	if s.sessionAllowRules == nil {
-		s.sessionAllowRules = make(map[core.SessionID]map[string]bool)
-	}
-	if s.sessionAllowRules[sid] == nil {
-		s.sessionAllowRules[sid] = make(map[string]bool)
-	}
-	s.sessionAllowRules[sid][ruleKey] = true
-	s.mu.Unlock()
-}
-
-// recordGlobalAllowRule records a cross-project command permission rule in memory and persists it to settings.json["permissions"].
-// recordGlobalAllowRule 记录跨所有项目生效的命令放行规则并原子持久化到 settings.json["permissions"] 分区。
-func (s *Session) recordGlobalAllowRule(ruleKey string) {
-	if ruleKey == "" {
-		return
-	}
-	s.mu.Lock()
-	s.loadGlobalAllowRulesLocked()
-	if s.globalAllowRules == nil {
-		s.globalAllowRules = make(map[string]bool)
-	}
-	s.globalAllowRules[ruleKey] = true
-	rules := make([]string, 0, len(s.globalAllowRules))
-	for k := range s.globalAllowRules {
-		rules = append(rules, k)
-	}
-	local := s.local
-	s.mu.Unlock()
-
-	sort.Strings(rules)
-	if local != nil {
-		_ = core.SaveSettingsSection(local.SettingsFile(), "permissions", persistedPermissionRulesDoc{
-			AllowedToolRules: rules,
-		})
-	}
 }
 
 // buildSwitchTarget assembles a session.SwitchTarget enriched with cached/configured model capabilities (SupportsImages, ContextWindow, Efforts).
@@ -1175,763 +1038,6 @@ func (s *Session) buildSwitchTarget(modelID, sessionModelID, origin string, effo
 		}
 	}
 	return target
-}
-
-// isPermissionAutoApproved reports whether ir matches an existing current-session or cross-project allow rule.
-// isPermissionAutoApproved 检查权限请求是否命中当前会话或跨项目持久化放行规则。
-func (s *Session) isPermissionAutoApproved(sid core.SessionID, ir provider.InteractionRequest) bool {
-	ruleKey := extractPermissionRuleKey(ir)
-	if ruleKey == "" {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.sessionAllowRules[sid][ruleKey] {
-		return true
-	}
-	s.loadGlobalAllowRulesLocked()
-	return s.globalAllowRules[ruleKey]
-}
-
-// normalizePermissionPolicy canonicalizes desktop permission modes into "ask", "auto", or "full".
-// normalizePermissionPolicy 将桌面端权限档位统一规整为 "ask"、"auto" 或 "full"。
-func normalizePermissionPolicy(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "full", "full-access":
-		return "full"
-	case "ask", "always-ask", "read-only":
-		return "ask"
-	default:
-		return "auto"
-	}
-}
-
-// effectivePermissionPolicy returns the active execution permission policy ("ask" | "auto" | "full") for sid.
-// effectivePermissionPolicy 返回会话当前生效的执行权限策略（优先会话显式档位，其次 session.json 持久化档位，缺省回落全局默认设置）。
-func (s *Session) effectivePermissionPolicy(sid core.SessionID) string {
-	s.mu.Lock()
-	perm := s.sessionPermissions[sid]
-	s.mu.Unlock()
-	if perm != "" {
-		return perm
-	}
-	if s.local != nil {
-		if dir, err := s.local.SessionDir(sid); err == nil {
-			if hdr, hErr := capsule.ReadHeaderFromDir(dir, sid); hErr == nil && strings.TrimSpace(hdr.PermissionMode) != "" {
-				return normalizePermissionPolicy(hdr.PermissionMode)
-			}
-		}
-	}
-	if def := s.loadConfiguredDefaultPermission(); def != "" {
-		return normalizePermissionPolicy(def)
-	}
-	return "auto"
-}
-
-// loadConfiguredDefaultPermission reads prefs.defaultPermission from settings.json.
-// loadConfiguredDefaultPermission 从 settings.json 读取全局默认执行权限策略。
-func (s *Session) loadConfiguredDefaultPermission() string {
-	if s.local == nil {
-		return ""
-	}
-	var sec struct {
-		Prefs struct {
-			DefaultPermission string `json:"defaultPermission"`
-		} `json:"prefs"`
-	}
-	if ok, err := core.LoadSettingsSection(s.local.SettingsFile(), DesktopSettingsSectionKey, &sec); err == nil && ok {
-		return strings.TrimSpace(sec.Prefs.DefaultPermission)
-	}
-	return ""
-}
-
-// shouldAutoApprovePermission decides whether a tool permission request can be auto-approved under the active Ask/Auto/Full policy and allow rules.
-// Catastrophic commands always require confirmation; Ask mode honors explicit user-approved session/global allow rules only for safe in-workspace subcommands;
-// Auto mode allows ordinary in-workspace commands while still blocking high-risk and outside-workspace commands.
-// shouldAutoApprovePermission 综合极端危险拦截、Ask/Auto/Full 策略与用户显式放行规则判断是否免批：
-// 极端危险命令始终拦截；Ask 模式对用户显式点击“始终允许”的工作区内安全子命令生效（绝不放行高危或越界操作）；Auto 模式默认放行工作区内常规命令。
-func (s *Session) shouldAutoApprovePermission(sid core.SessionID, workDir string, ir provider.InteractionRequest) bool {
-	// Even in Full mode, extreme catastrophic commands (e.g., rm -rf /, DROP DATABASE, disk format) MUST pause for explicit confirmation.
-	if isCatastrophicCommand(ir) {
-		return false
-	}
-	policy := s.effectivePermissionPolicy(sid)
-	switch policy {
-	case "ask":
-		if isHighRiskAutoCommand(ir) || isOutsideWorkspaceCommand(ir, workDir) {
-			return false
-		}
-		return s.isPermissionAutoApproved(sid, ir)
-	case "full":
-		return true
-	case "auto":
-		if isHighRiskAutoCommand(ir) || isOutsideWorkspaceCommand(ir, workDir) {
-			return false
-		}
-		return true
-	default:
-		return false
-	}
-}
-
-// catastrophicCommandPatterns matches irreversible system-wiping or database-destroying commands that require confirmation even in Full mode.
-// catastrophicCommandPatterns 匹配即便在 Full 模式下也必须二次确认的极端破坏性命令（如删根目录、格式化磁盘、删库等）。
-var catastrophicCommandPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(/($|\s|\*)|~($|\s|/)|[a-z]:[/\\]($|\s|\*))`),
-	regexp.MustCompile(`(?i)\brm\s+-[a-z]*f[a-z]*r[a-z]*\s+(/($|\s|\*)|~($|\s|/)|[a-z]:[/\\]($|\s|\*))`),
-	regexp.MustCompile(`(?i)\b(rd|rmdir)\s+/s\b.*\b[a-z]:[/\\]\s*($|["'])`),
-	regexp.MustCompile(`(?i)\bdel\s+/[fqs\s]*\b[a-z]:[/\\]\s*\*`),
-	regexp.MustCompile(`(?i)\bremove-item\b.*-recurse.*\b[a-z]:[/\\]\s*($|["'])`),
-	regexp.MustCompile(`(?i)\b(format\s+[a-z]:|diskpart\b|mkfs(\.[a-z0-9]+)?\b|dd\s+.*\bof=/dev/)`),
-	regexp.MustCompile(`(?i)\b(drop\s+(database|schema|table)|truncate\s+table)\b`),
-	regexp.MustCompile(`(?i)\b(shutdown\s+(/s|/r|-h|-r)|stop-computer|restart-computer|reg\s+delete\s+hklm)\b`),
-}
-
-// isCatastrophicCommand reports whether ir attempts an irreversible catastrophic system or database action.
-// isCatastrophicCommand 判断权限请求是否触发删根、删库、格式化等极端危险动作。
-func isCatastrophicCommand(ir provider.InteractionRequest) bool {
-	cmd := strings.TrimSpace(ir.Title)
-	if cmd == "" {
-		return false
-	}
-	for _, pat := range catastrophicCommandPatterns {
-		if pat.MatchString(cmd) {
-			return true
-		}
-	}
-	return false
-}
-
-// highRiskAutoPatterns matches destructive or privilege-escalating operations that require confirmation in Auto mode.
-// highRiskAutoPatterns 匹配 Auto 模式下需弹窗确认的高危删除、强制覆盖或系统权限变更命令。
-var highRiskAutoPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)\b(rm|del|erase|rmdir|rd|remove-item)\b`),
-	regexp.MustCompile(`(?i)\bgit\s+(push\s+.*(--force|-f)|reset\s+--hard|clean\s+-[a-z]*f)`),
-	regexp.MustCompile(`(?i)\b(sudo|runas|icacls|set-executionpolicy|reg\s+(add|delete)|taskkill\s+/f|stop-process)\b`),
-}
-
-// isHighRiskAutoCommand reports whether ir is considered high-risk under Auto mode.
-// isHighRiskAutoCommand 判断权限请求在 Auto 模式下是否属于高危操作。
-func isHighRiskAutoCommand(ir provider.InteractionRequest) bool {
-	if strings.EqualFold(strings.TrimSpace(ir.Detail), "delete") {
-		return true
-	}
-	cmd := strings.TrimSpace(ir.Title)
-	for _, pat := range highRiskAutoPatterns {
-		if pat.MatchString(cmd) {
-			return true
-		}
-	}
-	return false
-}
-
-// winDrivePathPattern extracts Windows absolute paths (e.g., C:\Users\...) for Auto-mode workspace boundary checks.
-// winDrivePathPattern 提取命令中的 Windows 绝对路径，供 Auto 模式判断操作是否超出当前项目工作目录。
-var winDrivePathPattern = regexp.MustCompile(`(?i)[a-z]:[\\/][^"'|\r\n;]+`)
-
-// outsideWorkspaceTraversalPattern catches parent traversal (..), UNC shares, home/env expansions, and POSIX root paths.
-// outsideWorkspaceTraversalPattern 捕获目录穿越（..）、UNC 共享路径、环境变量展开及越界 POSIX 绝对路径，防止 Auto 模式静默逃逸项目目录。
-var outsideWorkspaceTraversalPattern = regexp.MustCompile(`(?i)(^|[\s"'=/\\])\.\.($|[\s"'/\\])|\\\\[a-z0-9._-]+\\|(^|[\s"'=])~/|(\$env:[a-z0-9_]+|\$home\b|%(appdata|localappdata|userprofile|systemroot|windir|programfiles|temp|tmp)%)`)
-
-// posixAbsPathPattern extracts POSIX absolute paths (e.g., /etc/passwd, /Users/...) for Auto-mode boundary checks.
-// posixAbsPathPattern 提取命令中的 POSIX 绝对路径供 Auto 模式工作区边界核验。
-var posixAbsPathPattern = regexp.MustCompile(`(^|[\s"'=])(/[a-zA-Z0-9._-]+(?:/[^\s"'|;]*)*)`)
-
-// isOutsideWorkspaceCommand reports whether ir references a path, traversal, UNC share, or env expansion outside workDir.
-// isOutsideWorkspaceCommand 判断工具调用命令是否包含指向项目工作区之外的路径、目录穿越、UNC 共享或系统环境变量（Auto 模式下需确认）。
-func isOutsideWorkspaceCommand(ir provider.InteractionRequest, workDir string) bool {
-	cmd := strings.TrimSpace(ir.Title)
-	if cmd == "" {
-		return false
-	}
-	if outsideWorkspaceTraversalPattern.MatchString(cmd) {
-		return true
-	}
-	cleanRoot := filepath.Clean(strings.TrimSpace(workDir))
-	if cleanRoot == "" || cleanRoot == "." {
-		return false
-	}
-	rootLower := strings.ToLower(cleanRoot)
-	if !strings.HasSuffix(rootLower, string(filepath.Separator)) {
-		rootLower += string(filepath.Separator)
-	}
-	for _, match := range winDrivePathPattern.FindAllString(cmd, -1) {
-		cand := strings.TrimSpace(strings.TrimRight(match, " \t,;)'\""))
-		if cand == "" {
-			continue
-		}
-		candClean := strings.ToLower(filepath.Clean(cand))
-		if candClean == strings.TrimSuffix(rootLower, string(filepath.Separator)) {
-			continue
-		}
-		if !strings.HasPrefix(candClean, rootLower) {
-			return true
-		}
-	}
-	rootSlash := strings.ToLower(filepath.ToSlash(cleanRoot))
-	if !strings.HasSuffix(rootSlash, "/") {
-		rootSlash += "/"
-	}
-	for _, m := range posixAbsPathPattern.FindAllStringSubmatch(cmd, -1) {
-		if len(m) < 3 {
-			continue
-		}
-		cand := strings.TrimSpace(strings.TrimRight(m[2], ",;)'\""))
-		if cand == "" || strings.HasPrefix(cand, "/c") || strings.HasPrefix(cand, "/C") {
-			// Skip cmd.exe "/c" switch; check actual filesystem paths.
-			if len(cand) == 2 {
-				continue
-			}
-		}
-		// Ignore single-letter Windows command switches like /s /f /q /y.
-		if len(cand) == 2 && cand[0] == '/' && !strings.HasPrefix(cleanRoot, "/") {
-			continue
-		}
-		candLow := strings.ToLower(cand)
-		if strings.HasPrefix(cleanRoot, "/") {
-			if candLow == strings.TrimSuffix(rootSlash, "/") || strings.HasPrefix(candLow, rootSlash) {
-				continue
-			}
-			return true
-		}
-		// On Windows workspaces, POSIX system prefixes (/etc, /var, /usr, /root, /home, /tmp, /dev) are always outside.
-		for _, sysPrefix := range []string{"/etc", "/var", "/usr", "/root", "/home", "/tmp", "/dev", "/bin", "/sbin", "/proc"} {
-			if candLow == sysPrefix || strings.HasPrefix(candLow, sysPrefix+"/") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// loadGlobalAllowRulesLocked lazily hydrates cross-project tool permission rules from settings.json["permissions"].
-// loadGlobalAllowRulesLocked 惰性从 settings.json["permissions"] 加载跨项目放行规则。
-func (s *Session) loadGlobalAllowRulesLocked() {
-	if s.globalRulesLoaded {
-		return
-	}
-	s.globalRulesLoaded = true
-	if s.local == nil {
-		return
-	}
-	var doc persistedPermissionRulesDoc
-	if ok, err := core.LoadSettingsSection(s.local.SettingsFile(), "permissions", &doc); err == nil && ok {
-		if s.globalAllowRules == nil {
-			s.globalAllowRules = make(map[string]bool, len(doc.AllowedToolRules))
-		}
-		for _, r := range doc.AllowedToolRules {
-			if clean := strings.TrimSpace(r); clean != "" {
-				s.globalAllowRules[clean] = true
-			}
-		}
-	}
-}
-
-// loadConfiguredFFmpegPath reads the optional user-configured ffmpeg binary path from settings.json (never probes <DataRoot>/bin).
-// loadConfiguredFFmpegPath 从 settings.json 读取用户在「设置 → 外部程序」手动填写的可选 ffmpeg 路径（绝不探测 DataRoot/bin）。
-func (s *Session) loadConfiguredFFmpegPath() string {
-	if s.local == nil {
-		return ""
-	}
-	var sec struct {
-		Prefs struct {
-			FFmpegPath string `json:"ffmpegPath"`
-		} `json:"prefs"`
-	}
-	if ok, err := core.LoadSettingsSection(s.local.SettingsFile(), DesktopSettingsSectionKey, &sec); err == nil && ok {
-		return strings.TrimSpace(sec.Prefs.FFmpegPath)
-	}
-	return ""
-}
-
-// buildSendTurnParts converts user text and desktop composer attachments into multimodal provider.Part slices using default config.
-// buildSendTurnParts 将用户文本与桌面端全类型附件统一转换为多模态 provider.Part。
-func buildSendTurnParts(ctx context.Context, text string, attachments []AttachmentDTO, maxImageSide int) []provider.Part {
-	return buildSendTurnPartsWithConfig(ctx, text, attachments, maxImageSide, "", nil)
-}
-
-// buildSendTurnPartsWithConfig converts attachments into provider.Part slices, preferring browser-extracted video frames and optional user ffmpeg fallback.
-// buildSendTurnPartsWithConfig 将多模态附件转换为 provider.Part，优先使用前端 WebView 原生抽帧，仅在缺解码器时回落用户本机可选 ffmpeg。
-func buildSendTurnPartsWithConfig(ctx context.Context, text string, attachments []AttachmentDTO, maxImageSide int, ffmpegPath string, router *locale.Router) []provider.Part {
-	if len(attachments) == 0 {
-		return nil
-	}
-	targetSide, maxBytes := resolveImageBudget(maxImageSide)
-	var parts []provider.Part
-	if trimmed := strings.TrimSpace(text); trimmed != "" {
-		parts = append(parts, provider.Part{Kind: provider.PartText, Text: trimmed})
-	}
-	for _, att := range attachments {
-		if len(att.Frames) > 0 {
-			cleanName := strings.TrimSpace(att.Name)
-			if cleanName == "" {
-				cleanName = "video.mp4"
-			}
-			validCount := 0
-			var frameParts []provider.Part
-			for i, fr := range att.Frames {
-				if validCount >= maxVideoExtractedFrame {
-					break
-				}
-				rawURL := strings.TrimSpace(fr.DataURL)
-				if rawURL == "" {
-					continue
-				}
-				parsedMime, rawBytes, ok := provider.ParseDataURL(rawURL)
-				if !ok || len(rawBytes) == 0 {
-					continue
-				}
-				normMime, normBytes, normURL := normalizeModelImageWithBudget(parsedMime, rawBytes, rawURL, targetSide, maxBytes)
-				label := strings.TrimSpace(fr.Label)
-				if label == "" {
-					label = fmt.Sprintf("frame %d", i+1)
-				}
-				validCount++
-				frameParts = append(frameParts,
-					provider.Part{Kind: provider.PartText, Text: fmt.Sprintf("[%s %s]", cleanName, label)},
-					provider.Part{Kind: provider.PartImage, Image: &provider.ImagePart{DataURL: normURL, MimeType: normMime, Data: normBytes}},
-				)
-			}
-			if validCount > 0 {
-				parts = append(parts, provider.Part{
-					Kind: provider.PartText,
-					Text: fmt.Sprintf("[Attached video: %s · %d keyframes extracted]", cleanName, validCount),
-				})
-				parts = append(parts, frameParts...)
-				continue
-			}
-		}
-		if rawURL := strings.TrimSpace(att.DataURL); rawURL != "" {
-			if parsedMime, rawBytes, ok := provider.ParseDataURL(rawURL); ok && len(rawBytes) > 0 {
-				mime := strings.TrimSpace(att.MimeType)
-				if mime == "" {
-					mime = parsedMime
-				}
-				lowerMime := strings.ToLower(mime)
-				if lowerMime == "image/gif" {
-					gifParts := extractGIFFrames3(att.Name, rawBytes, targetSide, maxBytes)
-					if len(gifParts) > 0 {
-						parts = append(parts, gifParts...)
-						continue
-					}
-				}
-				if strings.HasPrefix(lowerMime, "image/") {
-					normMime, normBytes, normURL := normalizeModelImageWithBudget(lowerMime, rawBytes, rawURL, targetSide, maxBytes)
-					parts = append(parts, provider.Part{
-						Kind: provider.PartImage,
-						Image: &provider.ImagePart{
-							DataURL:  normURL,
-							MimeType: normMime,
-							Data:     normBytes,
-						},
-					})
-					if content := strings.TrimSpace(att.TextContent); content != "" {
-						parts = append(parts, provider.Part{Kind: provider.PartText, Text: content})
-					}
-					continue
-				}
-				if strings.HasPrefix(lowerMime, "video/") {
-					vidParts := extractVideoFramesFFmpeg(ctx, att.Name, rawBytes, targetSide, maxBytes, ffmpegPath, router)
-					parts = append(parts, vidParts...)
-					continue
-				}
-			}
-		}
-		if content := strings.TrimSpace(att.TextContent); content != "" {
-			name := strings.TrimSpace(att.Name)
-			if name == "" {
-				name = "attachment"
-			}
-			parts = append(parts, provider.Part{
-				Kind: provider.PartText,
-				Text: fmt.Sprintf("[Attached file: %s]\n%s", name, content),
-			})
-		}
-	}
-	return parts
-}
-
-// Default and hard ceiling constants for the unified Go media attachment pipeline.
-// 统一 Go 媒体附件管线的默认边长与上游安全体积硬上限常量。
-const (
-	defaultModelImageSide  = 2048
-	hardCeilingImageBytes  = 4 * 1024 * 1024
-	maxVideoExtractedFrame = 8
-)
-
-// resolveImageBudget translates user-selected MaxImageSide (-1 original, 2048 default, 1568, 1280, 1024) strictly into target side with a unified 4 MiB hard ceiling (P3-2).
-// resolveImageBudget 严格按用户在「设置 → 对话」选择的像素档位缩放，仅保留单图 4 MiB 绝对硬顶以防上游 413，不再强制压画质或按帧平分字节预算。
-func resolveImageBudget(maxImageSide int) (targetSide int, maxBytes int) {
-	switch maxImageSide {
-	case -1:
-		return 0, hardCeilingImageBytes
-	case 1024, 1280, 1568:
-		return maxImageSide, hardCeilingImageBytes
-	default:
-		return defaultModelImageSide, hardCeilingImageBytes
-	}
-}
-
-// encodeRGBAWithinBudget encodes src as JPEG within maxSide and maxBytes using adaptive quality and side fallback.
-// encodeRGBAWithinBudget 按目标边长与字节预算对图像进行自适应 JPEG 编码，确保不超上游硬顶。
-func encodeRGBAWithinBudget(src image.Image, targetSide, maxBytes int) ([]byte, string, bool) {
-	flatten := func(img image.Image) *image.RGBA {
-		b := img.Bounds()
-		dst := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
-		draw.Draw(dst, dst.Bounds(), &image.Uniform{C: color.White}, image.Point{}, draw.Src)
-		draw.Draw(dst, dst.Bounds(), img, b.Min, draw.Over)
-		return dst
-	}
-	sides := []int{targetSide}
-	if targetSide == 0 {
-		sides = []int{0, 2048, 1568, 1280, 960}
-	} else {
-		for _, step := range []int{1568, 1280, 1024, 800, 640} {
-			if step < targetSide {
-				sides = append(sides, step)
-			}
-		}
-	}
-	for i, s := range sides {
-		cur := src
-		if s > 0 {
-			cur = downscaleImageNearestOrBilinear(src, s)
-		}
-		flat := flatten(cur)
-		for j, q := range []int{85, 76, 66, 54, 42} {
-			var buf bytes.Buffer
-			if encErr := jpeg.Encode(&buf, flat, &jpeg.Options{Quality: q}); encErr != nil {
-				continue
-			}
-			isLast := i == len(sides)-1 && j == 4
-			if buf.Len() <= maxBytes || isLast {
-				out := buf.Bytes()
-				return out, "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(out), true
-			}
-		}
-	}
-	return nil, "", false
-}
-
-// extractGIFFrames3 composites an animated GIF via stdlib image/gif and extracts start, middle, and end frames (up to 3).
-// extractGIFFrames3 使用纯 Go 标准库 image/gif.DecodeAll 正确合成逻辑画布，并抽取动图的首帧、中间帧与尾帧（最多 3 帧）。
-func extractGIFFrames3(name string, raw []byte, targetSide, maxBytes int) []provider.Part {
-	anim, err := gif.DecodeAll(bytes.NewReader(raw))
-	if err != nil || len(anim.Image) == 0 {
-		return nil
-	}
-	total := len(anim.Image)
-	var pickIdx []int
-	var labels []string
-	switch {
-	case total == 1:
-		pickIdx = []int{0}
-		labels = []string{""}
-	case total == 2:
-		pickIdx = []int{0, 1}
-		labels = []string{"start", "end"}
-	default:
-		mid := total / 2
-		pickIdx = []int{0, mid, total - 1}
-		labels = []string{"start", "middle", "end"}
-	}
-	want := make(map[int]string, len(pickIdx))
-	for i, idx := range pickIdx {
-		want[idx] = labels[i]
-	}
-
-	w, h := anim.Config.Width, anim.Config.Height
-	if w <= 0 || h <= 0 {
-		b := anim.Image[0].Bounds()
-		w, h = b.Dx(), b.Dy()
-	}
-	canvas := image.NewRGBA(image.Rect(0, 0, w, h))
-	draw.Draw(canvas, canvas.Bounds(), &image.Uniform{C: color.White}, image.Point{}, draw.Src)
-
-	perFrameBudget := hardCeilingImageBytes
-	cleanName := strings.TrimSpace(name)
-	if cleanName == "" {
-		cleanName = "animation.gif"
-	}
-
-	var out []provider.Part
-	for i, frame := range anim.Image {
-		var prev *image.RGBA
-		disposal := byte(0)
-		if i < len(anim.Disposal) {
-			disposal = anim.Disposal[i]
-		}
-		if disposal == gif.DisposalPrevious {
-			prev = image.NewRGBA(canvas.Bounds())
-			copy(prev.Pix, canvas.Pix)
-		}
-		draw.Draw(canvas, frame.Bounds(), frame, frame.Bounds().Min, draw.Over)
-
-		if tag, ok := want[i]; ok {
-			snap := image.NewRGBA(canvas.Bounds())
-			copy(snap.Pix, canvas.Pix)
-			if encoded, dataURL, okEnc := encodeRGBAWithinBudget(snap, targetSide, perFrameBudget); okEnc {
-				if tag != "" {
-					out = append(out, provider.Part{
-						Kind: provider.PartText,
-						Text: fmt.Sprintf("[GIF %s frame %d/%d (%s)]", cleanName, i+1, total, tag),
-					})
-				}
-				out = append(out, provider.Part{
-					Kind: provider.PartImage,
-					Image: &provider.ImagePart{
-						DataURL:  dataURL,
-						MimeType: "image/jpeg",
-						Data:     encoded,
-					},
-				})
-			}
-		}
-
-		switch disposal {
-		case gif.DisposalBackground:
-			draw.Draw(canvas, frame.Bounds(), &image.Uniform{C: color.White}, image.Point{}, draw.Src)
-		case gif.DisposalPrevious:
-			if prev != nil {
-				copy(canvas.Pix, prev.Pix)
-			}
-		}
-	}
-	return out
-}
-
-// normalizeModelImageWithBudget preserves small compliant images verbatim and downscales/compresses oversized ones cleanly.
-// normalizeModelImageWithBudget 保持合规小图原样透传，仅在超过目标边长或体积预算时等比缩放压缩。
-func normalizeModelImageWithBudget(mime string, raw []byte, origURL string, targetSide, maxBytes int) (string, []byte, string) {
-	lowerMime := strings.ToLower(strings.TrimSpace(mime))
-	needsReencode := len(raw) > maxBytes
-	if !needsReencode && targetSide > 0 {
-		if cfg, _, err := image.DecodeConfig(bytes.NewReader(raw)); err == nil {
-			if cfg.Width > targetSide || cfg.Height > targetSide {
-				needsReencode = true
-			}
-		}
-	}
-	if !needsReencode {
-		return lowerMime, raw, origURL
-	}
-	img, _, err := image.Decode(bytes.NewReader(raw))
-	if err != nil {
-		return lowerMime, raw, origURL
-	}
-	if encoded, dataURL, ok := encodeRGBAWithinBudget(img, targetSide, maxBytes); ok {
-		return "image/jpeg", encoded, dataURL
-	}
-	return lowerMime, raw, origURL
-}
-
-// ffmpegDurationPattern parses "Duration: HH:MM:SS.xx" lines from ffmpeg stderr probe output.
-// ffmpegDurationPattern 从 ffmpeg 探测输出中解析视频总时长（小时:分钟:秒）。
-var ffmpegDurationPattern = regexp.MustCompile(`Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)`)
-
-// locateFFmpeg resolves ffmpeg solely from the user-configured Settings path or system PATH (never probes <exeDir>/bin or <DataRoot>/bin).
-// locateFFmpeg 仅检查用户在「设置 → 外部程序」手动填写的 ffmpegPath 或系统 PATH，绝不探测安装包 bin 或 DataRoot/bin。
-func locateFFmpeg(configuredPath string) string {
-	if custom := strings.TrimSpace(configuredPath); custom != "" {
-		if info, statErr := os.Stat(custom); statErr == nil && !info.IsDir() {
-			return custom
-		}
-	}
-	if found, err := exec.LookPath("ffmpeg"); err == nil {
-		return found
-	}
-	return ""
-}
-
-// computeVideoTimestamps returns adaptive frame-extraction timestamps (<=5s -> 3 frames, 5-60s -> 5-8 frames, >60s -> 8 frames max).
-// computeVideoTimestamps 按视频时长计算自适应抽帧时间点（<=5秒抽3帧，5-60秒抽5-8帧，超60秒硬封顶8帧）。
-func computeVideoTimestamps(durationSec float64) []float64 {
-	if durationSec <= 0 {
-		return []float64{0}
-	}
-	count := 3
-	switch {
-	case durationSec <= 5:
-		count = 3
-	case durationSec <= 20:
-		count = 5
-	case durationSec <= 45:
-		count = 6
-	default:
-		count = maxVideoExtractedFrame
-	}
-	if count == 1 {
-		return []float64{0}
-	}
-	maxT := durationSec - 0.1
-	if maxT < 0 {
-		maxT = 0
-	}
-	out := make([]float64, count)
-	for i := 0; i < count; i++ {
-		out[i] = (maxT * float64(i)) / float64(count-1)
-	}
-	return out
-}
-
-// extractVideoFramesFFmpeg invokes optional local ffmpeg (configured path or PATH) to extract adaptive keyframes when WebView native decoding cannot handle the codec.
-// extractVideoFramesFFmpeg 在前端 WebView 无法解码特殊视频格式时调用用户本机可选 ffmpeg 抽帧；未安装时返回附带官方下载页链接的清晰提示。
-func extractVideoFramesFFmpeg(ctx context.Context, name string, raw []byte, targetSide, maxBytes int, configuredPath string, router *locale.Router) []provider.Part {
-	cleanName := strings.TrimSpace(name)
-	if cleanName == "" {
-		cleanName = "video.mp4"
-	}
-	ffmpegBin := locateFFmpeg(configuredPath)
-	if ffmpegBin == "" {
-		notice := formatLocalizedString(router, "desktop.err.ffmpeg_missing")
-		if strings.TrimSpace(notice) == "" || notice == "desktop.err.ffmpeg_missing" {
-			notice = "Browser could not decode this video and local ffmpeg was not found. Install ffmpeg from https://ffmpeg.org/download.html (or set its path in Settings -> External Programs), or convert the video to H.264 MP4."
-		}
-		return []provider.Part{{
-			Kind: provider.PartText,
-			Text: fmt.Sprintf("[Video attachment %s] %s", cleanName, notice),
-		}}
-	}
-
-	tmpDir, err := os.MkdirTemp("", "wittycode-vid-*")
-	if err != nil {
-		return []provider.Part{{Kind: provider.PartText, Text: fmt.Sprintf("[Video attachment %s: failed to create temp dir]", cleanName)}}
-	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-
-	ext := filepath.Ext(cleanName)
-	if ext == "" || len(ext) > 8 {
-		ext = ".mp4"
-	}
-	inPath := filepath.Join(tmpDir, "input"+ext)
-	if err := os.WriteFile(inPath, raw, 0o600); err != nil {
-		return []provider.Part{{Kind: provider.PartText, Text: fmt.Sprintf("[Video attachment %s: failed to stage video bytes]", cleanName)}}
-	}
-
-	probeCtx, cancelProbe := context.WithTimeout(ctx, 10*time.Second)
-	probeCmd := exec.CommandContext(probeCtx, ffmpegBin, "-hide_banner", "-i", inPath)
-	hideConsoleWindow(probeCmd)
-	probeOut, _ := probeCmd.CombinedOutput()
-	cancelProbe()
-
-	durationSec := 0.0
-	if m := ffmpegDurationPattern.FindSubmatch(probeOut); len(m) == 4 {
-		hh, _ := strconv.ParseFloat(string(m[1]), 64)
-		mm, _ := strconv.ParseFloat(string(m[2]), 64)
-		ss, _ := strconv.ParseFloat(string(m[3]), 64)
-		durationSec = hh*3600 + mm*60 + ss
-	}
-
-	scaleSide := targetSide
-	if scaleSide <= 0 || scaleSide > defaultModelImageSide {
-		scaleSide = 1280
-	}
-	scaleFilter := fmt.Sprintf("scale='min(%d,iw)':-2", scaleSide)
-
-	var frameFiles []string
-	var frameLabels []string
-
-	// For 5-60s clips, try scene-change detection first; fall back to adaptive uniform timestamps if fewer than 3 frames match.
-	if durationSec > 5 && durationSec <= 60 {
-		sceneCtx, cancelScene := context.WithTimeout(ctx, 20*time.Second)
-		scenePattern := filepath.Join(tmpDir, "scene_%02d.jpg")
-		sceneCmd := exec.CommandContext(sceneCtx, ffmpegBin, "-hide_banner", "-loglevel", "error", "-y",
-			"-i", inPath,
-			"-vf", fmt.Sprintf("select='eq(n,0)+gt(scene,0.3)',%s", scaleFilter),
-			"-vsync", "vfr",
-			"-frames:v", strconv.Itoa(maxVideoExtractedFrame),
-			"-q:v", "4",
-			scenePattern,
-		)
-		hideConsoleWindow(sceneCmd)
-		_ = sceneCmd.Run()
-		cancelScene()
-		matches, _ := filepath.Glob(filepath.Join(tmpDir, "scene_*.jpg"))
-		sort.Strings(matches)
-		if len(matches) >= 3 {
-			frameFiles = matches
-			for i := range matches {
-				frameLabels = append(frameLabels, fmt.Sprintf("scene %d/%d", i+1, len(matches)))
-			}
-		}
-	}
-
-	if len(frameFiles) == 0 {
-		stamps := computeVideoTimestamps(durationSec)
-		for i, ts := range stamps {
-			outPath := filepath.Join(tmpDir, fmt.Sprintf("frame_%02d.jpg", i))
-			fCtx, fCancel := context.WithTimeout(ctx, 10*time.Second)
-			cmd := exec.CommandContext(fCtx, ffmpegBin, "-hide_banner", "-loglevel", "error", "-y",
-				"-ss", fmt.Sprintf("%.2f", ts),
-				"-i", inPath,
-				"-frames:v", "1",
-				"-vf", scaleFilter,
-				"-q:v", "4",
-				outPath,
-			)
-			hideConsoleWindow(cmd)
-			err := cmd.Run()
-			fCancel()
-			if err == nil {
-				if info, statErr := os.Stat(outPath); statErr == nil && info.Size() > 0 {
-					frameFiles = append(frameFiles, outPath)
-					frameLabels = append(frameLabels, fmt.Sprintf("t=%.1fs", ts))
-				}
-			}
-		}
-	}
-
-	if len(frameFiles) == 0 {
-		return []provider.Part{{
-			Kind: provider.PartText,
-			Text: fmt.Sprintf("[Video attachment %s: ffmpeg could not decode frames]", cleanName),
-		}}
-	}
-
-	perFrameBudget := hardCeilingImageBytes
-	parts := []provider.Part{{
-		Kind: provider.PartText,
-		Text: fmt.Sprintf("[Attached video: %s · duration %.1fs · %d keyframes extracted]", cleanName, durationSec, len(frameFiles)),
-	}}
-	for i, fpath := range frameFiles {
-		rawFrame, rErr := os.ReadFile(fpath)
-		if rErr != nil || len(rawFrame) == 0 {
-			continue
-		}
-		normMime, normBytes, normURL := normalizeModelImageWithBudget("image/jpeg", rawFrame, "data:image/jpeg;base64,"+base64.StdEncoding.EncodeToString(rawFrame), scaleSide, perFrameBudget)
-		parts = append(parts,
-			provider.Part{Kind: provider.PartText, Text: fmt.Sprintf("[%s frame %d/%d · %s]", cleanName, i+1, len(frameFiles), frameLabels[i])},
-			provider.Part{Kind: provider.PartImage, Image: &provider.ImagePart{DataURL: normURL, MimeType: normMime, Data: normBytes}},
-		)
-	}
-	return parts
-}
-
-// downscaleImageNearestOrBilinear proportionally shrinks src so neither width nor height exceeds maxSide using pure-Go bilinear sampling.
-// downscaleImageNearestOrBilinear 使用纯 Go 双线性采样按比例缩放超大图片，确保宽高均不超过 maxSide。
-func downscaleImageNearestOrBilinear(src image.Image, maxSide int) image.Image {
-	b := src.Bounds()
-	sw, sh := b.Dx(), b.Dy()
-	if sw <= 0 || sh <= 0 || (sw <= maxSide && sh <= maxSide) {
-		return src
-	}
-	var dw, dh int
-	if sw >= sh {
-		dw = maxSide
-		dh = max(1, (sh*maxSide)/sw)
-	} else {
-		dh = maxSide
-		dw = max(1, (sw*maxSide)/sh)
-	}
-	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
-	for y := 0; y < dh; y++ {
-		sy := b.Min.Y + (y*sh)/dh
-		for x := 0; x < dw; x++ {
-			sx := b.Min.X + (x*sw)/dw
-			dst.Set(x, y, src.At(sx, sy))
-		}
-	}
-	return dst
 }
 
 // openValidated validates sidStr and opens the corresponding Session handle from core/session.Manager.

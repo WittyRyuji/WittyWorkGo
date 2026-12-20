@@ -166,6 +166,7 @@ export type ChatMessageBlock =
 
 export interface ChatMessage {
   id: string;
+  turnSeq?: number;
   role: "user" | "assistant";
   authorName: string;
   modelName?: string;
@@ -219,6 +220,10 @@ export interface TokenBreakdown {
 export interface SessionUsage extends TokenBreakdown {
   byModel: Record<string, number>;
   modelDetails: Record<string, TokenBreakdown>;
+  subInput?: number;
+  subOutput?: number;
+  subCached?: number;
+  subCacheWrite?: number | null;
 }
 
 export interface SessionSpeed {
@@ -237,6 +242,9 @@ export interface SessionRecord {
   pinned?: boolean;
   archived?: boolean;
   turnCount?: number;
+  hasMoreHistory?: boolean;
+  oldestTurnSeq?: number;
+  loadingOlderHistory?: boolean;
   model: string;
   effort: string;
   permissionMode: PermissionMode;
@@ -268,6 +276,7 @@ export interface WorkspaceFile {
   removed: number;
   content: string;
   originalContent: string;
+  savedContent?: string;
   hash?: string;
   encoding?: string;
   hasBom?: boolean;
@@ -311,8 +320,11 @@ export interface AgentSeat {
   activity: string;
   model: string;
   tokensUsed?: number;
+  usage?: { input: number; output: number; cacheRead: number };
   brief?: string;
   conversationId?: string;
+  activeCallId?: string;
+  stepCount?: number;
   steps?: AgentTraceStep[];
   pack: AAFPack;
 }

@@ -439,11 +439,11 @@ export function SessionsTab({
       </SettingRow>
 
       <SettingRow
-        label={lang === "zh-CN" ? "自动压缩上下文 (P4+)" : "Auto-Compact Context (P4+)"}
+        label={lang === "zh-CN" ? "自动压缩上下文" : "Auto-Compact Context"}
         hint={
           lang === "zh-CN"
-            ? "接近上下文上限时生成摘要，完整胶囊分片保留在本地。（配置已落盘，P4 运行时自动接管）"
-            : "Summarizes near window cap while preserving complete JSONL capsule shards (saved now, enforced in P4+)."
+            ? "接近上下文窗口上限时由目标模型生成摘要，完整胶囊分片保留在本地。"
+            : "Summarizes older context near the window cap while preserving complete JSONL capsule shards locally."
         }
       >
         <ToggleSwitch
@@ -515,11 +515,11 @@ export function SessionsTab({
 
       {/* #25 Max Steps per Turn: Default OFF, gated by aligned ToggleSwitch + uniform --bg-card-soft Stepper */}
       <SettingRow
-        label={lang === "zh-CN" ? "单轮步数上限" : "Max Steps per Turn"}
+        label={lang === "zh-CN" ? "单轮步数上限 (P4+)" : "Max Steps per Turn (P4+)"}
         hint={
           lang === "zh-CN"
-            ? "默认关闭；开启后限制单轮最多请求模型的次数。"
-            : "Disabled by default; enable to cap maximum model iterations per turn."
+            ? "默认关闭；配置已落盘，将在 Phase 4 本地工具循环上线后限制单轮最大迭代次数。"
+            : "Disabled by default; saved now and enforced once the Phase 4 local tool harness loop is active."
         }
       >
         <div className="flex items-center gap-3">
@@ -541,8 +541,12 @@ export function SessionsTab({
       </SettingRow>
 
       <SettingRow
-        label={lang === "zh-CN" ? "同时打开会话上限" : "Max Open Sessions"}
-        hint={lang === "zh-CN" ? "超出时自动折叠最久未用会话，记录仍保留。" : "Auto-closes least recently used idle tabs (1–16)."}
+        label={lang === "zh-CN" ? "同时打开会话上限 (P4+)" : "Max Open Sessions (P4+)"}
+        hint={
+          lang === "zh-CN"
+            ? "配置已落盘，后续阶段自动折叠超出上限的最久未用会话标签。"
+            : "Saved now; auto-collapses least recently used idle tabs in Phase 4+ (1–16)."
+        }
       >
         <Stepper
           value={prefs.maxOpenSessions}
@@ -552,7 +556,7 @@ export function SessionsTab({
         />
       </SettingRow>
 
-      <SectionHeading>{lang === "zh-CN" ? "重连设置" : "Auto-Reconnect"}</SectionHeading>
+      <SectionHeading>{lang === "zh-CN" ? "重连设置 (P4+)" : "Auto-Reconnect (P4+)"}</SectionHeading>
 
       <SettingRow
         label={lang === "zh-CN" ? "重连间隔（秒）" : "Reconnect Interval (seconds)"}

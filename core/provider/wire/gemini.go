@@ -253,17 +253,22 @@ func DecodeGeminiSSE(
 	emit provider.EmitFunc,
 ) error {
 	em := provider.NewEmitter(origin, emit)
+	if err := em.MarkStarted(); err != nil {
+		return err
+	}
 	var responseID string
 	var stopReason string
 	var pendingReasonSig string
 	reasonOpen := false
+	reasonSeq := 0
+	activeReasonID := ""
 
 	for {
 		frame, err := reader.Next(ctx)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				if reasonOpen {
-					if sealErr := sealGeminiReason(em, origin, pendingReasonSig); sealErr != nil {
+					if sealErr := sealGeminiReason(em, activeReasonID, origin, pendingReasonSig); sealErr != nil {
 						return sealErr
 					}
 				}
@@ -314,12 +319,16 @@ func DecodeGeminiSSE(
 			}
 			for _, part := range cand.Content.Parts {
 				if part.Thought {
-					reasonOpen = true
+					if !reasonOpen {
+						activeReasonID = fmt.Sprintf("gem_rsn_%d", reasonSeq)
+						reasonSeq++
+						reasonOpen = true
+					}
 					if part.ThoughtSignature != "" {
 						pendingReasonSig = part.ThoughtSignature
 					}
 					if part.Text != "" {
-						if err := em.PushReasoning("gem_rsn", part.Text); err != nil {
+						if err := em.PushReasoning(activeReasonID, part.Text); err != nil {
 							return err
 						}
 					}
@@ -330,14 +339,17 @@ func DecodeGeminiSSE(
 					if part.ThoughtSignature != "" && pendingReasonSig == "" {
 						pendingReasonSig = part.ThoughtSignature
 					}
-					if err := sealGeminiReason(em, origin, pendingReasonSig); err != nil {
+					if err := sealGeminiReason(em, activeReasonID, origin, pendingReasonSig); err != nil {
 						return err
 					}
 					reasonOpen = false
+					activeReasonID = ""
 					pendingReasonSig = ""
 				} else if part.ThoughtSignature != "" && part.FunctionCall == nil {
-					// Capture thoughtSignature attached to non-thought text blocks when no prior thought part opened.
-					if err := sealGeminiReason(em, origin, part.ThoughtSignature); err != nil {
+					// Capture thoughtSignature attached to non-thought text blocks with a unique block ID.
+					sigID := fmt.Sprintf("gem_rsn_%d", reasonSeq)
+					reasonSeq++
+					if err := sealGeminiReason(em, sigID, origin, part.ThoughtSignature); err != nil {
 						return err
 					}
 				}
@@ -956,13 +968,13 @@ func parseGeminiUsage(promptTokens, cachedTokens, candidateTokens, thoughtTokens
 }
 
 // sealGeminiReason seals the open Gemini reasoning block with its captured ThoughtSignature if present.
-// sealGeminiReason 关闭活跃的 Gemini 思考块并挂载捕获到的 ThoughtSignature。
-func sealGeminiReason(em *provider.StreamEmitter, origin, signature string) error {
+// sealGeminiReason 关闭活跃的 Gemini 思考块并挂载捕获到的 ThoughtSignature（按独立块 ID 封存，防止多段签名被吞）。
+func sealGeminiReason(em *provider.StreamEmitter, blockID, origin, signature string) error {
 	var opaque *provider.ReasoningOpaque
 	if signature != "" {
 		opaque = &provider.ReasoningOpaque{Origin: origin, Signature: signature}
 	}
-	return em.SealReasoning("gem_rsn", opaque)
+	return em.SealReasoning(blockID, opaque)
 }
 
 //endregion -----------------------------------------------------------------

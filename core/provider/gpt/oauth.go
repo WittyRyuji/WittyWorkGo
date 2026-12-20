@@ -79,14 +79,15 @@ type signInResult struct {
 // signInSession manages one ephemeral loopback HTTP callback server during browser sign-in.
 // signInSession 管理单次浏览器登录过程中的一次性本地回调 HTTP 服务生命周期。
 type signInSession struct {
-	authURL     string
-	redirectURI string
-	state       string
-	nonce       string
-	verifier    string
-	hostID      string
-	server      *http.Server
-	doneCh      chan signInResult
+	authURL      string
+	redirectURI  string
+	initClientID string
+	state        string
+	nonce        string
+	verifier     string
+	hostID       string
+	server       *http.Server
+	doneCh       chan signInResult
 
 	once      sync.Once
 	cancelCtx context.CancelFunc
@@ -271,14 +272,15 @@ func startSignInSession(parentCtx context.Context, c *Client, hostID string, opt
 
 	sessCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), c.signInTTL)
 	sess := &signInSession{
-		authURL:     authURL,
-		redirectURI: redirectURI,
-		state:       state,
-		nonce:       nonce,
-		verifier:    verifier,
-		hostID:      hostID,
-		doneCh:      make(chan signInResult, 1),
-		cancelCtx:   cancel,
+		authURL:      authURL,
+		redirectURI:  redirectURI,
+		initClientID: authParams.ClientID,
+		state:        state,
+		nonce:        nonce,
+		verifier:     verifier,
+		hostID:       hostID,
+		doneCh:       make(chan signInResult, 1),
+		cancelCtx:    cancel,
 	}
 
 	mux := http.NewServeMux()
@@ -310,6 +312,14 @@ func startSignInSession(parentCtx context.Context, c *Client, hostID string, opt
 // handleCallback 校验回调 state、换取访问令牌、校验 ID Token 并持久化账号记录。
 func (s *signInSession) handleCallback(ctx context.Context, c *Client, w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	// Validate CSRF state FIRST so untrusted local probes cannot abort an active sign-in via forged ?error= callbacks.
+	gotState := q.Get("state")
+	if subtle.ConstantTimeCompare([]byte(gotState), []byte(s.state)) != 1 {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = fmt.Fprint(w, "state mismatch")
+		return
+	}
+
 	if errCode := strings.TrimSpace(q.Get("error")); errCode != "" {
 		desc := strings.TrimSpace(q.Get("error_description"))
 		msg := errCode
@@ -323,15 +333,11 @@ func (s *signInSession) handleCallback(ctx context.Context, c *Client, w http.Re
 		return
 	}
 
-	gotState := q.Get("state")
-	if subtle.ConstantTimeCompare([]byte(gotState), []byte(s.state)) != 1 {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = fmt.Fprint(w, "state mismatch")
-		return
-	}
-
 	code := strings.TrimSpace(q.Get("code"))
 	issuedClientID := strings.TrimSpace(q.Get("client_id"))
+	if issuedClientID == "" {
+		issuedClientID = strings.TrimSpace(s.initClientID)
+	}
 	if issuedClientID == "" {
 		if existing, ok := c.store.ActiveRecord(); ok {
 			issuedClientID = existing.ClientID

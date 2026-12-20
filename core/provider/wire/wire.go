@@ -14,6 +14,7 @@
 package wire
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -175,6 +176,25 @@ func nonEmptySchema(raw json.RawMessage) json.RawMessage {
 		return json.RawMessage(`{"type":"object","properties":{}}`)
 	}
 	return raw
+}
+
+// imagePartDataURL returns a ready-to-send data: URL from ImagePart, synthesizing base64 from raw Data when DataURL is empty.
+// imagePartDataURL 从 ImagePart 提取可直接传输的 data: URL；当 DataURL 为空但携带原始字节 Data 时自动按 MimeType 编码生成。
+func imagePartDataURL(img *provider.ImagePart) string {
+	if img == nil {
+		return ""
+	}
+	if u := strings.TrimSpace(img.DataURL); u != "" {
+		return u
+	}
+	if len(img.Data) == 0 {
+		return ""
+	}
+	mime := strings.TrimSpace(img.MimeType)
+	if mime == "" {
+		mime = "image/png"
+	}
+	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(img.Data)
 }
 
 //endregion -----------------------------------------------------------------

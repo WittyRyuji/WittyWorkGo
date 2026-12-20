@@ -421,4 +421,31 @@ func TestFetchLiveModelsRefreshesStaleTokenOn401(t *testing.T) {
 	}
 }
 
+// TestOAuthCallbackCSRFStateBeforeError verifies that a forged ?error= callback with a mismatched CSRF state returns HTTP 400 without aborting the active sign-in session.
+// TestOAuthCallbackCSRFStateBeforeError 验证伪造的 ?error= 回调在 state 不匹配时仅返回 400 且不会中止正在进行的登录会话。
+func TestOAuthCallbackCSRFStateBeforeError(t *testing.T) {
+	client := New(Config{
+		StoreDir: t.TempDir(),
+		HTTP:     provider.NewHTTPClient(provider.HTTPConfig{IdleTimeout: 5 * time.Second}),
+	})
+	sess := &signInSession{
+		state:        "expected_csrf_state_token",
+		initClientID: "issued_client_abc",
+		doneCh:       make(chan signInResult, 1),
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:1455/auth/callback?error=access_denied&state=wrong_state", nil)
+	rec := httptest.NewRecorder()
+	sess.handleCallback(context.Background(), client, rec, req)
+
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "state mismatch") {
+		t.Fatalf("forged error callback = (%d, %q), want (400, state mismatch)", rec.Code, rec.Body.String())
+	}
+	select {
+	case outcome := <-sess.doneCh:
+		t.Fatalf("forged callback with wrong state unexpectedly finished signInSession: %+v", outcome)
+	default:
+	}
+}
+
 //endregion -----------------------------------------------------------------

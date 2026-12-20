@@ -434,12 +434,12 @@ func TestLookupBuiltinSpecAndEnrich(t *testing.T) {
 
 	cache := NewCatalogCache(time.Minute)
 	cache.Set("api", []ModelInfo{enriched})
-	got, ok := cache.Get("api")
+	got, ok := cache.Lookup("api")
 	if !ok || len(got) != 1 || got[0].NativeID != "gemini-2.5-pro" {
 		t.Fatalf("unexpected cache hit: %+v ok=%v", got, ok)
 	}
 	cache.Invalidate("api")
-	if _, ok := cache.Get("api"); ok {
+	if _, ok := cache.Lookup("api"); ok {
 		t.Fatal("expected cache miss after Invalidate")
 	}
 }
@@ -915,6 +915,76 @@ func TestSecretBoxLegacyMigrationAndConcurrentInit(t *testing.T) {
 		}
 		if !bytes.Equal(boxes[i].masterKey[:], boxes[0].masterKey[:]) {
 			t.Fatalf("worker %d observed diverged master key", i)
+		}
+	}
+}
+
+// TestProxyFuncFromSetting verifies core.Settings.Proxy routing (direct, manual URL with loopback bypass, and system fallback).
+// TestProxyFuncFromSetting 验证 core.Settings.Proxy 代理路由支持直连、手动代理（自动绕过回环地址）及系统默认回退。
+func TestProxyFuncFromSetting(t *testing.T) {
+	remoteReq, _ := http.NewRequest(http.MethodGet, "https://api.openai.com/v1/models", nil)
+	localReq, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:18473/api/call", nil)
+
+	directFn := ProxyFuncFromSetting("none")
+	if u, err := directFn(remoteReq); err != nil || u != nil {
+		t.Fatalf("ProxyFuncFromSetting(none) = (%v, %v), want (nil, nil)", u, err)
+	}
+
+	manualFn := ProxyFuncFromSetting("127.0.0.1:7890")
+	if u, err := manualFn(remoteReq); err != nil || u == nil || u.String() != "http://127.0.0.1:7890" {
+		t.Fatalf("ProxyFuncFromSetting(manual) remote = (%v, %v), want http://127.0.0.1:7890", u, err)
+	}
+	if u, err := manualFn(localReq); err != nil || u != nil {
+		t.Fatalf("ProxyFuncFromSetting(manual) loopback = (%v, %v), want (nil, nil)", u, err)
+	}
+}
+
+// TestRPCClientReverseHandlerNullAndFalsyResults verifies JSON-RPC 2.0 compliance when reverse handlers return nil, false, or 0.
+// TestRPCClientReverseHandlerNullAndFalsyResults 验证反向 JSON-RPC 处理器返回 nil/false/0 时仍严格输出 "result" 字段而非省略。
+func TestRPCClientReverseHandlerNullAndFalsyResults(t *testing.T) {
+	peerR, clientW := io.Pipe()
+	clientR, peerW := io.Pipe()
+	defer func() {
+		_ = peerR.Close()
+		_ = peerW.Close()
+	}()
+
+	cli := NewRPCClient(clientR, clientW, func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+		switch method {
+		case "ret_nil":
+			return nil, nil
+		case "ret_false":
+			return false, nil
+		case "ret_zero":
+			return 0, nil
+		default:
+			return nil, &RPCError{Code: -32601, Message: "not found"}
+		}
+	}, nil)
+	defer func() { _ = cli.Close() }()
+
+	dec := json.NewDecoder(peerR)
+	cases := []struct {
+		id     int
+		method string
+		want   string
+	}{
+		{1, "ret_nil", "null"},
+		{2, "ret_false", "false"},
+		{3, "ret_zero", "0"},
+	}
+	for _, tc := range cases {
+		req := `{"jsonrpc":"2.0","id":` + string(rune('0'+tc.id)) + `,"method":"` + tc.method + `","params":{}}` + "\n"
+		if _, err := peerW.Write([]byte(req)); err != nil {
+			t.Fatalf("write %s: %v", tc.method, err)
+		}
+		var resp map[string]json.RawMessage
+		if err := dec.Decode(&resp); err != nil {
+			t.Fatalf("decode %s response: %v", tc.method, err)
+		}
+		rawRes, ok := resp["result"]
+		if !ok || strings.TrimSpace(string(rawRes)) != tc.want {
+			t.Fatalf("method %s response = %v, want explicit \"result\": %s", tc.method, resp, tc.want)
 		}
 	}
 }

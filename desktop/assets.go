@@ -63,7 +63,7 @@ func NewAssetHandler(local *core.DataLocal, distFS fs.FS) http.Handler {
 			return
 		}
 		if strings.HasPrefix(reqPath, aafPackURLPrefix) {
-			serveAAFPackAvatar(w, r, strings.TrimPrefix(reqPath, aafPackURLPrefix))
+			serveAAFPackAvatar(w, r, local, strings.TrimPrefix(reqPath, aafPackURLPrefix))
 			return
 		}
 
@@ -153,14 +153,29 @@ func isSafeWallpaperFilename(name string) bool {
 }
 
 // serveAAFPackAvatar streams a locally installed AAF pack's preview portrait from /aaf-pack/<packId>/avatar with strict confinement.
-// serveAAFPackAvatar 为 /aaf-pack/<packId>/avatar 路由安全返回本机已安装 AAF 形象包的预览头像，严防路径穿越。
-func serveAAFPackAvatar(w http.ResponseWriter, r *http.Request, rest string) {
+// serveAAFPackAvatar 为 /aaf-pack/<packId>/avatar 路由安全返回本机已安装 AAF 形象包的预览头像，自动兼容用户自定义的 AAF 目录并严防路径穿越。
+func serveAAFPackAvatar(w http.ResponseWriter, r *http.Request, local *core.DataLocal, rest string) {
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
 	if len(parts) != 2 || parts[1] != "avatar" {
 		http.NotFound(w, r)
 		return
 	}
-	target, ok := aaf.ResolveLocalPackAvatar(aaf.DefaultBaseDir(), parts[0])
+	baseDir := aaf.DefaultBaseDir()
+	if local != nil {
+		if enabled, mode, customPath := loadInitialAAFPrefs(local); enabled && strings.EqualFold(strings.TrimSpace(mode), "custom") && strings.TrimSpace(customPath) != "" {
+			cleaned := filepath.Clean(strings.TrimSpace(customPath))
+			if info, err := os.Stat(cleaned); err == nil && !info.IsDir() {
+				cleaned = filepath.Dir(cleaned)
+			} else if strings.EqualFold(filepath.Ext(cleaned), ".json") {
+				cleaned = filepath.Dir(cleaned)
+			}
+			baseDir = cleaned
+		}
+	}
+	target, ok := aaf.ResolveLocalPackAvatar(baseDir, parts[0])
+	if !ok && baseDir != aaf.DefaultBaseDir() {
+		target, ok = aaf.ResolveLocalPackAvatar(aaf.DefaultBaseDir(), parts[0])
+	}
 	if !ok {
 		http.NotFound(w, r)
 		return

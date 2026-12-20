@@ -579,6 +579,7 @@ export function Sidebar({
           {wsMenuOpen && (
             <div
               data-workspace-menu="true"
+              data-witty-overlay="true"
               className="mt-1.5 space-y-1.5 rounded-[9px] border p-2"
               style={{
                 background: "var(--bg-card)",
@@ -919,6 +920,7 @@ export function Sidebar({
 
               {sortMenuOpen && (
                 <div
+                  data-witty-overlay="true"
                   className="absolute top-6 right-0 z-40 w-36 rounded-[9px] border p-1"
                   style={{
                     background: "var(--bg-card)",
@@ -1123,6 +1125,7 @@ export function Sidebar({
         createPortal(
           <div
             ref={ctxRef}
+            data-witty-overlay="true"
             className="fixed z-[120] w-48 rounded-[9px] border p-1 shadow-lg"
             style={{
               left: Math.min(ctxMenu.x, (typeof window !== "undefined" ? window.innerWidth : 1600) - 208),
@@ -1200,6 +1203,7 @@ export function Sidebar({
         createPortal(
           <div
             ref={sessCtxRef}
+            data-witty-overlay="true"
             data-session-ctx-menu="true"
             className="fixed z-[120] w-56 rounded-[10px] border p-1.5 shadow-lg select-none"
             style={{

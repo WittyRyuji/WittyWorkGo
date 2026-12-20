@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { desktopApi, isLiveBackend } from "../../bridge/events";
 import type { LanguageCode, RuntimePreferences } from "../../bridge/types";
 import { SegControl, SettingRow, Stepper, ToggleSwitch } from "./shared";
 
@@ -56,6 +57,29 @@ export function StorageTab({ lang, prefs, onChangePrefs }: StorageTabProps) {
   const [hoveredStorageKey, setHoveredStorageKey] = useState<
     "history" | "dump" | "cache" | "index" | null
   >(null);
+  const [liveUsed, setLiveUsed] = useState<Record<"history" | "dump" | "cache" | "index", number> | null>(null);
+
+  useEffect(() => {
+    if (!isLiveBackend()) return;
+    let alive = true;
+    void desktopApi.settings
+      .storageStats()
+      .then((st) => {
+        if (!alive || !st) return;
+        setLiveUsed({
+          history: st.historyMiB,
+          dump: st.dumpMiB,
+          cache: st.cacheMiB,
+          index: st.indexMiB,
+        });
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const usedMiB = liveUsed ?? prefs.storageUsedMiB;
 
   const storageSum =
     prefs.storageShares.history +
@@ -64,14 +88,14 @@ export function StorageTab({ lang, prefs, onChangePrefs }: StorageTabProps) {
     prefs.storageShares.index;
 
   const totalUsedMiB =
-    prefs.storageUsedMiB.history +
-    prefs.storageUsedMiB.dump +
-    prefs.storageUsedMiB.cache +
-    prefs.storageUsedMiB.index;
+    usedMiB.history +
+    usedMiB.dump +
+    usedMiB.cache +
+    usedMiB.index;
 
   const storageWedges = useMemo(
-    () => buildStorageWedges(prefs.storageUsedMiB, totalUsedMiB, 64, 64, 52),
-    [prefs.storageUsedMiB, totalUsedMiB],
+    () => buildStorageWedges(usedMiB, totalUsedMiB, 64, 64, 52),
+    [usedMiB, totalUsedMiB],
   );
 
   return (
@@ -178,16 +202,16 @@ export function StorageTab({ lang, prefs, onChangePrefs }: StorageTabProps) {
           {(
             [
               ["history", lang === "zh-CN" ? "完整历史分片" : "Full History"],
-              ["dump", lang === "zh-CN" ? "转储与附件" : "Dumps & Blobs"],
+              ["dump", lang === "zh-CN" ? "诊断日志" : "Diagnostic Logs"],
               ["cache", lang === "zh-CN" ? "本地缓存" : "Cache"],
               ["index", lang === "zh-CN" ? "可重建索引" : "Rebuildable Index"],
             ] as const
           ).map(([k, label]) => {
             const isHovered = hoveredStorageKey === k;
-            const usedMiB = prefs.storageUsedMiB[k];
+            const bucketUsedMiB = usedMiB[k];
             const quotaGiB = (prefs.storageMaxGiB * prefs.storageShares[k]) / 100;
             const quotaMiB = quotaGiB * 1024;
-            const quotaPct = quotaMiB > 0 ? (usedMiB / quotaMiB) * 100 : 0;
+            const quotaPct = quotaMiB > 0 ? (bucketUsedMiB / quotaMiB) * 100 : 0;
             return (
               <div
                 key={k}
@@ -204,8 +228,8 @@ export function StorageTab({ lang, prefs, onChangePrefs }: StorageTabProps) {
                   </span>
                 </span>
                 <span className="font-code text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
-                  {formatMax2(usedMiB)} MiB / {formatMax2(quotaGiB)} GiB (
-                  {formatStoragePct(quotaPct, usedMiB)})
+                  {formatMax2(bucketUsedMiB)} MiB / {formatMax2(quotaGiB)} GiB (
+                  {formatStoragePct(quotaPct, bucketUsedMiB)})
                 </span>
               </div>
             );

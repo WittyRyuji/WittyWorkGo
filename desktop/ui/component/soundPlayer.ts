@@ -28,13 +28,21 @@ function resolvePlayableSoundSrc(kind: SoundKind, configured?: string): string {
   return DEFAULT_SOUND_MAP[kind];
 }
 
+let sharedAudioCtx: AudioContext | null = null;
+
 function playFallbackSynth(kind: SoundKind): void {
   try {
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
+      sharedAudioCtx = new AudioCtx();
+    }
+    const ctx = sharedAudioCtx;
+    if (ctx.state === "suspended") {
+      void ctx.resume().catch(() => {});
+    }
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = "triangle";

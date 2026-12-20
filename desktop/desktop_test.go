@@ -24,6 +24,7 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"wittycode/core"
 	"wittycode/desktop/service"
 )
 
@@ -72,6 +73,10 @@ func (s *pickerTestWindowStub) ConfirmAction(context.Context, string, string) (b
 // RevealPath is a no-op in tests.
 // RevealPath 在单测中为空操作。
 func (s *pickerTestWindowStub) RevealPath(string) error { return nil }
+
+// OpenLocalPath is a no-op in tests.
+// OpenLocalPath 在单测中为空操作。
+func (s *pickerTestWindowStub) OpenLocalPath(string) error { return nil }
 
 // OpenURL is a no-op in tests.
 // OpenURL 在单测中为空操作。
@@ -362,6 +367,67 @@ func TestGUISingleInstanceMutex(t *testing.T) {
 		t.Fatalf("acquire after Release = (%v, %v, %v), want fresh handle", m3, dup3, err)
 	}
 	m3.Release()
+}
+
+// TestRollingFileLoggerAndCanonicalAuthGPTDir verifies sanitized <DataRoot>/log/{info,error}.YYYYMMDD.0000.log writes
+// and canonical <DataRoot>/auth/gpt/ path resolution under modern auth/ roots.
+// TestRollingFileLoggerAndCanonicalAuthGPTDir 验证 <DataRoot>/log/ 分级滚动日志脱敏落盘以及新版 auth/ 下 ChatGPT 凭据严格落入 auth/gpt/。
+func TestRollingFileLoggerAndCanonicalAuthGPTDir(t *testing.T) {
+	root := t.TempDir()
+	local, err := core.NewDataLocal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.EnsureBaseDirs(); err != nil {
+		t.Fatal(err)
+	}
+
+	logger := newRollingFileLogger(local)
+	defer func() { _ = logger.Close() }()
+	// Verify bestEffortLogWriter still writes to rollingFileLogger even when mirror (e.g. -H=windowsgui os.Stderr) fails.
+	w := newBestEffortLogWriter(logger, failingWriter{})
+	_, _ = w.Write([]byte("startup ok Authorization: Bearer secret_token_123456\n"))
+	_, _ = w.Write([]byte("lint complete: 0 errors, err: nil token=devsecret123456 github_pat_11AABBCCDDEEFFGGHHIIJJKK\n"))
+	_, _ = w.Write([]byte("provider error: sk-1234567890abcdef failed\n"))
+	logger.RecordPanic("boom panic", []byte("goroutine 1 [running]:\nmain.go:1"))
+	logger.RecordPanic(4049, []byte("goroutine 2 [running]:\nmain.go:2"))
+
+	infoFiles, _ := filepath.Glob(filepath.Join(local.LogDir(), "info.*.log"))
+	errFiles, _ := filepath.Glob(filepath.Join(local.LogDir(), "error.*.log"))
+	if len(infoFiles) == 0 || len(errFiles) == 0 {
+		t.Fatalf("expected both info and error rolling logs under %s, got info=%v err=%v", local.LogDir(), infoFiles, errFiles)
+	}
+	infoBody, _ := os.ReadFile(infoFiles[0])
+	errBody, _ := os.ReadFile(errFiles[0])
+	if strings.Contains(string(infoBody), "secret_token_123456") ||
+		strings.Contains(string(infoBody), "devsecret123456") ||
+		strings.Contains(string(infoBody), "github_pat_11AABBCCDDEEFFGGHHIIJJKK") ||
+		strings.Contains(string(errBody), "sk-1234567890abcdef") {
+		t.Fatalf("secret leaked into rolling logs: info=%q err=%q", string(infoBody), string(errBody))
+	}
+	if strings.Contains(string(errBody), "lint complete") {
+		t.Fatalf("benign '0 errors / err: nil' line must not duplicate into error log: %q", string(errBody))
+	}
+	if !strings.Contains(string(errBody), "FATAL PANIC: boom panic") || !strings.Contains(string(errBody), "FATAL PANIC: 4049") {
+		t.Fatalf("expected RecordPanic string and non-string output in error log: %q", string(errBody))
+	}
+	if !strings.Contains(string(infoBody), "[REDACTED]") || !strings.Contains(string(errBody), "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] markers in logs: info=%q err=%q", string(infoBody), string(errBody))
+	}
+
+	if got := resolveGPTStoreDir(local, local.AuthDir()); got != local.AuthGPTDir() {
+		t.Fatalf("resolveGPTStoreDir(auth) = %q, want canonical %q", got, local.AuthGPTDir())
+	}
+}
+
+// failingWriter simulates an invalid Windows GUI stderr handle returning an error on every Write.
+// failingWriter 模拟 Windows -H=windowsgui 无控制台模式下每次写入都报错的无效 stderr 句柄。
+type failingWriter struct{}
+
+// Write always fails to prove bestEffortLogWriter never short-circuits primary file logging.
+// Write 始终返回错误，用于验证 bestEffortLogWriter 绝不因次级输出失败而短路主日志文件写入。
+func (failingWriter) Write([]byte) (int, error) {
+	return 0, os.ErrInvalid
 }
 
 //endregion -----------------------------------------------------------------

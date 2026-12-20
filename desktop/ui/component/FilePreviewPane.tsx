@@ -18,10 +18,9 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { marked } from "marked";
-import JSZip from "jszip";
-import { parseAsync, renderDocument, type HElement } from "docx-preview";
-import { read as readXlsx, utils as xlsxUtils, type WorkBook } from "xlsx";
-import type { BinaryFileDTO } from "../bridge/client";
+import type { HElement } from "docx-preview";
+import type { WorkBook, XLSX$Utils } from "xlsx";
+import { desktopApi, type BinaryFileDTO } from "../bridge/client";
 import type { ChatAttachment, LanguageCode, PreviewFileKind, WorkspaceFile } from "../bridge/types";
 import { HighlightedSource } from "./CodeBlock";
 import { handleSafeMarkdownClick, sanitizeMarkdownHtml } from "./sanitizeHtml";
@@ -130,7 +129,11 @@ function sanitizeWordTree(root: ParentNode): void {
         for (const rule of Array.from(sheet.cssRules)) {
           if (rule instanceof CSSStyleRule && !/\\|:host/i.test(rule.selectorText)) {
             for (const prop of Array.from(rule.style)) {
-              if (!safeCssValue(rule.style.getPropertyValue(prop))) {
+              const propVal = rule.style.getPropertyValue(prop);
+              if (
+                !safeCssValue(propVal) ||
+                (prop.toLowerCase() === "position" && /^\s*(?:fixed|sticky)\b/i.test(propVal))
+              ) {
                 rule.style.removeProperty(prop);
               }
             }
@@ -161,7 +164,11 @@ function sanitizeWordTree(root: ParentNode): void {
         }
       } else if (name === "style" && (el instanceof HTMLElement || el instanceof SVGElement)) {
         for (const prop of Array.from(el.style)) {
-          if (!safeCssValue(el.style.getPropertyValue(prop))) {
+          const propVal = el.style.getPropertyValue(prop);
+          if (
+            !safeCssValue(propVal) ||
+            (prop.toLowerCase() === "position" && /^\s*(?:fixed|sticky)\b/i.test(propVal))
+          ) {
             el.style.removeProperty(prop);
           }
         }
@@ -213,6 +220,7 @@ async function parseDocxBytes(bytes: Uint8Array): Promise<DocumentFragment> {
     experimental: false,
     h,
   };
+  const { parseAsync, renderDocument } = await import("docx-preview");
   const parsed = await parseAsync(bytes, opts);
   const frag = inert.createDocumentFragment();
   frag.append(...(await renderDocument(parsed, opts)));
@@ -222,7 +230,11 @@ async function parseDocxBytes(bytes: Uint8Array): Promise<DocumentFragment> {
 
 // ---- Excel / CSV Workbook Slicer ------------------------------------------
 
+let cachedXlsxUtils: XLSX$Utils | null = null;
+
 function sliceWorkbookSheet(book: WorkBook, sheetName: string, page: number) {
+  const xlsxUtils = cachedXlsxUtils;
+  if (!xlsxUtils) return null;
   const sheet = book.Sheets[sheetName];
   const ref = sheet?.["!ref"];
   if (!sheet || !ref) return null;
@@ -338,6 +350,7 @@ function parseSlideParagraphs(body: Element | undefined): SlideParagraph[] {
 }
 
 async function parsePptxBytes(bytes: Uint8Array): Promise<ParsedSlide[]> {
+  const { default: JSZip } = await import("jszip");
   const zip = await JSZip.loadAsync(bytes);
   const parser = new DOMParser();
   const readXml = async (path: string): Promise<Element | undefined> => {
@@ -446,6 +459,26 @@ function WordShadowViewer({ fragment }: { fragment: DocumentFragment }) {
       .ww-docx-wrapper a[href] { color: #1a73e8; text-decoration: underline; cursor: pointer; }
     `;
     shadow.replaceChildren(fragment.cloneNode(true), style);
+    const onShadowClick = (e: Event) => {
+      const target = e.target as HTMLElement | null;
+      const anchor = target?.closest?.("a[href]") as HTMLAnchorElement | null;
+      if (!anchor) return;
+      const href = (anchor.getAttribute("href") ?? "").trim();
+      e.preventDefault();
+      e.stopPropagation();
+      if (!href) return;
+      if (href.startsWith("#")) {
+        const anchorId = href.slice(1);
+        if (anchorId) {
+          shadow.getElementById(anchorId)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+        return;
+      }
+      if (/^(?:https?:\/\/|mailto:)/i.test(href)) {
+        void desktopApi.window.openExternalURL(href).catch(() => {});
+      }
+    };
+    shadow.addEventListener("click", onShadowClick);
     const paper = shadow.querySelector<HTMLElement>(".ww-docx-wrapper");
     const fit = () => {
       if (!paper) return;
@@ -459,6 +492,7 @@ function WordShadowViewer({ fragment }: { fragment: DocumentFragment }) {
     const ro = new ResizeObserver(fit);
     ro.observe(box);
     return () => {
+      shadow.removeEventListener("click", onShadowClick);
       ro.disconnect();
       shadow.replaceChildren();
     };
@@ -466,7 +500,7 @@ function WordShadowViewer({ fragment }: { fragment: DocumentFragment }) {
 
   return (
     <div ref={scrollRef} className="select-text min-h-0 flex-1 overflow-auto p-2">
-      <div ref={hostRef} />
+      <div ref={hostRef} style={{ contain: "layout paint" }} />
     </div>
   );
 }
@@ -701,7 +735,8 @@ interface FilePreviewPaneProps {
   loading?: boolean;
   errorText?: string;
   onRetry?: () => void;
-  onSubmitMarkdownComments?: (filePath: string, formattedPrompt: string) => void;
+  onOpenLocalFile?: (pathOrAbs: string, highlightLines?: { start: number; end: number }) => void;
+  onSubmitMarkdownComments?: (filePath: string, formattedPrompt: string) => boolean | void;
 }
 
 export function FilePreviewPane({
@@ -716,6 +751,7 @@ export function FilePreviewPane({
   loading = false,
   errorText = "",
   onRetry,
+  onOpenLocalFile,
   onSubmitMarkdownComments,
 }: FilePreviewPaneProps) {
   const zh = lang === "zh-CN";
@@ -784,6 +820,8 @@ export function FilePreviewPane({
           const fragment = await parseDocxBytes(bytes);
           if (alive) setParsedOffice({ kind: "word", fragment });
         } else if (effectiveKind === "sheet") {
+          const { read: readXlsx, utils } = await import("xlsx");
+          cachedXlsxUtils = utils;
           const book = readXlsx(bytes, { type: "array", cellFormula: false, cellHTML: false, bookVBA: false });
           if (alive) setParsedOffice({ kind: "sheet", book });
         } else if (effectiveKind === "slides") {
@@ -868,7 +906,8 @@ export function FilePreviewPane({
       lines.push(`Comment: "${c.comment}"`);
       lines.push("");
     }
-    onSubmitMarkdownComments(filePath, lines.join("\n").trim());
+    const sent = onSubmitMarkdownComments(filePath, lines.join("\n").trim());
+    if (sent === false) return;
     setComments([]);
     setSelectionDraft(null);
   };
@@ -1042,7 +1081,7 @@ export function FilePreviewPane({
         ) : parsedOffice.kind === "word" ? (
           <WordShadowViewer fragment={parsedOffice.fragment} />
         ) : parsedOffice.kind === "sheet" ? (
-          <SheetTableViewer book={parsedOffice.book} lang={lang} />
+          <SheetTableViewer key={filePath} book={parsedOffice.book} lang={lang} />
         ) : (
           <SlidesViewer slides={parsedOffice.slides} lang={lang} />
         )
@@ -1100,7 +1139,7 @@ export function FilePreviewPane({
             ref={mdBodyRef}
             className="doc-prose select-text min-h-0 flex-1 overflow-y-auto px-4 py-3 text-[13px] [&_mark]:bg-amber-200/75 dark:[&_mark]:bg-amber-500/35"
             style={{ color: "var(--text-body)" }}
-            onClick={handleSafeMarkdownClick}
+            onClick={(e) => handleSafeMarkdownClick(e, onOpenLocalFile)}
             onMouseUp={handleMarkdownMouseUp}
             dangerouslySetInnerHTML={{ __html: markdownHtml }}
           />

@@ -1,10 +1,8 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { FileCode2, MessageSquare, Search, Settings, SunMoon, Zap } from "lucide-react";
 import type { LanguageCode, SessionRecord, WorkspaceFile } from "../bridge/types";
 import { t } from "../bridge/locale";
-
-export { SettingsModal } from "./SettingsModal";
 
 export function CommandPalette({
   open,
@@ -29,21 +27,24 @@ export function CommandPalette({
   onToggleMode: () => void;
   onOpenSettings: () => void;
 }) {
+  const zh = lang === "zh-CN";
   const [query, setQuery] = useState("");
+  const [selectedIdx, setSelectedIdx] = useState(0);
+  const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const q = query.trim().toLowerCase();
 
   const items = [
     {
       id: "act-mode",
-      label: "Toggle Standard / PRO Mode",
-      meta: "Mode",
+      label: zh ? "切换标准模式 / PRO 模式" : "Toggle Standard / PRO Mode",
+      meta: zh ? "模式" : "Mode",
       icon: <Zap className="h-3.5 w-3.5" />,
       run: () => onToggleMode(),
     },
     {
       id: "act-theme",
-      label: "Toggle Light / Dark Color Scheme",
-      meta: "Appearance",
+      label: zh ? "切换浅色 / 深色主题" : "Toggle Light / Dark Color Scheme",
+      meta: zh ? "外观" : "Appearance",
       icon: <SunMoon className="h-3.5 w-3.5" />,
       run: () => onToggleTheme(),
     },
@@ -54,26 +55,44 @@ export function CommandPalette({
       icon: <Settings className="h-3.5 w-3.5" />,
       run: () => onOpenSettings(),
     },
-    ...sessions.map((s) => ({
-      id: `sess-${s.id}`,
-      label: s.title,
-      meta: s.model,
-      icon: <MessageSquare className="h-3.5 w-3.5" />,
-      run: () => onSelectSession(s.id),
-    })),
-    ...files.map((f) => ({
-      id: `file-${f.path}`,
-      label: f.path,
-      meta: f.lang.toUpperCase(),
-      icon: <FileCode2 className="h-3.5 w-3.5" />,
-      run: () => onSelectFile(f.path),
-    })),
+    ...sessions
+      .filter((s) => !s.archived && s.id !== "draft-session")
+      .map((s) => ({
+        id: `sess-${s.id}`,
+        label: s.title,
+        meta: s.model,
+        icon: <MessageSquare className="h-3.5 w-3.5" />,
+        run: () => onSelectSession(s.id),
+      })),
+    ...files
+      .filter((f) => f.kind !== "folder")
+      .map((f) => ({
+        id: `file-${f.path}`,
+        label: f.path,
+        meta: f.lang.toUpperCase(),
+        icon: <FileCode2 className="h-3.5 w-3.5" />,
+        run: () => onSelectFile(f.path),
+      })),
   ].filter((item) => !q || item.label.toLowerCase().includes(q) || item.meta.toLowerCase().includes(q));
+
+  useEffect(() => {
+    setSelectedIdx(0);
+  }, [query, open]);
+
+  const clampedIdx = items.length > 0 ? Math.min(selectedIdx, items.length - 1) : 0;
+
+  useEffect(() => {
+    if (!open) return;
+    itemRefs.current[clampedIdx]?.scrollIntoView({ block: "nearest" });
+  }, [clampedIdx, open]);
 
   return (
     <AnimatePresence>
       {open && (
-        <div className="fixed inset-0 z-50 flex items-start justify-center pt-[14vh]">
+        <div
+          data-witty-overlay="true"
+          className="fixed inset-0 z-50 flex items-start justify-center pt-[14vh]"
+        >
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
@@ -104,6 +123,27 @@ export function CommandPalette({
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowDown" && items.length > 0) {
+                    e.preventDefault();
+                    setSelectedIdx((i) => (i + 1) % items.length);
+                  } else if (e.key === "ArrowUp" && items.length > 0) {
+                    e.preventDefault();
+                    setSelectedIdx((i) => (i - 1 + items.length) % items.length);
+                  } else if (e.key === "Enter" && items.length > 0 && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    const picked = items[clampedIdx];
+                    if (picked) {
+                      picked.run();
+                      setQuery("");
+                      onClose();
+                    }
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onClose();
+                  }
+                }}
                 placeholder={t(lang, "cmd.placeholder")}
                 className="w-full bg-transparent text-[13.5px] outline-none"
                 style={{ color: "var(--text-primary)" }}
@@ -116,23 +156,30 @@ export function CommandPalette({
                   {t(lang, "cmd.empty")}
                 </div>
               ) : (
-                items.map((item) => (
+                items.map((item, idx) => (
                   <button
                     key={item.id}
+                    ref={(el) => {
+                      itemRefs.current[idx] = el;
+                    }}
                     type="button"
+                    onMouseEnter={() => setSelectedIdx(idx)}
                     onClick={() => {
                       item.run();
                       setQuery("");
                       onClose();
                     }}
                     className="calm-ctl flex w-full cursor-pointer items-center justify-between rounded-[7px] px-3 py-2 text-left text-[12.5px]"
-                    style={{ color: "var(--text-primary)" }}
+                    style={{
+                      color: "var(--text-primary)",
+                      background: idx === clampedIdx ? "var(--bg-hover)" : "transparent",
+                    }}
                   >
-                    <span className="flex items-center gap-2.5">
+                    <span className="flex min-w-0 items-center gap-2.5">
                       <span style={{ color: "var(--text-secondary)" }}>{item.icon}</span>
-                      <span>{item.label}</span>
+                      <span className="truncate">{item.label}</span>
                     </span>
-                    <span className="font-code text-[11px]" style={{ color: "var(--text-faint)" }}>
+                    <span className="font-code ml-2 shrink-0 text-[11px]" style={{ color: "var(--text-faint)" }}>
                       {item.meta}
                     </span>
                   </button>

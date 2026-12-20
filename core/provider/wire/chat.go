@@ -240,6 +240,9 @@ func DecodeChatSSE(
 	emit provider.EmitFunc,
 ) error {
 	em := provider.NewEmitter(origin, emit)
+	if err := em.MarkStarted(); err != nil {
+		return err
+	}
 	var responseID string
 	var stopReason string
 	toolItems := make(map[int]string)
@@ -386,14 +389,14 @@ func encodeChatMessage(msg provider.Message, supportsImages bool) []chatMessage 
 			plainText.WriteString(p.Text)
 			textParts = append(textParts, chatContentPart{Type: "text", Text: p.Text})
 		case provider.PartImage:
-			if supportsImages && p.Image != nil && p.Image.DataURL != "" {
+			if dataURL := imagePartDataURL(p.Image); supportsImages && dataURL != "" {
 				if len(pendingToolResults) > 0 {
 					flushSegment()
 				}
 				hasImage = true
 				textParts = append(textParts, chatContentPart{
 					Type:     "image_url",
-					ImageURL: &chatImageURL{URL: p.Image.DataURL},
+					ImageURL: &chatImageURL{URL: dataURL},
 				})
 			}
 		case provider.PartReasoning:

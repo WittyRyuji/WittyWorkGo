@@ -14,8 +14,11 @@ import {
   mapGoSessionDetail,
   mergeDesktopPrefsFromGo,
   resolveProviderPersonaAvatar,
+  resolveSubAgentModelLabel,
+  settleRuntimeAgents,
   splitInlineThinkTags,
   summarizeActivitySteps,
+  upsertRuntimeSubAgentFromTool,
 } from "./mappers.ts";
 import { WITTY_KIND } from "./events.ts";
 import { sanitizeMarkdownHtml } from "../component/sanitizeHtml.ts";
@@ -1383,5 +1386,1051 @@ describe("bridge/activitySteps (grouped collapsible Steps UI)", () => {
     assert.equal(step?.title, "D:/WittyWorkGoTestProject/test.py");
     assert.equal(step?.input, undefined, "_title-only internal wrapper must not clutter displayed Input");
     assert.equal(step?.output, "print('ok')");
+  });
+
+  it("keeps applyDataWittyFrame 100% idempotent under React StrictMode double-invocation (P1-1)", () => {
+    const base = [
+      {
+        id: "s-strict",
+        title: "StrictMode",
+        project: "WittyWorkGo",
+        pinned: false,
+        archived: false,
+        turnCount: 0,
+        model: "gpt:gpt-5",
+        effort: "medium",
+        permissionMode: "auto",
+        runState: "working",
+        updatedAgo: "now",
+        updatedOrder: 0,
+        subtitle: "GPT-5",
+        contextPercent: 1,
+        contextUsedTokens: 0,
+        contextWindowTokens: 128000,
+        lastTps: 0,
+        contextTokensLabel: "0% · 0/128K",
+        usage: { input: 0, output: 0, cacheWrite: null, cacheRead: 0, byModel: {}, modelDetails: {} },
+        speed: { tokensPerSecond: 0, outputTokens: 0, modelSeconds: 0, firstTokenSeconds: null, generationTokensPerSecond: null },
+        messages: [],
+      },
+    ];
+    const now = Math.floor(Date.now() / 1000);
+    // Simulate React StrictMode invoking every state updater twice with identical (prev, env).
+    const strictStep = (prev, env) => {
+      const first = applyDataWittyFrame(prev, env, "");
+      const second = applyDataWittyFrame(prev, env, "");
+      assert.strictEqual(second, first, "StrictMode second call must return memoized result");
+      return second;
+    };
+    let s = strictStep(base, { seq: 1, ts: now, kind: WITTY_KIND.MODEL_STARTED, domain: 1, sid: "s-strict", payload: {} });
+    s = strictStep(s, { seq: 2, ts: now, kind: WITTY_KIND.MODEL_REASON_DELTA, domain: 1, sid: "s-strict", payload: { Text: "ThinkOnce" } });
+    s = strictStep(s, { seq: 3, ts: now, kind: WITTY_KIND.MODEL_TEXT_DELTA, domain: 1, sid: "s-strict", payload: { Text: "HelloWorld" } });
+    s = strictStep(s, { seq: 4, ts: now, kind: WITTY_KIND.SESSION_TURN_DONE, domain: 2, sid: "s-strict", payload: {} });
+
+    const msg = s[0].messages[0];
+    assert.equal(msg.content, "HelloWorld", "delta must never duplicate under StrictMode");
+    assert.equal(msg.blocks?.[0]?.steps?.[0]?.text, "ThinkOnce", "reason delta must never duplicate under StrictMode");
+    assert.equal(s[0].runState, "done");
+  });
+
+  it("never resurrects a stale Sending bubble across app restart when backend reports idle", () => {
+    const staleExisting = {
+      id: "s-stale",
+      title: "Restarted Session",
+      project: "WittyWorkGo",
+      pinned: false,
+      archived: false,
+      turnCount: 1,
+      model: "Fusion",
+      effort: "high",
+      permissionMode: "full",
+      runState: "idle",
+      updatedAgo: "5m",
+      updatedOrder: 0,
+      subtitle: "Fusion",
+      contextPercent: 45,
+      contextUsedTokens: 0,
+      contextWindowTokens: 128000,
+      lastTps: 0,
+      contextTokensLabel: "45%",
+      usage: { input: 0, output: 0, cacheWrite: null, cacheRead: 0, byModel: {}, modelDetails: {} },
+      speed: { tokensPerSecond: 0, outputTokens: 0, modelSeconds: 0, firstTokenSeconds: null, generationTokensPerSecond: null },
+      messages: [
+        {
+          id: "u-1700000000000",
+          role: "user",
+          authorName: "Ryuji",
+          timestamp: "05:36",
+          deliveryState: "sending",
+          backendConfirmed: false,
+          content: "重新完整review一次看看",
+        },
+      ],
+    };
+    const rec = mapGoSessionDetail(
+      {
+        catalog: {
+          id: "s-stale",
+          title: "Restarted Session",
+          modelId: "Fusion",
+          effort: "high",
+          permissionMode: "full",
+          runState: "idle",
+          turnCount: 1,
+          updatedAt: 1797716000,
+        },
+        window: {
+          hasMore: false,
+          turns: [
+            {
+              turnSeq: 1,
+              modelId: "acp:antigravity:gemini-4-carbon",
+              status: "completed",
+              createdAt: 1797715000,
+              userBlocks: [{ kind: "text", text: "previous turn" }],
+              assistantBlocks: [{ kind: "text", text: "done" }],
+            },
+          ],
+        },
+      },
+      new Map(),
+      "./image/iris_closeup.png",
+      staleExisting,
+      "full",
+    );
+    assert.equal(rec.runState, "idle");
+    assert.equal(rec.messages.length, 2, "stale Sending bubble must be discarded when backend is idle");
+    assert.ok(!rec.messages.some((m) => m.deliveryState === "sending"));
+  });
+
+  it("preserves full in-flight turn tail [u1, a1(streaming), u2(steeringPending)] across mid-turn Session.Open", () => {
+    const nowMs = Date.now();
+    const midTurnExisting = {
+      id: "s-steer",
+      title: "Steering Turn",
+      project: "WittyWorkGo",
+      pinned: false,
+      archived: false,
+      turnCount: 1,
+      model: "Fusion",
+      effort: "high",
+      permissionMode: "full",
+      runState: "working",
+      updatedAgo: "now",
+      updatedOrder: 0,
+      subtitle: "Fusion",
+      contextPercent: 10,
+      contextUsedTokens: 0,
+      contextWindowTokens: 128000,
+      lastTps: 0,
+      contextTokensLabel: "10%",
+      usage: { input: 0, output: 0, cacheWrite: null, cacheRead: 0, byModel: {}, modelDetails: {} },
+      speed: { tokensPerSecond: 0, outputTokens: 0, modelSeconds: 0, firstTokenSeconds: null, generationTokensPerSecond: null },
+      messages: [
+        { id: "u-prev", role: "user", authorName: "Ryuji", timestamp: "05:00", deliveryState: "delivered", content: "turn 1" },
+        { id: "a-prev", role: "assistant", authorName: "Iris", timestamp: "05:01", deliveryState: "delivered", content: "reply 1" },
+        { id: `u-${nowMs}`, role: "user", authorName: "Ryuji", timestamp: "05:10", deliveryState: "delivered", backendConfirmed: true, content: "u1 active prompt" },
+        { id: "stream-s-steer-10", role: "assistant", authorName: "Iris", timestamp: "05:10", deliveryState: "sending", streaming: true, content: "partial answer..." },
+        { id: `u-${nowMs + 500}`, role: "user", authorName: "Ryuji", timestamp: "05:11", deliveryState: "sending", steeringPending: true, content: "u2 steer follow-up" },
+      ],
+    };
+    const rec = mapGoSessionDetail(
+      {
+        catalog: {
+          id: "s-steer",
+          title: "Steering Turn",
+          modelId: "Fusion",
+          effort: "high",
+          permissionMode: "full",
+          runState: "running",
+          turnCount: 1,
+          updatedAt: Math.floor(nowMs / 1000),
+        },
+        window: {
+          hasMore: false,
+          turns: [
+            {
+              turnSeq: 1,
+              modelId: "acp:antigravity:gemini-4-carbon",
+              status: "completed",
+              createdAt: Math.floor(nowMs / 1000) - 60,
+              userBlocks: [{ kind: "text", text: "turn 1" }],
+              assistantBlocks: [{ kind: "text", text: "reply 1" }],
+            },
+          ],
+        },
+      },
+      new Map(),
+      "./image/iris_closeup.png",
+      midTurnExisting,
+      "full",
+    );
+    assert.equal(rec.messages.length, 5, "must preserve committed turn 1 + [u1, a1(streaming), u2(steeringPending)]");
+    assert.equal(rec.messages[2].content, "u1 active prompt");
+    assert.equal(rec.messages[3].content, "partial answer...");
+    assert.equal(rec.messages[4].content, "u2 steer follow-up");
+    assert.equal(rec.messages[4].steeringPending, true);
+  });
+
+  it("preserves initial text block ID when an inline <think> tag arrives mid-stream", () => {
+    const base = [
+      {
+        id: "s-inline-id",
+        title: "Inline Think ID",
+        project: "WittyWorkGo",
+        pinned: false,
+        archived: false,
+        turnCount: 0,
+        model: "gpt-5",
+        effort: "high",
+        permissionMode: "auto",
+        runState: "working",
+        updatedAgo: "now",
+        updatedOrder: 0,
+        subtitle: "GPT-5",
+        contextPercent: 1,
+        contextUsedTokens: 0,
+        contextWindowTokens: 128000,
+        lastTps: 0,
+        contextTokensLabel: "0%",
+        usage: { input: 0, output: 0, cacheWrite: null, cacheRead: 0, byModel: {}, modelDetails: {} },
+        speed: { tokensPerSecond: 0, outputTokens: 0, modelSeconds: 0, firstTokenSeconds: null, generationTokensPerSecond: null },
+        messages: [],
+      },
+    ];
+    const now = Math.floor(Date.now() / 1000);
+    let s = applyDataWittyFrame(base, { seq: 1, ts: now, kind: WITTY_KIND.MODEL_STARTED, domain: 1, sid: "s-inline-id", payload: {} }, "");
+    s = applyDataWittyFrame(s, { seq: 2, ts: now, kind: WITTY_KIND.MODEL_TEXT_DELTA, domain: 1, sid: "s-inline-id", payload: { Text: "Intro text " } }, "");
+    const firstIdBefore = s[0].messages[0].blocks[0].id;
+    s = applyDataWittyFrame(s, { seq: 3, ts: now, kind: WITTY_KIND.MODEL_TEXT_DELTA, domain: 1, sid: "s-inline-id", payload: { Text: "<think>checking</think>Final text" } }, "");
+    const blocksAfter = s[0].messages[0].blocks;
+    assert.equal(blocksAfter.length, 3);
+    assert.equal(blocksAfter[0].kind, "text");
+    assert.equal(blocksAfter[0].id, firstIdBefore, "initial text block ID must stay stable to avoid SmoothStreamingText unmount/replay");
+    assert.equal(blocksAfter[1].kind, "activity");
+    assert.equal(blocksAfter[2].kind, "text");
+    assert.equal(blocksAfter[2].content, "Final text");
+  });
+
+  it("hydrates hasMoreHistory/oldestTurnSeq and preserves previously loaded older pages across Session.Open", () => {
+    const baseDetail = {
+      catalog: {
+        id: "s-paged",
+        title: "Long Session",
+        modelId: "Fusion",
+        effort: "high",
+        permissionMode: "full",
+        runState: "idle",
+        turnCount: 39,
+        updatedAt: 1797717600,
+      },
+      window: {
+        hasMore: true,
+        oldestTurnSeq: 37,
+        turns: [
+          {
+            turnSeq: 37,
+            modelId: "acp:antigravity:gemini-4-carbon",
+            status: "completed",
+            createdAt: 1797717000,
+            userBlocks: [{ kind: "text", text: "turn 37 q" }],
+            assistantBlocks: [{ kind: "text", text: "turn 37 a" }],
+          },
+          {
+            turnSeq: 38,
+            modelId: "acp:antigravity:gemini-4-carbon",
+            status: "completed",
+            createdAt: 1797717300,
+            userBlocks: [{ kind: "text", text: "turn 38 q" }],
+            assistantBlocks: [{ kind: "text", text: "turn 38 a" }],
+          },
+        ],
+      },
+    };
+    const first = mapGoSessionDetail(baseDetail, new Map(), "./image/iris_closeup.png", undefined, "full");
+    assert.equal(first.hasMoreHistory, true);
+    assert.equal(first.oldestTurnSeq, 37);
+    assert.equal(first.messages.length, 4);
+
+    // Simulate user scrolling up and loading turn 36 ahead of turn 37.
+    const withOlder = {
+      ...first,
+      oldestTurnSeq: 36,
+      hasMoreHistory: true,
+      messages: [
+        { id: "s-paged-t36-u", role: "user", authorName: "Ryuji", timestamp: "05:00", content: "turn 36 q" },
+        { id: "s-paged-t36-a", role: "assistant", authorName: "Iris", timestamp: "05:01", content: "turn 36 a" },
+        ...first.messages,
+      ],
+    };
+    const refreshed = mapGoSessionDetail(baseDetail, new Map(), "./image/iris_closeup.png", withOlder, "full");
+    assert.equal(refreshed.messages.length, 6, "refreshing Session.Open must preserve already-loaded older turns");
+    assert.equal(refreshed.oldestTurnSeq, 36);
+    assert.equal(refreshed.hasMoreHistory, true);
+  });
+
+  it("never spawns ghost Team seats for manage_subagents/define_subagent and routes <convId>:call child steps into owning subagent", () => {
+    let agents = upsertRuntimeSubAgentFromTool(undefined, {
+      callId: "call_define_1",
+      rawName: "other",
+      rawTitle: "Run define_subagent",
+      rawInput: { Name: "readonly_auditor", Description: "auditor" },
+      rawOutput: "",
+      status: "done",
+      clock: "06:10",
+      fallbackModel: "acp:antigravity:gemini-4-carbon",
+    });
+    assert.equal(agents?.length ?? 0, 0, "define_subagent must never spawn a Team seat");
+
+    // Empty-input manage_subagents initial frame must never fall through and create a ghost seat.
+    agents = upsertRuntimeSubAgentFromTool(agents, {
+      callId: "call_manage_1",
+      rawName: "other",
+      rawTitle: "Run manage_subagents",
+      rawInput: "",
+      rawOutput: "",
+      status: "running",
+      clock: "06:10",
+      fallbackModel: "acp:antigravity:gemini-4-carbon",
+    });
+    assert.equal(agents?.length ?? 0, 0, "manage_subagents with empty input must never spawn a Team seat");
+
+    // Real invoke_subagent spawns exactly 1 seat with conversationId.
+    const convUuid = "488351eb-3458-494e-8726-ecca5feed082";
+    agents = upsertRuntimeSubAgentFromTool(agents, {
+      callId: "call_sub_1",
+      rawName: "other",
+      rawTitle: "Run invoke_subagent",
+      rawInput: { Role: "Backend Auditor", TypeName: "readonly_auditor", Model: "pro", Prompt: "Audit backend" },
+      rawOutput: JSON.stringify({ conversationId: convUuid }),
+      status: "done",
+      clock: "06:11",
+      fallbackModel: "acp:antigravity:gemini-4-carbon",
+    });
+    assert.equal(agents?.length, 1);
+    assert.equal(agents[0].name, "Backend Auditor");
+
+    // Child tool call "<convUuid>:call_read_1" attaches to Backend Auditor's trace instead of spawning another node.
+    agents = upsertRuntimeSubAgentFromTool(agents, {
+      callId: `${convUuid}:call_read_1`,
+      rawName: "read",
+      rawTitle: "File manager.go",
+      rawInput: { Path: "core/session/manager.go" },
+      rawOutput: "Showing lines 1-100",
+      status: "done",
+      clock: "06:12",
+      fallbackModel: "acp:antigravity:gemini-4-carbon",
+    });
+    assert.equal(agents?.length, 1, "child tool call must not spawn duplicate Team seat");
+    assert.ok(
+      agents[0].steps?.some((st) => st.label === "File manager.go"),
+      "child tool step must route into owning subagent Working Context trace",
+    );
+
+    // Follow-up manage_subagents(Action: list) must still keep exactly 1 seat.
+    agents = upsertRuntimeSubAgentFromTool(agents, {
+      callId: "call_manage_2",
+      rawName: "other",
+      rawTitle: "Run manage_subagents",
+      rawInput: { Action: "list" },
+      rawOutput: "",
+      status: "done",
+      clock: "06:13",
+      fallbackModel: "acp:antigravity:gemini-4-carbon",
+    });
+    assert.equal(agents?.length, 1);
+  });
+
+  it("stamps authoritative turnSeq on SESSION_TURN_DONE and avoids duplicating u1+a1 during Steer handoff", () => {
+    const base = [
+      {
+        id: "s-seq",
+        title: "TurnSeq Test",
+        project: "WittyWorkGo",
+        pinned: false,
+        archived: false,
+        turnCount: 39,
+        model: "gpt-5",
+        effort: "high",
+        permissionMode: "auto",
+        runState: "working",
+        updatedAgo: "now",
+        updatedOrder: 0,
+        subtitle: "GPT-5",
+        contextPercent: 10,
+        contextUsedTokens: 0,
+        contextWindowTokens: 128000,
+        lastTps: 0,
+        contextTokensLabel: "10%",
+        usage: { input: 0, output: 0, cacheWrite: null, cacheRead: 0, byModel: {}, modelDetails: {} },
+        speed: { tokensPerSecond: 0, outputTokens: 0, modelSeconds: 0, firstTokenSeconds: null, generationTokensPerSecond: null },
+        messages: [],
+      },
+    ];
+    const now = Math.floor(Date.now() / 1000);
+    let s = applyDataWittyFrame(base, { seq: 1, ts: now, kind: WITTY_KIND.SESSION_TURN_START, domain: 2, sid: "s-seq", payload: { TurnSeq: 40 } }, "");
+    s = applyDataWittyFrame(s, { seq: 2, ts: now, kind: WITTY_KIND.MODEL_TEXT_DELTA, domain: 1, sid: "s-seq", payload: { Text: "Turn 40 answer" } }, "");
+    s = applyDataWittyFrame(s, { seq: 3, ts: now, kind: WITTY_KIND.SESSION_TURN_DONE, domain: 2, sid: "s-seq", payload: { TurnSeq: 40 } }, "");
+    assert.equal(s[0].messages[0].turnSeq, 40, "SESSION_TURN_DONE must stamp authoritative TurnSeq for Branch");
+    assert.equal(s[0].turnCount, 40);
+  });
+
+  it("never duplicates a reused subagent seat across turns, auto-binds unbound ACP child UUIDs, and resolves tier model labels", () => {
+    // Turn 1: launch seat with an old callId and settle to idle.
+    let agents = upsertRuntimeSubAgentFromTool(undefined, {
+      callId: "call_t1_chat",
+      rawName: "other",
+      rawTitle: "Run invoke_subagent",
+      rawInput: {
+        Role: "Chat, Team & Bridge Auditor",
+        TypeName: "full_repo_auditor",
+        Model: "pro",
+        Prompt: "Audit old Chat & Bridge turn 1",
+      },
+      rawOutput: JSON.stringify({
+        conversationId: "aaaaaaaa-1111-2222-3333-444444444444",
+        usage: { inputTokens: 900, outputTokens: 200, cachedTokens: 100 },
+      }),
+      status: "done",
+      clock: "07:00",
+      fallbackModel: "acp:antigravity:gemini-4-carbon",
+    });
+    agents = settleRuntimeAgents(agents, "idle");
+    assert.equal(agents?.length, 1);
+    assert.equal(agents[0].status, "idle");
+
+    // Turn 2 frame 1: AGY launches same Role with new callId and EMPTY rawOutput -> reuses idle seat and resets stale turn 1 data.
+    agents = upsertRuntimeSubAgentFromTool(agents, {
+      callId: "call_t2_chat",
+      rawName: "other",
+      rawTitle: "Run invoke_subagent",
+      rawInput: {
+        Role: "Chat, Team & Bridge Auditor",
+        TypeName: "full_repo_auditor",
+        Model: "pro",
+        Prompt: "Audit desktop/ui/component/rightpanel/TeamPane.tsx and desktop/ui/bridge/personaCatalog.ts",
+      },
+      rawOutput: "",
+      status: "running",
+      clock: "07:05",
+      fallbackModel: "acp:antigravity:gemini-4-carbon",
+    });
+    assert.equal(agents?.length, 1, "reusing idle slot must keep exactly 1 seat");
+    assert.equal(agents[0].activeCallId, "call_t2_chat");
+    assert.equal(agents[0].conversationId, undefined, "stale turn 1 conversationId must be cleared on slot reuse");
+    assert.equal(agents[0].tokensUsed, 0, "stale turn 1 tokensUsed must be cleared on slot reuse");
+
+    // Turn 2 frame 2: tool_call_update(completed) for SAME call_t2_chat with empty rawInput/rawOutput MUST NOT duplicate the seat!
+    agents = upsertRuntimeSubAgentFromTool(agents, {
+      callId: "call_t2_chat",
+      rawName: "other",
+      rawTitle: "Run invoke_subagent",
+      rawInput: "",
+      rawOutput: "",
+      status: "done",
+      clock: "07:05",
+      fallbackModel: "acp:antigravity:gemini-4-carbon",
+    });
+    assert.equal(agents?.length, 1, "follow-up tool_call_update on reused slot must NEVER spawn a duplicate seat");
+    assert.equal(agents[0].name, "Chat, Team & Bridge Auditor");
+    assert.equal(agents[0].status, "running");
+
+    // Launch a second parallel subagent (Backend Core Auditor) with empty rawOutput.
+    agents = upsertRuntimeSubAgentFromTool(agents, {
+      callId: "call_t2_be",
+      rawName: "other",
+      rawTitle: "Run invoke_subagent",
+      rawInput: {
+        Role: "Backend Core Auditor",
+        TypeName: "full_repo_auditor",
+        Model: "pro",
+        Prompt: "Audit core/session/manager.go and core/capsule/window.go",
+      },
+      rawOutput: "",
+      status: "done",
+      clock: "07:05",
+      fallbackModel: "acp:antigravity:gemini-4-carbon",
+    });
+    assert.equal(agents?.length, 2);
+
+    // Emit unbound "<uuid>:call_..." child tool calls and verify path-clue auto-binding + accurate cumulative stepCount.
+    const uuidBe = "11111111-aaaa-bbbb-cccc-000000000001";
+    const uuidChat = "22222222-aaaa-bbbb-cccc-000000000002";
+    agents = upsertRuntimeSubAgentFromTool(agents, {
+      callId: `${uuidBe}:call_read_1`,
+      rawName: "read",
+      rawTitle: "File core/session/manager.go",
+      rawInput: { Path: "core/session/manager.go" },
+      rawOutput: "ok",
+      status: "done",
+      clock: "07:06",
+      fallbackModel: "acp:antigravity:gemini-4-carbon",
+    });
+    for (let i = 1; i <= 30; i++) {
+      agents = upsertRuntimeSubAgentFromTool(agents, {
+        callId: `${uuidChat}:call_read_${i}`,
+        rawName: "read",
+        rawTitle: `File desktop/ui/component/rightpanel/TeamPane.tsx`,
+        rawInput: { Path: "desktop/ui/component/rightpanel/TeamPane.tsx" },
+        rawOutput: "ok",
+        status: "done",
+        clock: "07:06",
+        fallbackModel: "acp:antigravity:gemini-4-carbon",
+      });
+    }
+    assert.equal(agents?.length, 2, "child tool calls must never create extra Team seats");
+    const chatSeat = agents.find((a) => a.name === "Chat, Team & Bridge Auditor");
+    const beSeat = agents.find((a) => a.name === "Backend Core Auditor");
+    assert.equal(beSeat?.conversationId, uuidBe, "backend UUID must auto-bind via manager.go path clue");
+    assert.equal(chatSeat?.conversationId, uuidChat, "chat UUID must auto-bind via TeamPane.tsx path clue");
+    assert.equal(chatSeat?.stepCount, 31, "stepCount must track cumulative steps beyond 24-item ring buffer");
+    assert.equal(chatSeat?.steps?.length, 24, "steps preview ring buffer stays bounded at 24");
+
+    // Verify sub-agent tier alias resolution against provider catalog.
+    const agyProviders = [
+      {
+        id: "acp-antigravity",
+        name: "Antigravity (ACP)",
+        kind: "acp",
+        status: "connected",
+        enabled: true,
+        models: [
+          { id: "acp:antigravity:gemini-4-carbon", label: "Gemini Carbon" },
+          { id: "acp:antigravity:gemini-4-neon", label: "Gemini Neon" },
+        ],
+      },
+      {
+        id: "api-google",
+        name: "Google Gemini",
+        kind: "byok",
+        status: "connected",
+        enabled: true,
+        models: [
+          { id: "api:google:gemini-2.5-pro", label: "Gemini 2.5 Pro" },
+          { id: "api:google:gemini-2.5-flash", label: "Gemini 2.5 Flash" },
+          { id: "api:google:gemini-2.5-flash-lite", label: "Gemini 2.5 Flash Lite" },
+        ],
+      },
+    ];
+    assert.equal(
+      resolveSubAgentModelLabel("pro", "acp:antigravity:gemini-4-carbon", agyProviders),
+      "Gemini Carbon · Pro",
+    );
+    assert.equal(
+      resolveSubAgentModelLabel("inherit", "acp:antigravity:gemini-4-carbon", agyProviders),
+      "Gemini Carbon",
+    );
+    assert.equal(
+      resolveSubAgentModelLabel("flash", "acp:antigravity:gemini-4-carbon", agyProviders),
+      "Gemini Flash",
+    );
+    assert.equal(
+      resolveSubAgentModelLabel("flash_lite", "acp:antigravity:gemini-4-carbon", agyProviders),
+      "Gemini Flash Lite",
+    );
+    assert.equal(
+      resolveSubAgentModelLabel("pro", "api:google:gemini-2.5-pro", agyProviders),
+      "Gemini 2.5 Pro",
+    );
+    assert.equal(
+      resolveSubAgentModelLabel("flash", "api:google:gemini-2.5-pro", agyProviders),
+      "Gemini 2.5 Flash",
+    );
+  });
+
+  it("rewrites file:/// anchors safely in sanitizeMarkdownHtml and enforces strict streamReducer/hydrator invariants", async () => {
+    const { Window } = await import("happy-dom");
+    const win = new Window();
+    const prevDoc = globalThis.document;
+    globalThis.document = win.document;
+    try {
+      const cleaned = sanitizeMarkdownHtml(
+        '<p><a href="file:///D:/WittyWorkGoTestProject/WittyWorkGo_Full_Repo_6D_Audit_2026-12-20.md#L10-L20">Audit</a> <a href="javascript:alert(1)">Bad</a> <a href="https://github.com/safe" data-local-href="file:///C:/secret.txt">Spoof</a></p>',
+      );
+      assert.match(cleaned, /data-local-href="file:\/\/\/D:\/WittyWorkGoTestProject\/WittyWorkGo_Full_Repo_6D_Audit_2026-12-20\.md#L10-L20"/);
+      assert.match(cleaned, /href="#local-file"/);
+      assert.doesNotMatch(cleaned, /javascript:/i);
+      assert.doesNotMatch(cleaned, /C:\/secret\.txt/, "untrusted raw data-local-href on https anchor must be stripped");
+    } finally {
+      globalThis.document = prevDoc;
+      await win.close();
+    }
+
+    // Stream reducer: MODEL_STARTED keeps turnSeq, MODEL_FINISHED keeps runState="working" & activeGoal & streaming
+    // without leaking archivedThoughts into visible content, MODEL_USAGE deduplicates cumulative frames,
+    // and "network interrupted" stays an error (never misclassified as user cancel).
+    const base = [
+      {
+        id: "s-p2",
+        title: "P2 Stream Test",
+        project: "",
+        model: "gpt:gpt-5",
+        effort: "medium",
+        permissionMode: "auto",
+        runState: "working",
+        activeGoal: { text: "Finish audit", updatedAt: "08:00" },
+        updatedAgo: "now",
+        updatedOrder: 0,
+        subtitle: "GPT-5",
+        contextPercent: 0,
+        contextUsedTokens: 0,
+        contextWindowTokens: 128000,
+        lastTps: 0,
+        contextTokensLabel: "0%",
+        usage: { input: 0, output: 0, cacheWrite: null, cacheRead: 0, byModel: {}, modelDetails: {} },
+        speed: { tokensPerSecond: 0, outputTokens: 0, modelSeconds: 0, firstTokenSeconds: null, generationTokensPerSecond: null },
+        messages: [],
+      },
+    ];
+    const now = Math.floor(Date.now() / 1000);
+    let s = applyDataWittyFrame(base, { seq: 1, ts: now, kind: WITTY_KIND.SESSION_TURN_START, domain: 2, sid: "s-p2", payload: { TurnSeq: 7 } }, "");
+    s = applyDataWittyFrame(s, { seq: 2, ts: now, kind: WITTY_KIND.MODEL_STARTED, domain: 1, sid: "s-p2", payload: { ModelID: "gpt:gpt-5" } }, "");
+    s = applyDataWittyFrame(s, { seq: 3, ts: now, kind: WITTY_KIND.MODEL_REASON_DELTA, domain: 1, sid: "s-p2", payload: { Text: "internal thought only" } }, "");
+    s = applyDataWittyFrame(s, { seq: 31, ts: now, kind: WITTY_KIND.MODEL_USAGE, domain: 1, sid: "s-p2", payload: { InputTokens: 500, OutputTokens: 100 } }, "");
+    s = applyDataWittyFrame(s, { seq: 32, ts: now, kind: WITTY_KIND.MODEL_USAGE, domain: 1, sid: "s-p2", payload: { InputTokens: 500, OutputTokens: 100 } }, "");
+    assert.equal(s[0].usage.input, 500, "duplicate MODEL_USAGE frame in same step must not double-count");
+    s = applyDataWittyFrame(s, { seq: 4, ts: now, kind: WITTY_KIND.MODEL_FINISHED, domain: 1, sid: "s-p2", payload: {} }, "");
+    assert.equal(s[0].runState, "working", "MODEL_FINISHED must keep runState=working until SESSION_TURN_DONE");
+    assert.equal(s[0].activeGoal?.text, "Finish audit", "MODEL_FINISHED must not clear activeGoal mid-turn");
+    assert.equal(s[0].messages[0].streaming, true, "MODEL_FINISHED must keep streaming=true until SESSION_TURN_DONE");
+    s = applyDataWittyFrame(s, { seq: 5, ts: now, kind: WITTY_KIND.SESSION_TURN_DONE, domain: 2, sid: "s-p2", payload: {} }, "");
+    assert.equal(s[0].runState, "done", "SESSION_TURN_DONE transitions runState to done");
+    assert.equal(s[0].messages[0].turnSeq, 7, "MODEL_STARTED must preserve SESSION_TURN_START turnSeq through SESSION_TURN_DONE");
+    assert.equal(s[0].messages[0].content, "", "archived internal thoughts must never leak into visible message content");
+
+    const errState = applyDataWittyFrame(
+      base,
+      { seq: 6, ts: now, kind: WITTY_KIND.SYSTEM_ERROR, domain: 0, sid: "s-p2", payload: { Message: "network interrupted by peer" } },
+      "",
+    );
+    assert.equal(errState[0].runState, "error", "network interrupted must remain error, never misclassified as user cancel");
+
+    // Hydrator: cumulative multi-turn ledger totals must NEVER inflate contextUsedTokens when per-turn ContextUsed is absent.
+    const hydrated = mapGoSessionDetail(
+      {
+        catalog: {
+          id: "s-ctx",
+          title: "Long Chat",
+          projectId: "",
+          modelId: "gpt:gpt-5",
+          effort: "medium",
+          permissionMode: "auto",
+          turnCount: 25,
+          createdAt: now,
+          updatedAt: now,
+        },
+        usage: { totalInput: 500000, totalOutput: 100000, totalCached: 0, totalCacheWrite: 0 },
+        window: { turns: [], hasMore: false, oldestTurnSeq: 0 },
+      },
+      new Map(),
+      "",
+    );
+    assert.equal(hydrated.contextUsedTokens, 0, "cumulative multi-turn ledger must not masquerade as current context occupancy");
+
+    // Round 4 P1 regressions: multi-step MODEL_USAGE across MODEL_FINISHED must accumulate step 2+ tokens
+    // even when step 2 has smaller output than step 1, and MODEL_FINISHED must preserve runState="asking".
+    const multiBase = [
+      {
+        ...base[0],
+        id: "s-multistep",
+        runState: "working",
+        usage: { input: 0, output: 0, cacheWrite: null, cacheRead: 0, byModel: {}, modelDetails: {} },
+        messages: [],
+      },
+    ];
+    let ms = applyDataWittyFrame(multiBase, { seq: 101, ts: now, kind: WITTY_KIND.SESSION_TURN_START, domain: 2, sid: "s-multistep", payload: { TurnSeq: 1 } }, "");
+    ms = applyDataWittyFrame(ms, { seq: 102, ts: now, kind: WITTY_KIND.MODEL_STARTED, domain: 1, sid: "s-multistep", payload: { ModelID: "gpt:gpt-5" } }, "");
+    ms = applyDataWittyFrame(ms, { seq: 103, ts: now, kind: WITTY_KIND.MODEL_USAGE, domain: 1, sid: "s-multistep", payload: { InputTokens: 1000, OutputTokens: 500 } }, "");
+    ms = applyDataWittyFrame(ms, { seq: 104, ts: now, kind: WITTY_KIND.MODEL_FINISHED, domain: 1, sid: "s-multistep", payload: {} }, "");
+    ms = applyDataWittyFrame(ms, { seq: 105, ts: now, kind: WITTY_KIND.MODEL_USAGE, domain: 1, sid: "s-multistep", payload: { InputTokens: 1200, OutputTokens: 120 } }, "");
+    assert.equal(ms[0].usage.input, 2200, "step 2 MODEL_USAGE after MODEL_FINISHED must accumulate input tokens");
+    assert.equal(ms[0].usage.output, 620, "step 2 smaller output tokens must not be swallowed by step 1 prevSeen");
+
+    const askingBase = [{ ...ms[0], runState: "asking" }];
+    const afterAskFinish = applyDataWittyFrame(askingBase, { seq: 106, ts: now, kind: WITTY_KIND.MODEL_FINISHED, domain: 1, sid: "s-multistep", payload: {} }, "");
+    assert.equal(afterAskFinish[0].runState, "asking", "MODEL_FINISHED arriving during asking must preserve asking state");
+  });
+
+  it("restores real subagent model, stepCount, usage, and SubModels ledger slices without inflating root contextUsedTokens", () => {
+    const now = Math.floor(Date.now() / 1000);
+    const rootModel = "acp:antigravity:gemini-4-carbon";
+    const subModel = "acp:antigravity:gemini-helium-tiered-xhigh";
+    const convId = "8777a859-b6cf-4807-8264-d62d92e173bd";
+
+    const liveBase = [
+      {
+        id: "s-subtel",
+        title: "Subagent Telemetry",
+        project: "",
+        model: rootModel,
+        effort: "high",
+        permissionMode: "full",
+        runState: "working",
+        updatedAgo: "now",
+        updatedOrder: 0,
+        subtitle: "Gemini 4 Carbon",
+        contextPercent: 0,
+        contextUsedTokens: 0,
+        contextWindowTokens: 1000000,
+        lastTps: 0,
+        contextTokensLabel: "0%",
+        usage: { input: 0, output: 0, cacheWrite: null, cacheRead: 0, byModel: {}, modelDetails: {} },
+        speed: { tokensPerSecond: 0, outputTokens: 0, modelSeconds: 0, firstTokenSeconds: null, generationTokensPerSecond: null },
+        messages: [],
+      },
+    ];
+
+    let s = applyDataWittyFrame(liveBase, { seq: 1, ts: now, kind: WITTY_KIND.SESSION_TURN_START, domain: 2, sid: "s-subtel", payload: { TurnSeq: 1 } }, "");
+    s = applyDataWittyFrame(s, { seq: 2, ts: now, kind: WITTY_KIND.MODEL_STARTED, domain: 1, sid: "s-subtel", payload: { ModelID: rootModel } }, "");
+    s = applyDataWittyFrame(
+      s,
+      {
+        seq: 3,
+        ts: now,
+        kind: WITTY_KIND.MODEL_TOOL_PROGRESS,
+        domain: 1,
+        sid: "s-subtel",
+        payload: {
+          CallID: "call-sub-1",
+          Name: "invoke_subagent",
+          Title: "Run invoke_subagent",
+          Status: "completed",
+          Input: { Role: "Backend Auditor", TypeName: "research", Model: "pro", Prompt: "Audit Go backend" },
+          Output: JSON.stringify({
+            conversationId: convId,
+            model: subModel,
+            stepCount: 16,
+            usage: { inputTokens: 492621, cachedTokens: 4256335, outputTokens: 39922, totalTokens: 4788878 },
+          }),
+        },
+      },
+      "",
+    );
+
+    const subSeat = s[0].runtimeAgents?.find((a) => a.conversationId === convId);
+    assert.ok(subSeat, "expected runtime subagent seat bound to conversationId");
+    assert.equal(subSeat.model, "Gemini Helium", `expected real subagent model label, got ${subSeat.model}`);
+    assert.equal(subSeat.stepCount, 16, "expected real transcript stepCount=16 on subagent seat");
+    assert.equal(subSeat.usage?.input, 492621);
+    assert.equal(subSeat.usage?.cacheRead, 4256335);
+    assert.equal(subSeat.usage?.output, 39922);
+
+    // Emit live MODEL_USAGE with SubModels twice (monotonic + final duplicate) -> no double-counting, root context stays isolated.
+    const usagePayload = {
+      InputTokens: 100000,
+      CachedTokens: 400000,
+      OutputTokens: 20000,
+      ContextUsed: 120000,
+      ContextWindow: 1000000,
+      subModels: {
+        [subModel]: { inputTokens: 492621, cachedTokens: 4256335, outputTokens: 39922 },
+      },
+    };
+    s = applyDataWittyFrame(s, { seq: 4, ts: now, kind: WITTY_KIND.MODEL_USAGE, domain: 1, sid: "s-subtel", payload: usagePayload }, "");
+    s = applyDataWittyFrame(s, { seq: 5, ts: now, kind: WITTY_KIND.MODEL_USAGE, domain: 1, sid: "s-subtel", payload: usagePayload }, "");
+
+    assert.equal(s[0].usage.input, 592621, "session total input = root + subagent (no double-count)");
+    assert.equal(s[0].usage.cacheRead, 4656335, "session total cacheRead = root + subagent");
+    assert.equal(s[0].usage.output, 59922, "session total output = root + subagent");
+    assert.equal(s[0].usage.byModel[rootModel], 520000, "byModel root slice matches L1 only");
+    assert.equal(s[0].usage.byModel[subModel], 4788878, "byModel subagent slice matches Helium subagent only");
+    assert.equal(s[0].contextUsedTokens, 120000, "root contextUsedTokens must stay isolated from SubModels");
+
+    // Verify historical hydration restores real subagent model, stepCount, usage, and SubModels ledger slices across restart.
+    const hydrated = mapGoSessionDetail(
+      {
+        catalog: {
+          id: "s-subtel-reopen",
+          title: "Reopened Subagent Session",
+          projectId: "",
+          modelId: rootModel,
+          effort: "high",
+          permissionMode: "full",
+          turnCount: 1,
+          createdAt: now,
+          updatedAt: now,
+        },
+        usage: {
+          totalInput: 592621,
+          totalOutput: 59922,
+          totalCached: 4656335,
+          totalCacheWrite: 0,
+          byModel: {
+            [rootModel]: { input: 100000, output: 20000, cached: 400000, cacheWrite: 0, hasCacheWrite: false },
+            [subModel]: { input: 492621, output: 39922, cached: 4256335, cacheWrite: 0, hasCacheWrite: false },
+          },
+        },
+        window: {
+          turns: [
+            {
+              turnSeq: 1,
+              modelId: rootModel,
+              effort: "high",
+              status: "completed",
+              createdAt: now,
+              usage: usagePayload,
+              userBlocks: [{ kind: "text", text: "audit repo" }],
+              assistantBlocks: [
+                {
+                  kind: "tool_call",
+                  callId: "call-sub-1",
+                  toolName: "invoke_subagent",
+                  text: JSON.stringify({ Role: "Backend Auditor", TypeName: "research", Model: "pro" }),
+                },
+                {
+                  kind: "tool_result",
+                  callId: "call-sub-1",
+                  toolName: "invoke_subagent",
+                  text: JSON.stringify({
+                    conversationId: convId,
+                    model: subModel,
+                    stepCount: 16,
+                    usage: { inputTokens: 492621, cachedTokens: 4256335, outputTokens: 39922, totalTokens: 4788878 },
+                  }),
+                },
+                { kind: "text", text: "Audit finished." },
+              ],
+            },
+          ],
+          hasMore: false,
+          oldestTurnSeq: 1,
+        },
+      },
+      new Map(),
+      "",
+    );
+    const reopenedSeat = hydrated.runtimeAgents?.find((a) => a.conversationId === convId);
+    assert.ok(reopenedSeat, "reopened session must restore subagent seat from Capsule tool_result");
+    assert.equal(reopenedSeat.model, "Gemini Helium", `reopened model=${reopenedSeat.model}`);
+    assert.equal(reopenedSeat.stepCount, 16);
+    assert.equal(reopenedSeat.usage?.input, 492621);
+    assert.equal(reopenedSeat.usage?.cacheRead, 4256335);
+    assert.equal(reopenedSeat.usage?.output, 39922);
+    assert.equal(hydrated.contextUsedTokens, 120000, "reopened contextUsedTokens stays root-only");
+    assert.equal(hydrated.usage.byModel[rootModel], 520000);
+    assert.equal(hydrated.usage.byModel[subModel], 4788878);
+    assert.equal(hydrated.usage.subInput, 492621, "reopened subInput falls back cleanly from turn subModels");
+    assert.equal(hydrated.usage.subCached, 4256335);
+    assert.equal(hydrated.usage.subOutput, 39922);
+  });
+
+  it("handles v6 estimate-to-exact cache split, ledger subInput accounting, send_message telemetry, and alias preservation", () => {
+    const rootModel = "acp:antigravity:gemini-4-carbon";
+    const subModel = "acp:antigravity:gemini-helium-tiered-xhigh";
+    const convA = "11111111-aaaa-bbbb-cccc-000000000001";
+    const convB = "22222222-aaaa-bbbb-cccc-000000000002";
+    const now = Date.now();
+    const liveBase = [
+      {
+        id: "s-v6",
+        title: "v6 Hardening",
+        project: "",
+        model: rootModel,
+        effort: "high",
+        permissionMode: "full",
+        runState: "working",
+        updatedAgo: "now",
+        updatedOrder: 0,
+        subtitle: "Gemini 4 Carbon",
+        contextPercent: 0,
+        contextUsedTokens: 0,
+        contextWindowTokens: 1000000,
+        lastTps: 0,
+        contextTokensLabel: "0%",
+        usage: { input: 0, output: 0, cacheWrite: null, cacheRead: 0, byModel: {}, modelDetails: {} },
+        speed: { tokensPerSecond: 0, outputTokens: 0, modelSeconds: 0, firstTokenSeconds: null, generationTokensPerSecond: null },
+        messages: [],
+      },
+    ];
+    let s = applyDataWittyFrame(
+      liveBase,
+      { seq: 1, ts: now, kind: WITTY_KIND.SESSION_TURN_START, domain: 2, sid: "s-v6", payload: { TurnSeq: 1 } },
+      "",
+    );
+    s = applyDataWittyFrame(
+      s,
+      { seq: 2, ts: now, kind: WITTY_KIND.MODEL_STARTED, domain: 1, sid: "s-v6", payload: { ModelID: rootModel } },
+      "",
+    );
+
+    // 1. P1-1 double-insurance: estimate frame (415,100 input, 0 cached) replaced by exact cache-split frame must converge without 2x inflation.
+    s = applyDataWittyFrame(
+      s,
+      {
+        seq: 3,
+        ts: now + 50,
+        kind: WITTY_KIND.MODEL_USAGE,
+        domain: 1,
+        sid: "s-v6",
+        payload: {
+          ModelID: rootModel,
+          Usage: { InputTokens: 415100, CachedTokens: 0, OutputTokens: 0, ContextUsed: 415100, ContextWindow: 1000000 },
+        },
+      },
+      "",
+    );
+    s = applyDataWittyFrame(
+      s,
+      {
+        seq: 4,
+        ts: now + 200,
+        kind: WITTY_KIND.MODEL_USAGE,
+        domain: 1,
+        sid: "s-v6",
+        payload: {
+          ModelID: rootModel,
+          Usage: {
+            InputTokens: 2257,
+            CachedTokens: 415061,
+            OutputTokens: 1505,
+            ContextUsed: 417318,
+            ContextWindow: 1000000,
+            subModels: {
+              [subModel]: { inputTokens: 10000, cachedTokens: 50000, outputTokens: 2000, cacheWriteTokens: 0 },
+            },
+          },
+        },
+      },
+      "",
+    );
+    assert.equal(s[0].usage.input, 12257, "estimate replaced cleanly: 2257 root + 10000 sub");
+    assert.equal(s[0].usage.cacheRead, 465061, "415061 root + 50000 sub");
+    assert.equal(s[0].usage.output, 3505, "1505 root + 2000 sub");
+    assert.equal(s[0].usage.cacheWrite, null, "subagent zero cacheWrite must not clobber unknown root null");
+    assert.equal(s[0].usage.subInput, 10000, "live subInput tracked for exact L1 Own subtraction");
+    assert.equal(s[0].usage.subCached, 50000);
+    assert.equal(s[0].usage.subOutput, 2000);
+    assert.equal(s[0].usage.byModel[rootModel], 418823, "root byModel converged to exact 418,823 (no 834K 2x inflation)");
+    assert.equal(s[0].usage.byModel[subModel], 62000);
+
+    // 1b. Ask-mode permission card increments stepIndex mid-turn -> subsequent cumulative ACP MODEL_USAGE must NOT double-count!
+    s = applyInteractionEvent(s, {
+      sid: "s-v6",
+      callId: "perm-1",
+      kind: "permission",
+      title: "Run go test",
+      detail: "Allow shell command?",
+      options: [{ id: "allow", label: "Allow" }],
+    });
+    s = applyDataWittyFrame(
+      s,
+      {
+        seq: 5,
+        ts: now + 350,
+        kind: WITTY_KIND.MODEL_USAGE,
+        domain: 1,
+        sid: "s-v6",
+        payload: {
+          ModelID: rootModel,
+          Usage: {
+            InputTokens: 2500,
+            CachedTokens: 415061,
+            OutputTokens: 1700,
+            ContextUsed: 417561,
+            ContextWindow: 1000000,
+          },
+        },
+      },
+      "",
+    );
+    assert.equal(s[0].usage.input, 12500, "Ask permission mid-turn must apply only +243 root delta (2500 + 10000 sub)");
+    assert.equal(s[0].usage.cacheRead, 465061, "Ask permission mid-turn must not double-count cached tokens");
+    assert.equal(s[0].usage.output, 3700, "Ask permission mid-turn must apply only +195 output delta");
+
+    // 2. P1-2 & P2-4: prefixed JSON output, concrete model preservation over "pro" alias, send_message telemetry, and distinct convId isolation.
+    let agents = upsertRuntimeSubAgentFromTool(undefined, {
+      callId: "call-a",
+      rawName: "invoke_subagent",
+      rawTitle: "Run invoke_subagent",
+      rawInput: { Role: "Backend Auditor", TypeName: "research", Model: "pro", Prompt: "Audit core" },
+      rawOutput: `Created the following subagent:\n{"conversationId":"${convA}","model":"${subModel}","stepCount":4,"usage":{"inputTokens":5000,"cachedTokens":20000,"outputTokens":500}}`,
+      status: "done",
+      clock: "10:00",
+      fallbackModel: rootModel,
+    });
+    assert.equal(agents?.length, 1);
+    assert.equal(agents[0].model, "Gemini Helium");
+
+    // Subsequent update carrying generic alias "pro" without reported model must NOT downgrade concrete model.
+    agents = upsertRuntimeSubAgentFromTool(agents, {
+      callId: "call-a",
+      rawName: "invoke_subagent",
+      rawTitle: "Run invoke_subagent",
+      rawInput: { Role: "Backend Auditor", Model: "pro" },
+      rawOutput: "",
+      status: "done",
+      clock: "10:01",
+      fallbackModel: rootModel,
+    });
+    assert.equal(agents[0].model, "Gemini Helium", "generic alias must not downgrade learned concrete model");
+
+    // 3. Telemetry model display normalization for ACP variant slugs (gemini-helium-tiered-xhigh, swe-2-1-medium) without stripping real -max names.
+    const acpProviders = [
+      {
+        id: "acp-antigravity",
+        name: "Antigravity (ACP)",
+        kind: "acp",
+        enabled: true,
+        status: "connected",
+        models: [{ id: "acp:antigravity:gemini-helium", label: "Gemini Helium" }],
+      },
+      {
+        id: "acp-devin",
+        name: "Devin (ACP)",
+        kind: "acp",
+        enabled: true,
+        status: "connected",
+        models: [{ id: "acp:devin:swe-2-1", label: "SWE-2.1" }],
+      },
+    ];
+    assert.equal(formatTelemetryModelName("acp:antigravity:gemini-helium-tiered-xhigh", acpProviders), "Gemini Helium");
+    assert.equal(formatTelemetryModelName("acp:antigravity:gemini-helium-tiered-xhigh", []), "Gemini Helium");
+    assert.equal(formatTelemetryModelName("gemini-helium-tiered-xhigh", []), "Gemini Helium");
+    assert.equal(formatTelemetryModelName("acp:devin:swe-2-1-medium", acpProviders), "SWE-2.1");
+    assert.equal(formatTelemetryModelName("acp:devin:swe-2-1-medium", []), "SWE-2.1");
+    assert.equal(formatTelemetryModelName("swe-2-1-medium", []), "SWE-2.1");
+    assert.equal(formatTelemetryModelName("qwen-max", []), "qwen-max", "must not strip legitimate -max model suffix");
+
+    // send_message updates existing seat's cumulative usage, stepCount, and terminal status.
+    agents = upsertRuntimeSubAgentFromTool(agents, {
+      callId: "call-send-a",
+      rawName: "send_message",
+      rawTitle: "Run send_message",
+      rawInput: { Recipient: convA, Message: "check edge case" },
+      rawOutput: JSON.stringify({
+        conversationId: convA,
+        model: subModel,
+        stepCount: 7,
+        status: "completed",
+        usage: { inputTokens: 8000, cachedTokens: 30000, outputTokens: 900 },
+      }),
+      status: "done",
+      clock: "10:02",
+      fallbackModel: rootModel,
+    });
+    assert.equal(agents[0].stepCount, 7);
+    assert.equal(agents[0].usage?.input, 8000);
+    assert.equal(agents[0].usage?.cacheRead, 30000);
+    assert.equal(agents[0].status, "idle");
+
+    // Distinct explicit conversationId convB with same Role name must NOT overwrite idle seat convA.
+    agents = upsertRuntimeSubAgentFromTool(agents, {
+      callId: "call-b",
+      rawName: "invoke_subagent",
+      rawTitle: "Run invoke_subagent",
+      rawInput: { Role: "Backend Auditor", TypeName: "research", Model: "pro", Prompt: "Second run" },
+      rawOutput: JSON.stringify({
+        conversationId: convB,
+        model: subModel,
+        stepCount: 2,
+        usage: { inputTokens: 1200, cachedTokens: 4000, outputTokens: 300 },
+      }),
+      status: "done",
+      clock: "10:05",
+      fallbackModel: rootModel,
+    });
+    assert.equal(agents?.length, 2, "explicitly distinct conversationId must keep its own seat");
+    assert.equal(agents.find((a) => a.conversationId === convA)?.usage?.input, 8000);
+    assert.equal(agents.find((a) => a.conversationId === convB)?.usage?.input, 1200);
   });
 });

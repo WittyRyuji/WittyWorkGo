@@ -76,14 +76,18 @@ type PendingTurnView struct {
 }
 
 // RetryOptions configures an in-place Retry of the session's current pending HotCache.
-// RetryOptions 配置原地重试当前未下沉失败/中断回合的参数（含去附件纯文本重试与模型覆盖）。
+// RetryOptions 配置原地重试当前未下沉失败/中断回合的参数（含去附件纯文本重试、模型覆盖与最新指令/压缩设置）。
 type RetryOptions struct {
-	StripAttachments bool
-	ModelID          string
-	SessionModelID   string
-	Effort           provider.Effort
-	OnInteract       provider.InteractFunc
-	Summarizer       capsule.Summarizer
+	StripAttachments    bool
+	ModelID             string
+	SessionModelID      string
+	Effort              provider.Effort
+	Instructions        string
+	HasInstructions     bool
+	AutoCompactDisabled bool
+	AutoCompactPercent  int
+	OnInteract          provider.InteractFunc
+	Summarizer          capsule.Summarizer
 }
 
 //endregion -----------------------------------------------------------------
@@ -310,27 +314,26 @@ func detectHasAttachments(userParts []provider.Part, plainText string) bool {
 }
 
 // appendBoundedString appends delta to dst without exceeding remaining bytes, trimming on a valid UTF-8 rune boundary.
-// appendBoundedString 在不超过 remaining 字节预算的前提下按 UTF-8 安全边界追加增量文本，返回实际写入字节数与是否触顶。
-func appendBoundedString(dst *strings.Builder, delta string, remaining int) (int, bool) {
+// Returns the exact appended chunk (including truncation marker when capped), byte count written, and capped flag.
+// appendBoundedString 在不超过 remaining 字节预算的前提下按 UTF-8 安全边界追加增量文本，返回实际追加片段、写入字节数与是否触顶。
+func appendBoundedString(dst *strings.Builder, delta string, remaining int) (string, int, bool) {
 	if delta == "" {
-		return 0, false
+		return "", 0, false
 	}
 	if remaining <= 0 {
-		return 0, true
+		return "", 0, true
 	}
 	if len(delta) <= remaining {
 		dst.WriteString(delta)
-		return len(delta), false
+		return delta, len(delta), false
 	}
 	cut := remaining
 	for cut > 0 && !utf8.RuneStart(delta[cut]) {
 		cut--
 	}
-	if cut > 0 {
-		dst.WriteString(delta[:cut])
-	}
-	dst.WriteString(hotCacheTruncatedMarker)
-	return cut + len(hotCacheTruncatedMarker), true
+	chunk := delta[:cut] + hotCacheTruncatedMarker
+	dst.WriteString(chunk)
+	return chunk, len(chunk), true
 }
 
 // hotCacheToTurnRecord converts a HotCache into a durable capsule.TurnRecord ready to sink into Capsule.

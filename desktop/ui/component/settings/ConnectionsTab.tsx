@@ -581,6 +581,34 @@ export function ConnectionsTab({
         </div>
       </div>
 
+      {(connTab === "connectors" || connTab === "plugin" || connTab === "hook") && (
+        <div
+          className="rounded-[9px] border px-3 py-2 text-[11.5px] leading-relaxed"
+          style={{
+            background: "var(--accent-tint)",
+            borderColor: "var(--border-active)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          <span className="font-semibold" style={{ color: "var(--accent-ink)" }}>
+            {connTab === "hook"
+              ? lang === "zh-CN"
+                ? "Phase 4 / 5 预览目录 · "
+                : "Phase 4 / 5 Preview Catalog · "
+              : lang === "zh-CN"
+                ? "Phase 4 预览目录 · "
+                : "Phase 4 Preview Catalog · "}
+          </span>
+          {connTab === "hook"
+            ? lang === "zh-CN"
+              ? "生命周期 Hook（含安全拦截规则）仅在此保存偏好，真实运行时拦截与触发将于 Phase 4/5（core/harness + core/safety）接入，当前不会拦截工具执行。"
+              : "Lifecycle hooks (including security interceptors) store preferences only; runtime execution and enforcement activate in Phase 4/5 (core/harness + core/safety)."
+            : lang === "zh-CN"
+              ? "第三方连接器与插件市场目录当前为 Phase 4 预览配置，真实工具链加载将于 Phase 4（core/harness）激活。"
+              : "Third-party connectors and plugin marketplace entries are Phase 4 preview preferences; live runtime loading activates in Phase 4 (core/harness)."}
+        </div>
+      )}
+
       {/* Custom Plugin Import Drawer */}
       {addingCustomPlugin && connTab === "plugin" && (
         <div
@@ -978,7 +1006,7 @@ export function ConnectionsTab({
                         slug: sk.slug,
                         name: sk.name,
                         description: sk.description,
-                        source: `DataLocal\\cache\\skill\\${sk.slug}`,
+                        source: `DataLocal/cache/skill/${sk.slug}`,
                         registry: sk.registry,
                         official: sk.official,
                         content: fullContent || sk.description,
@@ -988,7 +1016,7 @@ export function ConnectionsTab({
                       id: expectedId,
                       kind: "skill",
                       name: sk.name,
-                      source: `DataLocal\\cache\\skill\\${sk.slug}`,
+                      source: `DataLocal/cache/skill/${sk.slug}`,
                       description: sk.description,
                       enabled: true,
                       official: sk.official,
@@ -1423,7 +1451,7 @@ export function ConnectionsTab({
                         if (
                           item.kind === "skill" &&
                           item.id.startsWith("local-skill-") &&
-                          item.source.includes("DataLocal\\cache\\skill") &&
+                          item.source.replace(/\\/g, "/").includes("DataLocal/cache/skill") &&
                           onUninstallMarketSkill
                         ) {
                           const slug = item.source.split(/[\\/]/).pop() || item.id.replace(/^local-skill-/, "");

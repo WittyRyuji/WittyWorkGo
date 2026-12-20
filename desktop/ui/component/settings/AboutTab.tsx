@@ -194,7 +194,7 @@ export function AboutTab({
                 type="button"
                 data-about-datalocal="true"
                 onClick={() => {
-                  const targetDir = dataLocalDir || "%APPDATA%\\WittyWorkGo\\data\\";
+                  const targetDir = dataLocalDir || "%APPDATA%\\WittyCode";
                   if (onRevealPath) {
                     onRevealPath("datalocal");
                   }
@@ -209,7 +209,7 @@ export function AboutTab({
                 style={{ color: "var(--accent-ink)" }}
               >
                 <FolderOpen className="h-3.5 w-3.5" />
-                <span>{dataLocalDir || "%APPDATA%\\WittyWorkGo\\data\\"}</span>
+                <span>{dataLocalDir || "%APPDATA%\\WittyCode"}</span>
                 <ExternalLink className="h-3 w-3" />
               </button>
             </dd>

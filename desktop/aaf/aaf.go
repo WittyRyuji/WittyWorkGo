@@ -143,6 +143,7 @@ type Bridge struct {
 	onConfigSaved func(enabled bool, mode, customPath string)
 
 	mu            sync.Mutex
+	gen           uint64
 	enabled       bool
 	mode          string
 	customPath    string
@@ -211,6 +212,7 @@ func (b *Bridge) Status() Status {
 // Probe 读取 runtime.json、校验本机环回地址并执行轻量探活，同时更新缓存与通知前端状态点。
 func (b *Bridge) Probe(ctx context.Context) Status {
 	b.mu.Lock()
+	probeGen := b.gen
 	enabled := b.enabled
 	mode := b.mode
 	customPath := b.customPath
@@ -233,12 +235,10 @@ func (b *Bridge) Probe(ctx context.Context) Status {
 	}
 
 	if !enabled {
-		b.commitStatus(st, "", "")
-		return st
+		return b.commitStatus(probeGen, st, "", "")
 	}
 	if resolvedPath == "" {
-		b.commitStatus(st, "", "")
-		return st
+		return b.commitStatus(probeGen, st, "", "")
 	}
 
 	rt, err := ReadRuntimeFile(resolvedPath)
@@ -248,21 +248,18 @@ func (b *Bridge) Probe(ctx context.Context) Status {
 				st.ServiceState = StateError
 				st.ErrorText = b.formatUnreachable(err.Error())
 			}
-			b.commitStatus(st, "", "")
-			return st
+			return b.commitStatus(probeGen, st, "", "")
 		}
 		st.ServiceState = StateError
 		st.ErrorText = b.formatUnreachable(err.Error())
-		b.commitStatus(st, "", "")
-		return st
+		return b.commitStatus(probeGen, st, "", "")
 	}
 
 	cleanAddr, err := ValidateLoopbackAddr(rt.Addr)
 	if err != nil {
 		st.ServiceState = StateError
 		st.ErrorText = b.formatNonLoopback(rt.Addr)
-		b.commitStatus(st, "", "")
-		return st
+		return b.commitStatus(probeGen, st, "", "")
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, DefaultProbeTimeout)
@@ -272,22 +269,21 @@ func (b *Bridge) Probe(ctx context.Context) Status {
 		st.Addr = cleanAddr
 		st.PID = rt.PID
 		st.ErrorText = b.formatUnreachable(err.Error())
-		b.commitStatus(st, "", "")
-		return st
+		return b.commitStatus(probeGen, st, "", "")
 	}
 
 	st.ServiceState = StateOnline
 	st.Addr = cleanAddr
 	st.PID = rt.PID
 	st.ActivePack = cloneActivePack(rt.ActivePack)
-	b.commitStatus(st, cleanAddr, rt.Token)
-	return st
+	return b.commitStatus(probeGen, st, cleanAddr, rt.Token)
 }
 
 // SetEnabled toggles desktop companion linkage and immediately re-probes or enters standby.
 // SetEnabled 切换外部 AAF 桌面伴侣联动开关，并立即重探或进入未启用待机态。
 func (b *Bridge) SetEnabled(ctx context.Context, enabled bool) Status {
 	b.mu.Lock()
+	b.gen++
 	b.enabled = enabled
 	mode := b.mode
 	customPath := b.customPath
@@ -307,6 +303,7 @@ func (b *Bridge) SetConfig(ctx context.Context, mode, customPath string) Status 
 	cleanCustom := strings.TrimSpace(customPath)
 
 	b.mu.Lock()
+	b.gen++
 	b.mode = normMode
 	b.customPath = cleanCustom
 	enabled := b.enabled
@@ -329,6 +326,7 @@ func Configure(b *Bridge, ctx context.Context, enabled bool, mode, customPath st
 	cleanCustom := strings.TrimSpace(customPath)
 
 	b.mu.Lock()
+	b.gen++
 	b.enabled = enabled
 	b.mode = normMode
 	b.customPath = cleanCustom
@@ -446,6 +444,7 @@ func Close(b *Bridge) error {
 		return nil
 	}
 	b.mu.Lock()
+	b.gen++
 	b.closed = true
 	stop := b.stopHeartbeat
 	b.stopHeartbeat = nil
@@ -459,13 +458,14 @@ func Close(b *Bridge) error {
 	return nil
 }
 
-// commitStatus stores the latest redacted status and invokes OnStatus when observers are attached.
-// commitStatus 更新最新脱敏状态与内存连接凭据，并回调前端状态监听函数。
-func (b *Bridge) commitStatus(st Status, addr, token string) {
+// commitStatus stores the latest redacted status when expectedGen still matches the active configuration generation and notifies observers.
+// commitStatus 仅在配置代数 expectedGen 未过期时写入最新脱敏状态与内存凭据，防止并发旧探活结果回写覆盖新配置。
+func (b *Bridge) commitStatus(expectedGen uint64, st Status, addr, token string) Status {
 	b.mu.Lock()
-	if b.closed {
+	if b.closed || b.gen != expectedGen {
+		cur := cloneStatus(b.lastStatus)
 		b.mu.Unlock()
-		return
+		return cur
 	}
 	b.lastStatus = cloneStatus(st)
 	b.activeAddr = addr
@@ -476,6 +476,7 @@ func (b *Bridge) commitStatus(st Status, addr, token string) {
 	if cb != nil {
 		cb(cloneStatus(st))
 	}
+	return cloneStatus(st)
 }
 
 // resolveDescriptorPath determines which runtime.json path should be read for the active mode.

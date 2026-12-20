@@ -91,14 +91,21 @@ func attachChildGuard(pid int) *childGuard {
 	return &childGuard{pgid: pid}
 }
 
-// releaseChildGuard terminates the ACP process group and reaps cmd.
-// releaseChildGuard 终止整个 ACP 子进程组并回收进程状态。
-func releaseChildGuard(cmd *exec.Cmd, guard *childGuard) {
+// terminateChildGuard terminates the ACP process group without calling cmd.Wait.
+// terminateChildGuard 仅终止整个 ACP 子进程组而不调用 cmd.Wait，避免与后台 Wait 协程发生并发竞争。
+func terminateChildGuard(cmd *exec.Cmd, guard *childGuard) {
 	if guard != nil && guard.pgid > 0 {
 		_ = syscall.Kill(-guard.pgid, syscall.SIGKILL)
+		guard.pgid = 0
 	} else if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
+}
+
+// releaseChildGuard terminates the ACP process group and reaps cmd.
+// releaseChildGuard 终止整个 ACP 子进程组并回收进程状态。
+func releaseChildGuard(cmd *exec.Cmd, guard *childGuard) {
+	terminateChildGuard(cmd, guard)
 	if cmd != nil {
 		_ = cmd.Wait()
 	}

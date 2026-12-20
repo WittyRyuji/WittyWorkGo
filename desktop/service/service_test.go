@@ -84,6 +84,7 @@ func (s *memEventSink) snapshot() []recordedEvent {
 type stubWindowDelegate struct {
 	maximized      bool
 	revealed       []string
+	openedLocal    []string
 	openedURLs     []string
 	resizeEdges    []string
 	embeddedSyncs  []EmbeddedBrowserSyncReq
@@ -139,6 +140,13 @@ func (d *stubWindowDelegate) ConfirmAction(ctx context.Context, title, message s
 // RevealPath 记录通过白名单校验后的目录打开路径。
 func (d *stubWindowDelegate) RevealPath(absPath string) error {
 	d.revealed = append(d.revealed, absPath)
+	return nil
+}
+
+// OpenLocalPath records validated OS-default local file open requests.
+// OpenLocalPath 记录通过安全校验后的本地默认程序打开路径。
+func (d *stubWindowDelegate) OpenLocalPath(absPath string) error {
+	d.openedLocal = append(d.openedLocal, absPath)
 	return nil
 }
 
@@ -2600,6 +2608,18 @@ func TestPermissionScopeRules(t *testing.T) {
 	}
 	<-decCh2
 
+	// Verify rules are stored encrypted in Never-Sync <DataRoot>/auth/permissions.json and NEVER plaintext in settings.json.
+	permRaw, permErr := os.ReadFile(dl.AuthPermissionsFile())
+	if permErr != nil {
+		t.Fatalf("expected sealed auth/permissions.json: %v", permErr)
+	}
+	if strings.Contains(string(permRaw), "git status") {
+		t.Fatalf("auth/permissions.json must encrypt allow rules via SecretBox, found plaintext: %s", string(permRaw))
+	}
+	if settingsRaw, sErr := os.ReadFile(dl.SettingsFile()); sErr == nil && strings.Contains(string(settingsRaw), `"permissions"`) {
+		t.Fatalf("Tier 0 synced settings.json must NOT contain plaintext permissions section: %s", string(settingsRaw))
+	}
+
 	// Fresh Session instance sharing the same DataLocal matches "git status --short" but NEVER "git push --force"!
 	reloaded := &Session{local: dl}
 	if !reloaded.isPermissionAutoApproved(sid2, provider.InteractionRequest{
@@ -2814,6 +2834,92 @@ func TestProviderBackgroundProbeRetriesThreeTimes(t *testing.T) {
 	})
 	if permErr == nil || permAttempts.Load() != 1 {
 		t.Fatalf("permanent auth error must not retry: attempts=%d err=%v", permAttempts.Load(), permErr)
+	}
+}
+
+// TestDetectGitBranchPureGoWithoutSubprocess verifies pure-Go .git/HEAD resolution across standard repos, detached HEAD, worktree gitdir pointers, and non-Git folders.
+// TestDetectGitBranchPureGoWithoutSubprocess 验证纯 Go 读取 .git/HEAD 可准确解析普通分支、分离 HEAD、工作树 gitdir 指针与非 Git 目录（零子进程）。
+func TestDetectGitBranchPureGoWithoutSubprocess(t *testing.T) {
+	nonGit := t.TempDir()
+	if got := detectGitBranch(nonGit); got != "" {
+		t.Fatalf("non-git dir branch = %q, want empty", got)
+	}
+
+	repoDir := t.TempDir()
+	dotGit := filepath.Join(repoDir, ".git")
+	if err := os.MkdirAll(dotGit, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dotGit, "HEAD"), []byte("ref: refs/heads/dev\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectGitBranch(repoDir); got != "dev" {
+		t.Fatalf("normal repo branch = %q, want dev", got)
+	}
+	subDir := filepath.Join(repoDir, "nested", "pkg")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectGitBranch(subDir); got != "dev" {
+		t.Fatalf("nested subdir branch = %q, want dev", got)
+	}
+
+	// Detached HEAD commit hash.
+	if err := os.WriteFile(filepath.Join(dotGit, "HEAD"), []byte("0123456789abcdef0123456789abcdef01234567\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectGitBranch(repoDir); got != "HEAD" {
+		t.Fatalf("detached HEAD = %q, want HEAD", got)
+	}
+
+	// Worktree .git pointer file.
+	wtMeta := filepath.Join(t.TempDir(), "wt-meta")
+	if err := os.MkdirAll(wtMeta, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtMeta, "HEAD"), []byte("ref: refs/heads/feat/fast-boot\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wtDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: "+wtMeta+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectGitBranch(wtDir); got != "feat/fast-boot" {
+		t.Fatalf("worktree branch = %q, want feat/fast-boot", got)
+	}
+}
+
+// TestOpenLocalPathSecurityAndDelegateSeparation verifies P1-9: dangerous scripts/shortcuts and sensitive secret files
+// are blocked by Window.OpenLocalPath, while safe docs delegate to OpenLocalPath rather than RevealPath.
+// TestOpenLocalPathSecurityAndDelegateSeparation 验证 OpenLocalPath 拒绝脚本/快捷方式与敏感凭据文件，并对安全文档调用独立默认程序打开委托而非 RevealPath。
+func TestOpenLocalPathSecurityAndDelegateSeparation(t *testing.T) {
+	b, local, _, winStub, _ := newTestBundle(t)
+	tmp := t.TempDir()
+	for _, badName := range []string{"evil.py", "shortcut.url", "help.chm", ".env", "credentials.json", "macro.docm", "page.html", "vector.svg", "pkg.msix"} {
+		badPath := filepath.Join(tmp, badName)
+		if err := os.WriteFile(badPath, []byte("test"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Window.OpenLocalPath(badPath); err == nil {
+			t.Fatalf("OpenLocalPath(%q) must be rejected", badName)
+		}
+	}
+	// Reject UNC remote shares (preventing SMB/NTLM credential leaks) and sensitive directories such as <DataRoot>/auth.
+	if err := b.Window.OpenLocalPath(`\\evil.example.com\share\doc.pdf`); err == nil {
+		t.Fatal("OpenLocalPath must reject UNC network share paths")
+	}
+	if err := b.Window.OpenLocalPath(local.AuthDir()); err == nil {
+		t.Fatal("OpenLocalPath must reject sensitive DataLocal auth directory")
+	}
+	goodPath := filepath.Join(tmp, "report.md")
+	if err := os.WriteFile(goodPath, []byte("# Report"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Window.OpenLocalPath(goodPath); err != nil {
+		t.Fatalf("OpenLocalPath(report.md) error = %v", err)
+	}
+	if len(winStub.openedLocal) != 1 || len(winStub.revealed) != 0 {
+		t.Fatalf("expected OpenLocalPath delegate call only, got openedLocal=%v revealed=%v", winStub.openedLocal, winStub.revealed)
 	}
 }
 

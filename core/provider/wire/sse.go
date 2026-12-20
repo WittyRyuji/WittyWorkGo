@@ -105,7 +105,7 @@ func (r *SSEReader) Next(ctx context.Context) (SSEFrame, error) {
 		return SSEFrame{}, err
 	}
 
-	stopWatch := r.armWatchdog(ctx)
+	stopWatch, resetWatch := r.armWatchdog(ctx)
 	defer stopWatch()
 
 	var eventName string
@@ -125,6 +125,8 @@ func (r *SSEReader) Next(ctx context.Context) (SSEFrame, error) {
 			}
 			return SSEFrame{}, r.classifyReadErr(ctx, err)
 		}
+		// Any received line (including ": keep-alive" comment heartbeats) proves stream liveness and resets idle timeout.
+		resetWatch()
 
 		if len(line) == 0 {
 			if hasData {
@@ -146,6 +148,9 @@ func (r *SSEReader) Next(ctx context.Context) (SSEFrame, error) {
 		case "id":
 			eventID = value
 		case "data":
+			if dataBuf.Len()+len(value)+1 > MaxSSELineBytes*4 {
+				return SSEFrame{}, fmt.Errorf("sse frame exceeds %d bytes", MaxSSELineBytes*4)
+			}
 			if hasData {
 				dataBuf.WriteByte('\n')
 			}
@@ -180,14 +185,16 @@ func (r *SSEReader) readLine() ([]byte, error) {
 }
 
 // armWatchdog closes the underlying io.Closer if ctx cancels or idleTimeout fires during Next.
-// armWatchdog 在 Next 阻塞读取期间监控取消与空闲超时，返回的 stop 函数会同步等待监控协程退出。
-func (r *SSEReader) armWatchdog(ctx context.Context) func() {
+// Returns stop and reset callbacks so incoming comment heartbeats extend idleTimeout cleanly.
+// armWatchdog 在 Next 阻塞读取期间监控取消与空闲超时，返回停止与心跳续期回调。
+func (r *SSEReader) armWatchdog(ctx context.Context) (func(), func()) {
 	if r.closer == nil || (r.idleTimeout <= 0 && ctx.Done() == nil) {
-		return func() {}
+		return func() {}, func() {}
 	}
 
 	done := make(chan struct{})
 	exited := make(chan struct{})
+	resetCh := make(chan struct{}, 1)
 
 	var timer *time.Timer
 	var timerCh <-chan time.Time
@@ -199,26 +206,50 @@ func (r *SSEReader) armWatchdog(ctx context.Context) func() {
 	// Watchdog goroutine: always stops and closes exited when stop() is called via defer.
 	go func() {
 		defer close(exited)
-		select {
-		case <-done:
-			return
-		case <-ctx.Done():
-			_ = r.Close()
-		case <-timerCh:
-			r.mu.Lock()
-			r.timedOut = true
-			r.mu.Unlock()
-			_ = r.Close()
+		for {
+			select {
+			case <-done:
+				return
+			case <-resetCh:
+				if timer != nil {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(r.idleTimeout)
+				}
+			case <-ctx.Done():
+				_ = r.Close()
+				return
+			case <-timerCh:
+				r.mu.Lock()
+				r.timedOut = true
+				r.mu.Unlock()
+				_ = r.Close()
+				return
+			}
 		}
 	}()
 
-	return func() {
+	stop := func() {
 		close(done)
 		if timer != nil {
 			timer.Stop()
 		}
 		<-exited
 	}
+	reset := func() {
+		if r.idleTimeout <= 0 {
+			return
+		}
+		select {
+		case resetCh <- struct{}{}:
+		default:
+		}
+	}
+	return stop, reset
 }
 
 // classifyReadErr maps a low-level pipe/socket read error to idle timeout or context cancellation when applicable.

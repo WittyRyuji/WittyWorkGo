@@ -478,14 +478,18 @@ func writeFileAtomic(target string, data []byte, mode os.FileMode) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		_ = os.Remove(target)
-		if err2 := os.Rename(tmpPath, target); err2 != nil {
-			return err2
+	// Never pre-remove target (e.g. master.key) on transient Windows AV/indexer locks; retry atomic Rename safely instead.
+	var renameErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if renameErr = os.Rename(tmpPath, target); renameErr == nil {
+			cleanup = false
+			return nil
+		}
+		if attempt < 2 {
+			time.Sleep(time.Duration(attempt+1) * 15 * time.Millisecond)
 		}
 	}
-	cleanup = false
-	return nil
+	return renameErr
 }
 
 // zeroBytes overwrites a byte slice with zeros to limit in-memory secret lifetime.

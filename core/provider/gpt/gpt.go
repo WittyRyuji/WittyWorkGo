@@ -391,7 +391,7 @@ func (c *Client) Models(ctx context.Context) ([]provider.ModelInfo, error) {
 	}
 
 	cacheKey := "gpt:" + activeID
-	if cached, ok := c.cache.Get(cacheKey); ok {
+	if cached, ok := c.cache.Lookup(cacheKey); ok {
 		return cached, nil
 	}
 

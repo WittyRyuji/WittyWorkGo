@@ -9,6 +9,7 @@ import {
 } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { Maximize2 } from "lucide-react";
+import { resolveAssetUrl } from "../bridge/events";
 import type { AgentSeat, LanguageCode } from "../bridge/types";
 import { SubAgentAvatar } from "./AnimeSilhouetteAvatar";
 import { IrisLivePortrait } from "./IrisLivePortrait";
@@ -460,7 +461,7 @@ export function SessionAgentFlow({
       ref={containerRef}
       role="region"
       aria-label={lang === "zh-CN" ? "团队编排树" : "Team Orchestration Flow"}
-      className="relative min-h-[330px] flex-[54] basis-0 overflow-hidden rounded-[11px] border select-none"
+      className="relative h-full min-h-0 w-full flex-1 overflow-hidden rounded-[11px] border select-none"
       style={{
         backgroundColor: "var(--bg-card)",
         backgroundImage: `radial-gradient(${dotBg} 1px, transparent 1px)`,
@@ -961,7 +962,7 @@ export function SessionAgentFlow({
                   }}
                 >
                   <SubAgentAvatar
-                    src={agent.pack.avatarUrl}
+                    src={resolveAssetUrl(agent.pack.avatarUrl)}
                     alt={agent.name}
                     size={PORTRAIT_SIZE - 2}
                     active={selected || flowStatus !== "idle"}

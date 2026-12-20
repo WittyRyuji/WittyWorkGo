@@ -180,6 +180,13 @@ type AgentBackend interface {
 	RunAgent(ctx context.Context, req Request, emit EmitFunc, onInteract InteractFunc) error
 }
 
+// RemoteSessionResumer is optionally implemented by stateful AgentBackends that retain live server-side sessions.
+// RemoteSessionResumer 由维护远端会话状态的 AgentBackend（如 ACP）可选实现，用于告知上层可直接远端续聊或在手动压缩后清理远端绑定。
+type RemoteSessionResumer interface {
+	HasRemoteSession(sessionID, modelID, workingDir string, priorMsgCount int) bool
+	ClearRemoteSession(sessionID string)
+}
+
 // AuthBackend exposes the shared subscription sign-in lifecycle for OAuth-based backends (gpt, grok).
 // AuthBackend 为基于 OAuth 订阅登录的后端（gpt、grok）提供统一的认证生命周期接口。
 type AuthBackend interface {
@@ -314,6 +321,16 @@ type ToolProgress struct {
 	Output string
 }
 
+// ModelUsage captures raw token counters attributed to one auxiliary/sub-agent model within a turn.
+// ModelUsage 记录单轮内归属于某个辅助或子代理具体模型的 Token 计量明细。
+type ModelUsage struct {
+	InputTokens      int  `json:"inputTokens,omitempty"`
+	CachedTokens     int  `json:"cachedTokens,omitempty"`
+	OutputTokens     int  `json:"outputTokens,omitempty"`
+	ReasoningTokens  int  `json:"reasoningTokens,omitempty"`
+	CacheWriteTokens *int `json:"cacheWriteTokens,omitempty"`
+}
+
 // Usage captures raw provider token metrics for one inference call.
 // Usage 记录单次推理调用的原始 Token 计量与可选实时上下文窗口指标。
 type Usage struct {
@@ -324,6 +341,9 @@ type Usage struct {
 	CacheWriteTokens *int
 	ContextUsed      int `json:",omitempty"`
 	ContextWindow    int `json:",omitempty"`
+	// SubModels attributes additional sub-agent token consumption by concrete model ID without inflating root ContextUsed.
+	// SubModels 按具体模型 ID 记录同轮内子代理额外消耗的 Token（不计入根会话 ContextUsed 上下文水位）。
+	SubModels map[string]ModelUsage `json:"subModels,omitempty"`
 }
 
 // Tokens represents disjoint UI-facing counters: plain input, output, cache write, and cache read.
@@ -567,6 +587,44 @@ func (s *Switcher) RunAgent(ctx context.Context, req Request, emit EmitFunc, onI
 		}
 	}
 	return backend.RunAgent(ctx, req, emit, onInteract)
+}
+
+// HasRemoteSession reports whether the registered AgentBackend for modelID holds a valid remote session matching sessionID, workingDir, and priorMsgCount.
+// HasRemoteSession 查询 modelID 对应的外部代理后端是否持有与本地会话、工作目录及历史条数完全一致的远端会话，便于直接续聊并跳过冗余本地压缩。
+func (s *Switcher) HasRemoteSession(sessionID, modelID, workingDir string, priorMsgCount int) bool {
+	if strings.TrimSpace(sessionID) == "" || strings.TrimSpace(modelID) == "" {
+		return false
+	}
+	prefix, _ := s.BackendOf(modelID)
+	backend, ok := s.AgentBackend(prefix)
+	if !ok {
+		return false
+	}
+	resumer, ok := backend.(RemoteSessionResumer)
+	if !ok {
+		return false
+	}
+	return resumer.HasRemoteSession(sessionID, modelID, workingDir, priorMsgCount)
+}
+
+// ClearRemoteSession clears any cached stateful remote session bindings for sessionID across all registered AgentBackends.
+// ClearRemoteSession 清理所有已注册 AgentBackend 中指定本地会话的远端会话绑定（供手动 /compact 后以干净上下文开启新远端会话）。
+func (s *Switcher) ClearRemoteSession(sessionID string) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return
+	}
+	s.mu.RLock()
+	agents := make([]AgentBackend, 0, len(s.agents))
+	for _, b := range s.agents {
+		agents = append(agents, b)
+	}
+	s.mu.RUnlock()
+	for _, b := range agents {
+		if resumer, ok := b.(RemoteSessionResumer); ok {
+			resumer.ClearRemoteSession(sid)
+		}
+	}
 }
 
 // Tokens converts provider totals into disjoint non-negative counters for UI accounting.

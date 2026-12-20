@@ -137,14 +137,26 @@ type guiSingleInstance struct {
 	name   string
 }
 
+// normalizeDataRootKey resolves dataRoot to a canonical lowercased absolute path so relative and absolute --data-dir spellings share one mutex.
+// normalizeDataRootKey 将 dataRoot 规范化为小写绝对路径，避免相对路径与绝对路径算出不同单实例互斥量。
+func normalizeDataRootKey(dataRoot string) string {
+	trimmed := strings.TrimSpace(dataRoot)
+	if trimmed == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(trimmed); err == nil {
+		trimmed = abs
+	}
+	return strings.ToLower(filepath.Clean(trimmed))
+}
+
 // guiInstanceID derives a deterministic per-DataRoot Wails SingleInstance UniqueID so separate --data-dir instances coexist cleanly.
 // guiInstanceID 根据规范化 DataRoot 派生确定性的单实例标识，使相同目录双开静默聚焦、不同 --data-dir 实例可正常共存。
 func guiInstanceID(dataRoot string) string {
-	trimmed := strings.TrimSpace(dataRoot)
-	if trimmed == "" {
+	norm := normalizeDataRootKey(dataRoot)
+	if norm == "" {
 		return "com.wittyloong.wittyworkgo.desktop"
 	}
-	norm := strings.ToLower(filepath.Clean(trimmed))
 	sum := sha256.Sum256([]byte(norm))
 	return "com.wittyloong.wittyworkgo.desktop." + hex.EncodeToString(sum[:8])
 }
@@ -152,7 +164,7 @@ func guiInstanceID(dataRoot string) string {
 // guiMutexName derives a deterministic per-DataRoot Local Windows mutex name so separate --data-dir instances do not collide.
 // guiMutexName 根据规范化 DataRoot 派生确定性的 Local 命名互斥量名，既防止同目录双开又支持独立 --data-dir 实例共存。
 func guiMutexName(dataRoot string) string {
-	norm := strings.ToLower(filepath.Clean(strings.TrimSpace(dataRoot)))
+	norm := normalizeDataRootKey(dataRoot)
 	sum := sha256.Sum256([]byte(norm))
 	return "Local\\com.wittyloong.wittyworkgo.gui." + hex.EncodeToString(sum[:8])
 }

@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"wittycode/core/provider"
 )
@@ -1019,9 +1020,9 @@ func TestDevinCLIMetadataAndVersionHelpers(t *testing.T) {
 		}
 	}
 
-	// extractACPPromptBlocks must emit raw base64 (never data:...;base64, prefix) and mimeType for ACP images.
+	// buildACPPromptBlocks must emit raw base64 (never data:...;base64, prefix) and mimeType for ACP images.
 	imgDataURL := "data:image/png;base64,iVBORw0KGgo="
-	blocks := extractACPPromptBlocks(provider.Request{
+	blocks := buildACPPromptBlocks(provider.Request{
 		Messages: []provider.Message{{
 			Role: provider.RoleUser,
 			Parts: []provider.Part{
@@ -1029,9 +1030,9 @@ func TestDevinCLIMetadataAndVersionHelpers(t *testing.T) {
 				{Kind: provider.PartImage, Image: &provider.ImagePart{DataURL: imgDataURL}},
 			},
 		}},
-	})
+	}, true)
 	if len(blocks) != 2 || blocks[1].Type != "image" || blocks[1].MimeType != "image/png" || blocks[1].Data != "iVBORw0KGgo=" {
-		t.Fatalf("extractACPPromptBlocks image = %+v, want raw base64 iVBORw0KGgo=", blocks)
+		t.Fatalf("buildACPPromptBlocks image = %+v, want raw base64 iVBORw0KGgo=", blocks)
 	}
 }
 
@@ -1233,6 +1234,568 @@ func TestDecodeACPToolContentTextUTF8SafeTruncation(t *testing.T) {
 				t.Fatalf("case %d: corrupted UTF-8 rune found: %U", i, r)
 			}
 		}
+	}
+}
+
+// TestACPHistoryPreambleByteBudgetAndFinalText verifies P1-A strict 80 KiB UTF-8 byte capping on CJK+tool histories
+// while always retaining final assistant text conclusions, and P2-2 per-model SeedEffortVariants merging.
+// TestACPHistoryPreambleByteBudgetAndFinalText 验证 P1-A 严格按 80 KiB UTF-8 字节上限裁剪重中文与大工具历史并保留助手最终正文，同时验证 P2-2 按模型键合并思考变体。
+func TestACPHistoryPreambleByteBudgetAndFinalText(t *testing.T) {
+	// Build a realistic oversized multi-turn CJK + tool history (> 180 KiB raw UTF-8).
+	var tools []provider.Part
+	for i := 0; i < 40; i++ {
+		tools = append(tools,
+			provider.Part{Kind: provider.PartToolCall, ToolCall: &provider.ToolCall{ID: fmt.Sprintf("c%d", i), Name: "read_file", Arguments: strings.Repeat("路径参数", 400)}},
+			provider.Part{Kind: provider.PartToolResult, ToolResult: &provider.ToolResult{CallID: fmt.Sprintf("c%d", i), Output: strings.Repeat("审计输出内容", 600)}},
+		)
+	}
+	finalConclusion := "最终审校结论：所有核心不变量已闭环验证。"
+	tools = append(tools, provider.Part{Kind: provider.PartText, Text: finalConclusion})
+
+	prior := []provider.Message{
+		{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: strings.Repeat("历史需求说明", 2000)}}},
+		{Role: provider.RoleAssistant, Parts: tools},
+	}
+	inst := strings.Repeat("系统指令 ", 200)
+	preamble := formatACPHistoryPreamble(inst, prior)
+	if !utf8.ValidString(preamble) {
+		t.Fatalf("preamble must be valid UTF-8")
+	}
+	if len(preamble) > maxACPHistoryTotalBytes+4096 {
+		t.Fatalf("preamble byte length %d exceeded safe 80 KiB ceiling", len(preamble))
+	}
+	if !strings.Contains(preamble, finalConclusion) {
+		t.Fatalf("preamble dropped final assistant PartText conclusion: tail=%q", preamble[max(0, len(preamble)-200):])
+	}
+
+	// Verify SeedEffortVariants merges per-model keys instead of discarding later seeds.
+	h := New(Config{})
+	h.SeedEffortVariants("antigravity", map[string]map[string]string{
+		"gemini-4-carbon": {"high": "gemini-4-carbon-high"},
+	})
+	h.SeedEffortVariants("antigravity", map[string]map[string]string{
+		"gemini-4-neon": {"medium": "gemini-4-neon-medium"},
+	})
+	if got := h.resolveWireModel("antigravity", "gemini-4-carbon", provider.EffortHigh, nil); got != "gemini-4-carbon-high" {
+		t.Fatalf("first seeded variant lost: got %q", got)
+	}
+	if got := h.resolveWireModel("antigravity", "gemini-4-neon", provider.EffortMedium, nil); got != "gemini-4-neon-medium" {
+		t.Fatalf("second merged variant lost: got %q", got)
+	}
+
+	// Verify lean history replay drops raw tool output spam while keeping tool manifest and normalized CWD matching works.
+	if strings.Contains(preamble, "审计输出内容") {
+		t.Fatalf("formatACPHistoryPreamble must not replay raw historical tool_result dumps")
+	}
+	if !strings.Contains(preamble, "Tools used (40)") {
+		t.Fatalf("formatACPHistoryPreamble missing compact tool manifest: %q", preamble)
+	}
+	h.saveRemoteSession("sid-cwd", "antigravity", `D:\Repo\`, "remote-1", 4)
+	if rid, ok := h.lookupRemoteSession("sid-cwd", "antigravity", `D:\Repo`, 4); !ok || rid != "remote-1" {
+		t.Fatalf("lookupRemoteSession must normalize trailing slashes, got (%q, %v)", rid, ok)
+	}
+	if !isACPSessionInvalidError(fmt.Errorf("rpc: session not found")) || isACPSessionInvalidError(context.Canceled) {
+		t.Fatalf("isACPSessionInvalidError classification mismatch")
+	}
+}
+
+// TestACPSubagentContextUsageGuardAndToolMetaFallback verifies that subagent-scoped usage_update frames
+// never overwrite root-session metrics, and tool_call_update _meta carrying conversationId/usage forwards cleanly.
+// TestACPSubagentContextUsageGuardAndToolMetaFallback 验证带子代理上下文标记的 usage_update 不会污染主会话用量，且缺少 rawOutput 时会从 _meta 提取 conversationId 与 Token 明细。
+func TestACPSubagentContextUsageGuardAndToolMetaFallback(t *testing.T) {
+	var collected []provider.ModelData
+	em := provider.NewEmitter("acp:devin", func(d provider.ModelData) error {
+		collected = append(collected, d)
+		return nil
+	})
+	var metrics acpTurnMetrics
+
+	// Root session usage_update must be recorded normally.
+	var rootUpd acpSessionUpdateParams
+	if err := json.Unmarshal([]byte(`{
+		"sessionId": "root-1",
+		"update": {
+			"sessionUpdate": "usage_update",
+			"used": 12000,
+			"size": 200000,
+			"usage": {"inputTokens": 10000, "outputTokens": 2000}
+		}
+	}`), &rootUpd); err != nil {
+		t.Fatalf("unmarshal root usage_update: %v", err)
+	}
+	if err := applyACPUpdate(em, rootUpd, &metrics); err != nil {
+		t.Fatalf("applyACPUpdate root usage_update: %v", err)
+	}
+
+	// Subagent-scoped usage_update (Devin cognition.ai/subagent_context) must NOT clobber root metrics.
+	var subUpd acpSessionUpdateParams
+	if err := json.Unmarshal([]byte(`{
+		"sessionId": "root-1",
+		"update": {
+			"sessionUpdate": "usage_update",
+			"used": 450,
+			"size": 64000,
+			"usage": {"inputTokens": 300, "outputTokens": 150},
+			"_meta": {"cognition.ai/subagent_context": true}
+		}
+	}`), &subUpd); err != nil {
+		t.Fatalf("unmarshal subagent usage_update: %v", err)
+	}
+	if err := applyACPUpdate(em, subUpd, &metrics); err != nil {
+		t.Fatalf("applyACPUpdate subagent usage_update: %v", err)
+	}
+	if metrics.usage.InputTokens != 10000 || metrics.usage.OutputTokens != 2000 || metrics.contextUsed != 12000 {
+		t.Fatalf("subagent usage_update corrupted root metrics: %+v (ctxUsed=%d)", metrics.usage, metrics.contextUsed)
+	}
+
+	// tool_call_update with empty rawOutput/content falls back to _meta conversationId + usage JSON.
+	var toolMetaUpd acpSessionUpdateParams
+	if err := json.Unmarshal([]byte(`{
+		"sessionId": "root-1",
+		"update": {
+			"sessionUpdate": "tool_call_update",
+			"toolCallId": "call-sub-meta-1",
+			"kind": "other",
+			"title": "Run invoke_subagent",
+			"status": "completed",
+			"_meta": {
+				"conversationId": "99999999-8888-7777-6666-555555555555",
+				"usage": {"inputTokens": 1200, "outputTokens": 300, "cachedReadTokens": 400}
+			}
+		}
+	}`), &toolMetaUpd); err != nil {
+		t.Fatalf("unmarshal tool_call_update _meta: %v", err)
+	}
+	if err := applyACPUpdate(em, toolMetaUpd, &metrics); err != nil {
+		t.Fatalf("applyACPUpdate tool_call_update _meta: %v", err)
+	}
+	var gotOut string
+	for _, ev := range collected {
+		if ev.Kind == provider.DataToolProgress && ev.ToolProgress != nil && ev.ToolProgress.CallID == "call-sub-meta-1" {
+			gotOut = ev.ToolProgress.Output
+		}
+	}
+	if !strings.Contains(gotOut, "99999999-8888-7777-6666-555555555555") || !strings.Contains(gotOut, `"inputTokens":1200`) || !strings.Contains(gotOut, `"totalTokens":1900`) {
+		t.Fatalf("tool_call_update _meta fallback output = %q, want conversationId + usage JSON", gotOut)
+	}
+}
+
+// TestAntigravitySidecarAllowlistHalfLineAndSubModels verifies all three sidecar telemetry invariants:
+// (1) fail-closed allowlist blocks forged logAbsoluteUri pointing to settings.json or arbitrary paths;
+// (2) incremental cursor handles partial trailing lines without skipping or double-counting steps;
+// (3) end-to-end applyACPUpdate + flushACPTranscriptTelemetry + finalizeACPUsage attributes real subagent model/tokens
+// into ToolProgress.Output and Usage.SubModels while isolating root ContextUsed.
+// TestAntigravitySidecarAllowlistHalfLineAndSubModels 验证侧车白名单防逃逸、半行容错增量扫描及子代理真实模型/Token 采集与根上下文水位隔离。
+func TestAntigravitySidecarAllowlistHalfLineAndSubModels(t *testing.T) {
+	fakeHome := t.TempDir()
+	origHome := antigravityHomeDirFn
+	antigravityHomeDirFn = func() (string, error) { return fakeHome, nil }
+	defer func() { antigravityHomeDirFn = origHome }()
+
+	// 1. Fail-closed allowlist guard: reject sensitive files, path traversal, and wrong filenames.
+	forgedSettings := filepath.Join(fakeHome, "AppData", "Roaming", "WittyCode", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(forgedSettings), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(forgedSettings, []byte(`{"secret":true}`), 0o600)
+
+	const subUUID = "8777a859-b6cf-4807-8264-d62d92e173bd"
+	const rootUUID = "11111111-2222-3333-4444-555555555555"
+	badPaths := []string{
+		forgedSettings,
+		"file:///" + filepath.ToSlash(forgedSettings),
+		filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", subUUID, "..", "..", "settings.json"),
+		filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", "not-a-uuid", ".system_generated", "logs", "transcript.jsonl"),
+		filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", subUUID, ".system_generated", "logs", "other.jsonl"),
+		"https://example.com/transcript.jsonl",
+	}
+	for _, bad := range badPaths {
+		if resolved, ok := resolveAntigravityTranscriptPath(bad); ok {
+			t.Fatalf("allowlist failed to reject %q (resolved=%q)", bad, resolved)
+		}
+	}
+
+	// 2. Incremental + half-line resilience test on a real temp transcript.jsonl.
+	subLogPath := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", subUUID, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(subLogPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	step1 := `{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-helium-tiered-xhigh","input_tokens":10000,"cache_read_tokens":50000,"output_tokens":1200}` + "\n"
+	toolNoise := `{"step_index":1,"type":"TOOL_RESULT","payload":"huge output without planner tag"}` + "\n"
+	step2 := `{"step_index":2,"type":"PLANNER_RESPONSE","model":"gemini-helium-tiered-xhigh","input_tokens":12000,"cache_read_tokens":80000,"output_tokens":1800}` + "\n"
+	step3PartA := `{"step_index":3,"type":"PLANNER_RESPONSE","model":"gemini-helium-tiered-xhigh","input_tokens":`
+	step3PartB := `5000,"cache_read_tokens":20000,"output_tokens":500}` + "\n"
+
+	if err := os.WriteFile(subLogPath, []byte(step1+toolNoise+step2+step3PartA), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subURI := "file:///" + filepath.ToSlash(subLogPath)
+	verifiedSub, ok := resolveAntigravityTranscriptPath(subURI)
+	if !ok {
+		t.Fatalf("expected valid subagent URI %q to pass allowlist", subURI)
+	}
+
+	cur := newTranscriptCursor(verifiedSub, 0)
+	if !cur.poll() {
+		t.Fatalf("first poll expected changed=true")
+	}
+	if cur.steps != 2 || cur.latestModel != "acp:antigravity:gemini-helium-tiered-xhigh" ||
+		cur.totalInput != 22000 || cur.totalCached != 130000 || cur.totalOutput != 3000 {
+		t.Fatalf("after first poll got steps=%d model=%q in=%d cache=%d out=%d", cur.steps, cur.latestModel, cur.totalInput, cur.totalCached, cur.totalOutput)
+	}
+	// Polling again before half-line completes must be a clean no-op.
+	if cur.poll() {
+		t.Fatalf("second poll with unchanged partial tail expected changed=false")
+	}
+	// Finish writing step 3 + newline and re-poll -> must consume step 3 cleanly without re-counting steps 0/2.
+	f, err := os.OpenFile(subLogPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(step3PartB); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if !cur.poll() {
+		t.Fatalf("third poll after completing step 3 expected changed=true")
+	}
+	if cur.steps != 3 || cur.totalInput != 27000 || cur.totalCached != 150000 || cur.totalOutput != 3500 {
+		t.Fatalf("after step 3 completion got steps=%d in=%d cache=%d out=%d", cur.steps, cur.totalInput, cur.totalCached, cur.totalOutput)
+	}
+
+	// 3. End-to-end ACP turn flow: root transcript (pre-anchored on prior turn!) + subagent launch + flush + finalize.
+	rootLogPath := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", rootUUID, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(rootLogPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	priorTurnLine := `{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-4-carbon-high","input_tokens":999999,"cache_read_tokens":888888,"output_tokens":7777}` + "\n"
+	if err := os.WriteFile(rootLogPath, []byte(priorTurnLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var collected []provider.ModelData
+	em := provider.NewEmitter("acp:antigravity", func(d provider.ModelData) error {
+		collected = append(collected, d)
+		return nil
+	})
+	metrics := acpTurnMetrics{
+		profileID:     "antigravity",
+		acpSessionID:  rootUUID,
+		resumed:       true,
+		contextWindow: 1000000,
+	}
+	// Anchor root cursor BEFORE this turn starts -> priorTurnLine must NOT be counted!
+	anchorRootAntigravityTranscript(&metrics, rootUUID)
+
+	// Append current turn's root PLANNER_RESPONSE (lastContextUsed = 40000 + 80000 = 120000).
+	rf, err := os.OpenFile(rootLogPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = rf.WriteString(`{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-4-carbon-high","input_tokens":40000,"cache_read_tokens":80000,"output_tokens":2000}` + "\n")
+	_ = rf.Close()
+
+	// Deliver Antigravity invoke_subagent update with text prefix + JSON payload.
+	launchPayload := fmt.Sprintf("Created the following subagent:\n{\"conversationId\":%q,\"logAbsoluteUri\":%q}", subUUID, subURI)
+	var launchUpd acpSessionUpdateParams
+	rawLaunch, _ := json.Marshal(map[string]any{
+		"sessionId": rootUUID,
+		"update": map[string]any{
+			"sessionUpdate": "tool_call_update",
+			"toolCallId":    "call_spawn_1",
+			"kind":          "invoke_subagent",
+			"title":         "Run invoke_subagent",
+			"status":        "completed",
+			"rawOutput":     launchPayload,
+		},
+	})
+	if err := json.Unmarshal(rawLaunch, &launchUpd); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyACPUpdate(em, launchUpd, &metrics); err != nil {
+		t.Fatalf("applyACPUpdate(launch): %v", err)
+	}
+	if err := flushACPTranscriptTelemetry(em, &metrics, nil, false); err != nil {
+		t.Fatalf("flushACPTranscriptTelemetry: %v", err)
+	}
+	finalUsage, ok := finalizeACPUsage(&metrics, nil, nil)
+	if !ok {
+		t.Fatalf("finalizeACPUsage returned ok=false")
+	}
+	if finalUsage.InputTokens != 40000 || finalUsage.CachedTokens != 80000 || finalUsage.OutputTokens != 2000 {
+		t.Fatalf("root usage leaked prior turn or mismatch: %+v", finalUsage)
+	}
+	// ContextUsed must remain strictly root's last step (120000), never inflated by subagent (177000)!
+	if finalUsage.ContextUsed != 120000 {
+		t.Fatalf("ContextUsed = %d, want root-only 120000", finalUsage.ContextUsed)
+	}
+	subEntry, exists := finalUsage.SubModels["acp:antigravity:gemini-helium-tiered-xhigh"]
+	if !exists || subEntry.InputTokens != 27000 || subEntry.CachedTokens != 150000 || subEntry.OutputTokens != 3500 {
+		t.Fatalf("unexpected SubModels: %+v", finalUsage.SubModels)
+	}
+	var lastSubOut string
+	for _, ev := range collected {
+		if ev.Kind == provider.DataToolProgress && ev.ToolProgress != nil && ev.ToolProgress.CallID == "call_spawn_1" {
+			lastSubOut = ev.ToolProgress.Output
+		}
+	}
+	if !strings.Contains(lastSubOut, `"model":"acp:antigravity:gemini-helium-tiered-xhigh"`) ||
+		!strings.Contains(lastSubOut, `"stepCount":3`) ||
+		!strings.Contains(lastSubOut, `"totalTokens":180500`) {
+		t.Fatalf("expected enriched subagent ToolProgress output, got: %q", lastSubOut)
+	}
+}
+
+// TestAntigravitySidecarV6Hardening verifies Round 6 audit fixes:
+// (1) UNC/SMB file://// URI rejection;
+// (2) live Antigravity usage_update estimate suppression until root PLANNER_RESPONSE arrives (zero 2x double-count);
+// (3) cross-turn send_message registration, v2 session cache persistence (transcriptOffsets + subagentTotals),
+//
+//	cumulative seat output vs incremental turn SubModels delta, and terminal "failed" status preservation.
+//
+// TestAntigravitySidecarV6Hardening 验证第六轮审计加固：UNC 拦截、估算帧防双计、跨轮 send_message 补登与缓存持久化、终态状态保留。
+func TestAntigravitySidecarV6Hardening(t *testing.T) {
+	fakeHome := t.TempDir()
+	origHome := antigravityHomeDirFn
+	antigravityHomeDirFn = func() (string, error) { return fakeHome, nil }
+	defer func() { antigravityHomeDirFn = origHome }()
+
+	// 1. UNC / SMB escape must be rejected before any OS stat.
+	for _, unc := range []string{
+		"file:////attacker.example/share/transcript.jsonl",
+		`\\attacker.example\share\transcript.jsonl`,
+		"//attacker.example/share/transcript.jsonl",
+	} {
+		if resolved, ok := resolveAntigravityTranscriptPath(unc); ok {
+			t.Fatalf("UNC path %q must be rejected (got %q)", unc, resolved)
+		}
+	}
+
+	// 2. Live usage_update estimate suppression until root sidecar PLANNER_RESPONSE arrives.
+	const rootUUID = "22222222-3333-4444-5555-666666666666"
+	const subUUID = "77777777-8888-9999-aaaa-bbbbbbbbbbbb"
+	rootLogPath := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", rootUUID, ".system_generated", "logs", "transcript.jsonl")
+	subLogPath := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", subUUID, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(rootLogPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(subLogPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rootLogPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subLogPath, []byte(
+		`{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-helium-tiered-xhigh","input_tokens":5000,"cache_read_tokens":20000,"output_tokens":500}`+"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var liveEvents []provider.ModelData
+	em := provider.NewEmitter("acp:antigravity", func(d provider.ModelData) error {
+		liveEvents = append(liveEvents, d)
+		return nil
+	})
+	metrics := acpTurnMetrics{
+		profileID:     "antigravity",
+		acpSessionID:  rootUUID,
+		contextWindow: 1000000,
+	}
+	anchorRootAntigravityTranscript(&metrics, rootUUID)
+
+	// Send live usage_update(used=415100) before any PLANNER_RESPONSE exists -> must emit ContextUsed=415100, InputTokens=0!
+	var estUpd acpSessionUpdateParams
+	if err := json.Unmarshal([]byte(`{
+		"sessionId": "`+rootUUID+`",
+		"update": {"sessionUpdate": "usage_update", "used": 415100, "size": 1000000}
+	}`), &estUpd); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyACPUpdate(em, estUpd, &metrics); err != nil {
+		t.Fatalf("applyACPUpdate(est): %v", err)
+	}
+	var sawEstUsage bool
+	for _, ev := range liveEvents {
+		if ev.Kind == provider.DataUsage && ev.Usage != nil {
+			sawEstUsage = true
+			if ev.Usage.InputTokens != 0 || ev.Usage.CachedTokens != 0 || ev.Usage.ContextUsed != 415100 {
+				t.Fatalf("live Antigravity estimate leaked fake tokens: %+v", *ev.Usage)
+			}
+		}
+	}
+	if !sawEstUsage {
+		t.Fatalf("expected live usage frame carrying ContextUsed=415100")
+	}
+
+	// Now write actual root PLANNER_RESPONSE -> finalizeACPUsage must switch cleanly to exact split.
+	if err := os.WriteFile(rootLogPath, []byte(
+		`{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-4-carbon-high","input_tokens":2257,"cache_read_tokens":415061,"output_tokens":1505}`+"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := flushACPTranscriptTelemetry(em, &metrics, nil, false); err != nil {
+		t.Fatalf("flushACPTranscriptTelemetry(root): %v", err)
+	}
+	finalRoot, ok := finalizeACPUsage(&metrics, nil, nil)
+	if !ok || finalRoot.InputTokens != 2257 || finalRoot.CachedTokens != 415061 || finalRoot.OutputTokens != 1505 {
+		t.Fatalf("exact root sidecar usage mismatch: ok=%v usage=%+v", ok, finalRoot)
+	}
+
+	// 3. v2 session cache persistence + cross-turn send_message lazy registration + failed terminal status.
+	cachePath := filepath.Join(t.TempDir(), "acp_sessions.json")
+	h := New(Config{RemoteSessionFile: cachePath})
+	turn1Cursor := newTranscriptCursor(subLogPath, 0)
+	if !turn1Cursor.poll() {
+		t.Fatalf("turn1Cursor expected data")
+	}
+	h.saveSubagentTelemetry(subUUID, subLogPath, turn1Cursor.offset, acpSubagentSeatSnapshot{
+		Model:  turn1Cursor.latestModel,
+		Steps:  turn1Cursor.steps,
+		Input:  turn1Cursor.totalInput,
+		Cached: turn1Cursor.totalCached,
+		Output: turn1Cursor.totalOutput,
+	})
+	h.persistSessionCache()
+	// Reload into a fresh Host from disk to verify v2 persistence round-trip.
+	h2 := New(Config{RemoteSessionFile: cachePath})
+	snap := h2.lookupSubagentSnapshot(subUUID)
+	gotOff := h2.lookupTranscriptOffset(subLogPath)
+	if gotOff != turn1Cursor.offset || snap.Input != 5000 || snap.Cached != 20000 || snap.Steps != 1 {
+		t.Fatalf("reloaded subagent snapshot mismatch: off=%d (want %d) snap=%+v", gotOff, turn1Cursor.offset, snap)
+	}
+
+	// Turn 2: append step 1 to subagent transcript and wake via send_message with failed status + plain text summary.
+	sf, err := os.OpenFile(subLogPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = sf.WriteString(`{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-helium-tiered-xhigh","input_tokens":3000,"cache_read_tokens":10000,"output_tokens":400}` + "\n")
+	_ = sf.Close()
+
+	var turn2Events []provider.ModelData
+	em2 := provider.NewEmitter("acp:antigravity", func(d provider.ModelData) error {
+		turn2Events = append(turn2Events, d)
+		return nil
+	})
+	metrics2 := acpTurnMetrics{
+		profileID:     "antigravity",
+		acpSessionID:  rootUUID,
+		contextWindow: 1000000,
+		offsetLookup:  h2.lookupTranscriptOffset,
+		subSnapLookup: h2.lookupSubagentSnapshot,
+	}
+	var sendUpd acpSessionUpdateParams
+	rawSend, _ := json.Marshal(map[string]any{
+		"sessionId": rootUUID,
+		"update": map[string]any{
+			"sessionUpdate": "tool_call_update",
+			"toolCallId":    "call_send_2",
+			"kind":          "send_message",
+			"title":         "Run send_message",
+			"status":        "failed",
+			"rawInput":      map[string]any{"Recipient": subUUID, "Message": "check edge case"},
+			"rawOutput":     "subagent reported timeout error",
+		},
+	})
+	if err := json.Unmarshal(rawSend, &sendUpd); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyACPUpdate(em2, sendUpd, &metrics2); err != nil {
+		t.Fatalf("applyACPUpdate(send_message): %v", err)
+	}
+	if err := flushACPTranscriptTelemetry(em2, &metrics2, h2, false); err != nil {
+		t.Fatalf("flushACPTranscriptTelemetry(turn2): %v", err)
+	}
+	// Turn 2 SubModels must contain ONLY Turn 2's incremental delta (3000/10000/400), never Turn 1's 5000/20000/500!
+	subMap := aggregateACPSubModels(&metrics2)
+	subDelta := subMap["acp:antigravity:gemini-helium-tiered-xhigh"]
+	if subDelta.InputTokens != 3000 || subDelta.CachedTokens != 10000 || subDelta.OutputTokens != 400 {
+		t.Fatalf("turn 2 SubModels delta = %+v, want (3000, 10000, 400)", subDelta)
+	}
+	// Enriched ToolProgress output on call_send_2 must preserve cumulative totals (8000/30000/900), status="failed", and non-JSON summary!
+	var finalSendOut string
+	var finalSendStatus string
+	for _, ev := range turn2Events {
+		if ev.Kind == provider.DataToolProgress && ev.ToolProgress != nil && ev.ToolProgress.CallID == "call_send_2" {
+			finalSendOut = ev.ToolProgress.Output
+			finalSendStatus = ev.ToolProgress.Status
+		}
+	}
+	if finalSendStatus != "failed" ||
+		!strings.Contains(finalSendOut, `"inputTokens":8000`) ||
+		!strings.Contains(finalSendOut, `"stepCount":2`) ||
+		!strings.Contains(finalSendOut, `"summary":"subagent reported timeout error"`) {
+		t.Fatalf("send_message enriched output mismatch: status=%q out=%q", finalSendStatus, finalSendOut)
+	}
+
+	// 4. Micro-polish boundary checks:
+	// (a) manage_subagents carrying conversationId must NOT trigger branch 1b or overwrite output;
+	// (b) empty-input tool_call_update(status="failed") syncs lastStatus by callID;
+	// (c) aborted=true flush marks in_progress subagents "cancelled";
+	// (d) exact wire usage_update is never regressed back to usageIsEstimate by a later bare {used, size} frame;
+	// (e) transcriptCursor truncation resets steps & cumulative totals cleanly.
+	var mEdge acpTurnMetrics
+	mEdge.profileID = "antigravity"
+	if out := registerOrPollSubagentFromTool(&mEdge, "call_mgr", "manage_subagents", "Run manage_subagents", "completed",
+		json.RawMessage(`{"conversationId":"`+subUUID+`"}`), "killed cleanly", nil, nil); out != "killed cleanly" {
+		t.Fatalf("manage_subagents output should not be hijacked by branch 1b, got %q", out)
+	}
+	if len(mEdge.subagents) != 0 {
+		t.Fatalf("manage_subagents must not attach subagent cursor")
+	}
+	subTracked := attachAntigravitySubagent(&mEdge, subUUID, "", subLogPath, "call_inflight", "invoke_subagent", "Run invoke_subagent", "in_progress", "")
+	subTracked.cursor.poll()
+	var abortEvents []provider.ModelData
+	emAbort := provider.NewEmitter("acp:antigravity", func(d provider.ModelData) error {
+		abortEvents = append(abortEvents, d)
+		return nil
+	})
+	if err := flushACPTranscriptTelemetry(emAbort, &mEdge, nil, true); err != nil {
+		t.Fatalf("flushACPTranscriptTelemetry(aborted): %v", err)
+	}
+	if len(abortEvents) == 0 || abortEvents[len(abortEvents)-1].ToolProgress == nil || abortEvents[len(abortEvents)-1].ToolProgress.Status != "cancelled" {
+		t.Fatalf("aborted flush of in_progress subagent must emit cancelled, got %+v", abortEvents)
+	}
+	// Sync failed terminal status + plain-text error summary via empty-input callID update.
+	registerOrPollSubagentFromTool(&mEdge, "call_inflight", "invoke_subagent", "", "failed", nil, `"disk quota exceeded"`, nil, nil)
+	if subTracked.lastStatus != "failed" || subTracked.rawSummary != "disk quota exceeded" {
+		t.Fatalf("empty-input tool_call_update failed to sync status/summary by callID: status=%q summary=%q", subTracked.lastStatus, subTracked.rawSummary)
+	}
+	// Shell command mentioning send_message in title must NEVER match isSendMessageTool.
+	if isSendMessageTool("command", "Run command: grep send_message core/") {
+		t.Fatalf("shell command mentioning send_message must not match isSendMessageTool")
+	}
+	// Exact wire usage must NOT regress back to estimate on later bare {used, size} watermark update.
+	var mWire acpTurnMetrics
+	recordACPUsageUpdate(&mWire, 50000, 1000000, &acpUsageFields{InputTokens: 12000, OutputTokens: 800, CachedReadTokens: 38000}, nil)
+	recordACPUsageUpdate(&mWire, 62000, 1000000, nil, nil)
+	if mWire.usageIsEstimate || mWire.usage.InputTokens != 12000 || mWire.usage.OutputTokens != 800 || mWire.usage.ContextUsed != 62000 {
+		t.Fatalf("bare watermark frame regressed exact wire usage: est=%v usage=%+v", mWire.usageIsEstimate, mWire.usage)
+	}
+	// Truncation resets transcriptCursor counters cleanly AND saveSubagentTelemetry lowers persisted offset (v8 P2-C).
+	truncPath := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", "33333333-4444-5555-6666-777777777777", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(truncPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(truncPath, []byte(
+		`{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-helium-tiered-xhigh","input_tokens":5000,"cache_read_tokens":10000,"output_tokens":500}`+"\n"+
+			`{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-helium-tiered-xhigh","input_tokens":6000,"cache_read_tokens":12000,"output_tokens":600}`+"\n",
+	), 0o600)
+	tCur := newTranscriptCursor(truncPath, 0)
+	tCur.poll()
+	// Shrink file below previous offset with a single fresh line.
+	_ = os.WriteFile(truncPath, []byte(
+		`{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-helium-tiered-xhigh","input_tokens":700,"cache_read_tokens":1000,"output_tokens":100}`+"\n",
+	), 0o600)
+	tCur.poll()
+	if tCur.steps != 1 || tCur.totalInput != 700 || tCur.totalCached != 1000 || tCur.totalOutput != 100 {
+		t.Fatalf("truncation failed to reset cursor totals: steps=%d in=%d cache=%d out=%d", tCur.steps, tCur.totalInput, tCur.totalCached, tCur.totalOutput)
+	}
+	h2.saveSubagentTelemetry("33333333-4444-5555-6666-777777777777", truncPath, 10000, acpSubagentSeatSnapshot{Steps: 5})
+	h2.saveSubagentTelemetry("33333333-4444-5555-6666-777777777777", truncPath, 700, acpSubagentSeatSnapshot{Steps: 6})
+	if got := h2.lookupTranscriptOffset(truncPath); got != 700 {
+		t.Fatalf("saveSubagentTelemetry failed to lower offset after truncation: got %d, want 700", got)
 	}
 }
 

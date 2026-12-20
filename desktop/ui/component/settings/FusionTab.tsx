@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { AlertCircle, Pencil, Plus, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
 import type {
@@ -85,6 +85,19 @@ export function FusionTab({
     pinnedModel: string;
     effort: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (!identityModal) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (document.querySelector('[role="listbox"], [data-global-edit-menu="true"]')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setIdentityModal(null);
+    };
+    window.addEventListener("keydown", onEsc, true);
+    return () => window.removeEventListener("keydown", onEsc, true);
+  }, [identityModal]);
 
   const updateRoleBinding = (
     roleId: FusionRoleBinding["roleId"],
@@ -289,6 +302,22 @@ export function FusionTab({
   return (
     <>
       <div className="space-y-4">
+        <div
+          className="rounded-[9px] border px-3 py-2 text-[11.5px] leading-relaxed"
+          style={{
+            background: "var(--accent-tint)",
+            borderColor: "var(--border-active)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          <span className="font-semibold" style={{ color: "var(--accent-ink)" }}>
+            {lang === "zh-CN" ? "Phase 7 编排配置预览 · " : "Phase 7 Orchestration Preview · "}
+          </span>
+          {lang === "zh-CN"
+            ? "当前 Phase 3.5 已生效 L1 主模型选择与故障自动降级；L2/L3 多模型席位并行派工、成本偏好滑块与步数/秒数预算引擎将在 Phase 7（core/fusion）正式激活。"
+            : "L1 Main model selection and failover are live in Phase 3.5; L2/L3 multi-model seat dispatch, cost-preference slider, and step/time budget enforcement activate in Phase 7 (core/fusion)."}
+        </div>
+
         <p className="text-[12px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
           {lang === "zh-CN"
             ? "三层协同编排：L1 主模型负责拆解与终审，L2 工作模型池执行 Sub-Agent 编码与校验工单，L3 轻量模型池处理观察与快捷任务。"
@@ -1075,6 +1104,10 @@ export function FusionTab({
       {identityModal &&
         createPortal(
           <div
+            role="dialog"
+            aria-modal="true"
+            data-witty-overlay="true"
+            data-settings-submodal="true"
             data-fusion-identity-modal="true"
             className="fixed inset-0 z-[135] flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs select-none"
             onClick={() => setIdentityModal(null)}

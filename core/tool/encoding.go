@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -89,8 +90,8 @@ func IsBinaryExt(filename string, extraTextExts ...string) bool {
 }
 
 // DetectAndDecode inspects raw bytes and filename to either flag a true binary file or decode text losslessly.
-// Priority: binary blacklist -> UTF-16/UTF-8 BOM -> NUL byte guard -> header declaration -> strict UTF-8 -> multi-encoding byte scoring.
-// DetectAndDecode 按「二进制黑名单 → BOM → NUL 拦截 → 文件头声明 → 严格 UTF-8 → 多编码字节打分」优先级探测并解码文本。
+// Priority: binary blacklist -> UTF-16/UTF-8 BOM -> NUL byte guard -> strict UTF-8 -> header declaration -> multi-encoding byte scoring.
+// DetectAndDecode 按「二进制黑名单 → BOM → NUL 拦截 → 严格 UTF-8 → 文件头声明 → 多编码字节打分」优先级探测并解码文本。
 func DetectAndDecode(raw []byte, filename string, extraTextExts ...string) DecodedText {
 	if IsBinaryExt(filename, extraTextExts...) {
 		return DecodedText{IsBinary: true}
@@ -140,24 +141,21 @@ func DetectAndDecode(raw []byte, filename string, extraTextExts ...string) Decod
 		return DecodedText{IsBinary: true}
 	}
 
-	// 4. Explicit file header declaration (Python PEP 263, XML encoding, HTML charset).
-	if declared, ok := sniffDeclaredEncoding(raw); ok {
-		if declared == EncodingUTF8 {
-			if utf8.Valid(raw) {
-				return DecodedText{Content: string(raw), Encoding: EncodingUTF8, Confidence: 1.0}
-			}
-		} else if dec, err := DecodeWithEncoding(raw, declared); err == nil && !strings.ContainsRune(dec.Content, utf8.RuneError) {
-			dec.Confidence = 0.98
-			return dec
-		}
-	}
-
-	// 5. Strict UTF-8 check (covers pure ASCII and valid UTF-8).
+	// 4. Strict UTF-8 check BEFORE header comment/meta sniffing so valid UTF-8 source files containing
+	// literal "<meta charset=...>" or "encoding:" strings are never misdecoded as legacy encodings.
 	if utf8.Valid(raw) {
 		return DecodedText{
 			Content:    string(raw),
 			Encoding:   EncodingUTF8,
 			Confidence: 1.0,
+		}
+	}
+
+	// 5. Explicit file header declaration (Python PEP 263, XML encoding, HTML charset) for non-UTF-8 byte streams.
+	if declared, ok := sniffDeclaredEncoding(raw); ok && declared != EncodingUTF8 {
+		if dec, err := DecodeWithEncoding(raw, declared); err == nil && !strings.ContainsRune(dec.Content, utf8.RuneError) {
+			dec.Confidence = 0.98
+			return dec
 		}
 	}
 
@@ -336,7 +334,13 @@ const maxLegacyScoreSampleBytes = 256 * 1024
 func scoreLegacyEncodings(raw []byte) (DecodedText, float64) {
 	sample := raw
 	if len(sample) > maxLegacyScoreSampleBytes {
-		sample = raw[:maxLegacyScoreSampleBytes]
+		cut := maxLegacyScoreSampleBytes
+		// Backtrack to a safe ASCII byte (< 0x80) so we never slice a multi-byte GB18030/Big5/Shift_JIS character in half.
+		minCut := max(cut-64, 0)
+		for cut > minCut && raw[cut-1] >= 0x80 {
+			cut--
+		}
+		sample = raw[:cut]
 	}
 	candidates := []Encoding{
 		EncodingGB18030,
@@ -344,9 +348,12 @@ func scoreLegacyEncodings(raw []byte) (DecodedText, float64) {
 		EncodingBig5,
 		EncodingWindows1252,
 	}
-	best := DecodedText{}
-	bestScore := -1e9
-	bestEnc := Encoding("")
+	type scoredCandidate struct {
+		enc   Encoding
+		text  string
+		score float64
+	}
+	scored := make([]scoredCandidate, 0, len(candidates))
 	for _, enc := range candidates {
 		codec := legacyCodec(enc)
 		if codec == nil {
@@ -357,29 +364,51 @@ func scoreLegacyEncodings(raw []byte) (DecodedText, float64) {
 			continue
 		}
 		text := string(out)
+		// When sampling a >256 KiB file without nearby ASCII boundaries, exempt one trailing U+FFFD from a split final multi-byte char.
+		if len(sample) < len(raw) && strings.HasSuffix(text, "\uFFFD") {
+			text = strings.TrimSuffix(text, "\uFFFD")
+		}
 		score, ok := evaluateDecodedScore(sample, text, enc)
 		if !ok {
 			continue
 		}
-		if score > bestScore {
-			bestScore = score
-			bestEnc = enc
-			if len(sample) == len(raw) {
-				best = DecodedText{
-					Content:    text,
-					Encoding:   enc,
-					Confidence: 0.85,
+		scored = append(scored, scoredCandidate{enc: enc, text: text, score: score})
+	}
+	if len(scored) == 0 {
+		return DecodedText{}, -1e9
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		return scored[i].score > scored[j].score
+	})
+	if len(sample) == len(raw) {
+		top := scored[0]
+		return DecodedText{
+			Content:    top.text,
+			Encoding:   top.enc,
+			Confidence: 0.85,
+		}, top.score
+	}
+	// For >256 KiB files, re-score full-file decodes across candidates so an ASCII header + binary tail
+	// can never sneak through Windows-1252 using the ASCII sample score, while true legacy encodings still win cleanly.
+	bestFull := DecodedText{}
+	bestFullScore := -1e9
+	foundFull := false
+	for _, cand := range scored {
+		if full, err := DecodeWithEncoding(raw, cand.enc); err == nil {
+			if fullScore, ok := evaluateDecodedScore(raw, full.Content, cand.enc); ok {
+				if !foundFull || fullScore > bestFullScore {
+					full.Confidence = 0.85
+					bestFull = full
+					bestFullScore = fullScore
+					foundFull = true
 				}
 			}
 		}
 	}
-	if bestEnc != "" && len(sample) != len(raw) {
-		if full, err := DecodeWithEncoding(raw, bestEnc); err == nil {
-			full.Confidence = 0.85
-			best = full
-		}
+	if foundFull {
+		return bestFull, bestFullScore
 	}
-	return best, bestScore
+	return DecodedText{}, -1e9
 }
 
 // evaluateDecodedScore computes a heuristic plausibility score normalized per input byte, rejecting invalid sequences and mojibake runs.

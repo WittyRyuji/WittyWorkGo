@@ -101,9 +101,10 @@ type catalogDB struct {
 // catalogSQLiteDSN 构造带连接级 PRAGMA 参数的 SQLite file: DSN，防止高并发下池内新连接丢失 busy_timeout 与 WAL 配置。
 func catalogSQLiteDSN(dbPath string) string {
 	slashed := filepath.ToSlash(filepath.Clean(dbPath))
+	encoded := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(slashed)
 	u := url.URL{
 		Scheme:   "file",
-		Opaque:   slashed,
+		Opaque:   encoded,
 		RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)",
 	}
 	return u.String()

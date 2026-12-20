@@ -88,6 +88,10 @@ func (d *devWindowDelegate) ConfirmAction(ctx context.Context, _, _ string) (boo
 // RevealPath 在无头 dev-api 模式下为空操作。
 func (d *devWindowDelegate) RevealPath(string) error { return nil }
 
+// OpenLocalPath is a no-op in headless dev-api mode.
+// OpenLocalPath 在无头 dev-api 模式下为空操作。
+func (d *devWindowDelegate) OpenLocalPath(string) error { return nil }
+
 // OpenURL is a no-op in headless dev-api mode.
 // OpenURL 在无头 dev-api 模式下为空操作。
 func (d *devWindowDelegate) OpenURL(string) error { return nil }
@@ -365,6 +369,7 @@ func NewHandlerWithToken(app *desktop.App, hub *SSEEventHub, token string) http.
 
 	mux.Handle("/wallpaper/", assetHandler)
 	mux.Handle("/avatar/", assetHandler)
+	mux.Handle("/aaf-pack/", assetHandler)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// 1. Block DNS rebinding by requiring a strict loopback Host header.
@@ -736,6 +741,12 @@ func dispatchCall(ctx context.Context, app *desktop.App, method string, args []j
 			return nil, err
 		}
 		return app.Services.Session.Retry(ctx, req)
+	case "wittycode/desktop/service.Session.Compact":
+		var req service.CompactSessionReq
+		if err := decodeArg(args, 0, &req); err != nil {
+			return nil, err
+		}
+		return app.Services.Session.Compact(ctx, req)
 	case "wittycode/desktop/service.Session.Cancel":
 		var sid string
 		if err := decodeArg(args, 0, &sid); err != nil {

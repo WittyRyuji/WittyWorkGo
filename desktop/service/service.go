@@ -46,7 +46,7 @@ const (
 
 // DefaultAppVersion is reported by Settings.Bootstrap when Config omits an explicit build tag.
 // DefaultAppVersion 是未显式注入构建版本号时 Settings.Bootstrap 返回的默认应用版本。
-const DefaultAppVersion = "0.1.0-phase3"
+const DefaultAppVersion = "0.1.0-phase3.5"
 
 var (
 	// ErrInvalidDeps indicates missing required core dependencies (such as DataLocal) when constructing Bundle.
@@ -74,6 +74,7 @@ type WindowDelegate interface {
 	PickFile(title string, patterns []string) (string, bool, error)
 	ConfirmAction(ctx context.Context, title, message string) (bool, error)
 	RevealPath(absPath string) error
+	OpenLocalPath(absPath string) error
 	OpenURL(rawURL string) error
 	SyncEmbeddedBrowser(req EmbeddedBrowserSyncReq) error
 	EmbeddedBrowserNav(tabID, action string) error
@@ -126,8 +127,14 @@ type Bundle struct {
 // Close cancels all app-scoped background goroutines owned by desktop services (e.g. OAuth polls and live probes).
 // Close 取消桌面服务层持有的应用级后台协程（如 OAuth 登录轮询与模型目录后台探活）。
 func (b *Bundle) Close() {
-	if b != nil && b.cancel != nil {
+	if b == nil {
+		return
+	}
+	if b.cancel != nil {
 		b.cancel()
+	}
+	if b.Session != nil {
+		b.Session.closeOwnedSecretBox()
 	}
 }
 
@@ -171,6 +178,7 @@ func NewBundle(deps Deps) (*Bundle, error) {
 	sessSvc := NewSession(deps.Local, router, deps.Sessions, deps.Switcher, deps.Events, deps.Companion)
 	sessSvc.workspace = wsSvc
 	sessSvc.provider = provSvc
+	sessSvc.secretBox = deps.SecretBox
 
 	return &Bundle{
 		Window:    winSvc,

@@ -388,15 +388,21 @@ func attachChildGuard(pid int) *childGuard {
 	return &childGuard{job: job}
 }
 
-// releaseChildGuard closes the Job Object (terminating any remaining child tree) and reaps cmd.
-// releaseChildGuard 关闭 Job Object 清理整个子进程树并等待进程退出回收句柄。
-func releaseChildGuard(cmd *exec.Cmd, guard *childGuard) {
+// terminateChildGuard closes the Job Object (terminating any remaining child tree) without calling cmd.Wait.
+// terminateChildGuard 仅关闭 Job Object 或强杀子进程，不调用 cmd.Wait，避免与独立 Wait 协程发生并发数据竞争。
+func terminateChildGuard(cmd *exec.Cmd, guard *childGuard) {
 	if guard != nil && guard.job != 0 {
 		_ = syscall.CloseHandle(guard.job)
 		guard.job = 0
 	} else if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
+}
+
+// releaseChildGuard closes the Job Object (terminating any remaining child tree) and reaps cmd.
+// releaseChildGuard 关闭 Job Object 清理整个子进程树并等待进程退出回收句柄。
+func releaseChildGuard(cmd *exec.Cmd, guard *childGuard) {
+	terminateChildGuard(cmd, guard)
 	if cmd != nil {
 		_ = cmd.Wait()
 	}

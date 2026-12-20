@@ -257,9 +257,9 @@ func NewCatalogCache(ttl time.Duration) *CatalogCache {
 //endregion -----------------------------------------------------------------
 // region Methods -----------------------------------------------------------
 
-// Get returns a defensive copy of cached models for key when still fresh.
-// Get 在缓存未过期时返回对应后端模型列表的安全拷贝。
-func (c *CatalogCache) Get(key string) ([]ModelInfo, bool) {
+// Lookup returns a defensive copy of cached models for key when still fresh.
+// Lookup 在缓存未过期时返回对应后端模型列表的安全拷贝。
+func (c *CatalogCache) Lookup(key string) ([]ModelInfo, bool) {
 	c.mu.RLock()
 	entry, ok := c.entries[key]
 	c.mu.RUnlock()

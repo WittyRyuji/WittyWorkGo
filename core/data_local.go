@@ -168,6 +168,12 @@ func (d *DataLocal) AuthMCPFile() string {
 	return filepath.Join(d.AuthDir(), "mcp.json")
 }
 
+// AuthPermissionsFile returns <DataRoot>/auth/permissions.json (SecretBox-encrypted local-only tool/command allow rules; Never Sync).
+// AuthPermissionsFile 返回经 SecretBox 加密的本机工具/命令放行规则文件 <DataRoot>/auth/permissions.json（严禁跨设备云同步）。
+func (d *DataLocal) AuthPermissionsFile() string {
+	return filepath.Join(d.AuthDir(), "permissions.json")
+}
+
 // AuthAccountFile returns <DataRoot>/auth/account.json (Phase 8 cloud token).
 // AuthAccountFile 返回云端账号令牌文件路径 <DataRoot>/auth/account.json。
 func (d *DataLocal) AuthAccountFile() string {

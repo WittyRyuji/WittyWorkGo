@@ -31,6 +31,8 @@ export const WITTY_KIND = {
   SESSION_TURN_DONE: 2005,
   SESSION_SWITCHED: 2006,
   SESSION_TITLED: 2007,
+  CAPSULE_COMPACT_START: 3003,
+  CAPSULE_COMPACT_DONE: 3004,
 } as const;
 
 export const BACKEND_EVENTS = {
@@ -272,7 +274,7 @@ export interface BinaryFileDTO {
   path: string;
   name: string;
   ext: string;
-  kind: "word" | "sheet" | "slides" | "pdf" | "image" | "markdown" | "code";
+  kind: "word" | "sheet" | "slides" | "pdf" | "image" | "video" | "markdown" | "code";
   mime: string;
   sizeBytes: number;
   base64?: string;
@@ -480,6 +482,19 @@ export interface SendAttachmentDTO {
   textContent?: string;
 }
 
+export interface ModelUsageDTO {
+  inputTokens?: number;
+  cachedTokens?: number;
+  outputTokens?: number;
+  reasoningTokens?: number;
+  cacheWriteTokens?: number | null;
+  InputTokens?: number;
+  CachedTokens?: number;
+  OutputTokens?: number;
+  ReasoningTokens?: number;
+  CacheWriteTokens?: number | null;
+}
+
 export interface ProviderUsageDTO {
   InputTokens?: number;
   CachedTokens?: number;
@@ -488,6 +503,8 @@ export interface ProviderUsageDTO {
   CacheWriteTokens?: number | null;
   ContextUsed?: number;
   ContextWindow?: number;
+  subModels?: Record<string, ModelUsageDTO>;
+  SubModels?: Record<string, ModelUsageDTO>;
 }
 
 export interface WindowTurnDTO {
@@ -528,6 +545,11 @@ export interface TokenLedgerDTO {
   totalCached: number;
   totalCacheWrite: number;
   hasCacheWrite?: boolean;
+  subInput?: number;
+  subOutput?: number;
+  subCached?: number;
+  subCacheWrite?: number;
+  subHasCacheWrite?: boolean;
   byModel?: Record<string, ModelTokenTotalsDTO>;
   seen?: Record<string, ProviderUsageDTO>;
 }
@@ -712,7 +734,9 @@ export function resolveAssetUrl(rawUrl: string): string {
     return trimmed;
   }
   if (
-    (trimmed.startsWith("/wallpaper/") || trimmed.startsWith("/avatar/")) &&
+    (trimmed.startsWith("/wallpaper/") ||
+      trimmed.startsWith("/avatar/") ||
+      trimmed.startsWith("/aaf-pack/")) &&
     detectTransportMode() === "dev-api"
   ) {
     const tok = getDevApiToken();
@@ -1139,6 +1163,8 @@ export const desktopApi = {
       sessionModelId?: string;
       effort?: string;
       permissionMode?: string;
+      compactAuto?: boolean;
+      compactAt?: number;
     }) => invokeGo<{ sid: string; accepted: boolean }>("wittycode/desktop/service.Session.Send", req),
     steer: (req: {
       sid: string;
@@ -1152,6 +1178,8 @@ export const desktopApi = {
       sessionModelId?: string;
       effort?: string;
       permissionMode?: string;
+      compactAuto?: boolean;
+      compactAt?: number;
     }) => invokeGo<{ sid: string; accepted: boolean }>("wittycode/desktop/service.Session.Steer", req),
     retry: (req: {
       sid: string;
@@ -1160,7 +1188,23 @@ export const desktopApi = {
       sessionModelId?: string;
       effort?: string;
       permissionMode?: string;
+      instructions?: string;
+      compactAuto?: boolean;
+      compactAt?: number;
+      maxImageSide?: number;
     }) => invokeGo<{ sid: string; accepted: boolean }>("wittycode/desktop/service.Session.Retry", req),
+    compact: (req: {
+      sid: string;
+      modelId?: string;
+      effort?: string;
+    }) =>
+      invokeGo<{
+        sid: string;
+        compacted: boolean;
+        tokensBefore: number;
+        tokensAfter: number;
+        activeMessages: number;
+      }>("wittycode/desktop/service.Session.Compact", req),
     cancel: (sid: string) =>
       invokeGo<void>("wittycode/desktop/service.Session.Cancel", sid),
     resolveInteraction: (req: {

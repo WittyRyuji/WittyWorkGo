@@ -924,4 +924,75 @@ func TestCrossProviderACPToolHistoryEncoding(t *testing.T) {
 	}
 }
 
+// TestOpenAIEncodersSynthesizeDataURLFromRawImageBytes verifies P2-14: both Chat Completions and Responses encoders
+// synthesize data:<mime>;base64,... from ImagePart.Data when DataURL is empty instead of dropping the image.
+// TestOpenAIEncodersSynthesizeDataURLFromRawImageBytes 验证 OpenAI Chat 与 Responses 编码器在 Image.DataURL 为空时能从原始字节自动生成 base64 DataURL 而不丢图。
+func TestOpenAIEncodersSynthesizeDataURLFromRawImageBytes(t *testing.T) {
+	req := provider.Request{
+		Messages: []provider.Message{{
+			Role: provider.RoleUser,
+			Parts: []provider.Part{
+				{Kind: provider.PartText, Text: "describe"},
+				{Kind: provider.PartImage, Image: &provider.ImagePart{MimeType: "image/png", Data: []byte{0x89, 'P', 'N', 'G'}}},
+			},
+		}},
+	}
+	chatBody, err := EncodeChatRequest(Options{NativeModel: "gpt-5", SupportsImages: true}, req)
+	if err != nil || !strings.Contains(string(chatBody), "data:image/png;base64,iVBORw==") {
+		t.Fatalf("EncodeChatRequest raw image = (%s, %v), want synthesized base64 data URL", string(chatBody), err)
+	}
+	respBody, err := EncodeResponsesRequest(Options{NativeModel: "gpt-5", SupportsImages: true}, req)
+	if err != nil || !strings.Contains(string(respBody), "data:image/png;base64,iVBORw==") {
+		t.Fatalf("EncodeResponsesRequest raw image = (%s, %v), want synthesized base64 data URL", string(respBody), err)
+	}
+}
+
+// TestGeminiMultiThoughtSignatureAndSSECommentHeartbeat verifies Round 4 P1 fixes:
+// (1) multi-segment Gemini thoughtSignature blocks receive distinct monotonic block IDs so the 2nd+ signature is never dropped;
+// (2) SSE comment keep-alive lines reset the idle watchdog instead of triggering premature ErrSSEIdleTimeout.
+// TestGeminiMultiThoughtSignatureAndSSECommentHeartbeat 验证 Gemini 多段思考签名均完整保留，且 SSE 注释心跳可正常重置空闲超时看门狗。
+func TestGeminiMultiThoughtSignatureAndSSECommentHeartbeat(t *testing.T) {
+	sse := strings.Join([]string{
+		`data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"step 1","thoughtSignature":"sig_one"}]}}]}`,
+		``,
+		`data: {"candidates":[{"content":{"parts":[{"text":"bridge text"}]}}]}`,
+		``,
+		`data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"step 2","thoughtSignature":"sig_two"}]}}]}`,
+		``,
+		`data: {"candidates":[{"content":{"parts":[{"text":"final"}]},"finishReason":"STOP"}]}`,
+		``,
+	}, "\n")
+	var sigs []string
+	err := DecodeGeminiSSE(context.Background(), NewSSEReader(strings.NewReader(sse), 0), "gemini", "gemini", func(d provider.ModelData) error {
+		if d.Kind == provider.DataReasonDone && d.Reasoning != nil && d.Reasoning.Signature != "" {
+			sigs = append(sigs, d.Reasoning.Signature)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DecodeGeminiSSE: %v", err)
+	}
+	if len(sigs) != 2 || sigs[0] != "sig_one" || sigs[1] != "sig_two" {
+		t.Fatalf("thought signatures = %v, want [sig_one sig_two]", sigs)
+	}
+
+	// Verify ': keep-alive' heartbeats extend idle watchdog beyond single-window timeout.
+	pr, pw := io.Pipe()
+	go func() {
+		defer func() { _ = pw.Close() }()
+		for i := 0; i < 3; i++ {
+			time.Sleep(25 * time.Millisecond)
+			_, _ = pw.Write([]byte(": keep-alive\n"))
+		}
+		time.Sleep(25 * time.Millisecond)
+		_, _ = pw.Write([]byte("data: ok\n\n"))
+	}()
+	reader := NewSSEReader(pr, 65*time.Millisecond)
+	defer func() { _ = reader.Close() }()
+	frame, err := reader.Next(context.Background())
+	if err != nil || string(frame.Data) != "ok" {
+		t.Fatalf("SSEReader with comment heartbeats = (%q, %v), want (\"ok\", nil)", string(frame.Data), err)
+	}
+}
+
 //endregion -----------------------------------------------------------------

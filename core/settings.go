@@ -14,6 +14,7 @@
 package core
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // settingsFileMu serializes read-modify-write updates to settings.json within the process so concurrent section saves never clobber sibling keys.
@@ -198,6 +200,7 @@ func LoadSettings(path string) (Settings, error) {
 		}
 		return Settings{}, fmt.Errorf("read settings: %w", err)
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	if strings.TrimSpace(string(raw)) == "" {
 		return DefaultSettings(), nil
 	}
@@ -238,6 +241,7 @@ func readSettingsMapFailClosed(path string) (map[string]json.RawMessage, error) 
 		}
 		return nil, fmt.Errorf("read settings: %w", err)
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	if strings.TrimSpace(string(raw)) == "" {
 		return doc, nil
 	}
@@ -279,7 +283,11 @@ func backupCorruptFile(path string, raw []byte) string {
 // InspectSettingsCorruption 检测 settings.json 是否损坏；若损坏则按 SHA-256 去重留存备份并返回损坏详情与备份路径，供桌面壳安全降级提示。
 func InspectSettingsCorruption(path string) (corrupt bool, detail string, backupPath string) {
 	raw, err := os.ReadFile(path)
-	if err != nil || strings.TrimSpace(string(raw)) == "" {
+	if err != nil {
+		return false, "", ""
+	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	if strings.TrimSpace(string(raw)) == "" {
 		return false, "", ""
 	}
 	var doc map[string]json.RawMessage
@@ -351,6 +359,7 @@ func LoadSettingsSection(path, key string, dst any) (bool, error) {
 		}
 		return false, fmt.Errorf("read settings section %q: %w", secKey, err)
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	if strings.TrimSpace(string(raw)) == "" {
 		return false, nil
 	}
@@ -518,13 +527,17 @@ func writeJSONAtomic(path string, v any) error {
 	return nil
 }
 
-// trimLen caps s at maxLen bytes without breaking ASCII bounds for CSS font stack strings.
-// trimLen 将字符串长度截断在 maxLen 字节以内，防止异常超长字体配置写入。
+// trimLen caps s at maxLen bytes on a valid UTF-8 rune boundary so multi-byte font names are never corrupted.
+// trimLen 按 UTF-8 码点边界将字符串截断在 maxLen 字节以内，防止中文等宽/正文字体名被切碎乱码。
 func trimLen(s string, maxLen int) string {
 	if len(s) <= maxLen {
 		return s
 	}
-	return s[:maxLen]
+	cut := maxLen
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 //endregion -----------------------------------------------------------------

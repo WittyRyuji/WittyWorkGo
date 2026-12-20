@@ -1081,8 +1081,8 @@ export function buildCompletionSource(opts: {
     if (memberMatch && pack.members) {
       const dotIdx = memberMatch.text.lastIndexOf(".");
       const obj = memberMatch.text.slice(0, dotIdx);
-      const memberItems = pack.members[obj];
-      if (memberItems && memberItems.length > 0) {
+      const memberItems = Object.hasOwn(pack.members, obj) ? pack.members[obj] : undefined;
+      if (Array.isArray(memberItems) && memberItems.length > 0) {
         return {
           from: memberMatch.from + dotIdx + 1,
           options: memberItems.map((item) => ({

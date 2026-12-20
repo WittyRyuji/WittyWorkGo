@@ -1290,8 +1290,8 @@ export function ProvidersTab({
                     </button>
                   )}
                   <ToggleSwitch
-                    checked={p.enabled && p.status === "connected"}
-                    disabled={p.status !== "connected"}
+                    checked={p.enabled && (p.status === "connected" || p.status === "error")}
+                    disabled={!p.enabled && p.status !== "connected" && p.status !== "error"}
                     onChange={() => onToggleProvider(p.id)}
                     ariaLabel={`Toggle ${p.name}`}
                   />

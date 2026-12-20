@@ -396,25 +396,46 @@ func (w *Window) OpenExternalURL(rawURL string) error {
 	return w.delegate.OpenURL(parsed.String())
 }
 
-// dangerousLocalOpenExts lists executable/script extensions refused by OpenLocalPath to prevent click-to-run shell execution.
-// dangerousLocalOpenExts 列出 OpenLocalPath 禁止直接唤起的可执行/脚本后缀，避免聊天区右键误执行恶意程序。
+// dangerousLocalOpenExts lists executable, macro, installer, and unsandboxed active-document extensions refused by OpenLocalPath.
+// dangerousLocalOpenExts 列出 OpenLocalPath 禁止直接唤起的可执行、宏文档、安装包与脱壳活跃脚本后缀，防止点击或右键误执行恶意代码。
 var dangerousLocalOpenExts = map[string]bool{
 	".exe": true, ".com": true, ".bat": true, ".cmd": true, ".ps1": true,
-	".vbs": true, ".vbe": true, ".js": true, ".jse": true, ".wsf": true,
-	".wsh": true, ".msi": true, ".msp": true, ".scr": true, ".pif": true,
-	".lnk": true, ".hta": true, ".cpl": true, ".reg": true, ".jar": true,
-	".dll": true, ".sh": true, ".command": true, ".app": true,
+	".ps2": true, ".psc1": true, ".ps1xml": true, ".psm1": true, ".msh": true,
+	".vbs": true, ".vbe": true, ".vb": true, ".vba": true, ".js": true,
+	".jse": true, ".wsf": true, ".wsh": true, ".sct": true, ".msi": true,
+	".msp": true, ".msix": true, ".appx": true, ".scr": true, ".pif": true,
+	".lnk": true, ".url": true, ".hta": true, ".chm": true, ".cpl": true,
+	".reg": true, ".inf": true, ".msc": true, ".jar": true, ".dll": true,
+	".sh": true, ".command": true, ".app": true, ".py": true, ".pyw": true,
+	".iso": true, ".vhd": true, ".vhdx": true, ".appref-ms": true, ".application": true,
+	".diagcab": true, ".settingcontent-ms": true, ".search-ms": true, ".library-ms": true,
+	".gadget": true, ".scf": true, ".docm": true, ".xlsm": true, ".pptm": true,
+	".html": true, ".htm": true, ".svg": true, ".mhtml": true, ".mht": true,
+}
+
+// isUNCNetworkPath reports whether raw looks like a Windows UNC / SMB remote share path (preventing outbound NTLM leaks).
+// isUNCNetworkPath 检测路径是否属于 Windows UNC / 远程共享路径，防止 os.Stat 或关联程序触发 SMB/NTLM 凭据外泄。
+func isUNCNetworkPath(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, `//`) {
+		return true
+	}
+	low := strings.ToLower(s)
+	return strings.HasPrefix(low, `file://`) && !strings.HasPrefix(low, `file:///`) && !strings.HasPrefix(low, `file://localhost/`)
 }
 
 // OpenLocalPath opens an existing non-executable local file or directory with the OS default application.
-// OpenLocalPath 在校验路径真实存在且不属于危险可执行/脚本类型后，交由操作系统默认关联程序打开（如 Markdown/HTML/PDF/图片/文件夹）。
+// OpenLocalPath 在拦截 UNC 远程共享、敏感凭据目录/文件及危险后缀后，交由操作系统默认关联程序打开本地文件或目录。
 func (w *Window) OpenLocalPath(rawPath string) error {
 	clean := strings.TrimSpace(rawPath)
-	if clean == "" {
+	if clean == "" || isUNCNetworkPath(clean) {
 		return formatBoundaryError(w.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.invalid_url"))
 	}
 	if strings.HasPrefix(strings.ToLower(clean), "file://") {
 		if u, err := url.Parse(clean); err == nil {
+			if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+				return formatBoundaryError(w.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.invalid_url"))
+			}
 			decoded := u.Path
 			if len(decoded) >= 3 && decoded[0] == '/' && decoded[2] == ':' {
 				decoded = decoded[1:]
@@ -422,13 +443,19 @@ func (w *Window) OpenLocalPath(rawPath string) error {
 			clean = filepath.FromSlash(decoded)
 		}
 	}
+	if isUNCNetworkPath(clean) {
+		return formatBoundaryError(w.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.invalid_url"))
+	}
 	clean = filepath.Clean(clean)
-	if !filepath.IsAbs(clean) {
+	if isUNCNetworkPath(clean) || !filepath.IsAbs(clean) {
 		return formatBoundaryError(w.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.path_outside_project"))
 	}
 	resolved, err := filepath.EvalSymlinks(clean)
 	if err != nil {
 		return err
+	}
+	if isUNCNetworkPath(resolved) || isSensitiveLocalPath(w.local, resolved) {
+		return formatBoundaryError(w.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.invalid_url"))
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
@@ -443,7 +470,7 @@ func (w *Window) OpenLocalPath(rawPath string) error {
 	if w.delegate == nil {
 		return nil
 	}
-	return w.delegate.RevealPath(resolved)
+	return w.delegate.OpenLocalPath(resolved)
 }
 
 // validateEmbeddedBrowserURL accepts http/https URLs or verified existing local .html/.htm file:// URLs.
@@ -730,13 +757,6 @@ func isNonCanonicalNumericHost(clean string) bool {
 		}
 	}
 	return false
-}
-
-// validatePublicProbeHost rejects private, loopback, link-local, unspecified, CGNAT, and multicast IP targets (M15 SSRF guard).
-// validatePublicProbeHost 校验目标主机解析出的全部 IP 均为公网地址，拦截内网、环回与云元数据 SSRF 探测。
-func validatePublicProbeHost(ctx context.Context, host string) error {
-	_, err := resolveAndValidateProbeAddrs(ctx, host, false)
-	return err
 }
 
 // validateProbeTargetHost enforces M15/P1-5 SSRF rules across both direct connections and local HTTP/HTTPS proxies.

@@ -15,7 +15,15 @@ package tool
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"image"
+	"image/color"
+	"image/gif"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -150,5 +158,154 @@ func TestUnrepresentableCharAndBinaryGuards(t *testing.T) {
 	// Empty file defaults to UTF-8 without BOM.
 	if got := DetectAndDecode(nil, "new.txt"); got.IsBinary || got.Encoding != EncodingUTF8 || got.HasBOM {
 		t.Fatalf("empty file = %+v, want utf-8 no BOM", got)
+	}
+}
+
+// TestMediaImageGIFAndVideoHelpers verifies Layer 1 image budget scaling, 3-frame animated GIF extraction, and ffmpeg lookup/fallback.
+// TestMediaImageGIFAndVideoHelpers 验证 Layer 1 图片预算缩放、动图三帧合成抽取与可选 ffmpeg 探测及时间戳计算。
+func TestMediaImageGIFAndVideoHelpers(t *testing.T) {
+	// 1. Budget resolution enforces unified 4 MiB hard ceiling across all side tiers.
+	for _, tc := range []struct {
+		in   int
+		want int
+	}{
+		{-1, 0},
+		{0, DefaultModelImageSide},
+		{1024, 1024},
+		{1280, 1280},
+		{1568, 1568},
+		{2048, 2048},
+	} {
+		side, maxB := ResolveImageBudget(tc.in)
+		if side != tc.want || maxB != HardCeilingImageBytes {
+			t.Fatalf("ResolveImageBudget(%d) = (%d, %d), want (%d, %d)", tc.in, side, maxB, tc.want, HardCeilingImageBytes)
+		}
+	}
+
+	// 2. Oversized PNG is downscaled within targetSide and re-encoded as JPEG.
+	big := image.NewRGBA(image.Rect(0, 0, 1600, 800))
+	for y := 0; y < 800; y++ {
+		for x := 0; x < 1600; x++ {
+			big.SetRGBA(x, y, color.RGBA{R: uint8(x % 256), G: uint8(y % 256), B: 180, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, big); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	mime, outBytes, dataURL := NormalizeImageWithBudget("image/png", pngBuf.Bytes(), "data:image/png;base64,orig", 800, HardCeilingImageBytes)
+	if mime != "image/jpeg" || len(outBytes) == 0 || dataURL == "data:image/png;base64,orig" {
+		t.Fatalf("expected re-encoded JPEG, got mime=%q len=%d", mime, len(outBytes))
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(outBytes))
+	if err != nil || cfg.Width > 800 || cfg.Height > 800 {
+		t.Fatalf("decoded resized config = (%dx%d, err=%v), want <= 800", cfg.Width, cfg.Height, err)
+	}
+
+	// 3. 5-frame animated GIF yields start, middle, and end frames (3 total).
+	pal := color.Palette{color.White, color.RGBA{R: 220, G: 40, B: 60, A: 255}}
+	anim := &gif.GIF{Config: image.Config{Width: 16, Height: 16, ColorModel: pal}}
+	for i := 0; i < 5; i++ {
+		fr := image.NewPaletted(image.Rect(0, 0, 16, 16), pal)
+		fr.SetColorIndex(i, i, 1)
+		anim.Image = append(anim.Image, fr)
+		anim.Delay = append(anim.Delay, 10)
+	}
+	var gifBuf bytes.Buffer
+	if err := gif.EncodeAll(&gifBuf, anim); err != nil {
+		t.Fatalf("gif.EncodeAll: %v", err)
+	}
+	frames := ExtractGIFFrames3("demo.gif", gifBuf.Bytes(), 1024, HardCeilingImageBytes)
+	if len(frames) != 3 {
+		t.Fatalf("ExtractGIFFrames3 returned %d frames, want 3", len(frames))
+	}
+
+	// 4. Adaptive video timestamps + custom ffmpeg lookup + missing ffmpeg sentinel.
+	if len(ComputeVideoTimestamps(3.0)) != 3 || len(ComputeVideoTimestamps(30.0)) != 6 || len(ComputeVideoTimestamps(300.0)) != MaxVideoExtractedFrame {
+		t.Fatalf("unexpected ComputeVideoTimestamps counts")
+	}
+	fakeFFmpeg := filepath.Join(t.TempDir(), "ffmpeg-custom")
+	if err := os.WriteFile(fakeFFmpeg, []byte("stub"), 0o600); err != nil {
+		t.Fatalf("write fake ffmpeg: %v", err)
+	}
+	if got := LocateFFmpeg(fakeFFmpeg); got != fakeFFmpeg {
+		t.Fatalf("LocateFFmpeg(custom) = %q, want %q", got, fakeFFmpeg)
+	}
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", "")
+	_, _, vidErr := ExtractVideoFramesFFmpeg(context.Background(), "clip.mkv", []byte("raw"), 1024, HardCeilingImageBytes, "")
+	t.Setenv("PATH", origPath)
+	if !errors.Is(vidErr, ErrFFmpegMissing) {
+		t.Fatalf("ExtractVideoFramesFFmpeg without ffmpeg err = %v, want ErrFFmpegMissing", vidErr)
+	}
+}
+
+// TestValidUTF8MetaTagAndGIFBombGuard verifies Round 4 P1 fixes:
+// (1) valid UTF-8 source containing literal charset="gbk" stays UTF-8 without garbling Chinese text;
+// (2) multi-frame GIF pixel budget prevents OOM on high-resolution GIF bombs.
+// TestValidUTF8MetaTagAndGIFBombGuard 验证合法 UTF-8 源码内嵌 charset=gbk 字面量不会误判乱码，且超大分辨率多帧 GIF 触发安全帧数与像素预算护栏。
+func TestValidUTF8MetaTagAndGIFBombGuard(t *testing.T) {
+	utf8HTML := []byte(`<!doctype html><meta charset="gbk"><title>中文源码测试</title>`)
+	res := DetectAndDecode(utf8HTML, "index.html")
+	if res.Encoding != EncodingUTF8 || res.Content != string(utf8HTML) {
+		t.Fatalf("valid UTF-8 with <meta charset=gbk> misdetected: enc=%q content=%q", res.Encoding, res.Content)
+	}
+
+	// Build a minimal GIF header declaring 10000x10000 with 2 image descriptors (200M total pixels > 128M cap).
+	var bomb bytes.Buffer
+	bomb.WriteString("GIF89a")
+	bomb.Write([]byte{0x10, 0x27, 0x10, 0x27}) // width=10000, height=10000
+	bomb.Write([]byte{0x00, 0x00, 0x00})       // packed=0 (no GCT), bg=0, aspect=0
+	// Two minimal image descriptors (0x2C + 9 bytes + LZW min code size + 0 terminator)
+	for i := 0; i < 2; i++ {
+		bomb.WriteByte(0x2C)
+		bomb.Write(make([]byte, 9))
+		bomb.Write([]byte{0x02, 0x00})
+	}
+	bomb.WriteByte(0x3B)
+	if n := countGIFFrameHeaders(bomb.Bytes(), 8); n != 2 {
+		t.Fatalf("countGIFFrameHeaders = %d, want 2", n)
+	}
+
+	// Pure-Chinese GB18030 paragraph > 256 KiB with zero ASCII bytes near the 256 KiB boundary (odd-byte cut) must still detect as GB18030.
+	longZH := strings.Repeat("繁简兼容无标点超长中文段落测试", 12000) // ~360 KiB GB18030 with 0 ASCII bytes
+	gbLong, err := EncodeStrict(longZH, EncodingGB18030)
+	if err != nil {
+		t.Fatalf("EncodeStrict(longZH): %v", err)
+	}
+	// Prepend 1 ASCII byte so the 256 KiB sample cut lands mid-character inside a 2-byte GB18030 sequence.
+	gbShifted := append([]byte{'#'}, gbLong...)
+	decLong := DetectAndDecode(gbShifted, "legacy_long.txt")
+	if decLong.Encoding != EncodingGB18030 || decLong.Content != "#"+longZH {
+		t.Fatalf("long pure-Chinese GB18030 odd-cut detection failed: enc=%q match=%v", decLong.Encoding, decLong.Content == "#"+longZH)
+	}
+
+	// Corrupt invalid byte sequence appended AFTER the 256 KiB sample window must disqualify GB18030 candidate (no silent U+FFFD corruption).
+	gbCorruptTail := append(append([]byte(nil), gbLong...), 0xFF, 0xFE, 0xFF)
+	decCorrupt := DetectAndDecode(gbCorruptTail, "corrupt_tail.txt")
+	if decCorrupt.Encoding == EncodingGB18030 {
+		t.Fatalf("corrupt tail after 256 KiB should not falsely match GB18030 cleanly")
+	}
+
+	// Adversarial v8 P2-A: 272 KiB pure ASCII prefix + 64 KiB binary control bytes (0x01..0x14) must be rejected as binary, never fall back to Windows-1252.
+	asciiHead := bytes.Repeat([]byte("A"), 272*1024)
+	ctrlTail := make([]byte, 64*1024)
+	for i := range ctrlTail {
+		ctrlTail[i] = byte(1 + (i % 20))
+	}
+	binBuf := append(append(append([]byte(nil), asciiHead...), ctrlTail...), 0xFF, 0xFE, 0xFF)
+	decBin := DetectAndDecode(binBuf, "archive.dat")
+	if !decBin.IsBinary {
+		t.Fatalf("272 KiB ASCII + 64 KiB binary ctrl tail must be binary, got enc=%q conf=%.2f", decBin.Encoding, decBin.Confidence)
+	}
+
+	// Counter-check: 272 KiB ASCII prefix + valid GB18030 Chinese tail must still resolve cleanly to GB18030 via full-file re-scoring.
+	gbTail, err := EncodeStrict(strings.Repeat("尾部中文校验段落", 200), EncodingGB18030)
+	if err != nil {
+		t.Fatalf("EncodeStrict(gbTail): %v", err)
+	}
+	decAsciiGB := DetectAndDecode(append(append([]byte(nil), asciiHead...), gbTail...), "mixed_legacy.log")
+	if decAsciiGB.IsBinary || decAsciiGB.Encoding != EncodingGB18030 {
+		t.Fatalf("272 KiB ASCII + GB18030 tail expected GB18030, got isBinary=%v enc=%q", decAsciiGB.IsBinary, decAsciiGB.Encoding)
 	}
 }

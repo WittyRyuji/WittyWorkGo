@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { Lock, Pencil, Plus, Trash2, X } from "lucide-react";
 import { desktopApi, isLiveBackend, type MCPServerDTO } from "../bridge/events";
 import type { ConnectionItem, LanguageCode } from "../bridge/types";
+import { SelectField } from "./SelectField";
 
 interface SecretKVRow {
   key: string;
@@ -252,19 +253,17 @@ export function McpServerManager({
               className="rounded-[6px] border px-2.5 py-1.5 text-[12px] outline-none sm:col-span-2"
               style={{ background: "var(--bg-card)", borderColor: "var(--border-strong)", color: "var(--text-primary)" }}
             />
-            <select
+            <SelectField
               value={transport}
-              onChange={(e) => {
-                const next = e.target.value as "stdio" | "http" | "sse";
-                setTransport(next);
-              }}
-              className="rounded-[6px] border px-2.5 py-1.5 text-[12px] outline-none"
-              style={{ background: "var(--bg-card)", borderColor: "var(--border-strong)", color: "var(--text-primary)" }}
-            >
-              <option value="stdio">stdio ({zh ? "本地命令" : "Local Process"})</option>
-              <option value="http">http (Streamable HTTP)</option>
-              <option value="sse">sse (Server-Sent Events)</option>
-            </select>
+              onChange={(val) => setTransport(val as "stdio" | "http" | "sse")}
+              options={[
+                { value: "stdio", label: `stdio (${zh ? "本地命令" : "Local Process"})` },
+                { value: "http", label: "http (Streamable HTTP)" },
+                { value: "sse", label: "sse (Server-Sent Events)" },
+              ]}
+              className="h-[32px] rounded-[6px]"
+              style={{ background: "var(--bg-card)" }}
+            />
           </div>
 
           {transport === "stdio" ? (

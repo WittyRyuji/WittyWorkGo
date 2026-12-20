@@ -13,14 +13,14 @@
               ┌────────────────────────────────────────────────────────────┐
               │       core/provider (父包 · 100% 厂商中立 · 零子包依赖)       │
               │  Switcher · ModelData · StreamEmitter · Discovery · Error  │
-              │  HTTPClient · SSEReader · Handoff · SecretBox · RPCClient  │
+              │  HTTPClient · SanitizeHistory · SecretBox · RPCClient · Proxy │
               └──────────────────────────────▲─────────────────────────────┘
                                              │
                        ┌─────────────────────┼─────────────────────┐
                        │                     │                     │
               core/provider/wire             │             core/provider/acp
-             (纯无状态 5 协议编解码)           │            (纯标准 ACP 翻译器)
-              ▲        ▲        ▲            │            (无会话 · 无审批策略)
+             (纯无状态 5 协议编解码)           │          (标准 ACP 宿主与协议桥)
+              ▲        ▲        ▲            │   (无审批策略; 过渡期 remoteSessionID 映射于 P5 迁入 SessionHeader)
               │        │        │            │
      provider/api  provider/gpt  provider/grok
      (BYOK 5线)    (Plan SIWC)   (机器码 OAuth)
@@ -37,7 +37,7 @@
 ### 2.1 `core/provider/`（`package provider` — 厂商中立父包）
 | 文件 | 职责 |
 | :--- | :--- |
-| `provider.go` | 核心对外接口与结构体：`Switcher`、`ModelData`、`DataKind`、`Request`、`Message`/`Part`/`ReasoningOpaque`、`Usage`/`Tokens`、`InteractionRequest`/`InteractionDecision`、`ModelInfo`/`Capabilities`/`Effort`、`StreamBackend`/`AgentBackend`/`AuthBackend`/`ModelSource` |
+| `provider.go` | 核心对外接口与结构体：`Switcher`、`ModelData`、`DataKind`、`Request`、`Message`/`Part`/`ReasoningOpaque`、`Usage`/`ModelUsage`/`Tokens`（含 `SubModels` 辅助模型分账）、`InteractionRequest`/`InteractionDecision`、`ModelInfo`/`Capabilities`/`Effort`、`StreamBackend`/`AgentBackend`/`AuthBackend`/`ModelSource` |
 | `decode.go` | 统一流归约发射器 `StreamEmitter`（任意协议转 `ModelData` 的唯一规范化状态机：首帧 `Started` 去重、未关闭块自动 `Done` 收尾、缺失 ID 兜底、参数分片拼接、`Usage` + `Finished` 终态收口） |
 | `discovery.go` | 通用模型发现与规格补全（配 `//go:embed model_specs.json`）：`DiscoverOpenAIModels`、`DiscoverGeminiModels`、`LookupBuiltinSpec`、`EnrichModelInfo`、`NormalizeEffort`、`CatalogCache` |
 | `error.go` | 统一错误体系：`Error`、`ErrorKind`、`ClassifyHTTPStatus`、`IsRetryable` |
@@ -45,12 +45,13 @@
 | `message.go` | 跨源消息历史清洗：`SanitizeHistory`（按 `Origin` 与能力裁剪/保留原厂签名与附件）、`NormalizeOrigin`、`ParseDataURL` |
 | `secret.go` | 单一跨平台纯 Go 密盒 `SecretBox`：`AES-256-GCM` + `HKDF-SHA256`（`crypto/rand` 生成 32B 随机主密钥，经本机用户 SID/主机指纹包装落盘 `0600`） |
 | `jsonrpc.go` | 有序 stdio JSON-RPC 2.0 传输引擎：`RPCClient`（供 `acp` 及后续 MCP 复用） |
+| `proxy_windows.go` / `proxy_other.go` | 跨平台系统代理探测与配置覆盖：`SystemProxyFunc`、`ProxyFuncFromSetting`（零依赖冻结 `temp/`，环回始终直连） |
 | `provider_test.go` | 父包唯一汇总单测（`// region` 分区） |
 
 ### 2.2 `core/provider/wire/`（`package wire` — 纯无状态 5 协议编解码）
 | 文件 | 职责 |
 | :--- | :--- |
-| `wire.go` | 核心选项 `Route`、`StreamOptions`、公共编解码辅助 |
+| `wire.go` | 公共编解码辅助、图片 DataURL 转换与安全字节上限 |
 | `sse.go` | 流式 SSE 帧解码器：`SSEReader`、`SSEFrame`、`NewSSEReader`、`Next(ctx)`（突破 64 KiB 行长上限与空闲超时守护） |
 | `responses.go` | OpenAI **Responses** 协议编解码（供 `api/openai`、BYOK xAI、`gpt`、`grok` 共用） |
 | `chat.go` | Generic **Chat Completions** 协议编解码（DeepSeek / Qwen / OpenRouter / Ollama） |
@@ -75,10 +76,13 @@
 - `device.go`：xAI Device Code 轮询、令牌续期与 `SecretBox` 存档
 - `grok_test.go`：唯一汇总单测
 
-### 2.6 `core/provider/acp/`（`package acp` — 纯标准 ACP 翻译器，无会话状态）
-- `acp.go`：`Config`、`Host`、`Profile`、`New(cfg)`、`Models`、`RunAgent`、`Close`、预设（`PresetAntigravity` / `PresetDevin` / `PresetFactory` / `CustomProfile`）
-- `protocol.go`：纯标准 ACP JSON-RPC 翻译（`session/update → ModelData`、`request_permission / elicitation → onInteract`）
-- `locate_windows.go` / `locate_unix.go`：CLI 二进制路径探测
+### 2.6 `core/provider/acp/`（`package acp` — 标准 ACP 翻译器与只读侧车遥测）
+- `acp.go`：`Config`、`Host`、`Profile`、`New(cfg)`、`Models`、`RunAgent`、`Close`、预设（`PresetAntigravity` / `PresetDevin` / `PresetFactory` / `CustomProfile`）及 `cache/acp_sessions.json` v2 持久化（远端会话映射 + 有界 512 条侧车游标与子代理累计基线）
+- `protocol.go`：标准 ACP JSON-RPC 会话生命周期（`initialize` / `session/new` / `session/load` / `session/prompt` / Steer 与 Stop 提前刷盘、`request_permission / elicitation → onInteract`）
+- `probe.go`：模型目录探测、Devin CLI `configOptions` 思考档位探测与思考等级变体折叠
+- `stream_decode.go`：`session/update → ModelData` 流式解码、估算帧与精确 Wire 帧区分及 Devin `cognition.ai/subagent_context` 节流子代理记账
+- `subagent_log.go`：Antigravity 子代理与主会话 `transcript.jsonl` 白名单只读侧车游标（UNC/软链/TOCTOU 防逃逸、半行容错、截断自愈、跨轮 `send_message` 补登与 `Usage.SubModels` 增量汇总）
+- `locate_windows.go` / `locate_unix.go`：CLI 二进制路径探测与进程树护栏（Windows Win32 Job Object `KILL_ON_JOB_CLOSE`）
 - `acp_test.go`：唯一汇总单测
 
 ---

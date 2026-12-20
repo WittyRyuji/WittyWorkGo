@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   AlertCircle,
@@ -27,7 +27,6 @@ import {
   getEffortsForModel,
 } from "../bridge/mappers";
 import { DEFAULT_CODING_PREFS } from "../bridge/client";
-import { CodingSettingsPanel } from "./CodingSettingsPanel";
 import {
   ALL_MODELS,
   DRAGON_PATH,
@@ -37,15 +36,24 @@ import {
 import { AppearanceTab } from "./settings/AppearanceTab";
 import { ProvidersTab } from "./settings/ProvidersTab";
 import { SessionsTab } from "./settings/SessionsTab";
-import { FusionTab } from "./settings/FusionTab";
 import { CustomizationTab } from "./settings/CustomizationTab";
 import { MemoryTab } from "./settings/MemoryTab";
 import { ProgramsTab } from "./settings/ProgramsTab";
 import { ProjectsTab } from "./settings/ProjectsTab";
-import { ConnectionsTab } from "./settings/ConnectionsTab";
 import { StorageTab } from "./settings/StorageTab";
 import { ShortcutsTab } from "./settings/ShortcutsTab";
 import { AboutTab } from "./settings/AboutTab";
+import { LazyErrorBoundary } from "./LazyErrorBoundary";
+
+const LazyCodingSettingsPanel = lazy(() =>
+  import("./CodingSettingsPanel").then((m) => ({ default: m.CodingSettingsPanel })),
+);
+const LazyFusionTab = lazy(() =>
+  import("./settings/FusionTab").then((m) => ({ default: m.FusionTab })),
+);
+const LazyConnectionsTab = lazy(() =>
+  import("./settings/ConnectionsTab").then((m) => ({ default: m.ConnectionsTab })),
+);
 
 export function SettingsModal({
   open,
@@ -303,7 +311,7 @@ export function SettingsModal({
                 <button
                   type="button"
                   onClick={onClose}
-                  aria-label="Close settings"
+                  aria-label={lang === "zh-CN" ? "关闭设置" : "Close settings"}
                   className="calm-ctl flex h-7 w-7 cursor-pointer items-center justify-center rounded-md"
                   style={{ color: "var(--text-secondary)" }}
                 >
@@ -365,38 +373,54 @@ export function SettingsModal({
                 )}
 
                 {page === "fusion" && (
-                  <FusionTab
+                  <LazyErrorBoundary
+                    resetKey={page}
                     lang={lang}
-                    resolvedTheme={resolvedTheme}
-                    prefs={prefs}
-                    providers={providers}
-                    liveBackend={liveBackend}
-                    refreshingProviders={refreshingProviders}
-                    setRefreshingProviders={setRefreshingProviders}
-                    unifiedModelOptions={unifiedModelOptions}
-                    modelOptionsWithCurrent={modelOptionsWithCurrent}
-                    effortOptionsFor={effortOptionsFor}
-                    onChangePrefs={onChangePrefs}
-                    onRefreshProviders={onRefreshProviders}
-                    notify={notify}
-                  />
+                    fallbackLabel={lang === "zh-CN" ? "Fusion 配置面板加载失败" : "Failed to load Fusion settings"}
+                  >
+                    <Suspense fallback={<div className="py-8 text-center text-[12px]" style={{ color: "var(--text-faint)" }}>Loading…</div>}>
+                      <LazyFusionTab
+                        lang={lang}
+                        resolvedTheme={resolvedTheme}
+                        prefs={prefs}
+                        providers={providers}
+                        liveBackend={liveBackend}
+                        refreshingProviders={refreshingProviders}
+                        setRefreshingProviders={setRefreshingProviders}
+                        unifiedModelOptions={unifiedModelOptions}
+                        modelOptionsWithCurrent={modelOptionsWithCurrent}
+                        effortOptionsFor={effortOptionsFor}
+                        onChangePrefs={onChangePrefs}
+                        onRefreshProviders={onRefreshProviders}
+                        notify={notify}
+                      />
+                    </Suspense>
+                  </LazyErrorBoundary>
                 )}
 
                 {page === "coding" && (
-                  <CodingSettingsPanel
+                  <LazyErrorBoundary
+                    resetKey={page}
                     lang={lang}
-                    resolvedTheme={resolvedTheme}
-                    coding={prefs.coding ?? DEFAULT_CODING_PREFS}
-                    onChangeCoding={(patch) =>
-                      onChangePrefs({
-                        coding: {
-                          ...(prefs.coding ?? DEFAULT_CODING_PREFS),
-                          ...patch,
-                        },
-                      })
-                    }
-                    onNotify={notify}
-                  />
+                    fallbackLabel={lang === "zh-CN" ? "代码编辑设置加载失败" : "Failed to load Coding settings"}
+                  >
+                    <Suspense fallback={<div className="py-8 text-center text-[12px]" style={{ color: "var(--text-faint)" }}>Loading…</div>}>
+                      <LazyCodingSettingsPanel
+                        lang={lang}
+                        resolvedTheme={resolvedTheme}
+                        coding={prefs.coding ?? DEFAULT_CODING_PREFS}
+                        onChangeCoding={(patch) =>
+                          onChangePrefs({
+                            coding: {
+                              ...(prefs.coding ?? DEFAULT_CODING_PREFS),
+                              ...patch,
+                            },
+                          })
+                        }
+                        onNotify={notify}
+                      />
+                    </Suspense>
+                  </LazyErrorBoundary>
                 )}
 
                 {page === "customization" && (
@@ -446,19 +470,27 @@ export function SettingsModal({
                 )}
 
                 {page === "connections" && (
-                  <ConnectionsTab
+                  <LazyErrorBoundary
+                    resetKey={page}
                     lang={lang}
-                    resolvedTheme={resolvedTheme}
-                    prefs={prefs}
-                    onChangePrefs={onChangePrefs}
-                    onOpenExternalURL={onOpenExternalURL}
-                    onDiscoverLocalExtensions={onDiscoverLocalExtensions}
-                    onInstallMarketSkill={onInstallMarketSkill}
-                    onUninstallMarketSkill={onUninstallMarketSkill}
-                    onFetchOnlineSkills={onFetchOnlineSkills}
-                    onFetchSkillContent={onFetchSkillContent}
-                    notify={notify}
-                  />
+                    fallbackLabel={lang === "zh-CN" ? "扩展与连接器面板加载失败" : "Failed to load Connections settings"}
+                  >
+                    <Suspense fallback={<div className="py-8 text-center text-[12px]" style={{ color: "var(--text-faint)" }}>Loading…</div>}>
+                      <LazyConnectionsTab
+                        lang={lang}
+                        resolvedTheme={resolvedTheme}
+                        prefs={prefs}
+                        onChangePrefs={onChangePrefs}
+                        onOpenExternalURL={onOpenExternalURL}
+                        onDiscoverLocalExtensions={onDiscoverLocalExtensions}
+                        onInstallMarketSkill={onInstallMarketSkill}
+                        onUninstallMarketSkill={onUninstallMarketSkill}
+                        onFetchOnlineSkills={onFetchOnlineSkills}
+                        onFetchSkillContent={onFetchSkillContent}
+                        notify={notify}
+                      />
+                    </Suspense>
+                  </LazyErrorBoundary>
                 )}
 
                 {page === "storage" && (
