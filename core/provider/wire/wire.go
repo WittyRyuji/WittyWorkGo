@@ -14,10 +14,10 @@
 package wire
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"strings"
-	"time"
 
 	"wittycode/core/provider"
 )
@@ -27,9 +27,6 @@ import (
 // Default wire protocol fallback values shared across HTTP codecs.
 // 各 HTTP 协议编解码共用的默认回退参数常量。
 const (
-	// DefaultAnthropicVersion is the standard anthropic-version header sent to Messages endpoints.
-	// DefaultAnthropicVersion 是调用 Anthropic Messages 接口默认携带的版本头。
-	DefaultAnthropicVersion = "2023-06-01"
 	// DefaultMaxOutputTokens is used when an API insists on an explicit max output bound.
 	// DefaultMaxOutputTokens 用于必须显式传入最大输出上限的协议兜底值。
 	DefaultMaxOutputTokens = 16384
@@ -54,25 +51,6 @@ type Options struct {
 	StripServiceTier bool
 	SendNoneEffort   bool
 	ExtraArgs        json.RawMessage
-}
-
-// BedrockOptions configures one AWS Bedrock Converse Stream invocation (SigV4 or bearer token).
-// BedrockOptions 配置单次 AWS Bedrock Converse Stream 调用的区服、签名凭据与模型参数。
-type BedrockOptions struct {
-	ProviderName   string
-	Region         string
-	BaseURL        string
-	NativeModel    string
-	AccessKey      string
-	SecretKey      string
-	SessionToken   string
-	BearerToken    string
-	Headers        http.Header
-	MaxOutput      int
-	ThinkingBudget int
-	SupportsImages bool
-	PromptCache    bool
-	Now            func() time.Time
 }
 
 //endregion -----------------------------------------------------------------
@@ -175,6 +153,25 @@ func nonEmptySchema(raw json.RawMessage) json.RawMessage {
 		return json.RawMessage(`{"type":"object","properties":{}}`)
 	}
 	return raw
+}
+
+// imagePartDataURL returns a ready-to-send data: URL from ImagePart, synthesizing base64 from raw Data when DataURL is empty.
+// imagePartDataURL 从 ImagePart 提取可直接传输的 data: URL；当 DataURL 为空但携带原始字节 Data 时自动按 MimeType 编码生成。
+func imagePartDataURL(img *provider.ImagePart) string {
+	if img == nil {
+		return ""
+	}
+	if u := strings.TrimSpace(img.DataURL); u != "" {
+		return u
+	}
+	if len(img.Data) == 0 {
+		return ""
+	}
+	mime := strings.TrimSpace(img.MimeType)
+	if mime == "" {
+		mime = "image/png"
+	}
+	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(img.Data)
 }
 
 //endregion -----------------------------------------------------------------

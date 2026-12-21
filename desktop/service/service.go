@@ -17,6 +17,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"strings"
 
 	"wittycode/core"
@@ -44,7 +46,7 @@ const (
 
 // DefaultAppVersion is reported by Settings.Bootstrap when Config omits an explicit build tag.
 // DefaultAppVersion 是未显式注入构建版本号时 Settings.Bootstrap 返回的默认应用版本。
-const DefaultAppVersion = "0.1.0-phase3"
+const DefaultAppVersion = "0.1.0-phase3.5"
 
 var (
 	// ErrInvalidDeps indicates missing required core dependencies (such as DataLocal) when constructing Bundle.
@@ -70,7 +72,9 @@ type WindowDelegate interface {
 	StartResize(edge string)
 	PickDirectory(title string) (string, bool, error)
 	PickFile(title string, patterns []string) (string, bool, error)
+	ConfirmAction(ctx context.Context, title, message string) (bool, error)
 	RevealPath(absPath string) error
+	OpenLocalPath(absPath string) error
 	OpenURL(rawURL string) error
 	SyncEmbeddedBrowser(req EmbeddedBrowserSyncReq) error
 	EmbeddedBrowserNav(tabID, action string) error
@@ -98,7 +102,9 @@ type Deps struct {
 	GPT         *gpt.Client
 	Grok        *grok.Client
 	ACP         *acp.Host
+	SecretBox   *provider.SecretBox
 	HTTPClient  *provider.HTTPClient
+	ProxyFunc   func(*http.Request) (*url.URL, error)
 	Events      EventSink
 	Window      WindowDelegate
 	Companion   CompanionNotifier
@@ -114,6 +120,22 @@ type Bundle struct {
 	Provider  *Provider
 	Session   *Session
 	Workspace *Workspace
+
+	cancel context.CancelFunc
+}
+
+// Close cancels all app-scoped background goroutines owned by desktop services (e.g. OAuth polls and live probes).
+// Close 取消桌面服务层持有的应用级后台协程（如 OAuth 登录轮询与模型目录后台探活）。
+func (b *Bundle) Close() {
+	if b == nil {
+		return
+	}
+	if b.cancel != nil {
+		b.cancel()
+	}
+	if b.Session != nil {
+		b.Session.closeOwnedSecretBox()
+	}
 }
 
 // NewBundle validates core dependencies and constructs all 5 pure-Go desktop services.
@@ -138,12 +160,25 @@ func NewBundle(deps Deps) (*Bundle, error) {
 		version = DefaultAppVersion
 	}
 
+	appCtx, appCancel := context.WithCancel(context.Background())
+
 	wsSvc := NewWorkspace(deps.Local, router)
+	wsSvc.setWindowDelegate(deps.Window)
 	settingsSvc := NewSettings(deps.Local, router, version, deps.OnAAFConfig)
-	settingsSvc.SetHTTPClient(deps.HTTPClient)
+	settingsSvc.setHTTPClient(deps.HTTPClient)
+	settingsSvc.setSecretBox(deps.SecretBox)
+	settingsSvc.setWindowDelegate(deps.Window)
 	winSvc := NewWindow(deps.Local, router, deps.Window, wsSvc)
+	winSvc.settings = settingsSvc
+	if deps.ProxyFunc != nil {
+		winSvc.proxyFunc = deps.ProxyFunc
+	}
 	provSvc := NewProvider(deps.Local, router, deps.Switcher, deps.API, deps.GPT, deps.Grok, deps.ACP, deps.HTTPClient, deps.Events)
+	provSvc.setAppContext(appCtx)
 	sessSvc := NewSession(deps.Local, router, deps.Sessions, deps.Switcher, deps.Events, deps.Companion)
+	sessSvc.workspace = wsSvc
+	sessSvc.provider = provSvc
+	sessSvc.secretBox = deps.SecretBox
 
 	return &Bundle{
 		Window:    winSvc,
@@ -151,6 +186,7 @@ func NewBundle(deps Deps) (*Bundle, error) {
 		Provider:  provSvc,
 		Session:   sessSvc,
 		Workspace: wsSvc,
+		cancel:    appCancel,
 	}, nil
 }
 
@@ -177,6 +213,15 @@ func formatBoundaryError(router *locale.Router, err error) error {
 		return errors.New(router.FormatError(locErr))
 	}
 	return err
+}
+
+// formatLocalizedString renders a SurfaceDesktop catalog entry with optional placeholders, falling back to key when router is nil.
+// formatLocalizedString 使用当前界面语言渲染 SurfaceDesktop 词表条目及占位符，路由器缺失时回退为键名。
+func formatLocalizedString(router *locale.Router, key string, args ...locale.Arg) string {
+	if router == nil {
+		return key
+	}
+	return router.Text(locale.SurfaceDesktop, key, args...)
 }
 
 //endregion -----------------------------------------------------------------

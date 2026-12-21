@@ -26,6 +26,7 @@ import (
 	"strings"
 	"syscall"
 
+	"wittycode/core"
 	"wittycode/core/locale"
 	"wittycode/core/provider"
 	"wittycode/core/provider/acp"
@@ -137,20 +138,50 @@ func resolveProfileDir(settingsPath string) string {
 	return ""
 }
 
+// resolveCLICredentialRoot picks one unified credential directory matching desktop D7 rules so CLI and Desktop share master.key and auth files without splitting.
+// resolveCLICredentialRoot 按与桌面端一致的 D7 规则统一决策凭据根目录（历史根目录或锁定 auth/），避免 master.key 与 models.json/grok.json 跨目录分裂。
+func resolveCLICredentialRoot(local *core.DataLocal, profileDir string) string {
+	if local == nil {
+		return profileDir
+	}
+	authDir := local.AuthDir()
+	if _, err := os.Stat(filepath.Join(authDir, "master.key")); err == nil {
+		return authDir
+	}
+	root := local.Root()
+	for _, legacyName := range []string{"master.key", "models.json", "providers.json", "grok.json", "chatgpt"} {
+		if _, err := os.Stat(filepath.Join(root, legacyName)); err == nil {
+			return root
+		}
+	}
+	return authDir
+}
+
 // buildProviderBundle assembles the Go core/provider Switcher and its concrete backends.
 // buildProviderBundle 装配完整的 Go core/provider Switcher 及 api、gpt、grok、acp 具体后端实例。
 func buildProviderBundle(profileDir string, logger *log.Logger) (temp.ProviderBundle, func()) {
-	var box *provider.SecretBox
+	proxyFn := provider.SystemProxyFunc()
+	var local *core.DataLocal
 	if profileDir != "" {
-		var err error
-		box, err = provider.NewSecretBox(profileDir)
-		if err != nil && logger != nil {
-			logger.Printf("warning: secret box unavailable in %s: %v", profileDir, err)
+		if dl, dlErr := core.NewDataLocal(profileDir); dlErr == nil {
+			local = dl
+			if coreSet, sErr := core.LoadSettings(dl.SettingsFile()); sErr == nil && strings.TrimSpace(coreSet.Proxy) != "" {
+				proxyFn = provider.ProxyFuncFromSetting(coreSet.Proxy)
+			}
 		}
 	}
+	credRoot := resolveCLICredentialRoot(local, profileDir)
 
+	var box *provider.SecretBox
+	if credRoot != "" {
+		var err error
+		box, err = provider.NewSecretBox(credRoot)
+		if err != nil && logger != nil {
+			logger.Printf("warning: secret box unavailable in %s: %v", credRoot, err)
+		}
+	}
 	httpClient := provider.NewHTTPClient(provider.HTTPConfig{
-		Proxy: temp.SystemProxyFunc(),
+		Proxy: proxyFn,
 	})
 
 	modelsFile := ""
@@ -159,12 +190,29 @@ func buildProviderBundle(profileDir string, logger *log.Logger) (temp.ProviderBu
 	grokFile := ""
 	specCacheFile := ""
 	specSourceURL := ""
+	acpSessionsFile := ""
+	if credRoot != "" {
+		modelsFile = filepath.Join(credRoot, "models.json")
+		sidecarFile = filepath.Join(credRoot, "providers.json")
+		gptDir = filepath.Join(credRoot, "chatgpt")
+		grokFile = filepath.Join(credRoot, "grok.json")
+		if local != nil && credRoot == local.AuthDir() {
+			canonicalGPT := local.AuthGPTDir()
+			if _, err := os.Stat(canonicalGPT); err == nil {
+				gptDir = canonicalGPT
+			} else if _, legErr := os.Stat(gptDir); errors.Is(legErr, os.ErrNotExist) {
+				gptDir = canonicalGPT
+			}
+			grokFile = local.AuthGrokFile()
+		}
+	}
 	if profileDir != "" {
-		modelsFile = filepath.Join(profileDir, "models.json")
-		sidecarFile = filepath.Join(profileDir, "providers.json")
-		gptDir = filepath.Join(profileDir, "chatgpt")
-		grokFile = filepath.Join(profileDir, "grok.json")
-		specCacheFile = filepath.Join(profileDir, "model-specs-cache.json")
+		if local != nil {
+			acpSessionsFile = local.CacheACPSessionsFile()
+			specCacheFile = local.CacheModelSpecFile()
+		} else {
+			specCacheFile = filepath.Join(profileDir, "model-specs-cache.json")
+		}
 		_, _, _ = provider.LoadSpecCache(specCacheFile)
 		if strings.TrimSpace(os.Getenv("WITTYCODE_OFFLINE")) != "1" {
 			specSourceURL = provider.DefaultRemoteSpecsURL
@@ -187,7 +235,9 @@ func buildProviderBundle(profileDir string, logger *log.Logger) (temp.ProviderBu
 		HTTP:      httpClient,
 		SecretBox: box,
 	})
-	acpBackend := acp.New(acp.Config{})
+	acpBackend := acp.New(acp.Config{
+		RemoteSessionFile: acpSessionsFile,
+	})
 
 	switcher := provider.NewSwitcher()
 	switcher.RegisterStream(string(provider.BackendAPI), apiBackend)
@@ -268,9 +318,9 @@ func runNativeDesktop(ctx context.Context, opts cliOptions, stderr io.Writer) in
 	}
 	err := desktop.Launch(ctx, desktop.LaunchConfig{
 		DataRoot:   dataRoot,
-		AppVersion: "0.1.0-phase3",
+		AppVersion: "0.1.0-phase3.5",
 		Debug:      opts.config.Debug,
-		HTTPConfig: provider.HTTPConfig{Proxy: temp.SystemProxyFunc()},
+		HTTPConfig: provider.HTTPConfig{Proxy: provider.SystemProxyFunc()},
 	})
 	if err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(stderr, "wittycode desktop: %v\n", err)
@@ -286,13 +336,13 @@ func runDesktopDevAPI(ctx context.Context, opts cliOptions, logger *log.Logger, 
 	if dataRoot == "" && strings.TrimSpace(opts.config.SettingsPath) != "" {
 		dataRoot = resolveProfileDir(opts.config.SettingsPath)
 	}
-	err := devapi.Serve(ctx, opts.desktopAPIURL, desktop.LaunchConfig{
+	err := devapi.ServeWithReady(ctx, opts.desktopAPIURL, desktop.LaunchConfig{
 		DataRoot:   dataRoot,
-		AppVersion: "0.1.0-phase3-dev",
+		AppVersion: "0.1.0-phase3.5-dev",
 		Debug:      opts.config.Debug,
-		HTTPConfig: provider.HTTPConfig{Proxy: temp.SystemProxyFunc()},
-	}, func(boundAddr string) {
-		logger.Printf("desktop dev API listening on http://%s", boundAddr)
+		HTTPConfig: provider.HTTPConfig{Proxy: provider.SystemProxyFunc()},
+	}, func(boundAddr, token string) {
+		logger.Printf("desktop dev API listening on http://%s (token=%s)", boundAddr, token)
 	})
 	if err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(stderr, "wittycode desktop-api: %v\n", err)

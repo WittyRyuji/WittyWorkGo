@@ -154,8 +154,10 @@ type ShardPointer struct {
 }
 
 // ToolReceipt is the minimal receipt kept in current_context.jsonl and preserved after storage pruning.
-// ToolReceipt 是保留在活跃上下文及存储裁剪后永不丢失的最小工具回执。
+// RecordSeq is the immutable logical key used to resolve live shard offsets via session_self.db even after PruneToolOutputs rewrites a shard.
+// ToolReceipt 是保留在活跃上下文及存储裁剪后永不丢失的最小工具回执，通过不可变逻辑主键 RecordSeq 免疫裁剪后的物理偏移漂移。
 type ToolReceipt struct {
+	RecordSeq  uint64       `json:"recordSeq,omitempty"`
 	CallID     string       `json:"callId"`
 	ToolName   string       `json:"toolName"`
 	StatusCode int          `json:"statusCode"`
@@ -166,14 +168,20 @@ type ToolReceipt struct {
 }
 
 // TurnRecord stores one complete user-to-assistant conversational turn verbatim in a shard.
-// TurnRecord 在分片中完整逐字记录一轮用户到助手的对话内容与用量。
+// Optional ContextMessages (not persisted to shards) lets callers store a compact, immutable view in current_context.jsonl
+// while keeping full verbatim tool traces in cold shards and current_window.jsonl.
+// TurnRecord 在分片中完整逐字记录一轮用户到助手的对话内容与用量；可选 ContextMessages（不落盘至分片）用于向 current_context.jsonl 写入轻量不可变活跃上下文。
 type TurnRecord struct {
-	TurnSeq   uint32             `json:"turnSeq"`
-	ModelID   string             `json:"modelId,omitempty"`
-	Effort    provider.Effort    `json:"effort,omitempty"`
-	Messages  []provider.Message `json:"messages"`
-	Usage     *provider.Usage    `json:"usage,omitempty"`
-	CreatedAt int64              `json:"createdAt"`
+	TurnSeq             uint32             `json:"turnSeq"`
+	ModelID             string             `json:"modelId,omitempty"`
+	Effort              provider.Effort    `json:"effort,omitempty"`
+	Status              string             `json:"status,omitempty"`
+	ErrorText           string             `json:"errorText,omitempty"`
+	Messages            []provider.Message `json:"messages"`
+	ContextMessages     []provider.Message `json:"-"`
+	PreserveHeaderModel bool               `json:"-"`
+	Usage               *provider.Usage    `json:"usage,omitempty"`
+	CreatedAt           int64              `json:"createdAt"`
 }
 
 // ToolOutputRecord stores a >4K-token tool output inline in context.XXXX.jsonl (capped at 4 MB).
@@ -194,24 +202,26 @@ type ToolOutputRecord struct {
 // CompactionRecord logs one committed context compaction boundary and synthesized summary.
 // CompactionRecord 记录一次已提交的上下文压缩边界、模型档位及生成的摘要正文。
 type CompactionRecord struct {
-	UpToTurnSeq  uint32          `json:"upToTurnSeq"`
-	ModelID      string          `json:"modelId,omitempty"`
-	Effort       provider.Effort `json:"effort,omitempty"`
-	Summary      string          `json:"summary"`
-	TokensBefore int             `json:"tokensBefore"`
-	TokensAfter  int             `json:"tokensAfter"`
-	CreatedAt    int64           `json:"createdAt"`
+	UpToTurnSeq  uint32             `json:"upToTurnSeq"`
+	ModelID      string             `json:"modelId,omitempty"`
+	Effort       provider.Effort    `json:"effort,omitempty"`
+	Summary      string             `json:"summary"`
+	KeptMessages []provider.Message `json:"keptMessages,omitempty"`
+	TokensBefore int                `json:"tokensBefore"`
+	TokensAfter  int                `json:"tokensAfter"`
+	CreatedAt    int64              `json:"createdAt"`
 }
 
 // SwitchRecord logs an effective lazy A->B cross-model switch event inside the session history.
 // SwitchRecord 记录会话内实际生效的一次 A->B 跨模型切换事件。
 type SwitchRecord struct {
-	TurnSeq   uint32          `json:"turnSeq"`
-	FromModel string          `json:"fromModel,omitempty"`
-	ToModel   string          `json:"toModel"`
-	ToEffort  provider.Effort `json:"toEffort,omitempty"`
-	Compacted bool            `json:"compacted,omitempty"`
-	CreatedAt int64           `json:"createdAt"`
+	TurnSeq             uint32          `json:"turnSeq"`
+	FromModel           string          `json:"fromModel,omitempty"`
+	ToModel             string          `json:"toModel"`
+	ToEffort            provider.Effort `json:"toEffort,omitempty"`
+	Compacted           bool            `json:"compacted,omitempty"`
+	PreserveHeaderModel bool            `json:"-"`
+	CreatedAt           int64           `json:"createdAt"`
 }
 
 // Record is the strongly-typed envelope written as one line inside context.XXXX.jsonl.
@@ -234,9 +244,12 @@ type Record struct {
 type WindowBlock struct {
 	Kind     string       `json:"kind"`
 	Text     string       `json:"text,omitempty"`
+	MimeType string       `json:"mimeType,omitempty"`
+	DataURL  string       `json:"dataUrl,omitempty"`
 	CallID   string       `json:"callId,omitempty"`
 	ToolName string       `json:"toolName,omitempty"`
 	Args     string       `json:"args,omitempty"`
+	IsError  bool         `json:"isError,omitempty"`
 	Receipt  *ToolReceipt `json:"receipt,omitempty"`
 }
 
@@ -246,14 +259,16 @@ type WindowTurn struct {
 	TurnSeq         uint32          `json:"turnSeq"`
 	ModelID         string          `json:"modelId,omitempty"`
 	Effort          provider.Effort `json:"effort,omitempty"`
+	Status          string          `json:"status,omitempty"`
+	ErrorText       string          `json:"errorText,omitempty"`
 	UserBlocks      []WindowBlock   `json:"userBlocks,omitempty"`
 	AssistantBlocks []WindowBlock   `json:"assistantBlocks,omitempty"`
 	Usage           *provider.Usage `json:"usage,omitempty"`
 	CreatedAt       int64           `json:"createdAt"`
 }
 
-// SessionHeader mirrors the PostgreSQL/PGV-compatible session_header table and session/index.db catalog columns.
-// SessionHeader 与 PGV 兼容的 session_header 表及 session/index.db 目录列保持 1:1 强类型对齐。
+// SessionHeader combines human-readable session metadata persisted in session.json with context shard cursors stored in session_self.db.
+// SessionHeader 汇聚存于 session.json 的会话基本信息（唯一真相源）与存于 session_self.db 的上下文分片游标，并与 session/index.db 对齐。
 type SessionHeader struct {
 	SessionID       core.SessionID   `json:"sid"`
 	Title           string           `json:"title"`
@@ -262,6 +277,7 @@ type SessionHeader struct {
 	MetaID          string           `json:"metaId,omitempty"`
 	ModelID         string           `json:"modelId,omitempty"`
 	Effort          provider.Effort  `json:"effort,omitempty"`
+	PermissionMode  string           `json:"permissionMode,omitempty"`
 	TurnCount       uint32           `json:"turnCount"`
 	Pinned          bool             `json:"pinned"`
 	Archived        bool             `json:"archived"`
@@ -272,6 +288,7 @@ type SessionHeader struct {
 	UsageLedgerJSON string           `json:"usageLedgerJson"`
 	CreatedAt       int64            `json:"createdAt"`
 	UpdatedAt       int64            `json:"updatedAt"`
+	LastOpenedAt    int64            `json:"lastOpenedAt,omitempty"`
 	DeletedAt       int64            `json:"deletedAt"`
 }
 
@@ -311,16 +328,47 @@ func New(cfg Config) (*Capsule, error) {
 	if err != nil {
 		return nil, err
 	}
-	idx, err := openSelfIndex(dbPath, cfg.SessionID)
+	metaPath, err := cfg.Local.SessionMetaFile(cfg.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	_, dbStatErr := os.Stat(dbPath)
+	dbWasMissing := os.IsNotExist(dbStatErr)
+	_, metaStatErr := os.Stat(metaPath)
+	metaExisted := metaStatErr == nil
+
+	idx, err := openSelfIndex(dbPath, metaPath, cfg.SessionID)
 	if err != nil {
 		return nil, err
 	}
 
-	return &Capsule{
+	cap := &Capsule{
 		cfg: cfg,
 		dir: dir,
 		idx: idx,
-	}, nil
+	}
+	hdr, hErr := idx.loadHeader()
+	needsRebuild := (dbWasMissing && metaExisted) ||
+		(hErr == nil && hdr.TurnCount > 0 && hdr.LastTurnSeq == 0)
+	if needsRebuild {
+		// Reconstruct disposable context index losslessly from shards when session_self.db was removed or empty.
+		if _, rErr := cap.RebuildIndex(context.Background()); rErr != nil {
+			_ = idx.close()
+			return nil, fmt.Errorf("rebuild session index: %w", rErr)
+		}
+		hdr, hErr = idx.loadHeader()
+	}
+	if hErr == nil {
+		_ = cap.repairShardTailLocked(hdr.ActiveShard)
+	}
+	if cap.needsShardPointerRebuildLocked() {
+		if _, rErr := cap.RebuildIndex(context.Background()); rErr != nil && !errors.Is(rErr, ErrShardCorrupt) {
+			_ = idx.close()
+			return nil, fmt.Errorf("rebuild shard pointer index: %w", rErr)
+		}
+	}
+	cap.catchUpCachesLocked()
+	return cap, nil
 }
 
 // Close flushes and closes the underlying SQLite connection cleanly.
@@ -373,6 +421,22 @@ func (c *Capsule) UpdateHeader(fn func(*SessionHeader)) error {
 	hdr.SessionID = c.cfg.SessionID
 	hdr.Revision++
 	hdr.UpdatedAt = time.Now().Unix()
+	return c.idx.saveHeader(hdr)
+}
+
+// TouchOpened updates lastOpenedAt in session.json without altering updatedAt or sidebar sort order.
+// TouchOpened 更新 session.json 中的上次打开时间（lastOpenedAt），不改写 updatedAt 以免打乱侧栏最近排序。
+func (c *Capsule) TouchOpened() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return ErrClosed
+	}
+	hdr, err := c.idx.loadHeader()
+	if err != nil {
+		return err
+	}
+	hdr.LastOpenedAt = time.Now().Unix()
 	return c.idx.saveHeader(hdr)
 }
 
@@ -429,7 +493,7 @@ func (c *Capsule) AppendTurn(ctx context.Context, turn TurnRecord) (ShardPointer
 		hdr.LastTurnSeq = turn.TurnSeq
 	}
 	hdr.TurnCount++
-	if turn.ModelID != "" {
+	if turn.ModelID != "" && !turn.PreserveHeaderModel {
 		hdr.ModelID = turn.ModelID
 	}
 	if turn.Effort != "" {
@@ -445,7 +509,11 @@ func (c *Capsule) AppendTurn(ctx context.Context, turn TurnRecord) (ShardPointer
 	if err != nil {
 		return ShardPointer{}, false, err
 	}
-	activeMsgs = append(activeMsgs, turn.Messages...)
+	contextMsgs := turn.ContextMessages
+	if len(contextMsgs) == 0 {
+		contextMsgs = turn.Messages
+	}
+	activeMsgs = append(activeMsgs, contextMsgs...)
 	if err := c.writeCurrentContextLocked(activeMsgs); err != nil {
 		return ShardPointer{}, false, err
 	}
@@ -533,6 +601,7 @@ func (c *Capsule) StoreToolOutput(
 	}
 
 	receipt := ToolReceipt{
+		RecordSeq:  rec.Seq,
 		CallID:     outRec.CallID,
 		ToolName:   outRec.ToolName,
 		StatusCode: statusCode,
@@ -589,7 +658,9 @@ func (c *Capsule) AppendSwitch(ctx context.Context, sw SwitchRecord) (ShardPoint
 	}
 
 	hdr.ActiveShard = nextShard
-	hdr.ModelID = sw.ToModel
+	if sw.ToModel != "" && !sw.PreserveHeaderModel {
+		hdr.ModelID = sw.ToModel
+	}
 	hdr.Effort = sw.ToEffort
 	hdr.Revision++
 	hdr.UpdatedAt = sw.CreatedAt

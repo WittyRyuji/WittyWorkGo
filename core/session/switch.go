@@ -15,8 +15,10 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"wittycode/core"
 	"wittycode/core/capsule"
@@ -37,16 +39,186 @@ const (
 	// usableWindowDenominator is the percentage denominator paired with usableWindowNumerator.
 	// usableWindowDenominator 是与 usableWindowNumerator 配套的百分比分母（100）。
 	usableWindowDenominator = 100
+
+	// compactCallTimeout bounds one LLM compaction summarization call so oversized history never hangs Sending forever.
+	// compactCallTimeout 限制单次上下文压缩摘要调用的最长等待时长，防止超大历史导致发送前无限卡死。
+	compactCallTimeout = 75 * time.Second
+
+	// maxCompactInputChars bounds serialized text fed into the summarizer so the compaction call itself fits inside target B's window.
+	// maxCompactInputChars 限制喂给摘要模型的历史字符上限，避免压缩请求自身超窗触发空摘要或 413 拒绝。
+	maxCompactInputChars = 140_000
 )
 
-// SwitchTarget identifies the destination model, origin, reasoning effort, and capabilities for a session.
-// SwitchTarget 描述目标模型 ID、签名归属 Origin、推理档位、上下文窗口上限与多模态能力。
+// SwitchTarget identifies the destination model, optional persisted session display mode (e.g. "Fusion"), origin, reasoning effort, and capabilities for a session.
+// SwitchTarget 描述目标执行模型 ID、可选持久化会话模式（如 "Fusion"）、签名归属 Origin、推理档位、上下文窗口上限与多模态能力。
 type SwitchTarget struct {
-	ModelID       string
-	Origin        string
-	Effort        provider.Effort
-	ContextWindow int
-	Caps          provider.Capabilities
+	ModelID        string
+	SessionModelID string
+	Origin         string
+	Effort         provider.Effort
+	ContextWindow  int
+	Caps           provider.Capabilities
+	CapsResolved   bool
+}
+
+// CapsuleMaskedPayload carries strongly-typed tool-output folding/masking metrics on KindCapsuleMasked frames.
+// CapsuleMaskedPayload 为 KindCapsuleMasked 事件提供强类型的折叠与掩码统计载荷，避免 map[string]any 透传。
+type CapsuleMaskedPayload struct {
+	MaskedCount int `json:"maskedCount"`
+	SavedTokens int `json:"savedTokens"`
+}
+
+// CompactOptions configures an explicit user-triggered /compact operation on an idle session.
+// CompactOptions 配置用户主动触发 /compact 压缩时的目标模型、档位与可选摘要器。
+type CompactOptions struct {
+	ModelID    string
+	Effort     provider.Effort
+	Summarizer capsule.Summarizer
+}
+
+// CompactNow folds completed tool dumps, summarizes older context into [compacted_context],
+// and clears stale remote ACP session bindings so the next turn resumes cleanly from the compact snapshot.
+// CompactNow 主动折叠已完成工具轨迹、调用目标模型正常档位将较早对话压缩为摘要，并清理旧远端 ACP 会话绑定以便下轮轻装续聊。
+func (s *Session) CompactNow(ctx context.Context, opts CompactOptions, emitter core.DataEmitter) (capsule.CompactResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return capsule.CompactResult{}, err
+	}
+
+	compactCtx, compactCancel := context.WithCancel(ctx)
+	compactDone := make(chan struct{})
+	s.mu.Lock()
+	if s.state == StateClosed {
+		s.mu.Unlock()
+		compactCancel()
+		return capsule.CompactResult{}, ErrSessionClosed
+	}
+	if s.state != StateIdle {
+		s.mu.Unlock()
+		compactCancel()
+		return capsule.CompactResult{}, ErrSessionBusy
+	}
+	target := s.activeModel
+	if s.pendingModel != nil && strings.TrimSpace(s.pendingModel.ModelID) != "" {
+		target = *s.pendingModel
+	}
+	s.state = StateCompacting
+	s.cancelTurn = compactCancel
+	s.turnDone = compactDone
+	s.steerCancelFn = nil
+	s.pendingSteer = nil
+	s.pendingSteerTarget = nil
+	s.mu.Unlock()
+
+	bridge := NewStreamBridge(s.sid, s.seq, emitter)
+	defer func() {
+		compactCancel()
+		s.mu.Lock()
+		if s.state != StateClosed {
+			s.state = StateIdle
+		}
+		s.cancelTurn = nil
+		s.turnDone = nil
+		s.mu.Unlock()
+		close(compactDone)
+		_ = bridge.EmitEvent(core.KindSessionState, StatePayload{State: StateIdle})
+	}()
+
+	if strings.TrimSpace(opts.ModelID) != "" {
+		target.ModelID = strings.TrimSpace(opts.ModelID)
+	}
+	if opts.Effort != "" {
+		target.Effort = provider.NormalizeEffort(string(opts.Effort))
+	}
+	if strings.TrimSpace(target.ModelID) == "" || strings.EqualFold(strings.TrimSpace(target.ModelID), "Fusion") {
+		return capsule.CompactResult{}, fmt.Errorf("%w: concrete modelId required for /compact", ErrInvalidConfig)
+	}
+	target = enrichSwitchTarget(target)
+	compactEffort := resolveNormalCompactEffort(target)
+
+	rawBefore, err := s.cap.Messages()
+	if err != nil {
+		return capsule.CompactResult{}, err
+	}
+	tokensBefore := capsule.EstimateMessagesTokens(rawBefore)
+
+	_ = bridge.EmitEvent(core.KindSessionState, StatePayload{State: StateCompacting})
+	_ = bridge.EmitEvent(core.KindCapsuleCompactStart, CompactPayload{
+		ModelID:      target.ModelID,
+		Effort:       compactEffort,
+		TokensBefore: tokensBefore,
+	})
+
+	// Step 1: Fold completed ACP tool loops & >4K-token tool outputs immediately (zero LLM cost).
+	foldedAny := false
+	if foldRes, fErr := s.cap.FoldCompletedToolOutputs(); fErr == nil && foldRes.MaskedCount > 0 {
+		foldedAny = true
+		_ = bridge.EmitEvent(core.KindCapsuleMasked, CapsuleMaskedPayload{
+			MaskedCount: foldRes.MaskedCount,
+			SavedTokens: foldRes.SavedTokens,
+		})
+	}
+	if maskRes, mErr := s.cap.MaskOldToolResults(capsule.MaskConfig{
+		KeepRecentMessages: 2,
+		MinMaskTokens:      256,
+	}); mErr == nil && maskRes.MaskedCount > 0 {
+		foldedAny = true
+		_ = bridge.EmitEvent(core.KindCapsuleMasked, CapsuleMaskedPayload{
+			MaskedCount: maskRes.MaskedCount,
+			SavedTokens: maskRes.SavedTokens,
+		})
+	}
+
+	afterFoldMsgs, err := s.cap.Messages()
+	if err != nil {
+		return capsule.CompactResult{}, err
+	}
+
+	var compRes capsule.CompactResult
+	if len(afterFoldMsgs) > 2 {
+		sum := opts.Summarizer
+		if sum == nil {
+			if s.mgr == nil || s.mgr.cfg.Switcher == nil {
+				return capsule.CompactResult{}, fmt.Errorf("%w: switcher required for /compact", ErrInvalidConfig)
+			}
+			sum = newTargetModelSummarizer(s.mgr.cfg.Switcher, target, compactEffort)
+		}
+		usableBudget := (target.ContextWindow * usableWindowNumerator) / usableWindowDenominator
+		compRes, err = s.cap.Compact(compactCtx, capsule.CompactRequest{
+			ModelID:            target.ModelID,
+			Effort:             compactEffort,
+			KeepRecentMessages: 2,
+			TargetTokens:       max(usableBudget/2, 8192),
+		}, sum)
+		if err != nil {
+			return capsule.CompactResult{}, fmt.Errorf("compact for %s: %w", target.ModelID, err)
+		}
+	}
+
+	finalMsgs, err := s.cap.Messages()
+	if err != nil {
+		return capsule.CompactResult{}, err
+	}
+	tokensAfter := capsule.EstimateMessagesTokens(finalMsgs)
+	res := capsule.CompactResult{
+		Compacted:    compRes.Compacted || foldedAny,
+		TokensBefore: tokensBefore,
+		TokensAfter:  tokensAfter,
+	}
+
+	// Only clear stateful remote ACP bindings when compaction actually rewrote active context.
+	if res.Compacted && s.mgr != nil && s.mgr.cfg.Switcher != nil {
+		s.mgr.cfg.Switcher.ClearRemoteSession(string(s.sid))
+	}
+	_ = bridge.EmitEvent(core.KindCapsuleCompactDone, CompactPayload{
+		ModelID:      target.ModelID,
+		Effort:       compactEffort,
+		TokensBefore: res.TokensBefore,
+		TokensAfter:  res.TokensAfter,
+	})
+	return res, nil
 }
 
 // SwitchOutcome reports the resolved target model, sanitized active history, and whether switching/compaction ran.
@@ -66,6 +238,7 @@ type SwitchOutcome struct {
 // SelectModel 仅记录待切换的目标模型（下拉框选中时零网络、零磁盘开销，真正发送时懒执行）。
 func (s *Session) SelectModel(target SwitchTarget) {
 	target.ModelID = strings.TrimSpace(target.ModelID)
+	target.SessionModelID = strings.TrimSpace(target.SessionModelID)
 	target.Origin = strings.TrimSpace(target.Origin)
 	s.mu.Lock()
 	cp := target
@@ -73,13 +246,67 @@ func (s *Session) SelectModel(target SwitchTarget) {
 	s.mu.Unlock()
 }
 
+// SetHeaderModel persists the user-selected session mode/model (such as "Fusion" or a concrete model ID) and effort to session.json and session/index.db without triggering compaction.
+// SetHeaderModel 立即将会话选型（如 "Fusion" 或具体模型 ID）与思考档位落盘至 session.json 与 session/index.db，确保重启后不回弹且不触发上下文压缩。
+func (s *Session) SetHeaderModel(ctx context.Context, modelID string, effort provider.Effort) error {
+	cleanModel := strings.TrimSpace(modelID)
+	if cleanModel == "" && effort == "" {
+		return nil
+	}
+	if err := s.cap.UpdateHeader(func(h *capsule.SessionHeader) {
+		if cleanModel != "" {
+			h.ModelID = cleanModel
+		}
+		if effort != "" {
+			h.Effort = effort
+		}
+	}); err != nil {
+		return err
+	}
+	if updatedHdr, err := s.cap.Header(); err == nil {
+		_ = s.mgr.catalog.upsert(catalogEntryFromHeader(updatedHdr))
+		s.mgr.sync.OnCatalogChanged(ctx, s.sid)
+	}
+	return nil
+}
+
+// SetPermissionMode persists the session's execution permission mode ("ask" | "auto" | "full") to session.json and session/index.db.
+// SetPermissionMode 将单会话执行权限档位（ask / auto / full）持久化到 session.json 与 session/index.db。
+func (s *Session) SetPermissionMode(ctx context.Context, perm string) error {
+	clean := strings.TrimSpace(perm)
+	if clean == "" {
+		return nil
+	}
+	if err := s.cap.UpdateHeader(func(h *capsule.SessionHeader) {
+		h.PermissionMode = clean
+	}); err != nil {
+		return err
+	}
+	if updatedHdr, err := s.cap.Header(); err == nil {
+		_ = s.mgr.catalog.upsert(catalogEntryFromHeader(updatedHdr))
+		s.mgr.sync.OnCatalogChanged(ctx, s.sid)
+	}
+	return nil
+}
+
+// TouchOpened updates lastOpenedAt in session.json without perturbing updatedAt sort order.
+// TouchOpened 记录会话最近一次打开时间到 session.json，同时保持 updatedAt 排序不变。
+func (s *Session) TouchOpened() error {
+	return s.cap.TouchOpened()
+}
+
 // prepareModelBeforeSend resolves pending model switches lazily on Send:
-// reads neutral current_context.jsonl, sanitizes for B, sends directly if it fits B, or compacts using B at normal quality.
-// prepareModelBeforeSend 在发送前懒执行 A->B 切换：读中性快照并清洗；装得下 B 直发；超限则用 B 正常质量压缩（绝不调 A、绝不强行 EffortOff）。
+// reads neutral current_context.jsonl, sanitizes for B, sends directly if it fits B (including incoming user message & instructions), or compacts using B at normal quality.
+// prepareModelBeforeSend 在发送前懒执行 A->B 切换：读中性快照并清洗；将本轮用户输入与系统指令纳入预算估算；装得下 B 直发，超限则用 B 正常质量压缩（绝不调 A、绝不强行 EffortOff）。
 func (s *Session) prepareModelBeforeSend(
 	ctx context.Context,
 	customSum capsule.Summarizer,
 	bridge *StreamBridge,
+	instructions string,
+	workingDir string,
+	incomingUserParts []provider.Part,
+	autoCompactDisabled bool,
+	autoCompactPercent int,
 ) (SwitchOutcome, error) {
 	s.mu.Lock()
 	active := s.activeModel
@@ -91,7 +318,7 @@ func (s *Session) prepareModelBeforeSend(
 	fromModel := active.ModelID
 	if pending != nil && pending.ModelID != "" {
 		target = *pending
-		if fromModel != "" && target.ModelID != fromModel {
+		if fromModel != "" && !strings.EqualFold(fromModel, "Fusion") && target.ModelID != fromModel {
 			switching = true
 		}
 	}
@@ -107,8 +334,21 @@ func (s *Session) prepareModelBeforeSend(
 	}
 	sanitized := provider.SanitizeHistory(rawMsgs, target.Origin, target.Caps)
 
-	usableBudget := (target.ContextWindow * usableWindowNumerator) / usableWindowDenominator
+	compactPct := usableWindowNumerator
+	if autoCompactPercent >= 50 && autoCompactPercent <= 95 {
+		compactPct = autoCompactPercent
+	}
+	usableBudget := (target.ContextWindow * compactPct) / usableWindowDenominator
 	estimated := capsule.EstimateMessagesTokens(sanitized)
+	if len(incomingUserParts) > 0 {
+		estimated += capsule.EstimateMessagesTokens([]provider.Message{{Role: provider.RoleUser, Parts: incomingUserParts}})
+	}
+	if strings.TrimSpace(instructions) != "" {
+		estimated += capsule.EstimateMessagesTokens([]provider.Message{{
+			Role:  provider.RoleSystem,
+			Parts: []provider.Part{{Kind: provider.PartText, Text: instructions}},
+		}})
+	}
 	compacted := false
 
 	if switching {
@@ -116,7 +356,53 @@ func (s *Session) prepareModelBeforeSend(
 		_ = bridge.EmitEvent(core.KindSessionState, StatePayload{State: StateSwitching})
 	}
 
-	if usableBudget > 0 && estimated > usableBudget && len(sanitized) > 1 {
+	// Native ACP remote-session resume bypass: when staying on an ACP backend that already holds the exact
+	// synced server-side session (same profile, cwd, and message count), skip redundant local compaction so
+	// session/resume delivers only the new user prompt immediately instead of compacting megabytes of tool logs.
+	canResumeRemote := !switching &&
+		s.mgr != nil &&
+		s.mgr.cfg.Switcher != nil &&
+		s.mgr.cfg.Switcher.HasRemoteSession(string(s.sid), target.ModelID, workingDir, len(sanitized))
+
+	if !canResumeRemote && usableBudget > 0 && estimated > usableBudget && len(sanitized) > 1 {
+		// Step 1a: Fold completed ACP tool loops and >4K-token tool outputs in milliseconds (heals legacy bloated sessions with zero LLM calls).
+		foldedAny := false
+		if foldRes, fErr := s.cap.FoldCompletedToolOutputs(); fErr == nil && foldRes.MaskedCount > 0 {
+			foldedAny = true
+			_ = bridge.EmitEvent(core.KindCapsuleMasked, CapsuleMaskedPayload{
+				MaskedCount: foldRes.MaskedCount,
+				SavedTokens: foldRes.SavedTokens,
+			})
+		}
+		// Step 1b: Mask remaining older bulky tool results if still over budget.
+		if maskRes, mErr := s.cap.MaskOldToolResults(capsule.MaskConfig{
+			KeepRecentMessages: 4,
+			MinMaskTokens:      256,
+		}); mErr == nil && maskRes.MaskedCount > 0 {
+			foldedAny = true
+			_ = bridge.EmitEvent(core.KindCapsuleMasked, CapsuleMaskedPayload{
+				MaskedCount: maskRes.MaskedCount,
+				SavedTokens: maskRes.SavedTokens,
+			})
+		}
+		if foldedAny {
+			if refreshed, rErr := s.cap.Messages(); rErr == nil {
+				sanitized = provider.SanitizeHistory(refreshed, target.Origin, target.Caps)
+				estimated = capsule.EstimateMessagesTokens(sanitized)
+				if len(incomingUserParts) > 0 {
+					estimated += capsule.EstimateMessagesTokens([]provider.Message{{Role: provider.RoleUser, Parts: incomingUserParts}})
+				}
+				if strings.TrimSpace(instructions) != "" {
+					estimated += capsule.EstimateMessagesTokens([]provider.Message{{
+						Role:  provider.RoleSystem,
+						Parts: []provider.Part{{Kind: provider.PartText, Text: instructions}},
+					}})
+				}
+			}
+		}
+	}
+
+	if !canResumeRemote && (!autoCompactDisabled || switching) && usableBudget > 0 && estimated > usableBudget && len(sanitized) > 1 {
 		s.setState(StateCompacting)
 		_ = bridge.EmitEvent(core.KindSessionState, StatePayload{State: StateCompacting})
 
@@ -129,7 +415,7 @@ func (s *Session) prepareModelBeforeSend(
 
 		sum := customSum
 		if sum == nil {
-			sum = newTargetModelSummarizer(s.mgr.cfg.Switcher, s.sid, target, compactEffort)
+			sum = newTargetModelSummarizer(s.mgr.cfg.Switcher, target, compactEffort)
 		}
 
 		// Adapt retained tail count when even a few large messages exceed target B's context window.
@@ -148,6 +434,9 @@ func (s *Session) prepareModelBeforeSend(
 		}
 		if compRes.Compacted {
 			compacted = true
+			if s.mgr != nil && s.mgr.cfg.Switcher != nil {
+				s.mgr.cfg.Switcher.ClearRemoteSession(string(s.sid))
+			}
 			_ = bridge.EmitEvent(core.KindCapsuleCompactDone, CompactPayload{
 				ModelID:      target.ModelID,
 				Effort:       compactEffort,
@@ -162,19 +451,19 @@ func (s *Session) prepareModelBeforeSend(
 		}
 	}
 
-	// Commit pending model switch into activeModel, Capsule switch record, and header.
+	// Commit pending model switch into Capsule switch record FIRST, then mutate in-memory activeModel & pendingModel.
 	if pending != nil {
-		s.mu.Lock()
-		s.activeModel = target
-		s.pendingModel = nil
-		s.mu.Unlock()
-
+		headerModel := target.ModelID
+		if strings.TrimSpace(target.SessionModelID) != "" {
+			headerModel = strings.TrimSpace(target.SessionModelID)
+		}
 		if switching {
 			if _, _, err := s.cap.AppendSwitch(ctx, capsule.SwitchRecord{
-				FromModel: fromModel,
-				ToModel:   target.ModelID,
-				ToEffort:  target.Effort,
-				Compacted: compacted,
+				FromModel:           fromModel,
+				ToModel:             target.ModelID,
+				ToEffort:            target.Effort,
+				Compacted:           compacted,
+				PreserveHeaderModel: !strings.EqualFold(headerModel, target.ModelID),
 			}); err != nil {
 				return SwitchOutcome{}, err
 			}
@@ -184,12 +473,15 @@ func (s *Session) prepareModelBeforeSend(
 				ToEffort:  target.Effort,
 				Compacted: compacted,
 			})
-		} else {
-			_ = s.cap.UpdateHeader(func(h *capsule.SessionHeader) {
-				h.ModelID = target.ModelID
-				h.Effort = target.Effort
-			})
 		}
+		s.mu.Lock()
+		s.activeModel = target
+		s.pendingModel = nil
+		s.mu.Unlock()
+		_ = s.cap.UpdateHeader(func(h *capsule.SessionHeader) {
+			h.ModelID = headerModel
+			h.Effort = target.Effort
+		})
 	}
 
 	return SwitchOutcome{
@@ -211,10 +503,20 @@ func (s *Session) setState(next State) {
 	s.mu.Unlock()
 }
 
-// enrichSwitchTarget populates missing ContextWindow and Capabilities from builtin provider specs.
-// enrichSwitchTarget 当调用方未显式传入上下文窗口或能力时，从 core/provider 内置规格表自动补齐。
+// enrichSwitchTarget populates missing ContextWindow and Capabilities from builtin provider specs and ACP defaults.
+// enrichSwitchTarget 当调用方未显式传入上下文窗口或能力时，从内置规格表（含剥离 acp:/api: 前缀）及 ACP 默认多模态能力自动补齐，防止误剥离历史图片。
 func enrichSwitchTarget(t SwitchTarget) SwitchTarget {
-	if spec, ok := provider.LookupBuiltinSpec(t.ModelID); ok {
+	spec, ok := provider.LookupBuiltinSpec(t.ModelID)
+	if !ok {
+		// Also probe the native model suffix after "acp:<profile>:" or "api:<provider>:".
+		if first := strings.IndexByte(t.ModelID, ':'); first >= 0 {
+			rest := t.ModelID[first+1:]
+			if second := strings.IndexByte(rest, ':'); second >= 0 && second+1 < len(rest) {
+				spec, ok = provider.LookupBuiltinSpec(rest[second+1:])
+			}
+		}
+	}
+	if ok {
 		if t.ContextWindow <= 0 && spec.ContextWindow > 0 {
 			t.ContextWindow = spec.ContextWindow
 		}
@@ -233,9 +535,13 @@ func enrichSwitchTarget(t SwitchTarget) SwitchTarget {
 		if t.Caps.DefaultEffort == "" && spec.DefaultEffort != "" {
 			t.Caps.DefaultEffort = provider.NormalizeEffort(spec.DefaultEffort)
 		}
-		if !t.Caps.Images {
+		if !t.CapsResolved && !t.Caps.Images {
 			t.Caps.Images = spec.Images
 		}
+	}
+	if !t.CapsResolved && !t.Caps.Images && strings.HasPrefix(strings.ToLower(strings.TrimSpace(t.ModelID)), "acp:") {
+		// Dynamically discovered ACP models support multimodal image blocks by default unless explicitly marked Images=false by the provider.
+		t.Caps.Images = true
 	}
 	if t.ContextWindow <= 0 {
 		if t.Caps.ContextWindow > 0 {
@@ -274,15 +580,18 @@ func resolveNormalCompactEffort(target SwitchTarget) provider.Effort {
 }
 
 // newTargetModelSummarizer invokes target Model B via Switcher at normal quality effort (never calling Model A).
-// newTargetModelSummarizer 通过 Switcher 直接调用目标模型 B 的正常质量档位生成续写摘要（绝不调用旧模型 A）。
+// Bounds input payload size & timeout, and falls back deterministically if an external backend returns an empty summary.
+// newTargetModelSummarizer 通过 Switcher 调用目标模型 B 的正常质量档位生成续写摘要（置空 SessionID、有界裁剪与 75s 超时，遇空摘要时回退为确定性结构化摘要）。
 func newTargetModelSummarizer(
 	switcher *provider.Switcher,
-	sid core.SessionID,
 	target SwitchTarget,
 	effort provider.Effort,
 ) capsule.Summarizer {
 	return capsule.SummarizerFunc(func(ctx context.Context, req capsule.SummarizeRequest) (string, error) {
-		sanitized := provider.SanitizeHistory(req.Messages, target.Origin, target.Caps)
+		sanitized := boundMessagesForCompaction(
+			provider.SanitizeHistory(req.Messages, target.Origin, target.Caps),
+			maxCompactInputChars,
+		)
 		promptMsgs := append(sanitized, provider.Message{
 			Role: provider.RoleUser,
 			Parts: []provider.Part{{
@@ -296,8 +605,11 @@ func newTargetModelSummarizer(
 			Instructions: "You are a precise technical context compactor. Output only the structured continuation summary.",
 			Messages:     promptMsgs,
 			Effort:       effort,
-			SessionID:    string(sid),
+			SessionID:    "",
 		}
+
+		compactCtx, compactCancel := context.WithTimeout(ctx, compactCallTimeout)
+		defer compactCancel()
 
 		var out strings.Builder
 		emit := func(d provider.ModelData) error {
@@ -315,15 +627,133 @@ func newTargetModelSummarizer(
 		prefix, _ := switcher.BackendOf(target.ModelID)
 		var err error
 		if _, isAgent := switcher.AgentBackend(prefix); isAgent {
-			err = switcher.RunAgent(ctx, provReq, emit, nil)
+			err = switcher.RunAgent(compactCtx, provReq, emit, nil)
 		} else {
-			err = switcher.Stream(ctx, provReq, emit)
+			err = switcher.Stream(compactCtx, provReq, emit)
+		}
+		if trimmed := strings.TrimSpace(out.String()); err == nil && trimmed != "" {
+			return trimmed, nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		// Only fall back to deterministic truncation on empty summary, compaction timeout, or explicit payload/context-too-large errors.
+		// Auth (401), rate-limit (429), and transient network/5xx errors MUST surface cleanly without mutating current_context.jsonl.
+		if shouldFallbackCompactSummary(err, compactCtx.Err(), strings.TrimSpace(out.String())) {
+			if fallback := buildDeterministicCompactFallback(sanitized); fallback != "" {
+				return fallback, nil
+			}
 		}
 		if err != nil {
 			return "", err
 		}
-		return strings.TrimSpace(out.String()), nil
+		return "", nil
 	})
+}
+
+// shouldFallbackCompactSummary reports whether a compaction failure warrants deterministic local fallback rather than aborting with the upstream error.
+// shouldFallbackCompactSummary 判断压缩异常是否属于空摘要、摘要超时或明确超窗（ErrContextLimit / 413），避免在 400 参数错/401/429/瞬时断网时静默覆写原上下文。
+func shouldFallbackCompactSummary(err, compactCtxErr error, trimmed string) bool {
+	if err == nil && trimmed == "" {
+		return true
+	}
+	if errors.Is(compactCtxErr, context.DeadlineExceeded) {
+		return true
+	}
+	var pErr *provider.Error
+	if errors.As(err, &pErr) {
+		if pErr.Kind == provider.ErrContextLimit || pErr.StatusCode == 413 {
+			return true
+		}
+	}
+	return false
+}
+
+// boundMessagesForCompaction strips bulky tool/reasoning payloads and keeps the newest messages within maxChars so compaction requests never overflow the target window.
+// boundMessagesForCompaction 在压缩前裁剪冗余工具输出与思考内容并按总字符预算优先保留最新轮次，杜绝压缩请求自身超窗。
+func boundMessagesForCompaction(msgs []provider.Message, maxChars int) []provider.Message {
+	if len(msgs) == 0 {
+		return nil
+	}
+	trimmed := make([]provider.Message, 0, len(msgs))
+	for _, m := range msgs {
+		var parts []provider.Part
+		for _, p := range m.Parts {
+			switch p.Kind {
+			case provider.PartText:
+				txt := strings.TrimSpace(p.Text)
+				if txt == "" {
+					continue
+				}
+				if len(txt) > 8000 {
+					txt = capsule.SummarizeToolOutput(txt, 8000)
+				}
+				parts = append(parts, provider.Part{Kind: provider.PartText, Text: txt})
+			case provider.PartToolResult:
+				if p.ToolResult != nil {
+					summary := capsule.SummarizeToolOutput(strings.TrimSpace(p.ToolResult.Output), 240)
+					if summary != "" {
+						parts = append(parts, provider.Part{
+							Kind: provider.PartText,
+							Text: fmt.Sprintf("[tool %s]: %s", p.ToolResult.Name, summary),
+						})
+					}
+				}
+			case provider.PartImage:
+				parts = append(parts, provider.Part{Kind: provider.PartText, Text: "[image attachment]"})
+			}
+		}
+		if len(parts) > 0 {
+			trimmed = append(trimmed, provider.Message{Role: m.Role, Parts: parts})
+		}
+	}
+	if maxChars <= 0 {
+		return trimmed
+	}
+	total := 0
+	start := len(trimmed)
+	for i := len(trimmed) - 1; i >= 0; i-- {
+		sz := 0
+		for _, p := range trimmed[i].Parts {
+			sz += len(p.Text)
+		}
+		if total+sz > maxChars && start < len(trimmed) {
+			break
+		}
+		total += sz
+		start = i
+	}
+	return trimmed[start:]
+}
+
+// buildDeterministicCompactFallback synthesizes a concise structured continuation brief locally if an upstream summarizer yields an empty response.
+// buildDeterministicCompactFallback 在远端模型返回空摘要时从已清洗历史本地生成结构化续写提要，防止大上下文会话永久死锁。
+func buildDeterministicCompactFallback(msgs []provider.Message) string {
+	if len(msgs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("Compacted conversation transcript (deterministic fallback):\n")
+	budget := 24_000
+	start := max(0, len(msgs)-24)
+	for i := start; i < len(msgs); i++ {
+		m := msgs[i]
+		var snippets []string
+		for _, p := range m.Parts {
+			if p.Kind == provider.PartText && strings.TrimSpace(p.Text) != "" {
+				snippets = append(snippets, capsule.SummarizeToolOutput(strings.TrimSpace(p.Text), 600))
+			}
+		}
+		if len(snippets) == 0 {
+			continue
+		}
+		line := fmt.Sprintf("- [%s] %s\n", m.Role, strings.Join(snippets, " | "))
+		if b.Len()+len(line) > budget {
+			break
+		}
+		b.WriteString(line)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 //endregion -----------------------------------------------------------------

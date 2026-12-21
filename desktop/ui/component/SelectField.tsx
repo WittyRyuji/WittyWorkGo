@@ -83,6 +83,8 @@ export function SelectField({
     };
     const onEsc = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         setOpen(false);
         setCoords(null);
       }
@@ -143,6 +145,7 @@ export function SelectField({
           <div
             ref={menuRef}
             role="listbox"
+            data-witty-overlay="true"
             className="fixed z-[200] max-h-[256px] overflow-y-auto rounded-[8px] border p-1 select-none"
             style={{
               left: coords.left,
@@ -243,6 +246,8 @@ export function MultiSelectField({
     };
     const onEsc = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         setOpen(false);
         setCoords(null);
       }
@@ -312,6 +317,7 @@ export function MultiSelectField({
             ref={menuRef}
             role="listbox"
             aria-multiselectable="true"
+            data-witty-overlay="true"
             className="fixed z-[200] max-h-[256px] overflow-y-auto rounded-[8px] border p-1 select-none"
             style={{
               left: coords.left,

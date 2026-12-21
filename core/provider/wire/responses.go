@@ -351,10 +351,11 @@ func encodeResponsesInput(messages []provider.Message, origin string) []any {
 				content = append(content, responsesContentPart{Type: partType, Text: p.Text})
 
 			case provider.PartImage:
-				if p.Image == nil || p.Image.DataURL == "" {
+				dataURL := imagePartDataURL(p.Image)
+				if dataURL == "" {
 					continue
 				}
-				content = append(content, responsesContentPart{Type: "input_image", ImageURL: p.Image.DataURL})
+				content = append(content, responsesContentPart{Type: "input_image", ImageURL: dataURL})
 
 			case provider.PartReasoning:
 				if p.Reasoning == nil || p.Reasoning.Opaque == nil || p.Reasoning.Opaque.EncryptedContent == "" {

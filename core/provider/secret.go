@@ -14,6 +14,7 @@
 package provider
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -23,9 +24,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"time"
 )
 
 // region Constants & Errors ------------------------------------------------
@@ -33,12 +38,24 @@ import (
 // Cryptographic format version, filename, and AES-256-GCM sizing constants for SecretBox.
 // SecretBox 的密文版本号、主密钥文件名、HKDF 盐值与 AES-256-GCM 尺寸常量。
 const (
-	secretFormatVersion  byte = 0x01
-	masterKeyFileName         = "master.key"
-	masterKeyWrapPurpose      = "WittyCode/MasterKeyWrap/v1"
-	masterKeyHKDFSalt         = "WittyCode.SecretBox.Salt.v1"
-	aes256KeySize             = 32
-	gcmNonceSize              = 12
+	secretFormatVersion    byte = 0x01
+	masterKeyFileName           = "master.key"
+	masterKeyWrapPurpose        = "WittyCode/MasterKeyWrap/v1"
+	masterKeyWrapPurposeV2      = "WittyCode/MasterKeyWrap/v2"
+	masterKeyHKDFSalt           = "WittyCode.SecretBox.Salt.v1"
+	aes256KeySize               = 32
+	gcmNonceSize                = 12
+)
+
+// secretBoxInitMu serializes concurrent NewSecretBox initializations within the same process.
+// secretBoxInitMu 串行化同进程内并发调用 NewSecretBox 时的主密钥创建与迁移流程，防止竞态覆盖。
+var secretBoxInitMu sync.Mutex
+
+// darwinPlatformUUID caches the macOS hardware IOPlatformUUID across calls to avoid repeated subprocess probes.
+// darwinPlatformUUID 缓存 macOS 硬件 IOPlatformUUID，避免重复派生子进程查询。
+var (
+	darwinUUIDOnce sync.Once
+	darwinUUIDVal  string
 )
 
 // Sentinel errors returned when local secret unsealing fails.
@@ -66,37 +83,28 @@ type SecretBox struct {
 // region Constructors ------------------------------------------------------
 
 // NewSecretBox loads or generates the random 256-bit master key under keyRoot.
-// NewSecretBox 在 keyRoot 下加载或生成随机 256-bit 主密钥，并以 0600 权限原子落盘。
+// It uses stable host/user KEK v2 (transparently migrating legacy v1 master.key blobs) and guards creation against races.
+// NewSecretBox 在 keyRoot 下加载或生成随机 256-bit 主密钥：采用稳定版 KEK v2（兼容旧版 v1 密文并自动原地升级），并以互斥+独占创建防止并发覆盖。
 func NewSecretBox(keyRoot string) (*SecretBox, error) {
 	absRoot, err := filepath.Abs(strings.TrimSpace(keyRoot))
 	if err != nil {
 		return nil, fmt.Errorf("resolve secret root: %w", err)
 	}
 
-	kek, err := deriveHostWrapKey(absRoot)
+	kekV2, err := deriveHostWrapKey(absRoot)
 	if err != nil {
 		return nil, err
 	}
-	defer zeroBytes(kek[:])
+	defer zeroBytes(kekV2[:])
+
+	secretBoxInitMu.Lock()
+	defer secretBoxInitMu.Unlock()
 
 	keyPath := filepath.Join(absRoot, masterKeyFileName)
-	wrapped, err := os.ReadFile(keyPath)
-	if err == nil {
-		rawMaster, unsealErr := unsealAESGCM(kek, wrapped, masterKeyWrapPurpose)
-		if unsealErr != nil {
-			return nil, fmt.Errorf("unseal master key: %w", unsealErr)
-		}
-		defer zeroBytes(rawMaster)
-		if len(rawMaster) != aes256KeySize {
-			return nil, ErrInvalidSecretBlob
-		}
-		var key [aes256KeySize]byte
-		copy(key[:], rawMaster)
-		return &SecretBox{masterKey: key}, nil
-	}
-
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("read master key: %w", err)
+	if box, ok, loadErr := tryLoadMasterKey(keyPath, absRoot, kekV2); loadErr != nil {
+		return nil, loadErr
+	} else if ok {
+		return box, nil
 	}
 
 	var master [aes256KeySize]byte
@@ -104,17 +112,61 @@ func NewSecretBox(keyRoot string) (*SecretBox, error) {
 		return nil, fmt.Errorf("generate master key: %w", err)
 	}
 
-	sealed, err := sealAESGCM(kek, master[:], masterKeyWrapPurpose)
+	sealed, err := sealAESGCM(kekV2, master[:], masterKeyWrapPurposeV2)
 	if err != nil {
 		zeroBytes(master[:])
 		return nil, fmt.Errorf("wrap master key: %w", err)
 	}
 
-	if err := writeFileAtomic(keyPath, sealed, 0o600); err != nil {
+	if err := writeFileExclusive(keyPath, sealed, 0o600); err != nil {
 		zeroBytes(master[:])
+		if errors.Is(err, os.ErrExist) {
+			// Another process created master.key concurrently; load and unseal the winning file instead of overwriting it.
+			if box, ok, loadErr := tryLoadMasterKey(keyPath, absRoot, kekV2); loadErr != nil {
+				return nil, loadErr
+			} else if ok {
+				return box, nil
+			}
+		}
 		return nil, fmt.Errorf("write master key: %w", err)
 	}
 	return &SecretBox{masterKey: master}, nil
+}
+
+// tryLoadMasterKey reads keyPath if present, unsealing with KEK v2 first and migrating legacy KEK v1 transparently.
+// tryLoadMasterKey 读取已存在的 master.key，优先使用稳定版 KEK v2 解封，失败时回退旧版 KEK v1 解封并自动重封升级为 v2。
+func tryLoadMasterKey(keyPath, absRoot string, kekV2 [aes256KeySize]byte) (*SecretBox, bool, error) {
+	wrapped, err := os.ReadFile(keyPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("read master key: %w", err)
+	}
+
+	rawMaster, unsealErr := unsealAESGCM(kekV2, wrapped, masterKeyWrapPurposeV2)
+	if unsealErr != nil && errors.Is(unsealErr, ErrSecretDecrypt) {
+		if kekV1, v1Err := deriveLegacyHostWrapKey(absRoot); v1Err == nil {
+			defer zeroBytes(kekV1[:])
+			if legacyMaster, lErr := unsealAESGCM(kekV1, wrapped, masterKeyWrapPurpose); lErr == nil && len(legacyMaster) == aes256KeySize {
+				rawMaster = legacyMaster
+				unsealErr = nil
+				if resealed, sErr := sealAESGCM(kekV2, rawMaster, masterKeyWrapPurposeV2); sErr == nil {
+					_ = writeFileAtomic(keyPath, resealed, 0o600)
+				}
+			}
+		}
+	}
+	if unsealErr != nil {
+		return nil, false, fmt.Errorf("unseal master key: %w", unsealErr)
+	}
+	defer zeroBytes(rawMaster)
+	if len(rawMaster) != aes256KeySize {
+		return nil, false, ErrInvalidSecretBlob
+	}
+	var key [aes256KeySize]byte
+	copy(key[:], rawMaster)
+	return &SecretBox{masterKey: key}, true, nil
 }
 
 // NewSecretBoxWithKey constructs a SecretBox directly from an explicit 256-bit key (useful in tests).
@@ -247,9 +299,37 @@ func unsealAESGCM(key [aes256KeySize]byte, blob []byte, aad string) ([]byte, err
 	return plain, nil
 }
 
-// deriveHostWrapKey derives a host- and user-bound key-encryption key using only Go stdlib.
-// deriveHostWrapKey 仅用 Go 标准库收集本机用户 SID（Windows）/ machine-id（Linux）/ 主机名，派生包装密钥。
+// deriveHostWrapKey derives a stable host- and user-bound KEK v2 resilient to hostname/DHCP changes and Windows path casing.
+// deriveHostWrapKey 派生抗主机名漂移与路径大小写差异的稳定版 KEK v2（Windows 仅绑定稳定 SID，Linux 绑定 machine-id，macOS 绑定 IOPlatformUUID）。
 func deriveHostWrapKey(absRoot string) ([aes256KeySize]byte, error) {
+	u, err := user.Current()
+	if err != nil {
+		return [aes256KeySize]byte{}, fmt.Errorf("read current os user: %w", err)
+	}
+
+	var parts []string
+	parts = append(parts, "uid="+u.Uid)
+	parts = append(parts, "root="+canonicalSecretRoot(absRoot))
+
+	// Windows SIDs (S-1-...) already bind user + machine/domain identity without volatile COMPUTERNAME\ in Username.
+	if !strings.HasPrefix(u.Uid, "S-1-") {
+		if machineID := readOptionalMachineID(); machineID != "" {
+			parts = append(parts, "mid="+machineID)
+		} else if runtime.GOOS == "darwin" {
+			if platUUID := readDarwinPlatformUUID(); platUUID != "" {
+				parts = append(parts, "plat="+platUUID)
+			}
+		}
+	}
+
+	material := []byte(strings.Join(parts, "\x00"))
+	defer zeroBytes(material)
+	return DeriveKeyHKDF(material, []byte(masterKeyHKDFSalt), []byte(masterKeyWrapPurposeV2)), nil
+}
+
+// deriveLegacyHostWrapKey reproduces the legacy v1 KEK derivation strictly for transparent one-way migration to KEK v2.
+// deriveLegacyHostWrapKey 复现旧版 v1 KEK 派生逻辑，仅用于存量 master.key 的无感解密并升级为 v2。
+func deriveLegacyHostWrapKey(absRoot string) ([aes256KeySize]byte, error) {
 	u, err := user.Current()
 	if err != nil {
 		return [aes256KeySize]byte{}, fmt.Errorf("read current os user: %w", err)
@@ -271,6 +351,80 @@ func deriveHostWrapKey(absRoot string) ([aes256KeySize]byte, error) {
 	material := []byte(strings.Join(parts, "\x00"))
 	defer zeroBytes(material)
 	return DeriveKeyHKDF(material, []byte(masterKeyHKDFSalt), []byte(masterKeyWrapPurpose)), nil
+}
+
+// canonicalSecretRoot normalizes keyRoot by resolving symlinks (falling back to existing parent) and folding case on Windows/macOS.
+// canonicalSecretRoot 解析符号链接并在大小写不敏感平台（Windows/macOS）归一化目录大小写，消除路径写法差异导致的 KEK 漂移。
+func canonicalSecretRoot(absRoot string) string {
+	clean := filepath.Clean(absRoot)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = filepath.Clean(resolved)
+	} else if parent := filepath.Dir(clean); parent != clean {
+		if resolvedParent, pErr := filepath.EvalSymlinks(parent); pErr == nil {
+			clean = filepath.Clean(filepath.Join(resolvedParent, filepath.Base(clean)))
+		}
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
+// readDarwinPlatformUUID queries macOS hardware IOPlatformUUID once via ioreg (never falls back to volatile os.Hostname).
+// readDarwinPlatformUUID 在 macOS 上通过 ioreg 读取稳定的硬件 IOPlatformUUID 并进程内缓存。
+func readDarwinPlatformUUID() string {
+	if runtime.GOOS != "darwin" {
+		return ""
+	}
+	darwinUUIDOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice").Output()
+		if err != nil {
+			return
+		}
+		for _, line := range strings.Split(string(out), "\n") {
+			if !strings.Contains(line, "IOPlatformUUID") {
+				continue
+			}
+			parts := strings.Split(line, "\"")
+			if len(parts) >= 4 {
+				if id := strings.TrimSpace(parts[3]); id != "" {
+					darwinUUIDVal = id
+					return
+				}
+			}
+		}
+	})
+	return darwinUUIDVal
+}
+
+// writeFileExclusive creates target atomically using O_CREATE|O_EXCL so concurrent processes never overwrite an existing master key.
+// writeFileExclusive 使用 O_CREATE|O_EXCL 独占创建主密钥文件并执行 Sync 落盘，防止多进程并发初始化互相覆盖。
+func writeFileExclusive(target string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(target)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(target)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(target)
+		return err
+	}
+	return nil
 }
 
 // readOptionalMachineID reads /etc/machine-id or /var/lib/dbus/machine-id when available on Unix hosts.
@@ -317,14 +471,25 @@ func writeFileAtomic(target string, data []byte, mode os.FileMode) error {
 		_ = tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		return err
+	// Never pre-remove target (e.g. master.key) on transient Windows AV/indexer locks; retry atomic Rename safely instead.
+	var renameErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if renameErr = os.Rename(tmpPath, target); renameErr == nil {
+			cleanup = false
+			return nil
+		}
+		if attempt < 2 {
+			time.Sleep(time.Duration(attempt+1) * 15 * time.Millisecond)
+		}
 	}
-	cleanup = false
-	return nil
+	return renameErr
 }
 
 // zeroBytes overwrites a byte slice with zeros to limit in-memory secret lifetime.

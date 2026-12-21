@@ -26,8 +26,10 @@ $icoFile  = Join-Path $uiDir "asset\icon\favicon.ico"
 Push-Location $repoRoot
 try {
     if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
-        $fallbackGo = "C:\Users\Ryuji\go\go1.27.5\bin"
-        if (Test-Path (Join-Path $fallbackGo "go.exe")) {
+        $fallbackGo = Get-ChildItem "$env:USERPROFILE\go\go*\bin" -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+        if ($fallbackGo -and (Test-Path (Join-Path $fallbackGo "go.exe"))) {
             $env:PATH = "$fallbackGo;$env:PATH"
         }
     }
@@ -67,7 +69,7 @@ try {
         & go run (Join-Path $PSScriptRoot "gen_winres.go") -ico $icoFile -out $sysoFile -arch amd64
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
-    & go build -tags desktop -ldflags="-H=windowsgui" -o $Out .
+    & go build -tags desktop -trimpath -ldflags="-s -w -H=windowsgui" -o $Out .
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     $info = Get-Item $Out

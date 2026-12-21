@@ -1,0 +1,1093 @@
+/*
+    WITTYCODE APPLICATION
+
+	Session Send/Retry turn execution, chronological timeline persistence, HotCache sinking, and ACP tool normalization
+
+    File    : core/session/turn.go
+	Author	: Ryuji
+	GitHub	: ryuji@wittyloong.com
+	Version	: 0.0.1 alpha
+	Update	: 2026/12/20 - 03:35
+	Note	: Pure Go layer 2 session runtime; split cleanly from session.go per docs/go_style_guide.md.
+*/
+
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"wittycode/core"
+	"wittycode/core/capsule"
+	"wittycode/core/provider"
+)
+
+// region Turn Execution & HotCache -----------------------------------------
+
+// enterCommitPhase marks the session as actively committing to Capsule so closeInternal waits before closing SQLite.
+// enterCommitPhase 标记会话进入 Capsule 持久化提交阶段并返回释放函数，阻止 closeInternal 提前关闭底层数据库句柄。
+func (s *Session) enterCommitPhase() func() {
+	done := make(chan struct{})
+	s.mu.Lock()
+	s.turnPhase = turnPhaseCommitting
+	s.commitDone = done
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		if s.commitDone == done {
+			s.turnPhase = turnPhaseIdle
+			s.commitDone = nil
+		}
+		s.mu.Unlock()
+		close(done)
+	}
+}
+
+// persistHotCacheAtomic serializes atomic hot_cache.json writes per session and aborts if the session was soft-deleted.
+// persistHotCacheAtomic 按会话串行化 hot_cache.json 的原子写入，并在会话已软删除时放弃写回，避免超时残留复活已删快照。
+func (s *Session) persistHotCacheAtomic(hot *HotCache) error {
+	s.hotCacheWriteMu.Lock()
+	defer s.hotCacheWriteMu.Unlock()
+	s.mu.Lock()
+	deleted := s.deleted
+	s.mu.Unlock()
+	if deleted {
+		return nil
+	}
+	return writeHotCacheAtomic(s.mgr.cfg.Local, s.sid, hot)
+}
+
+// clearHotCacheFile serializes hot_cache.json removal with brief retries for transient Windows sharing locks.
+// clearHotCacheFile 与同会话的原子落盘操作串行化删除 hot_cache.json，并对 Windows 短暂文件占用提供短退避重试。
+func (s *Session) clearHotCacheFile() error {
+	s.hotCacheWriteMu.Lock()
+	defer s.hotCacheWriteMu.Unlock()
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := removeHotCacheFile(s.mgr.cfg.Local, s.sid); err == nil {
+			return nil
+		} else {
+			lastErr = err
+			if attempt < 2 {
+				time.Sleep(time.Duration(20*(attempt+1)) * time.Millisecond)
+			}
+		}
+	}
+	return lastErr
+}
+
+// PendingTurn returns a UI-ready view of the uncommitted failed/cancelled HotCache if present (reloading from disk if unloaded).
+// PendingTurn 返回当前未下沉失败/中断热回合的前端渲染投影（若大附件已卸载则按需从 hot_cache.json 回读）。
+func (s *Session) PendingTurn() *PendingTurnView {
+	s.mu.Lock()
+	if s.state == StateRunning || s.hotCache == nil {
+		s.mu.Unlock()
+		return nil
+	}
+	unloaded := s.hotCacheUnloaded
+	snap := cloneHotCache(s.hotCache)
+	s.mu.Unlock()
+
+	if unloaded {
+		if diskHot, err := loadHotCacheFromDisk(s.mgr.cfg.Local, s.sid); err == nil && diskHot != nil {
+			s.mu.Lock()
+			if s.state != StateRunning && s.hotCache != nil {
+				s.hotCache = diskHot
+				s.hotCachePersisted = true
+				s.hotCacheUnloaded = false
+				snap = cloneHotCache(diskHot)
+			}
+			s.mu.Unlock()
+		}
+	}
+	if snap == nil || snap.Status == "" || snap.Status == "running" {
+		return nil
+	}
+	hasAtt := snap.HasAttachments || detectHasAttachments(snap.UserParts, snap.Text)
+	canRetryText := strings.TrimSpace(snap.Text) != ""
+	if !canRetryText {
+		for _, p := range snap.UserParts {
+			if p.Kind == provider.PartText && strings.TrimSpace(p.Text) != "" &&
+				!strings.HasPrefix(strings.TrimSpace(p.Text), "[Attached file:") &&
+				!strings.HasPrefix(strings.TrimSpace(p.Text), "[Video ") &&
+				!strings.HasPrefix(strings.TrimSpace(p.Text), "[Animated GIF ") {
+				canRetryText = true
+				break
+			}
+		}
+	}
+	return &PendingTurnView{
+		Turn:           hotCacheToWindowTurn(snap),
+		HasAttachments: hasAtt,
+		CanRetryText:   canRetryText,
+	}
+}
+
+// UnloadHotCacheAttachments drops bulky attachment bytes from RAM once hot_cache.json is safely persisted on disk.
+// UnloadHotCacheAttachments 在 hot_cache.json 已安全落盘后释放非活跃会话内存中的大附件字节切片，切回或重试时再按需回读。
+func (s *Session) UnloadHotCacheAttachments() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != StateIdle || s.hotCache == nil || !s.hotCachePersisted || s.hotCacheUnloaded {
+		return
+	}
+	stripHeavyAttachmentBytes(s.hotCache)
+	s.hotCacheUnloaded = true
+}
+
+// Send executes one full new turn: sinks any prior uncommitted failed/cancelled HotCache into Capsule first,
+// runs streaming inside the bounded HotCache slot, sinks into Capsule on completion, or persists hot_cache.json on cancel/error.
+// Send 执行一轮新对话：先将上一轮未下沉的失败/中断热回合下沉至 Capsule，流式期在有界 HotCache 槽位运行，完成即下沉、异常则落盘 hot_cache.json。
+func (s *Session) Send(ctx context.Context, req SendRequest, emitter core.DataEmitter) error {
+	return s.executeTurn(ctx, req, emitter, false)
+}
+
+// Retry re-executes the current pending failed/cancelled HotCache in place (optionally stripping attachments) without duplicating history.
+// Retry 原地重跑当前未下沉的失败/中断热回合（支持去附件纯文本重试），替换同一槽位且绝不在 Capsule 中留下重复记录。
+func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.DataEmitter) error {
+	hot, err := s.loadFullPendingHotCache()
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(opts.ModelID) != "" {
+		s.SelectModel(SwitchTarget{
+			ModelID:        strings.TrimSpace(opts.ModelID),
+			SessionModelID: strings.TrimSpace(opts.SessionModelID),
+			Effort:         opts.Effort,
+		})
+	} else if hot.ModelID != "" {
+		s.mu.Lock()
+		hasPending := s.pendingModel != nil
+		curActive := strings.TrimSpace(s.activeModel.ModelID)
+		isFusionHeader := strings.EqualFold(curActive, "Fusion")
+		hasActive := curActive != "" && !isFusionHeader
+		s.mu.Unlock()
+		if !hasPending && !hasActive {
+			sessionMode := ""
+			if isFusionHeader {
+				sessionMode = "Fusion"
+			}
+			s.SelectModel(SwitchTarget{
+				ModelID:        hot.ModelID,
+				SessionModelID: sessionMode,
+				Origin:         hot.Origin,
+				Effort:         hot.Effort,
+			})
+		}
+	}
+
+	instructions := hot.Instructions
+	if opts.HasInstructions {
+		instructions = opts.Instructions
+	}
+	req := SendRequest{
+		Text:                hot.Text,
+		Parts:               cloneParts(hot.UserParts),
+		HasAttachments:      hot.HasAttachments,
+		Instructions:        instructions,
+		Tools:               append([]provider.ToolDecl(nil), hot.Tools...),
+		WorkingDir:          hot.WorkingDir,
+		ServiceTier:         hot.ServiceTier,
+		Shape:               hot.Shape,
+		AutoCompactDisabled: opts.AutoCompactDisabled,
+		AutoCompactPercent:  opts.AutoCompactPercent,
+		OnInteract:          opts.OnInteract,
+		Summarizer:          opts.Summarizer,
+	}
+	if opts.StripAttachments {
+		plain := strings.TrimSpace(hot.Text)
+		if plain == "" {
+			plain = extractPlainUserText(hot.UserParts)
+		}
+		if plain == "" {
+			return ErrEmptyInput
+		}
+		req.Text = plain
+		req.Parts = []provider.Part{{Kind: provider.PartText, Text: plain}}
+		req.HasAttachments = false
+	}
+	return s.executeTurn(ctx, req, emitter, true)
+}
+
+// loadFullPendingHotCache returns a deep copy of the session's current pending HotCache, reloading from disk when unloaded.
+// loadFullPendingHotCache 获取当前待重试热回合的完整深拷贝（大附件已卸载时从 hot_cache.json 重新加载）。
+func (s *Session) loadFullPendingHotCache() (*HotCache, error) {
+	s.mu.Lock()
+	if s.state == StateClosed {
+		s.mu.Unlock()
+		return nil, ErrSessionClosed
+	}
+	if s.state != StateIdle {
+		s.mu.Unlock()
+		return nil, ErrSessionBusy
+	}
+	cur := cloneHotCache(s.hotCache)
+	unloaded := s.hotCacheUnloaded
+	s.mu.Unlock()
+
+	if cur == nil || unloaded {
+		if diskHot, err := loadHotCacheFromDisk(s.mgr.cfg.Local, s.sid); err == nil && diskHot != nil {
+			cur = diskHot
+		}
+	}
+	if cur == nil {
+		return nil, ErrNoPendingTurn
+	}
+	return cur, nil
+}
+
+// extractPlainUserText extracts non-attachment user text from parts as fallback when HotCache.Text was empty.
+// extractPlainUserText 当 HotCache.Text 为空时从内容块中提取非附件纯用户提问文本。
+func extractPlainUserText(parts []provider.Part) string {
+	var lines []string
+	for _, p := range parts {
+		if p.Kind != provider.PartText {
+			continue
+		}
+		t := strings.TrimSpace(p.Text)
+		if t == "" || strings.HasPrefix(t, "[Attached file:") || strings.HasPrefix(t, "[Video ") || strings.HasPrefix(t, "[Animated GIF ") {
+			continue
+		}
+		lines = append(lines, t)
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+// sinkPendingHotCache commits a previous uncommitted failed/cancelled HotCache into Capsule and deletes hot_cache.json.
+// sinkPendingHotCache 在用户发起新消息前将上一轮未下沉的失败/中断热回合正式下沉至 Capsule 并删除 hot_cache.json。
+func (s *Session) sinkPendingHotCache(ctx context.Context, bridge *StreamBridge) error {
+	s.mu.Lock()
+	pending := cloneHotCache(s.hotCache)
+	unloaded := s.hotCacheUnloaded
+	s.mu.Unlock()
+
+	if pending == nil || unloaded {
+		if diskHot, err := loadHotCacheFromDisk(s.mgr.cfg.Local, s.sid); err == nil && diskHot != nil {
+			pending = diskHot
+		}
+	}
+	if pending == nil {
+		return nil
+	}
+
+	hdr, err := s.cap.Header()
+	if err != nil {
+		return err
+	}
+	if pending.TurnSeq > 0 && pending.TurnSeq <= hdr.LastTurnSeq {
+		// Already committed in Capsule during an earlier crash window; discard duplicate hot_cache.json cleanly.
+		s.mu.Lock()
+		s.hotCache = nil
+		s.hotCachePersisted = false
+		s.hotCacheUnloaded = false
+		s.mu.Unlock()
+		return s.clearHotCacheFile()
+	}
+
+	leaveCommit := s.enterCommitPhase()
+	defer leaveCommit()
+
+	turnSeq := hdr.LastTurnSeq + 1
+	rec := hotCacheToTurnRecord(pending, turnSeq)
+	rec.ContextMessages = capsule.BuildActiveContextMessages(rec.Messages)
+	commitCtx := context.WithoutCancel(ctx)
+	ptr, rolled, err := s.cap.AppendTurn(commitCtx, rec)
+	if err != nil {
+		return err
+	}
+	if rolled && bridge != nil {
+		_ = bridge.EmitEvent(core.KindCapsuleShardRolled, ShardRolledPayload{NewShardNo: ptr.ShardNo + 1})
+	}
+
+	var ledgerJSON string
+	s.mu.Lock()
+	if rec.Usage != nil {
+		s.ledger.RecordTurnUsageForModel(rec.ModelID, *rec.Usage)
+	}
+	if raw, mErr := json.Marshal(s.ledger); mErr == nil {
+		ledgerJSON = string(raw)
+	}
+	s.hotCache = nil
+	s.hotCachePersisted = false
+	s.hotCacheUnloaded = false
+	s.mu.Unlock()
+
+	_ = s.cap.UpdateHeader(func(h *capsule.SessionHeader) {
+		if ledgerJSON != "" {
+			h.UsageLedgerJSON = ledgerJSON
+		}
+		if IsPlaceholderTitle(h.Title) && len(rec.Messages) > 0 {
+			if derived := deriveSessionTitle(rec.Messages[0].Parts); !IsPlaceholderTitle(derived) {
+				h.Title = derived
+			}
+		}
+	})
+	if updatedHdr, hErr := s.cap.Header(); hErr == nil {
+		_ = s.mgr.catalog.upsert(catalogEntryFromHeader(updatedHdr))
+		s.mgr.sync.OnTurnCommitted(commitCtx, s.sid, updatedHdr.ActiveShard)
+		s.mgr.sync.OnCatalogChanged(commitCtx, s.sid)
+	}
+	return s.clearHotCacheFile()
+}
+
+// executeTurn runs one single-slot streaming turn (either a fresh Send or an in-place Retry) with bounded HotCache buffering.
+// executeTurn 在单活槽位内执行一轮流式推理（支持新发送或原地重试）：流式期受有界内存保护，成功下沉 Capsule，异常原子写盘 hot_cache.json。
+func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core.DataEmitter, isRetry bool) error {
+	userParts := buildUserParts(req)
+	if len(userParts) == 0 {
+		return ErrEmptyInput
+	}
+	if s.mgr.cfg.Switcher == nil {
+		return fmt.Errorf("%w: provider Switcher is nil", ErrInvalidConfig)
+	}
+
+	rawTurnCtx, cancel := context.WithCancel(ctx)
+	turnCtx, markGracefulSteer := provider.WithGracefulSteerCancel(rawTurnCtx)
+	s.mu.Lock()
+	if s.state == StateClosed {
+		s.mu.Unlock()
+		cancel()
+		return ErrSessionClosed
+	}
+	if s.state != StateIdle {
+		s.mu.Unlock()
+		cancel()
+		return ErrSessionBusy
+	}
+	turnDone := make(chan struct{})
+	s.state = StateRunning
+	s.turnPhase = turnPhaseStreaming
+	s.cancelTurn = cancel
+	s.turnDone = turnDone
+	s.inFlightTools = make(map[string]struct{})
+	s.steerRequested = false
+	s.steeredThisTurn = false
+	s.pendingSteer = nil
+	s.pendingSteerTarget = nil
+	s.steerCancelFn = func() {
+		markGracefulSteer()
+		cancel()
+	}
+	if s.steerTimer != nil {
+		s.steerTimer.Stop()
+		s.steerTimer = nil
+	}
+	s.mu.Unlock()
+
+	bridge := NewStreamBridge(s.sid, s.seq, emitter)
+	defer func() {
+		cancel()
+		s.mu.Lock()
+		if s.state != StateClosed {
+			s.state = StateIdle
+		}
+		if s.turnPhase == turnPhaseStreaming {
+			s.turnPhase = turnPhaseIdle
+		}
+		s.cancelTurn = nil
+		s.steerCancelFn = nil
+		s.steerRequested = false
+		s.steeredThisTurn = false
+		s.inFlightTools = nil
+		if s.steerTimer != nil {
+			s.steerTimer.Stop()
+			s.steerTimer = nil
+		}
+		hasNextSteer := s.pendingSteer != nil
+		if s.turnDone == turnDone {
+			s.turnDone = nil
+		}
+		s.mu.Unlock()
+		close(turnDone)
+		if !hasNextSteer {
+			_ = bridge.EmitEvent(core.KindSessionState, StatePayload{State: StateIdle})
+		}
+	}()
+
+	// 0. If this is a new message (not an in-place Retry), sink any prior failed/cancelled HotCache into Capsule first.
+	if !isRetry {
+		if sinkErr := s.sinkPendingHotCache(turnCtx, bridge); sinkErr != nil {
+			_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: sinkErr.Error()})
+			return sinkErr
+		}
+	}
+
+	// 1. Resolve lazy A->B model switch (sanitize history + normal-quality compaction with B if exceeding B's window).
+	swOutcome, err := s.prepareModelBeforeSend(turnCtx, req.Summarizer, bridge, req.Instructions, req.WorkingDir, userParts, req.AutoCompactDisabled, req.AutoCompactPercent)
+	if err != nil {
+		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: err.Error()})
+		return err
+	}
+	if swOutcome.Target.ModelID == "" {
+		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: ErrNoModelSelected.Error()})
+		return ErrNoModelSelected
+	}
+	// Restore StateRunning cleanly if prepareModelBeforeSend transitioned through StateSwitching or StateCompacting.
+	s.setState(StateRunning)
+
+	hdr, err := s.cap.Header()
+	if err != nil {
+		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: err.Error()})
+		return err
+	}
+	turnSeq := hdr.LastTurnSeq + 1
+	nowUnix := time.Now().Unix()
+
+	plainText := strings.TrimSpace(req.Text)
+	if plainText == "" {
+		plainText = extractPlainUserText(userParts)
+	}
+	hasAtt := req.HasAttachments || detectHasAttachments(userParts, plainText)
+
+	// Seed the active in-memory HotCache before streaming starts (zero disk writes during streaming).
+	activeHot := &HotCache{
+		TurnSeq:        turnSeq,
+		Status:         "running",
+		ModelID:        swOutcome.Target.ModelID,
+		Origin:         swOutcome.Target.Origin,
+		Effort:         swOutcome.Target.Effort,
+		Text:           plainText,
+		UserParts:      cloneParts(userParts),
+		Instructions:   req.Instructions,
+		Tools:          append([]provider.ToolDecl(nil), req.Tools...),
+		WorkingDir:     req.WorkingDir,
+		ServiceTier:    req.ServiceTier,
+		Shape:          req.Shape,
+		HasAttachments: hasAtt,
+		CreatedAt:      nowUnix,
+		UpdatedAt:      nowUnix,
+	}
+	s.mu.Lock()
+	s.hotCache = activeHot
+	s.hotCachePersisted = false
+	s.hotCacheUnloaded = false
+	s.mu.Unlock()
+
+	_ = bridge.EmitEvent(core.KindSessionState, StatePayload{State: StateRunning})
+	_ = bridge.EmitEvent(core.KindSessionTurnStart, TurnStartPayload{
+		TurnSeq:         turnSeq,
+		ModelID:         swOutcome.Target.ModelID,
+		Effort:          swOutcome.Target.Effort,
+		ClientMessageID: strings.TrimSpace(req.ClientMessageID),
+	})
+
+	// Auto-title immediately on Turn 1 (or when still holding a placeholder title) so UI tabs/sidebar update without waiting for streaming to finish.
+	if IsPlaceholderTitle(hdr.Title) {
+		if immediateTitle := deriveSessionTitle(userParts); !IsPlaceholderTitle(immediateTitle) {
+			if uErr := s.cap.UpdateHeader(func(h *capsule.SessionHeader) {
+				if IsPlaceholderTitle(h.Title) {
+					h.Title = immediateTitle
+				}
+			}); uErr == nil {
+				if curHdr, hErr := s.cap.Header(); hErr == nil {
+					_ = s.mgr.catalog.upsert(catalogEntryFromHeader(curHdr))
+					_ = bridge.EmitEvent(core.KindSessionTitled, TitlePayload{Title: curHdr.Title})
+				}
+			}
+		}
+	}
+
+	// 2. Build vendor-neutral provider.Request from sanitized active context + new user message.
+	userMsg := provider.Message{Role: provider.RoleUser, Parts: userParts}
+	outboundMsgs := make([]provider.Message, 0, len(swOutcome.SanitizedMessages)+1)
+	outboundMsgs = append(outboundMsgs, swOutcome.SanitizedMessages...)
+	outboundMsgs = append(outboundMsgs, userMsg)
+
+	provReq := provider.Request{
+		ModelID:      swOutcome.Target.ModelID,
+		Instructions: req.Instructions,
+		Messages:     outboundMsgs,
+		Tools:        req.Tools,
+		Effort:       swOutcome.Target.Effort,
+		SessionID:    string(s.sid),
+		ServiceTier:  req.ServiceTier,
+		WorkingDir:   req.WorkingDir,
+		Shape:        req.Shape,
+	}
+
+	// 3. Stream from Switcher with strict bounded memory caps to prevent OOM on runaway bad output.
+	outputBudget := MaxHotCacheBytes - estimatePartsBytes(userParts) - 64*1024
+	if outputBudget < minHotOutputBudgetBytes {
+		outputBudget = minHotOutputBudgetBytes
+	}
+	const maxACPToolPersistBytes = 12 * 1024
+	type turnSegKind uint8
+	const (
+		segReason turnSegKind = iota
+		segText
+		segToolCall
+		segACPProgress
+	)
+	type turnSegment struct {
+		kind     turnSegKind
+		text     strings.Builder
+		opaque   *provider.ReasoningOpaque
+		toolCall *provider.ToolCall
+		callID   string
+	}
+
+	var (
+		textBuf        strings.Builder
+		reasonBuf      strings.Builder
+		toolCalls      []*provider.ToolCall
+		acpProgressMap = make(map[string]*provider.ToolProgress)
+		timeline       []*turnSegment
+		turnUsage      *provider.Usage
+		accumBytes     int
+		hitMemoryCap   bool
+		turnStarted    atomic.Bool
+		startTimedOut  atomic.Bool
+	)
+	startTimeout := s.mgr.cfg.StartTimeout
+	if startTimeout <= 0 {
+		startTimeout = defaultTurnStartTimeout
+	}
+	var startTimer *time.Timer
+	disarmStartTimer := func() {
+		if turnStarted.CompareAndSwap(false, true) && startTimer != nil {
+			startTimer.Stop()
+		}
+	}
+
+	appendTimelineText := func(kind turnSegKind, s string) {
+		if s == "" {
+			return
+		}
+		if len(timeline) > 0 && timeline[len(timeline)-1].kind == kind {
+			timeline[len(timeline)-1].text.WriteString(s)
+			return
+		}
+		seg := &turnSegment{kind: kind}
+		seg.text.WriteString(s)
+		timeline = append(timeline, seg)
+	}
+
+	emitCB := func(d provider.ModelData) error {
+		disarmStartTimer()
+		if hitMemoryCap {
+			return context.Canceled
+		}
+		switch d.Kind {
+		case provider.DataTextDelta:
+			chunk, written, capped := appendBoundedString(&textBuf, d.Text, outputBudget-accumBytes)
+			accumBytes += written
+			if chunk != "" {
+				appendTimelineText(segText, chunk)
+			}
+			if capped {
+				hitMemoryCap = true
+				cancel()
+				return context.Canceled
+			}
+		case provider.DataTextDone:
+			if textBuf.Len() == 0 && d.Text != "" {
+				chunk, written, capped := appendBoundedString(&textBuf, d.Text, outputBudget-accumBytes)
+				accumBytes += written
+				if chunk != "" {
+					appendTimelineText(segText, chunk)
+				}
+				if capped {
+					hitMemoryCap = true
+					cancel()
+					return context.Canceled
+				}
+			}
+		case provider.DataReasonDelta:
+			chunk, written, capped := appendBoundedString(&reasonBuf, d.Text, outputBudget-accumBytes)
+			accumBytes += written
+			if chunk != "" {
+				appendTimelineText(segReason, chunk)
+			}
+			if capped {
+				hitMemoryCap = true
+				cancel()
+				return context.Canceled
+			}
+		case provider.DataReasonDone:
+			if reasonBuf.Len() == 0 && d.Text != "" {
+				chunk, written, capped := appendBoundedString(&reasonBuf, d.Text, outputBudget-accumBytes)
+				accumBytes += written
+				if chunk != "" {
+					appendTimelineText(segReason, chunk)
+				}
+				if capped {
+					hitMemoryCap = true
+					cancel()
+					return context.Canceled
+				}
+			}
+			if d.Reasoning != nil {
+				cp := *d.Reasoning
+				attached := false
+				for i := len(timeline) - 1; i >= 0; i-- {
+					if timeline[i].kind == segReason {
+						timeline[i].opaque = &cp
+						attached = true
+						break
+					}
+				}
+				if !attached {
+					timeline = append(timeline, &turnSegment{kind: segReason, opaque: &cp})
+				}
+			}
+		case provider.DataToolCallBegun:
+			if d.ToolCall != nil && strings.TrimSpace(d.ToolCall.ID) != "" {
+				s.mu.Lock()
+				if s.inFlightTools != nil {
+					s.inFlightTools[strings.TrimSpace(d.ToolCall.ID)] = struct{}{}
+				}
+				s.mu.Unlock()
+			}
+		case provider.DataToolProgress:
+			if d.ToolProgress != nil && strings.TrimSpace(d.ToolProgress.CallID) != "" {
+				cid := strings.TrimSpace(d.ToolProgress.CallID)
+				st := strings.ToLower(strings.TrimSpace(d.ToolProgress.Status))
+				if cid != "acp:plan" {
+					entry, ok := acpProgressMap[cid]
+					if !ok {
+						entry = &provider.ToolProgress{CallID: cid}
+						acpProgressMap[cid] = entry
+						timeline = append(timeline, &turnSegment{kind: segACPProgress, callID: cid})
+					}
+					prevSize := len(entry.Name) + len(entry.Title) + len(entry.Input) + len(entry.Output)
+					if name := strings.TrimSpace(d.ToolProgress.Name); name != "" {
+						entry.Name = name
+					}
+					if title := strings.TrimSpace(d.ToolProgress.Title); title != "" {
+						if len(title) > 1024 {
+							title, _ = capsule.TruncateToolOutput(title, 1024)
+						}
+						entry.Title = title
+					}
+					if st != "" {
+						entry.Status = st
+					}
+					if len(d.ToolProgress.Input) > 0 {
+						rawIn := string(d.ToolProgress.Input)
+						if len(rawIn) > maxACPToolPersistBytes {
+							rawIn, _ = capsule.TruncateToolOutput(rawIn, maxACPToolPersistBytes)
+						}
+						if avail := outputBudget - accumBytes; avail > 0 {
+							if len(rawIn) > avail {
+								rawIn, _ = capsule.TruncateToolOutput(rawIn, avail)
+							}
+							entry.Input = append(entry.Input[:0], rawIn...)
+						}
+					}
+					if d.ToolProgress.Output != "" {
+						rawOut := d.ToolProgress.Output
+						if len(rawOut) > maxACPToolPersistBytes {
+							rawOut, _ = capsule.TruncateToolOutput(rawOut, maxACPToolPersistBytes)
+						}
+						if avail := outputBudget - accumBytes; avail > 0 {
+							if len(rawOut) > avail {
+								rawOut, _ = capsule.TruncateToolOutput(rawOut, avail)
+							}
+							entry.Output = rawOut
+						}
+					}
+					nextSize := len(entry.Name) + len(entry.Title) + len(entry.Input) + len(entry.Output)
+					if nextSize > prevSize {
+						accumBytes += nextSize - prevSize
+					}
+				}
+				if cid != "acp:plan" {
+					s.mu.Lock()
+					if s.inFlightTools != nil {
+						switch st {
+						case "completed", "done", "failed", "error", "cancelled", "canceled", "ok", "success", "succeeded", "rejected", "denied", "aborted":
+							delete(s.inFlightTools, cid)
+							if len(s.inFlightTools) == 0 && s.steerRequested && !s.steeredThisTurn {
+								s.triggerSteerSafePointLocked()
+							}
+						default:
+							s.inFlightTools[cid] = struct{}{}
+						}
+					}
+					s.mu.Unlock()
+				}
+			}
+		case provider.DataToolCallDone:
+			if d.ToolCall != nil {
+				if cid := strings.TrimSpace(d.ToolCall.ID); cid != "" {
+					s.mu.Lock()
+					if s.inFlightTools != nil {
+						delete(s.inFlightTools, cid)
+						if len(s.inFlightTools) == 0 && s.steerRequested && !s.steeredThisTurn {
+							s.triggerSteerSafePointLocked()
+						}
+					}
+					s.mu.Unlock()
+				}
+				cp := *d.ToolCall
+				if len(cp.Arguments) > MaxHotCacheToolOutputBytes {
+					cp.Arguments, _ = capsule.TruncateToolOutput(cp.Arguments, MaxHotCacheToolOutputBytes)
+				}
+				callBytes := len(cp.Name) + len(cp.Arguments)
+				if accumBytes+callBytes > outputBudget {
+					hitMemoryCap = true
+					cancel()
+					return context.Canceled
+				}
+				accumBytes += callBytes
+				toolCalls = append(toolCalls, &cp)
+				timeline = append(timeline, &turnSegment{kind: segToolCall, toolCall: &cp})
+			}
+		case provider.DataUsage:
+			if d.Usage != nil {
+				cp := cloneUsage(*d.Usage)
+				turnUsage = &cp
+			}
+		}
+		return bridge.EmitModelData(d)
+	}
+
+	startTimer = time.AfterFunc(startTimeout, func() {
+		if turnStarted.CompareAndSwap(false, true) {
+			startTimedOut.Store(true)
+			cancel()
+		}
+	})
+	defer startTimer.Stop()
+
+	prefix, _ := s.mgr.cfg.Switcher.BackendOf(provReq.ModelID)
+	_, isAgent := s.mgr.cfg.Switcher.AgentBackend(prefix)
+	var streamErr error
+	if isAgent {
+		streamErr = s.mgr.cfg.Switcher.RunAgent(turnCtx, provReq, emitCB, req.OnInteract)
+	} else {
+		streamErr = s.mgr.cfg.Switcher.Stream(turnCtx, provReq, emitCB)
+	}
+	startTimer.Stop()
+	if hitMemoryCap {
+		streamErr = fmt.Errorf("turn output exceeded %d-byte memory cap and was truncated", MaxHotCacheBytes)
+	} else if startTimedOut.Load() {
+		secs := int(startTimeout.Round(time.Second) / time.Second)
+		if secs < 1 {
+			secs = 1
+		}
+		streamErr = fmt.Errorf("%w (%ds)", ErrTurnStartTimeout, secs)
+	}
+
+	// 4. Assemble assistant message in strict chronological order (preserving [steps -> narration -> steps -> final text] on session reopen).
+	var assistantParts []provider.Part
+	for _, seg := range timeline {
+		switch seg.kind {
+		case segReason:
+			if seg.text.Len() > 0 || seg.opaque != nil {
+				assistantParts = append(assistantParts, provider.Part{
+					Kind: provider.PartReasoning,
+					Reasoning: &provider.ReasoningPart{
+						Text:   seg.text.String(),
+						Opaque: seg.opaque,
+					},
+				})
+			}
+		case segText:
+			if seg.text.Len() > 0 {
+				assistantParts = append(assistantParts, provider.Part{
+					Kind: provider.PartText,
+					Text: seg.text.String(),
+				})
+			}
+		case segToolCall:
+			if seg.toolCall != nil {
+				assistantParts = append(assistantParts, provider.Part{
+					Kind:     provider.PartToolCall,
+					ToolCall: seg.toolCall,
+				})
+			}
+		case segACPProgress:
+			// Synthesize strictly valid, paired ToolCall + ToolResult parts only when native toolCalls are absent.
+			if len(toolCalls) > 0 {
+				continue
+			}
+			tp := acpProgressMap[seg.callID]
+			if tp == nil {
+				continue
+			}
+			toolName := sanitizeACPToolName(tp.Name)
+			argsJSON := normalizeACPToolArgs(tp.Input, tp.Title)
+			assistantParts = append(assistantParts, provider.Part{
+				Kind: provider.PartToolCall,
+				ToolCall: &provider.ToolCall{
+					ID:        seg.callID,
+					Name:      toolName,
+					Arguments: argsJSON,
+					Origin:    "acp",
+				},
+			})
+			st := strings.ToLower(strings.TrimSpace(tp.Status))
+			isErr := st == "failed" || st == "error"
+			isDone := isErr || st == "completed" || st == "done" || st == "cancelled" || st == "canceled"
+			outText := tp.Output
+			if !isDone && outText == "" {
+				outText = "(interrupted by user steer)"
+			}
+			// Always emit a paired PartToolResult so switching from ACP to OpenAI/Anthropic/Gemini never fails with orphan tool calls.
+			assistantParts = append(assistantParts, provider.Part{
+				Kind: provider.PartToolResult,
+				ToolResult: &provider.ToolResult{
+					CallID:  seg.callID,
+					Name:    toolName,
+					Output:  outText,
+					IsError: isErr,
+				},
+			})
+		}
+	}
+
+	// 5. Branch on terminal status:
+	//    - Graceful sub-step steer handoff -> commit completed progress cleanly into Capsule without error cards or hot_cache.json.
+	//    - Failed / Hard-Cancelled / Capped -> persist ONLY to local hot_cache.json (never pollute Capsule or current_context.jsonl).
+	//    - Completed -> sink durably into Capsule and delete hot_cache.json.
+	s.mu.Lock()
+	gracefulSteered := s.steeredThisTurn
+	s.mu.Unlock()
+	if streamErr != nil && !(gracefulSteered && !hitMemoryCap && !startTimedOut.Load() && errors.Is(streamErr, context.Canceled)) {
+		turnStatus := TurnStatusError
+		if !hitMemoryCap && !startTimedOut.Load() && (errors.Is(streamErr, context.Canceled) || errors.Is(streamErr, context.DeadlineExceeded)) {
+			turnStatus = TurnStatusCancelled
+		}
+		finalHot := cloneHotCache(activeHot)
+		finalHot.Status = turnStatus
+		finalHot.ErrorText = streamErr.Error()
+		finalHot.Truncated = hitMemoryCap
+		finalHot.UpdatedAt = time.Now().Unix()
+		if len(assistantParts) > 0 {
+			finalHot.Assistant = &provider.Message{
+				Role:  provider.RoleAssistant,
+				Parts: assistantParts,
+			}
+		}
+		if turnUsage != nil {
+			u := cloneUsage(*turnUsage)
+			finalHot.Usage = &u
+		}
+
+		// Single-writer ownership: skip hot_cache write if closeInternal already closed and persisted or deleted this session.
+		s.mu.Lock()
+		// If closeInternal wrote a user-only fallback snapshot before this turn finished streaming its assistant reply,
+		// upgrade hot_cache.json with the full completed assistant response unless the session was deleted.
+		shouldPersist := !s.deleted && (!s.hotCachePersisted || len(assistantParts) > 0)
+		if shouldPersist {
+			s.hotCache = finalHot
+			s.hotCachePersisted = true
+			s.hotCacheUnloaded = false
+		}
+		s.mu.Unlock()
+		if shouldPersist {
+			_ = s.persistHotCacheAtomic(finalHot)
+		}
+
+		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: streamErr.Error()})
+		return streamErr
+	}
+
+	turnMsgs := []provider.Message{userMsg}
+	if len(assistantParts) > 0 {
+		turnMsgs = append(turnMsgs, provider.Message{
+			Role:  provider.RoleAssistant,
+			Parts: assistantParts,
+		})
+	} else if gracefulSteered || isAgent {
+		// Always pair a completed ACP or steered turn with an assistant message (+2) so ACP KnownMsgCount stays exact.
+		turnMsgs = append(turnMsgs, provider.Message{
+			Role:  provider.RoleAssistant,
+			Parts: []provider.Part{{Kind: provider.PartText, Text: ""}},
+		})
+	}
+
+	leaveCommit := s.enterCommitPhase()
+	defer leaveCommit()
+
+	commitCtx := context.WithoutCancel(ctx)
+	turnRec := capsule.TurnRecord{
+		TurnSeq:             turnSeq,
+		ModelID:             swOutcome.Target.ModelID,
+		Effort:              swOutcome.Target.Effort,
+		Status:              TurnStatusCompleted,
+		Messages:            turnMsgs,
+		ContextMessages:     capsule.BuildActiveContextMessages(turnMsgs),
+		PreserveHeaderModel: strings.TrimSpace(swOutcome.Target.SessionModelID) != "" && !strings.EqualFold(strings.TrimSpace(swOutcome.Target.SessionModelID), strings.TrimSpace(swOutcome.Target.ModelID)),
+		Usage:               turnUsage,
+		CreatedAt:           nowUnix,
+	}
+	ptr, rolled, commitErr := s.cap.AppendTurn(commitCtx, turnRec)
+	if commitErr != nil {
+		// Preserve the full completed output in hot_cache.json when Capsule append fails (e.g. disk full or ErrRecordTooLarge).
+		finalHot := cloneHotCache(activeHot)
+		finalHot.Status = TurnStatusError
+		finalHot.ErrorText = commitErr.Error()
+		finalHot.UpdatedAt = time.Now().Unix()
+		if len(assistantParts) > 0 {
+			finalHot.Assistant = &provider.Message{
+				Role:  provider.RoleAssistant,
+				Parts: assistantParts,
+			}
+		}
+		if turnUsage != nil {
+			u := cloneUsage(*turnUsage)
+			finalHot.Usage = &u
+		}
+		s.mu.Lock()
+		// If closeInternal wrote a user-only fallback snapshot before this turn finished streaming its assistant reply,
+		// upgrade hot_cache.json with the full completed assistant response unless the session was deleted.
+		shouldPersist := !s.deleted && (!s.hotCachePersisted || len(assistantParts) > 0)
+		if shouldPersist {
+			s.hotCache = finalHot
+			s.hotCachePersisted = true
+			s.hotCacheUnloaded = false
+		}
+		s.mu.Unlock()
+		if shouldPersist {
+			_ = s.persistHotCacheAtomic(finalHot)
+		}
+		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: commitErr.Error()})
+		return commitErr
+	}
+	if rolled {
+		_ = bridge.EmitEvent(core.KindCapsuleShardRolled, ShardRolledPayload{NewShardNo: ptr.ShardNo + 1})
+	}
+	// ContextMessages are already written compact and immutable at AppendTurn time (preserving byte-identical
+	// HTTP Prompt Cache prefixes without mutating prior turns on every turn).
+
+	// Update cumulative TokenLedger, clear HotCache, and remove hot_cache.json after durable Capsule sink.
+	var ledgerJSON string
+	s.mu.Lock()
+	if turnUsage != nil {
+		s.ledger.RecordTurnUsageForModel(swOutcome.Target.ModelID, *turnUsage)
+	}
+	if raw, mErr := json.Marshal(s.ledger); mErr == nil {
+		ledgerJSON = string(raw)
+	}
+	s.hotCache = nil
+	s.hotCachePersisted = false
+	s.hotCacheUnloaded = false
+	s.mu.Unlock()
+	_ = s.clearHotCacheFile()
+
+	autoTitle := ""
+	if uErr := s.cap.UpdateHeader(func(h *capsule.SessionHeader) {
+		if strings.TrimSpace(swOutcome.Target.SessionModelID) != "" {
+			h.ModelID = strings.TrimSpace(swOutcome.Target.SessionModelID)
+		} else if swOutcome.Target.ModelID != "" {
+			h.ModelID = swOutcome.Target.ModelID
+		}
+		if ledgerJSON != "" {
+			h.UsageLedgerJSON = ledgerJSON
+		}
+		if IsPlaceholderTitle(h.Title) {
+			autoTitle = deriveSessionTitle(userParts)
+			h.Title = autoTitle
+		}
+	}); uErr != nil {
+		return uErr
+	}
+
+	updatedHdr, hErr := s.cap.Header()
+	if hErr != nil {
+		return hErr
+	}
+	if cErr := s.mgr.catalog.upsert(catalogEntryFromHeader(updatedHdr)); cErr != nil {
+		return cErr
+	}
+	if autoTitle != "" {
+		_ = bridge.EmitEvent(core.KindSessionTitled, TitlePayload{Title: autoTitle})
+	}
+	s.mgr.sync.OnTurnCommitted(commitCtx, s.sid, updatedHdr.ActiveShard)
+	s.mgr.sync.OnCatalogChanged(commitCtx, s.sid)
+
+	_ = bridge.EmitEvent(core.KindSessionTurnDone, TurnDonePayload{
+		TurnSeq: turnSeq,
+		Pointer: ptr,
+		Usage:   turnUsage,
+	})
+	return nil
+}
+
+// buildUserParts normalizes SendRequest.Text and SendRequest.Parts into a non-empty typed Part slice.
+// buildUserParts 将发送请求中的纯文本与结构化内容块规整为统一的 provider.Part 切片。
+func buildUserParts(req SendRequest) []provider.Part {
+	if len(req.Parts) > 0 {
+		out := make([]provider.Part, len(req.Parts))
+		copy(out, req.Parts)
+		return out
+	}
+	trimmed := strings.TrimSpace(req.Text)
+	if trimmed == "" {
+		return nil
+	}
+	return []provider.Part{{Kind: provider.PartText, Text: trimmed}}
+}
+
+// sanitizeACPToolName normalizes an ACP tool identifier to match ^[A-Za-z0-9_-]{1,64}$ across OpenAI, Anthropic, and Gemini APIs.
+// sanitizeACPToolName 将 ACP 工具名称清洗为满足 OpenAI / Anthropic / Gemini 严格校验的 ^[A-Za-z0-9_-]{1,64}$ 合法标识符。
+func sanitizeACPToolName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "acp_tool"
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for i := 0; i < len(trimmed) && b.Len() < 64; i++ {
+		c := trimmed[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	cleaned := strings.Trim(b.String(), "_")
+	if cleaned == "" {
+		return "acp_tool"
+	}
+	if len(cleaned) > 64 {
+		return cleaned[:64]
+	}
+	return cleaned
+}
+
+// normalizeACPToolArgs guarantees a valid JSON object string for persisted ACP ToolCall.Arguments, preserving human-readable _title.
+// normalizeACPToolArgs 保证落盘的 ACP ToolCall.Arguments 恒为合法 JSON 对象字符串，并保留可读 _title 供重开会话还原步骤标题。
+func normalizeACPToolArgs(rawInput json.RawMessage, title string) string {
+	trimmedTitle := strings.TrimSpace(title)
+	trimmedIn := strings.TrimSpace(string(rawInput))
+	if trimmedIn != "" && strings.HasPrefix(trimmedIn, "{") && json.Valid([]byte(trimmedIn)) {
+		if trimmedTitle == "" {
+			return trimmedIn
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(trimmedIn), &obj); err == nil && obj != nil {
+			if _, exists := obj["_title"]; !exists {
+				obj["_title"] = trimmedTitle
+			}
+			if encoded, mErr := json.Marshal(obj); mErr == nil {
+				return string(encoded)
+			}
+		}
+		return trimmedIn
+	}
+	if trimmedIn == "" && trimmedTitle == "" {
+		return "{}"
+	}
+	obj := make(map[string]any, 2)
+	if trimmedTitle != "" {
+		obj["_title"] = trimmedTitle
+	}
+	if trimmedIn != "" {
+		obj["input"] = trimmedIn
+	}
+	encoded, err := json.Marshal(obj)
+	if err != nil {
+		return "{}"
+	}
+	return string(encoded)
+}
+
+//endregion -----------------------------------------------------------------

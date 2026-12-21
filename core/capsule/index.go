@@ -18,7 +18,12 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -35,28 +40,15 @@ import (
 // maxIndexTextBytes 限制单条写入 FTS5 的可检索文本长度，确保 session_self.db 长期保持轻量。
 const maxIndexTextBytes = 16 * 1024
 
-// selfIndexSchema uses 100% PostgreSQL/PGV-aligned column names and portable ANSI types.
-// selfIndexSchema 采用与云端 PostgreSQL + pgvector 1:1 兼容的列名与标准数据类型。
+// selfIndexSchema stores ONLY disposable context indexing state (shard cursors, byte-offset pointers, and FTS5 trigram index).
+// Session basic metadata lives exclusively in session/<sid>/session.json as the single source of truth.
+// selfIndexSchema 在 session_self.db 中仅存放可抛弃重建的上下文索引数据（分片游标、字节偏移指针与 FTS5 倒排），会话基本信息统一归 session.json 独占管理。
 const selfIndexSchema = `
-CREATE TABLE IF NOT EXISTS session_header (
-	sid               TEXT PRIMARY KEY,
-	title             TEXT NOT NULL DEFAULT '',
-	wid               TEXT NOT NULL DEFAULT '',
-	pid               TEXT NOT NULL DEFAULT '',
-	meta_id           TEXT NOT NULL DEFAULT '',
-	model_id          TEXT NOT NULL DEFAULT '',
-	effort            TEXT NOT NULL DEFAULT '',
-	turn_count        BIGINT NOT NULL DEFAULT 0,
-	pinned            BOOLEAN NOT NULL DEFAULT FALSE,
-	archived          BOOLEAN NOT NULL DEFAULT FALSE,
-	revision          BIGINT NOT NULL DEFAULT 1,
-	active_shard      BIGINT NOT NULL DEFAULT 0,
-	last_turn_seq     BIGINT NOT NULL DEFAULT 0,
-	compaction_upto   BIGINT NOT NULL DEFAULT 0,
-	usage_ledger_json TEXT NOT NULL DEFAULT '{}',
-	created_at        BIGINT NOT NULL,
-	updated_at        BIGINT NOT NULL,
-	deleted_at        BIGINT NOT NULL DEFAULT 0
+CREATE TABLE IF NOT EXISTS context_state (
+	sid             TEXT PRIMARY KEY,
+	active_shard    BIGINT NOT NULL DEFAULT 0,
+	last_turn_seq   BIGINT NOT NULL DEFAULT 0,
+	compaction_upto BIGINT NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS records (
@@ -82,14 +74,45 @@ CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
 );
 `
 
+// sessionMetaDoc is the clean, human-readable JSON schema persisted atomically to session/<sid>/session.json.
+// sessionMetaDoc 是原子落盘到 session/<sid>/session.json 的轻量可读会话基本信息结构（不含内部分片偏移细节）。
+type sessionMetaDoc struct {
+	SessionID      core.SessionID   `json:"sid"`
+	Title          string           `json:"title"`
+	WorkspaceID    core.WorkspaceID `json:"wid,omitempty"`
+	ProjectID      core.ProjectID   `json:"pid,omitempty"`
+	MetaID         string           `json:"metaId,omitempty"`
+	ModelID        string           `json:"modelId,omitempty"`
+	Effort         provider.Effort  `json:"effort,omitempty"`
+	PermissionMode string           `json:"permissionMode,omitempty"`
+	TurnCount      uint32           `json:"turnCount"`
+	Pinned         bool             `json:"pinned,omitempty"`
+	Archived       bool             `json:"archived,omitempty"`
+	Revision       int64            `json:"revision"`
+	Usage          json.RawMessage  `json:"usage,omitempty"`
+	CreatedAt      int64            `json:"createdAt"`
+	UpdatedAt      int64            `json:"updatedAt"`
+	LastOpenedAt   int64            `json:"lastOpenedAt,omitempty"`
+	DeletedAt      int64            `json:"deletedAt,omitempty"`
+}
+
+// contextState holds shard-level context indexing cursors persisted in session_self.db.
+// contextState 保存 session_self.db 中与分片归档直接绑定的上下文游标。
+type contextState struct {
+	ActiveShard    uint32
+	LastTurnSeq    uint32
+	CompactionUpTo uint32
+}
+
 //endregion -----------------------------------------------------------------
 // region Structs -----------------------------------------------------------
 
-// selfIndex manages one session's session_self.db SQLite handle.
-// selfIndex 封装单会话 session_self.db 的 SQLite 连接与索引读写方法。
+// selfIndex manages one session's session_self.db context index handle and session.json metadata file path.
+// selfIndex 封装单会话的 session_self.db 上下文索引句柄与 session.json 基本信息路径。
 type selfIndex struct {
-	db  *sql.DB
-	sid core.SessionID
+	db       *sql.DB
+	metaPath string
+	sid      core.SessionID
 }
 
 // searchHit identifies one matched shard pointer returned by FTS5 or short-query search.
@@ -114,42 +137,95 @@ type shardPointerUpdate struct {
 //endregion -----------------------------------------------------------------
 // region Open, Header & Record Persistence ---------------------------------
 
-// openSelfIndex opens session_self.db in WAL mode, initializes the schema, and ensures a header row exists.
-// openSelfIndex 以 WAL 模式打开 session_self.db、初始化兼容 PGV 的表结构并确保会话头行存在。
-func openSelfIndex(dbPath string, sid core.SessionID) (*selfIndex, error) {
-	db, err := sql.Open("sqlite", dbPath)
+// sqliteConnDSN builds a modernc.org/sqlite file: URI applying busy_timeout, WAL, synchronous, and temp_store pragmas per connection.
+// sqliteConnDSN 构造带 connection-level PRAGMA 参数的 SQLite file: DSN，保证任意连接创建时即具备 WAL 与 5s busy_timeout。
+func sqliteConnDSN(dbPath string) string {
+	slashed := filepath.ToSlash(filepath.Clean(dbPath))
+	encoded := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(slashed)
+	u := url.URL{
+		Scheme:   "file",
+		Opaque:   encoded,
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)",
+	}
+	return u.String()
+}
+
+// sqliteReadOnlyDSN builds a strictly read-only SQLite file: URI (mode=ro, query_only=ON), appending immutable=1
+// when no -wal sidecar exists so cleanly closed legacy WAL DBs are read without materializing orphan -wal/-shm files.
+// sqliteReadOnlyDSN 构造纯只读 SQLite file: DSN；当磁盘无未合并 -wal 时附加 immutable=1，彻底杜绝扫描旧 WAL 库后残留 -wal/-shm 侧文件。
+func sqliteReadOnlyDSN(dbPath string) string {
+	slashed := filepath.ToSlash(filepath.Clean(dbPath))
+	encoded := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(slashed)
+	rawQuery := "mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(ON)"
+	if _, err := os.Stat(dbPath + "-wal"); errors.Is(err, os.ErrNotExist) {
+		rawQuery += "&immutable=1"
+	}
+	u := url.URL{
+		Scheme:   "file",
+		Opaque:   encoded,
+		RawQuery: rawQuery,
+	}
+	return u.String()
+}
+
+// openSelfIndex opens session_self.db (context index), migrates any legacy session_header row into session.json once, and ensures session.json + context_state exist.
+// openSelfIndex 以 WAL 模式打开上下文索引库 session_self.db，自动将旧版 session_header 一次性迁移至 session.json 并确保索引游标就绪。
+func openSelfIndex(dbPath, metaPath string, sid core.SessionID) (*selfIndex, error) {
+	db, err := sql.Open("sqlite", sqliteConnDSN(dbPath))
 	if err != nil {
 		return nil, fmt.Errorf("open session_self.db: %w", err)
 	}
 	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
 
-	pragmas := []string{
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA busy_timeout=5000;",
-		"PRAGMA temp_store=MEMORY;",
-	}
-	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("apply pragma %q: %w", p, err)
-		}
-	}
 	if _, err := db.Exec(selfIndexSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("init session_self.db schema: %w", err)
 	}
 
-	idx := &selfIndex{db: db, sid: sid}
-	now := time.Now().Unix()
-	const ensureHeaderSQL = `
-		INSERT INTO session_header (sid, created_at, updated_at)
-		VALUES (?, ?, ?)
+	idx := &selfIndex{db: db, metaPath: metaPath, sid: sid}
+	const ensureStateSQL = `
+		INSERT INTO context_state (sid, active_shard, last_turn_seq, compaction_upto)
+		VALUES (?, 0, 0, 0)
 		ON CONFLICT (sid) DO NOTHING
 	`
-	if _, err := db.Exec(ensureHeaderSQL, string(sid), now, now); err != nil {
+	if _, err := db.Exec(ensureStateSQL, string(sid)); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("ensure session_header: %w", err)
+		return nil, fmt.Errorf("ensure context_state: %w", err)
+	}
+
+	// Ensure session.json exists: migrate legacy session_header row transparently if present, else seed a clean initial session.json.
+	if _, statErr := os.Stat(metaPath); os.IsNotExist(statErr) {
+		if legacyHdr, ok := loadLegacySessionHeader(db, sid); ok {
+			if err := idx.saveContextState(contextState{
+				ActiveShard:    legacyHdr.ActiveShard,
+				LastTurnSeq:    legacyHdr.LastTurnSeq,
+				CompactionUpTo: legacyHdr.CompactionUpTo,
+			}); err != nil {
+				_ = db.Close()
+				return nil, err
+			}
+			if err := writeSessionMetaAtomic(metaPath, headerToMetaDoc(legacyHdr)); err != nil {
+				_ = db.Close()
+				return nil, err
+			}
+			_, _ = db.Exec(`DROP TABLE IF EXISTS session_header`)
+		} else {
+			now := time.Now().Unix()
+			initDoc := sessionMetaDoc{
+				SessionID: sid,
+				Revision:  1,
+				CreatedAt: now,
+				UpdatedAt: now,
+			}
+			if err := writeSessionMetaAtomic(metaPath, initDoc); err != nil {
+				_ = db.Close()
+				return nil, err
+			}
+		}
+	} else if hasLegacySessionHeaderTable(db) {
+		// Retire any leftover legacy session_header table once session.json is already authoritative.
+		_, _ = db.Exec(`DROP TABLE IF EXISTS session_header`)
 	}
 	return idx, nil
 }
@@ -163,9 +239,92 @@ func (s *selfIndex) close() error {
 	return s.db.Close()
 }
 
-// loadHeader reads the single typed session_header row for this session.
-// loadHeader 读取当前会话的强类型 session_header 记录。
+// loadContextState reads shard cursors from session_self.db's context_state table.
+// loadContextState 从 session_self.db 的 context_state 表读取上下文分片游标。
+func (s *selfIndex) loadContextState() (contextState, error) {
+	var activeShard, lastTurnSeq, compactionUpTo int64
+	err := s.db.QueryRow(
+		`SELECT active_shard, last_turn_seq, compaction_upto FROM context_state WHERE sid = ?`,
+		string(s.sid),
+	).Scan(&activeShard, &lastTurnSeq, &compactionUpTo)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return contextState{}, nil
+		}
+		return contextState{}, fmt.Errorf("load context_state: %w", err)
+	}
+	return contextState{
+		ActiveShard:    uint32(max(activeShard, 0)),
+		LastTurnSeq:    uint32(max(lastTurnSeq, 0)),
+		CompactionUpTo: uint32(max(compactionUpTo, 0)),
+	}, nil
+}
+
+// saveContextState upserts shard cursors into session_self.db's context_state table.
+// saveContextState 更新 session_self.db 的上下文分片游标。
+func (s *selfIndex) saveContextState(st contextState) error {
+	const q = `
+		INSERT INTO context_state (sid, active_shard, last_turn_seq, compaction_upto)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (sid) DO UPDATE SET
+			active_shard    = excluded.active_shard,
+			last_turn_seq   = excluded.last_turn_seq,
+			compaction_upto = excluded.compaction_upto
+	`
+	if _, err := s.db.Exec(q, string(s.sid), int64(st.ActiveShard), int64(st.LastTurnSeq), int64(st.CompactionUpTo)); err != nil {
+		return fmt.Errorf("save context_state: %w", err)
+	}
+	return nil
+}
+
+// loadHeader composes SessionHeader from session.json (sole metadata truth) plus context_state cursors from session_self.db.
+// loadHeader 从 session.json 读取会话基本信息，并拼接 session_self.db 中的分片游标返回完整 SessionHeader。
 func (s *selfIndex) loadHeader() (SessionHeader, error) {
+	doc, err := readSessionMetaFile(s.metaPath, s.sid)
+	if err != nil {
+		return SessionHeader{}, err
+	}
+	st, err := s.loadContextState()
+	if err != nil {
+		return SessionHeader{}, err
+	}
+	hdr := metaDocToHeader(doc)
+	hdr.ActiveShard = st.ActiveShard
+	hdr.LastTurnSeq = st.LastTurnSeq
+	hdr.CompactionUpTo = st.CompactionUpTo
+	return hdr, nil
+}
+
+// saveHeader persists session basic metadata atomically to session.json and updates context cursors in session_self.db.
+// saveHeader 将会话基本信息原子落盘到 session.json，并将上下文分片游标更新至 session_self.db。
+func (s *selfIndex) saveHeader(hdr SessionHeader) error {
+	if hdr.SessionID == "" {
+		hdr.SessionID = s.sid
+	}
+	if err := s.saveContextState(contextState{
+		ActiveShard:    hdr.ActiveShard,
+		LastTurnSeq:    hdr.LastTurnSeq,
+		CompactionUpTo: hdr.CompactionUpTo,
+	}); err != nil {
+		return err
+	}
+	return writeSessionMetaAtomic(s.metaPath, headerToMetaDoc(hdr))
+}
+
+// hasLegacySessionHeaderTable reports whether a pre-split session_self.db still contains a legacy session_header table.
+// hasLegacySessionHeaderTable 检测旧版 session_self.db 是否仍存在待迁移的 session_header 表。
+func hasLegacySessionHeaderTable(db *sql.DB) bool {
+	var name string
+	err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='session_header'`).Scan(&name)
+	return err == nil && name == "session_header"
+}
+
+// loadLegacySessionHeader reads one pre-split session_header row from an old session_self.db for transparent migration into session.json.
+// loadLegacySessionHeader 从旧版 session_self.db 读取 session_header 行以便无感迁移到 session.json。
+func loadLegacySessionHeader(db *sql.DB, sid core.SessionID) (SessionHeader, bool) {
+	if !hasLegacySessionHeaderTable(db) {
+		return SessionHeader{}, false
+	}
 	const q = `
 		SELECT sid, title, wid, pid, meta_id, model_id, effort,
 		       turn_count, pinned, archived, revision, active_shard,
@@ -176,21 +335,20 @@ func (s *selfIndex) loadHeader() (SessionHeader, error) {
 	`
 	var (
 		hdr                         SessionHeader
-		sid, wid, pid, effort       string
+		sidStr, wid, pid, effort    string
 		turnCount, activeShard      int64
 		lastTurnSeq, compactionUpTo int64
 		pinned, archived            bool
 	)
-	err := s.db.QueryRow(q, string(s.sid)).Scan(
-		&sid, &hdr.Title, &wid, &pid, &hdr.MetaID, &hdr.ModelID, &effort,
+	if err := db.QueryRow(q, string(sid)).Scan(
+		&sidStr, &hdr.Title, &wid, &pid, &hdr.MetaID, &hdr.ModelID, &effort,
 		&turnCount, &pinned, &archived, &hdr.Revision, &activeShard,
 		&lastTurnSeq, &compactionUpTo, &hdr.UsageLedgerJSON,
 		&hdr.CreatedAt, &hdr.UpdatedAt, &hdr.DeletedAt,
-	)
-	if err != nil {
-		return SessionHeader{}, fmt.Errorf("load session_header: %w", err)
+	); err != nil {
+		return SessionHeader{}, false
 	}
-	hdr.SessionID = core.SessionID(sid)
+	hdr.SessionID = core.SessionID(sidStr)
 	hdr.WorkspaceID = core.WorkspaceID(wid)
 	hdr.ProjectID = core.ProjectID(pid)
 	hdr.Effort = provider.Effort(effort)
@@ -200,52 +358,131 @@ func (s *selfIndex) loadHeader() (SessionHeader, error) {
 	hdr.ActiveShard = uint32(max(activeShard, 0))
 	hdr.LastTurnSeq = uint32(max(lastTurnSeq, 0))
 	hdr.CompactionUpTo = uint32(max(compactionUpTo, 0))
-	return hdr, nil
+	return hdr, true
 }
 
-// saveHeader upserts the session_header row using ANSI ON CONFLICT syntax.
-// saveHeader 采用标准 ANSI ON CONFLICT 语法更新或插入 session_header 行。
-func (s *selfIndex) saveHeader(hdr SessionHeader) error {
-	if hdr.UsageLedgerJSON == "" {
-		hdr.UsageLedgerJSON = "{}"
+// headerToMetaDoc projects SessionHeader basic metadata into the clean session.json wire document.
+// headerToMetaDoc 将 SessionHeader 中的会话基本信息映射为 session.json 结构（剥离内部分片游标）。
+func headerToMetaDoc(hdr SessionHeader) sessionMetaDoc {
+	var usageRaw json.RawMessage
+	trimmedUsage := strings.TrimSpace(hdr.UsageLedgerJSON)
+	if trimmedUsage != "" && trimmedUsage != "{}" && json.Valid([]byte(trimmedUsage)) {
+		usageRaw = json.RawMessage(trimmedUsage)
 	}
-	const q = `
-		INSERT INTO session_header (
-			sid, title, wid, pid, meta_id, model_id, effort,
-			turn_count, pinned, archived, revision, active_shard,
-			last_turn_seq, compaction_upto, usage_ledger_json,
-			created_at, updated_at, deleted_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (sid) DO UPDATE SET
-			title             = excluded.title,
-			wid               = excluded.wid,
-			pid               = excluded.pid,
-			meta_id           = excluded.meta_id,
-			model_id          = excluded.model_id,
-			effort            = excluded.effort,
-			turn_count        = excluded.turn_count,
-			pinned            = excluded.pinned,
-			archived          = excluded.archived,
-			revision          = excluded.revision,
-			active_shard      = excluded.active_shard,
-			last_turn_seq     = excluded.last_turn_seq,
-			compaction_upto   = excluded.compaction_upto,
-			usage_ledger_json = excluded.usage_ledger_json,
-			updated_at        = excluded.updated_at,
-			deleted_at        = excluded.deleted_at
-	`
-	_, err := s.db.Exec(
-		q,
-		string(hdr.SessionID), hdr.Title, string(hdr.WorkspaceID), string(hdr.ProjectID),
-		hdr.MetaID, hdr.ModelID, string(hdr.Effort),
-		int64(hdr.TurnCount), hdr.Pinned, hdr.Archived, hdr.Revision, int64(hdr.ActiveShard),
-		int64(hdr.LastTurnSeq), int64(hdr.CompactionUpTo), hdr.UsageLedgerJSON,
-		hdr.CreatedAt, hdr.UpdatedAt, hdr.DeletedAt,
-	)
+	return sessionMetaDoc{
+		SessionID:      hdr.SessionID,
+		Title:          hdr.Title,
+		WorkspaceID:    hdr.WorkspaceID,
+		ProjectID:      hdr.ProjectID,
+		MetaID:         hdr.MetaID,
+		ModelID:        hdr.ModelID,
+		Effort:         hdr.Effort,
+		PermissionMode: strings.TrimSpace(hdr.PermissionMode),
+		TurnCount:      hdr.TurnCount,
+		Pinned:         hdr.Pinned,
+		Archived:       hdr.Archived,
+		Revision:       hdr.Revision,
+		Usage:          usageRaw,
+		CreatedAt:      hdr.CreatedAt,
+		UpdatedAt:      hdr.UpdatedAt,
+		LastOpenedAt:   hdr.LastOpenedAt,
+		DeletedAt:      hdr.DeletedAt,
+	}
+}
+
+// metaDocToHeader converts a decoded session.json document back into SessionHeader.
+// metaDocToHeader 将解码后的 session.json 还原为 SessionHeader。
+func metaDocToHeader(doc sessionMetaDoc) SessionHeader {
+	usageStr := "{}"
+	if len(doc.Usage) > 0 {
+		trimmed := strings.TrimSpace(string(doc.Usage))
+		if trimmed != "" && trimmed != "null" {
+			usageStr = trimmed
+		}
+	}
+	return SessionHeader{
+		SessionID:       doc.SessionID,
+		Title:           doc.Title,
+		WorkspaceID:     doc.WorkspaceID,
+		ProjectID:       doc.ProjectID,
+		MetaID:          doc.MetaID,
+		ModelID:         doc.ModelID,
+		Effort:          doc.Effort,
+		PermissionMode:  strings.TrimSpace(doc.PermissionMode),
+		TurnCount:       doc.TurnCount,
+		Pinned:          doc.Pinned,
+		Archived:        doc.Archived,
+		Revision:        doc.Revision,
+		UsageLedgerJSON: usageStr,
+		CreatedAt:       doc.CreatedAt,
+		UpdatedAt:       doc.UpdatedAt,
+		LastOpenedAt:    doc.LastOpenedAt,
+		DeletedAt:       doc.DeletedAt,
+	}
+}
+
+// readSessionMetaFile reads and validates session/<sid>/session.json.
+// readSessionMetaFile 读取并解析单会话基本信息文件 session.json。
+func readSessionMetaFile(metaPath string, sid core.SessionID) (sessionMetaDoc, error) {
+	raw, err := os.ReadFile(metaPath)
 	if err != nil {
-		return fmt.Errorf("save session_header: %w", err)
+		return sessionMetaDoc{}, fmt.Errorf("read session.json: %w", err)
 	}
-	return nil
+	var doc sessionMetaDoc
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return sessionMetaDoc{}, fmt.Errorf("decode session.json: %w", err)
+	}
+	if doc.SessionID == "" {
+		doc.SessionID = sid
+	}
+	return doc, nil
+}
+
+// writeSessionMetaAtomic atomically writes session.json via CreateTemp -> Sync -> Close -> Rename.
+// writeSessionMetaAtomic 按 CreateTemp -> Sync -> Close -> Rename 顺序原子写入 session.json，防止中途掉电或崩溃损坏文件。
+func writeSessionMetaAtomic(metaPath string, doc sessionMetaDoc) error {
+	raw, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode session.json: %w", err)
+	}
+	raw = append(raw, '\n')
+	dir := filepath.Dir(metaPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create session dir: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, "session.*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp session.json: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp session.json: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp session.json: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp session.json: %w", err)
+	}
+	var renameErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if renameErr = os.Rename(tmpPath, metaPath); renameErr == nil {
+			cleanup = false
+			return nil
+		}
+		if attempt < 2 {
+			time.Sleep(time.Duration(attempt+1) * 15 * time.Millisecond)
+		}
+	}
+	return fmt.Errorf("rename session.json: %w", renameErr)
 }
 
 // nextRecordSeq returns max(seq)+1 so record sequences stay monotonic without SQLite AUTOINCREMENT.
@@ -339,6 +576,70 @@ func (s *selfIndex) updateShardPointers(shardNo uint32, updates []shardPointerUp
 		return fmt.Errorf("commit pointer updates: %w", err)
 	}
 	return nil
+}
+
+// latestCompactionPointer returns the shard pointer for the most recent compaction record in session_self.db.
+// latestCompactionPointer 返回 session_self.db 中最新一条上下文压缩记录的分片偏移指针，供启动崩溃恢复校验使用。
+func (s *selfIndex) latestCompactionPointer() (ShardPointer, bool, error) {
+	var shardNo, byteOffset, byteLen int64
+	err := s.db.QueryRow(
+		`SELECT shard_no, byte_offset, byte_len FROM records WHERE kind = ? ORDER BY seq DESC LIMIT 1`,
+		string(RecordCompaction),
+	).Scan(&shardNo, &byteOffset, &byteLen)
+	if err == sql.ErrNoRows {
+		return ShardPointer{}, false, nil
+	}
+	if err != nil {
+		return ShardPointer{}, false, fmt.Errorf("lookup latest compaction pointer: %w", err)
+	}
+	return ShardPointer{
+		ShardNo:    uint32(max(shardNo, 0)),
+		ByteOffset: byteOffset,
+		ByteLen:    uint32(max(byteLen, 0)),
+	}, true, nil
+}
+
+// lookupRecordPointer resolves an immutable record seq to its current physical ShardPointer in O(1) via PRIMARY KEY.
+// lookupRecordPointer 通过主键 seq 以 O(1) 复杂度查询分片记录当前的最新物理偏移指针。
+func (s *selfIndex) lookupRecordPointer(seq uint64) (ShardPointer, error) {
+	var shardNo, byteOffset, byteLen int64
+	err := s.db.QueryRow(
+		`SELECT shard_no, byte_offset, byte_len FROM records WHERE seq = ?`,
+		int64(seq),
+	).Scan(&shardNo, &byteOffset, &byteLen)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return ShardPointer{}, fmt.Errorf("%w: record seq %d not found", ErrShardCorrupt, seq)
+		}
+		return ShardPointer{}, fmt.Errorf("lookup record pointer %d: %w", seq, err)
+	}
+	return ShardPointer{
+		ShardNo:    uint32(max(shardNo, 0)),
+		ByteOffset: byteOffset,
+		ByteLen:    uint32(max(byteLen, 0)),
+	}, nil
+}
+
+// shardEndOffsets returns the maximum indexed end byte offset (byte_offset + byte_len) for each shard in session_self.db.
+// shardEndOffsets 返回 session_self.db 中各分片记录的最大结束偏移，供打开胶囊时校验与磁盘分片大小是否一致。
+func (s *selfIndex) shardEndOffsets() (map[uint32]int64, error) {
+	rows, err := s.db.Query(`SELECT shard_no, MAX(byte_offset + byte_len) FROM records GROUP BY shard_no`)
+	if err != nil {
+		return nil, fmt.Errorf("query shard end offsets: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[uint32]int64)
+	for rows.Next() {
+		var shardNo, maxEnd int64
+		if err := rows.Scan(&shardNo, &maxEnd); err != nil {
+			return nil, fmt.Errorf("scan shard end offset: %w", err)
+		}
+		out[uint32(max(shardNo, 0))] = maxEnd
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate shard end offsets: %w", err)
+	}
+	return out, nil
 }
 
 // lookupTurnPointers returns up to limit turn shard pointers strictly older than beforeTurnSeq (or newest if 0).
@@ -534,7 +835,7 @@ func (c *Capsule) RebuildIndex(ctx context.Context) (int, error) {
 	hdr.TurnCount = turnCount
 	hdr.LastTurnSeq = lastTurnSeq
 	hdr.CompactionUpTo = compactUpTo
-	if lastModelID != "" {
+	if lastModelID != "" && strings.TrimSpace(hdr.ModelID) == "" {
 		hdr.ModelID = lastModelID
 	}
 	if lastEffort != "" {
@@ -553,15 +854,27 @@ func (c *Capsule) RebuildIndex(ctx context.Context) (int, error) {
 	return total, nil
 }
 
-// ReadHeaderFromDB reads a SessionHeader directly from an arbitrary session_self.db path (used by session/index.db rebuild).
-// ReadHeaderFromDB 直接从任意 session_self.db 文件读取会话头，供 session/index.db 损坏重建时批量扫描使用。
-func ReadHeaderFromDB(dbPath string, sid core.SessionID) (SessionHeader, error) {
-	idx, err := openSelfIndex(dbPath, sid)
+// ReadHeaderFromDir reads SessionHeader from session/<sid>/session.json (falling back to legacy session_self.db if unmigrated).
+// ReadHeaderFromDir 优先直接读取轻量 session.json（零 SQLite 开销）供 session/index.db 重建，旧会话未迁移时自动兼容回读 session_self.db。
+func ReadHeaderFromDir(sessionDir string, sid core.SessionID) (SessionHeader, error) {
+	metaPath := filepath.Join(sessionDir, "session.json")
+	if doc, err := readSessionMetaFile(metaPath, sid); err == nil {
+		return metaDocToHeader(doc), nil
+	}
+	dbPath := filepath.Join(sessionDir, "session_self.db")
+	if info, err := os.Stat(dbPath); err != nil || info.IsDir() || info.Size() == 0 {
+		return SessionHeader{}, fmt.Errorf("session metadata not found in %s", sessionDir)
+	}
+	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
 	if err != nil {
 		return SessionHeader{}, err
 	}
-	defer func() { _ = idx.close() }()
-	return idx.loadHeader()
+	db.SetMaxOpenConns(1)
+	defer func() { _ = db.Close() }()
+	if legacy, ok := loadLegacySessionHeader(db, sid); ok {
+		return legacy, nil
+	}
+	return SessionHeader{}, fmt.Errorf("session metadata not found in %s", sessionDir)
 }
 
 //endregion -----------------------------------------------------------------

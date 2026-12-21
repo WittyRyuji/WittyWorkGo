@@ -391,7 +391,7 @@ func (c *Client) Models(ctx context.Context) ([]provider.ModelInfo, error) {
 	}
 
 	cacheKey := "gpt:" + activeID
-	if cached, ok := c.cache.Get(cacheKey); ok {
+	if cached, ok := c.cache.Lookup(cacheKey); ok {
 		return cached, nil
 	}
 
@@ -400,7 +400,10 @@ func (c *Client) Models(ctx context.Context) ([]provider.ModelInfo, error) {
 		return enrichedFallbacks(), nil
 	}
 
-	headers := http.Header{"Authorization": []string{"Bearer " + token}}
+	headers := http.Header{
+		"Authorization": []string{"Bearer " + token},
+		"originator":    []string{c.originator},
+	}
 	endpoint := c.baseURL + "/models"
 
 	var env planModelsEnvelope
@@ -417,7 +420,8 @@ func (c *Client) Models(ctx context.Context) ([]provider.ModelInfo, error) {
 }
 
 // FetchLiveModels verifies the active OAuth token and queries GET /models directly without falling back to synthetic entries.
-// FetchLiveModels 绕过离线兜底清单，真实校验 OAuth 令牌并请求远端 GET /models；未登录、刷新失败或网络不可达时返回明确错误。
+// When the cached access token receives HTTP 401, it forces one refresh-token rotation and retries GET /models cleanly.
+// FetchLiveModels 绕过离线兜底清单，真实校验 OAuth 令牌并请求远端 GET /models；若遇 401 过期令牌自动强制刷新一次并重试，避免冷启动误报不可用。
 func (c *Client) FetchLiveModels(ctx context.Context) ([]provider.ModelInfo, error) {
 	activeID := c.store.ActiveID()
 	if activeID == "" {
@@ -433,12 +437,44 @@ func (c *Client) FetchLiveModels(ctx context.Context) ([]provider.ModelInfo, err
 		return nil, err
 	}
 
-	headers := http.Header{"Authorization": []string{"Bearer " + token}}
 	endpoint := c.baseURL + "/models"
-
 	var env planModelsEnvelope
-	if err := c.httpClient.DoJSON(ctx, "gpt", http.MethodGet, endpoint, headers, nil, &env); err != nil {
-		return nil, err
+	for attempt := 0; attempt < 2; attempt++ {
+		headers := http.Header{
+			"Authorization": []string{"Bearer " + token},
+			"originator":    []string{c.originator},
+		}
+		// Give the GET /models probe a fresh bounded HTTP window even if AccessToken just spent several seconds rotating the refresh token on cold startup,
+		// while still honoring explicit parent cancellation (e.g. SignOut or app shutdown).
+		reqCtx := ctx
+		var reqCancel context.CancelFunc
+		var stopParentCancel func() bool
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < 5*time.Second && ctx.Err() == nil {
+			reqCtx, reqCancel = context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
+			stopParentCancel = context.AfterFunc(ctx, func() {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					reqCancel()
+				}
+			})
+		}
+		err = c.httpClient.DoJSON(reqCtx, "gpt", http.MethodGet, endpoint, headers, nil, &env)
+		if stopParentCancel != nil {
+			stopParentCancel()
+		}
+		if reqCancel != nil {
+			reqCancel()
+		}
+		if err == nil {
+			break
+		}
+		var provErr *provider.Error
+		if !errors.As(err, &provErr) || provErr.StatusCode != http.StatusUnauthorized || attempt > 0 {
+			return nil, err
+		}
+		token, err = c.store.AccessToken(ctx, activeID, token)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	models := parsePlanModels(env)

@@ -1,13 +1,13 @@
 /*
     WITTYCODE APPLICATION
 
-	BYOK API provider backend supporting OpenAI, Chat, Anthropic, Bedrock, and Gemini
+	BYOK API provider backend supporting OpenAI Responses, Chat Completions, and Gemini
 
     File    : core/provider/api/api.go
 	Author	: Ryuji
 	GitHub	: ryuji@wittyloong.com
 	Version	: 0.0.1 alpha
-	Update	: 2026/12/11 - 15:20
+	Update	: 2026/12/21 - 21:00
 	Note	: Implements provider.StreamBackend and delegates wire framing to core/provider/wire.
 */
 
@@ -43,11 +43,11 @@ const (
 	// RouteChat targets generic OpenAI-compatible Chat Completions endpoints.
 	// RouteChat 对应通用 OpenAI 兼容 Chat Completions 协议（DeepSeek、Qwen、OpenRouter 等）。
 	RouteChat RouteKind = "generic-chat-completion-api"
-	// RouteAnthropic targets native Anthropic Messages endpoints.
-	// RouteAnthropic 对应原生 Anthropic Messages 协议。
+	// RouteAnthropic is a retired protocol constant kept solely for frozen package temp compilation until Phase 7.
+	// RouteAnthropic 为已停止支持的退役协议常量，仅保留供冻结的 package temp 编译通过（Phase 7 随 temp 一并删除）。
 	RouteAnthropic RouteKind = "anthropic"
-	// RouteBedrock targets AWS Bedrock Converse Stream with SigV4 or Bearer authentication.
-	// RouteBedrock 对应 AWS Bedrock Converse Stream 协议（支持 SigV4 签名与 Bearer 密钥）。
+	// RouteBedrock is a retired protocol constant kept solely for frozen package temp compilation until Phase 7.
+	// RouteBedrock 为已停止支持的退役协议常量，仅保留供冻结的 package temp 编译通过（Phase 7 随 temp 一并删除）。
 	RouteBedrock RouteKind = "bedrock-converse"
 	// RouteGemini targets native Google Gemini Developer REST/SSE endpoints.
 	// RouteGemini 对应原生 Google Gemini Developer REST/SSE 协议。
@@ -57,8 +57,8 @@ const (
 // Default settings applied when a BYOK model entry omits optional values.
 // BYOK 模型条目未显式配置可选字段时使用的默认值常量。
 const (
-	defaultAnthropicThinking = 8192
-	secretPurposeAPIKey      = "wittycode:api-key"
+	defaultThinkingBudget = 8192
+	secretPurposeAPIKey   = "wittycode:api-key"
 )
 
 //endregion -----------------------------------------------------------------
@@ -281,8 +281,12 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 		return &provider.Error{Kind: provider.ErrInvalidRequest, Provider: string(entry.Kind), Message: err.Error(), Cause: err}
 	}
 
-	if entry.Kind == RouteBedrock || entry.Bedrock != nil {
-		return c.streamBedrock(ctx, entry, expandedHeaders, req, emit)
+	if IsUnsupportedDirectEndpoint(entry.Kind, entry.BaseURL) || entry.Bedrock != nil {
+		return &provider.Error{
+			Kind:     provider.ErrInvalidRequest,
+			Provider: "api",
+			Message:  "native Anthropic and AWS Bedrock endpoints are unsupported under Apache 2.0-NC",
+		}
 	}
 
 	apiKey, err := c.resolveEntryKey(entry)
@@ -310,18 +314,6 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 		}
 		return wire.StreamChat(ctx, c.httpClient, c.wireOptions(entry, baseURL, headers, mergedExtra), req, emit)
 
-	case RouteAnthropic:
-		if apiKey != "" {
-			if entry.BearerAuth {
-				if headers.Get("Authorization") == "" {
-					headers.Set("Authorization", "Bearer "+apiKey)
-				}
-			} else if headers.Get("x-api-key") == "" {
-				headers.Set("x-api-key", apiKey)
-			}
-		}
-		return wire.StreamAnthropic(ctx, c.httpClient, c.wireOptions(entry, baseURL, headers, mergedExtra), req, emit)
-
 	case RouteGemini:
 		baseURL = wire.NormalizeGeminiBaseURL(baseURL)
 		if apiKey != "" && headers.Get("x-goog-api-key") == "" {
@@ -347,6 +339,13 @@ func (c *Client) Discover(
 	apiKey string,
 	extraHeaders map[string]string,
 ) ([]provider.ModelInfo, error) {
+	if IsUnsupportedDirectEndpoint(kind, baseURL) {
+		return nil, &provider.Error{
+			Kind:     provider.ErrInvalidRequest,
+			Provider: string(kind),
+			Message:  "native Anthropic and AWS Bedrock endpoints are unsupported under Apache 2.0-NC",
+		}
+	}
 	effective := effectiveRoute(kind, baseURL)
 	headers, err := c.buildProbeHeaders(effective, apiKey, extraHeaders)
 	if err != nil {
@@ -358,7 +357,7 @@ func (c *Client) Discover(
 	case RouteGemini:
 		discovered, err = provider.DiscoverGeminiModels(ctx, c.httpClient, "gemini", wire.NormalizeGeminiBaseURL(baseURL), headers)
 
-	case RouteOpenAI, RouteChat, RouteAnthropic:
+	case RouteOpenAI, RouteChat:
 		discovered, err = provider.DiscoverOpenAIModels(ctx, c.httpClient, string(effective), modelsBaseURL(effective, baseURL), headers)
 
 	default:
@@ -430,14 +429,14 @@ func (c *Client) TestConnection(
 	apiKey string,
 	extraHeaders map[string]string,
 ) (time.Duration, error) {
-	effective := effectiveRoute(kind, baseURL)
-	if effective == RouteBedrock {
+	if IsUnsupportedDirectEndpoint(kind, baseURL) {
 		return 0, &provider.Error{
 			Kind:     provider.ErrInvalidRequest,
 			Provider: string(kind),
-			Message:  "bedrock connection test is not supported here",
+			Message:  "native Anthropic and AWS Bedrock endpoints are unsupported under Apache 2.0-NC",
 		}
 	}
+	effective := effectiveRoute(kind, baseURL)
 	headers, err := c.buildProbeHeaders(effective, apiKey, extraHeaders)
 	if err != nil {
 		return 0, err
@@ -471,9 +470,12 @@ func (c *Client) ProbeProvider(ctx context.Context, providerID string) (time.Dur
 			}
 		}
 		first := g.Models[0]
-		if effectiveRoute(g.Kind, g.BaseURL) == RouteBedrock {
-			_, _, _, bErr := c.resolveBedrockAccess(first.Bedrock)
-			return 0, bErr
+		if IsUnsupportedDirectEndpoint(g.Kind, g.BaseURL) {
+			return 0, &provider.Error{
+				Kind:     provider.ErrInvalidRequest,
+				Provider: string(g.Kind),
+				Message:  "native Anthropic and AWS Bedrock endpoints are unsupported under Apache 2.0-NC",
+			}
 		}
 		key, keyErr := c.resolveEntryKey(first)
 		if keyErr != nil {
@@ -563,9 +565,6 @@ func ResolveModelEfforts(
 			// Unlisted Gemini models default conservatively to low/medium/high (never max, never xhigh).
 			supported = []provider.Effort{provider.EffortLow, provider.EffortMedium, provider.EffortHigh}
 			specDefault = provider.EffortMedium
-		case effective == RouteAnthropic || effective == RouteBedrock:
-			supported = []provider.Effort{provider.EffortOff, provider.EffortLow, provider.EffortMedium, provider.EffortHigh, provider.EffortMax}
-			specDefault = provider.EffortMedium
 		case effective == RouteOpenAI:
 			supported = []provider.Effort{provider.EffortLow, provider.EffortMedium, provider.EffortHigh, provider.EffortXHigh}
 			specDefault = provider.EffortMedium
@@ -584,6 +583,22 @@ func ResolveModelEfforts(
 	return supported, provider.ClampEffort(requested, supported)
 }
 
+// IsUnsupportedDirectEndpoint reports whether kind or baseURL targets retired native Anthropic or AWS Bedrock protocols/hosts.
+// IsUnsupportedDirectEndpoint 判断协议类型或地址是否指向已按 Apache 2.0-NC 停止支持的原生 Anthropic 或 AWS Bedrock 直连端点。
+func IsUnsupportedDirectEndpoint(kind RouteKind, baseURL string) bool {
+	if kind == RouteAnthropic || kind == RouteBedrock {
+		return true
+	}
+	host := strings.ToLower(strings.TrimSpace(provider.NormalizeOrigin(baseURL)))
+	if host == "api.anthropic.com" || strings.HasSuffix(host, ".anthropic.com") {
+		return true
+	}
+	if strings.HasPrefix(host, "bedrock-runtime.") && strings.HasSuffix(host, ".amazonaws.com") {
+		return true
+	}
+	return false
+}
+
 // buildProbeHeaders expands extraHeaders and attaches the standard auth header for effective route.
 // buildProbeHeaders 展开自定义请求头并按协议类型补全对应的鉴权请求头。
 func (c *Client) buildProbeHeaders(effective RouteKind, apiKey string, extraHeaders map[string]string) (http.Header, error) {
@@ -600,13 +615,6 @@ func (c *Client) buildProbeHeaders(effective RouteKind, apiKey string, extraHead
 		if apiKey != "" && headers.Get("x-goog-api-key") == "" {
 			headers.Set("x-goog-api-key", apiKey)
 		}
-	case RouteAnthropic:
-		if apiKey != "" && headers.Get("x-api-key") == "" && headers.Get("Authorization") == "" {
-			headers.Set("x-api-key", apiKey)
-		}
-		if headers.Get("anthropic-version") == "" {
-			headers.Set("anthropic-version", wire.DefaultAnthropicVersion)
-		}
 	default:
 		if apiKey != "" && headers.Get("Authorization") == "" {
 			headers.Set("Authorization", "Bearer "+apiKey)
@@ -616,20 +624,13 @@ func (c *Client) buildProbeHeaders(effective RouteKind, apiKey string, extraHead
 }
 
 // modelsBaseURL returns the base URL prefix to which "/models" is appended for effective route.
-// modelsBaseURL 返回用于拼接 "/models" 的标准基础地址（如 Anthropic 无 /v1 时补齐 /v1）。
+// modelsBaseURL 返回用于拼接 "/models" 的标准基础地址。
 func modelsBaseURL(effective RouteKind, baseURL string) string {
 	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	switch effective {
-	case RouteGemini:
+	if effective == RouteGemini {
 		return wire.NormalizeGeminiBaseURL(trimmed)
-	case RouteAnthropic:
-		if trimmed != "" && !strings.HasSuffix(strings.ToLower(trimmed), "/v1") {
-			return trimmed + "/v1"
-		}
-		return trimmed
-	default:
-		return trimmed
 	}
+	return trimmed
 }
 
 // wireOptions constructs wire.Options from one resolved ModelEntry.
@@ -639,7 +640,7 @@ func (c *Client) wireOptions(entry ModelEntry, baseURL string, headers http.Head
 	if entry.EnableThinking {
 		thinkingBudget = entry.ThinkingMaxTokens
 		if thinkingBudget <= 0 {
-			thinkingBudget = defaultAnthropicThinking
+			thinkingBudget = defaultThinkingBudget
 		}
 	}
 	return wire.Options{
@@ -650,57 +651,8 @@ func (c *Client) wireOptions(entry ModelEntry, baseURL string, headers http.Head
 		MaxOutput:      entry.MaxOutputTokens,
 		ThinkingBudget: thinkingBudget,
 		SupportsImages: entry.SupportsImages,
-		PromptCache:    entry.Kind == RouteAnthropic,
 		ExtraArgs:      extra,
 	}
-}
-
-// streamBedrock resolves AWS Bedrock credentials and invokes wire.StreamBedrock.
-// streamBedrock 解析 AWS Bedrock 区域与凭据链，随后调用 wire.StreamBedrock 执行流式推理。
-func (c *Client) streamBedrock(
-	ctx context.Context,
-	entry ModelEntry,
-	expandedHeaders map[string]string,
-	req provider.Request,
-	emit provider.EmitFunc,
-) error {
-	if entry.Bedrock == nil {
-		return &provider.Error{Kind: provider.ErrInvalidRequest, Provider: "bedrock", Message: "missing bedrock configuration"}
-	}
-
-	access, region, baseURL, err := c.resolveBedrockAccess(entry.Bedrock)
-	if err != nil {
-		return err
-	}
-
-	headers := make(http.Header)
-	for k, v := range expandedHeaders {
-		headers.Set(k, v)
-	}
-	thinkingBudget := 0
-	if entry.EnableThinking {
-		thinkingBudget = entry.ThinkingMaxTokens
-		if thinkingBudget <= 0 {
-			thinkingBudget = defaultAnthropicThinking
-		}
-	}
-
-	return wire.StreamBedrock(ctx, c.httpClient, wire.BedrockOptions{
-		ProviderName:   "bedrock",
-		Region:         region,
-		BaseURL:        baseURL,
-		NativeModel:    entry.NativeModel,
-		AccessKey:      access.AccessKey,
-		SecretKey:      access.SecretKey,
-		SessionToken:   access.SessionToken,
-		BearerToken:    access.BearerToken,
-		Headers:        headers,
-		MaxOutput:      entry.MaxOutputTokens,
-		ThinkingBudget: thinkingBudget,
-		SupportsImages: entry.SupportsImages,
-		PromptCache:    true,
-		Now:            c.nowFn,
-	}, req, emit)
 }
 
 // lookupModel finds the ModelEntry matching a full Switcher model ID or custom/native fallback.

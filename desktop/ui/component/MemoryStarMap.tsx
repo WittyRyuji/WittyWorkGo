@@ -124,8 +124,7 @@ export function MemoryStarMap({
   const dragRef = useRef({ active: false, moved: false, sx: 0, sy: 0 });
   const propsRef = useRef({ notes, selectedId, matchIds, colorBy, resolvedTheme, onSelect });
   propsRef.current = { notes, selectedId, matchIds, colorBy, resolvedTheme, onSelect };
-
-  const isDark = resolvedTheme === "dark";
+  const rebuildGraphRef = useRef<(() => void) | null>(null);
 
   const colorOf = (n: MemoryNoteItem, mode: ColorBy) =>
     mode === "kind" ? KIND_COLOR[n.kind] : SCOPE_COLOR[n.scope];
@@ -175,6 +174,7 @@ export function MemoryStarMap({
 
     // 2. Astrolabe Orbital Rings in 3D
     const ringGroup = new THREE.Group();
+    const staticDisposables: Array<{ dispose: () => void }> = [];
     const addOrbitRing = (r: number, rotX: number, rotZ: number, opacity: number) => {
       const pts: THREE.Vector3[] = [];
       for (let i = 0; i <= 96; i++) {
@@ -187,6 +187,7 @@ export function MemoryStarMap({
         transparent: true,
         opacity,
       });
+      staticDisposables.push(g, m);
       const line = new THREE.Line(g, m);
       line.rotation.x = rotX;
       line.rotation.z = rotZ;
@@ -327,6 +328,7 @@ export function MemoryStarMap({
       });
     };
 
+    rebuildGraphRef.current = rebuildGraph;
     rebuildGraph();
 
     const raycaster = new THREE.Raycaster();
@@ -435,6 +437,7 @@ export function MemoryStarMap({
     rafId = requestAnimationFrame(animate);
 
     return () => {
+      rebuildGraphRef.current = null;
       cancelAnimationFrame(rafId);
       ro.disconnect();
       domEl.removeEventListener("pointermove", onPointerMove);
@@ -442,12 +445,19 @@ export function MemoryStarMap({
       window.removeEventListener("pointerup", onPointerUp);
       domEl.removeEventListener("wheel", onWheel);
       disposables.forEach((d) => d.dispose());
+      staticDisposables.forEach((d) => d.dispose());
       bgGeom.dispose();
       bgMat.dispose();
       renderer?.dispose();
+      renderer?.forceContextLoss();
       if (domEl.parentNode === host) host.removeChild(domEl);
     };
-  }, [notes, selectedId, matchIds, colorBy, resolvedTheme, isDark]);
+  }, []);
+
+  // Update constellation geometry/highlights cleanly without recreating the WebGL context.
+  useEffect(() => {
+    rebuildGraphRef.current?.();
+  }, [notes, selectedId, matchIds, colorBy, resolvedTheme]);
 
   const legend =
     colorBy === "kind"

@@ -14,12 +14,21 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/gif"
+	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -75,6 +84,7 @@ func (s *memEventSink) snapshot() []recordedEvent {
 type stubWindowDelegate struct {
 	maximized      bool
 	revealed       []string
+	openedLocal    []string
 	openedURLs     []string
 	resizeEdges    []string
 	embeddedSyncs  []EmbeddedBrowserSyncReq
@@ -83,6 +93,7 @@ type stubWindowDelegate struct {
 	badgeCounts    []int
 	minimized      bool
 	closedCount    int
+	confirmFn      func(ctx context.Context, title, message string) (bool, error)
 }
 
 // Minimize records a minimize call.
@@ -116,10 +127,26 @@ func (d *stubWindowDelegate) PickFile(_ string, _ []string) (string, bool, error
 	return "", true, nil
 }
 
+// ConfirmAction delegates to confirmFn when configured, defaulting to Fail-Closed false.
+// ConfirmAction 优先调用测试回调，未设置时默认返回 false（Fail-Closed）。
+func (d *stubWindowDelegate) ConfirmAction(ctx context.Context, title, message string) (bool, error) {
+	if d.confirmFn != nil {
+		return d.confirmFn(ctx, title, message)
+	}
+	return false, nil
+}
+
 // RevealPath records allowlisted directory reveal requests.
 // RevealPath 记录通过白名单校验后的目录打开路径。
 func (d *stubWindowDelegate) RevealPath(absPath string) error {
 	d.revealed = append(d.revealed, absPath)
+	return nil
+}
+
+// OpenLocalPath records validated OS-default local file open requests.
+// OpenLocalPath 记录通过安全校验后的本地默认程序打开路径。
+func (d *stubWindowDelegate) OpenLocalPath(absPath string) error {
+	d.openedLocal = append(d.openedLocal, absPath)
 	return nil
 }
 
@@ -335,15 +362,20 @@ func TestSettingsSectionClampingWallpaperAndStorage(t *testing.T) {
 		t.Fatalf("reloaded fusion prefs = (%d groups, %d roles, err=%v)", len(reloadedPrefs.FusionGroups), len(reloadedPrefs.FusionRoleBindings), err)
 	}
 
-	// Import wallpaper copies into cache/wallpaper and rejects unsupported extensions.
+	// Import wallpaper copies into cache/wallpaper, requires picker allowlist, and rejects unsupported extensions.
 	badFile := filepath.Join(t.TempDir(), "evil.exe")
 	_ = os.WriteFile(badFile, []byte("MZ"), 0o600)
-	if _, err := b.Settings.ImportWallpaper(badFile); err == nil {
+	b.Settings.allowPickedFile(badFile)
+	if _, err := b.Settings.ImportWallpaper(context.Background(), badFile); err == nil {
 		t.Fatalf("expected error importing .exe as wallpaper")
 	}
 	goodPNG := filepath.Join(t.TempDir(), "bg.png")
 	_ = os.WriteFile(goodPNG, []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}, 0o600)
-	wp, err := b.Settings.ImportWallpaper(goodPNG)
+	if _, err := b.Settings.ImportWallpaper(context.Background(), goodPNG); err == nil {
+		t.Fatalf("expected unpicked wallpaper rejected before PickFile allowlist")
+	}
+	b.Settings.allowPickedFile(goodPNG)
+	wp, err := b.Settings.ImportWallpaper(context.Background(), goodPNG)
 	if err != nil || !strings.HasPrefix(wp.URL, "/wallpaper/wp-") {
 		t.Fatalf("ImportWallpaper = (%+v, %v)", wp, err)
 	}
@@ -432,7 +464,11 @@ func TestWorkspaceConfinementAndPROWrite(t *testing.T) {
 	outsideFile := filepath.Join(t.TempDir(), "secret.txt")
 	_ = os.WriteFile(outsideFile, []byte("top-secret"), 0o600)
 
-	proj, err := b.Workspace.AddProject(projDir)
+	if _, err := b.Workspace.AddProject(context.Background(), projDir); err == nil {
+		t.Fatalf("expected unpicked AddProject rejected before PickDirectory allowlist")
+	}
+	b.Workspace.allowPickedDir(projDir)
+	proj, err := b.Workspace.AddProject(context.Background(), projDir)
 	if err != nil {
 		t.Fatalf("AddProject: %v", err)
 	}
@@ -662,7 +698,7 @@ func TestSessionSendCoalescingAndInteraction(t *testing.T) {
 	sidTyped, _ := core.SessionIDParse(sid)
 	decCh := make(chan provider.InteractionDecision, 1)
 	go func() {
-		dec, _ := b.Session.awaitInteraction(ctx, sidTyped, "Smoke", provider.InteractionRequest{
+		dec, _ := b.Session.awaitInteraction(ctx, sidTyped, "Smoke", "", provider.InteractionRequest{
 			Kind:   provider.InteractionQuestion,
 			CallID: "call-42",
 			Title:  "Run stress test?",
@@ -706,8 +742,10 @@ func TestWorkspaceLifecycleAndProjectCreation(t *testing.T) {
 		t.Fatalf("expected duplicate workspace name rejection")
 	}
 
-	newProjDir := filepath.Join(t.TempDir(), "fresh-project")
-	proj, err := b.Workspace.AddProjectToWorkspace(AddProjectReq{
+	parentDir := t.TempDir()
+	b.Workspace.allowPickedDir(parentDir)
+	newProjDir := filepath.Join(parentDir, "fresh-project")
+	proj, err := b.Workspace.AddProjectToWorkspace(context.Background(), AddProjectReq{
 		WorkspaceID:     createdWS.ID,
 		LocalPath:       newProjDir,
 		CreateIfMissing: true,
@@ -858,13 +896,20 @@ func TestFormatContentAndSelectModelOverlay(t *testing.T) {
 		t.Fatalf("unexpected json format result: %+v", jsonRes)
 	}
 
-	// 3. Plain text normalization (must NOT append an extra trailing newline line)
+	// 3. Non-destructive text formatting: preserves CRLF & blank lines, strips trailing spaces on .txt, preserves Markdown/patch trailing spaces.
 	txtRes := b.Workspace.FormatContent(FormatContentReq{
 		Path:    "demo/note.txt",
 		Content: "hello   \r\n\r\n\r\nworld\t",
 	})
-	if !txtRes.Formatted || !txtRes.Changed || txtRes.Content != "hello\n\nworld" {
+	if !txtRes.Formatted || !txtRes.Changed || txtRes.Content != "hello\r\n\r\n\r\nworld" {
 		t.Fatalf("unexpected text format result: %+v", txtRes)
+	}
+	mdRes := b.Workspace.FormatContent(FormatContentReq{
+		Path:    "demo/doc.md",
+		Content: "line one  \nline two\n",
+	})
+	if !mdRes.Formatted || mdRes.Changed || mdRes.Content != "line one  \nline two\n" {
+		t.Fatalf("Markdown hard line breaks must be preserved, got %+v", mdRes)
 	}
 	singleLine := b.Workspace.FormatContent(FormatContentReq{
 		Path:    "demo/note.txt",
@@ -975,7 +1020,8 @@ func TestSettingsStorageNoDoubleCountAvatarAndExtensions(t *testing.T) {
 	// 2. ResetInterface, ClearWallpaper, ImportAvatar, CheckForUpdates.
 	srcGIF := filepath.Join(t.TempDir(), "iris.gif")
 	_ = os.WriteFile(srcGIF, []byte("GIF89a\x01\x00\x01\x00"), 0o600)
-	av, err := b.Settings.ImportAvatar(srcGIF)
+	b.Settings.allowPickedFile(srcGIF)
+	av, err := b.Settings.ImportAvatar(context.Background(), srcGIF)
 	if err != nil || !strings.HasPrefix(av.URL, "/avatar/av-") {
 		t.Fatalf("ImportAvatar = (%+v, %v)", av, err)
 	}
@@ -1013,7 +1059,7 @@ func TestSettingsStorageNoDoubleCountAvatarAndExtensions(t *testing.T) {
 	if aafCalls != 1 {
 		t.Fatalf("AAF pref change triggered %d probes, want 1", aafCalls)
 	}
-	if err := b.Settings.SaveAAFPrefs(false, "auto", ""); err != nil {
+	if err := SaveAAFPrefs(b.Settings, false, "auto", ""); err != nil {
 		t.Fatalf("SaveAAFPrefs: %v", err)
 	}
 	if aafCalls != 1 {
@@ -1140,10 +1186,27 @@ func TestProviderEditSealedKeyACPConfigAndHelpers(t *testing.T) {
 	if maskKeySuffix("sk-12345678") != "••••5678" || maskKeySuffix("ab") != "••••" {
 		t.Fatalf("maskKeySuffix unexpected output")
 	}
-	for _, proto := range []string{"openai-responses", "openai-chat", "anthropic", "bedrock-converse", "gemini"} {
+	for _, proto := range []string{"openai-responses", "openai-chat", "gemini"} {
 		if got := routeKindToProtocol(protocolToRouteKind(proto)); got != proto {
 			t.Fatalf("protocol roundtrip %q -> %q", proto, got)
 		}
+	}
+	if _, err := b.Provider.SaveByokProvider(context.Background(), SaveByokProviderReq{
+		Name:        "Anthropic Direct",
+		APIProtocol: "anthropic",
+		BaseURL:     "https://api.anthropic.com",
+		KeyMode:     "none",
+		Models:      []ProviderModelConfigDTO{{ID: "claude-sonnet-4-6", Label: "Claude"}},
+	}); err == nil {
+		t.Fatalf("expected direct Anthropic BYOK save to be rejected under Apache 2.0-NC")
+	}
+	resTest, err := b.Provider.TestProvider(context.Background(), TestProviderReq{
+		APIProtocol: "openai-chat",
+		BaseURL:     "https://api.anthropic.com/v1",
+		KeyMode:     "none",
+	})
+	if err != nil || resTest.OK {
+		t.Fatalf("expected api.anthropic.com TestProvider to return OK=false, got (%+v, %v)", resTest, err)
 	}
 }
 
@@ -1305,7 +1368,8 @@ func TestWindowControlsLiveProbeAndWorkspaceEdgeCases(t *testing.T) {
 
 	// Workspace: ListProjects, CreateEntry (file + folder), legitimate ..notes.md file inside root, and detectFileLang.
 	projDir := t.TempDir()
-	proj, err := b.Workspace.AddProject(projDir)
+	b.Workspace.allowPickedDir(projDir)
+	proj, err := b.Workspace.AddProject(context.Background(), projDir)
 	if err != nil {
 		t.Fatalf("AddProject: %v", err)
 	}
@@ -1421,7 +1485,8 @@ func TestAvatarDefaultSkillOfficialAndOnlineCatalogGuards(t *testing.T) {
 		t.Fatalf("CreateWorkspace: %v", err)
 	}
 	projDir := t.TempDir()
-	proj, err := b.Workspace.AddProjectToWorkspace(AddProjectReq{
+	b.Workspace.allowPickedDir(projDir)
+	proj, err := b.Workspace.AddProjectToWorkspace(ctx, AddProjectReq{
 		WorkspaceID: ws.ID,
 		LocalPath:   projDir,
 	})
@@ -1495,7 +1560,7 @@ func TestAvatarDefaultSkillOfficialAndOnlineCatalogGuards(t *testing.T) {
 	if _, err := b.Workspace.ReadPickedFile(unpicked); err == nil {
 		t.Fatalf("expected unpicked path rejected by ReadPickedFile")
 	}
-	b.Workspace.AllowPickedPath(unpicked)
+	b.Workspace.allowPickedPath(unpicked)
 	if pickedDTO, err := b.Workspace.ReadPickedFile(unpicked); err != nil || pickedDTO.Kind != "word" {
 		t.Fatalf("ReadPickedFile allowed = (%+v, %v)", pickedDTO, err)
 	}
@@ -1658,7 +1723,7 @@ func TestProviderLiveProbeDegradesAndRecovers(t *testing.T) {
 func TestWindowBoundsAndLayoutPersistence(t *testing.T) {
 	b, _, _, _, _ := newTestBundle(t)
 
-	defBounds := b.Settings.WindowBounds()
+	defBounds := WindowBounds(b.Settings)
 	if defBounds.Width != DefaultWindowWidth || defBounds.Height != DefaultWindowHeight || defBounds.HasPosition || defBounds.Maximized {
 		t.Fatalf("unexpected default window bounds: %+v", defBounds)
 	}
@@ -1686,11 +1751,11 @@ func TestWindowBoundsAndLayoutPersistence(t *testing.T) {
 		Height:      960,
 		Maximized:   true,
 	}
-	if err := b.Settings.SaveWindowBounds(wantBounds); err != nil {
+	if err := SaveWindowBounds(b.Settings, wantBounds); err != nil {
 		t.Fatalf("SaveWindowBounds: %v", err)
 	}
 
-	gotBounds := b.Settings.WindowBounds()
+	gotBounds := WindowBounds(b.Settings)
 	if gotBounds != wantBounds {
 		t.Fatalf("WindowBounds = %+v, want %+v", gotBounds, wantBounds)
 	}
@@ -1709,12 +1774,12 @@ func TestWindowBoundsAndLayoutPersistence(t *testing.T) {
 	if _, err := b.Settings.UpdateInterface(InterfacePatchDTO{LeftWidth: &newLeft}); err != nil {
 		t.Fatalf("UpdateInterface second pass: %v", err)
 	}
-	if after := b.Settings.WindowBounds(); after != wantBounds {
+	if after := WindowBounds(b.Settings); after != wantBounds {
 		t.Fatalf("UpdateInterface clobbered WindowBounds: got %+v, want %+v", after, wantBounds)
 	}
 
 	// Verify corrupted Windows minimized coordinates (-32000) are rejected cleanly.
-	if err := b.Settings.SaveWindowBounds(WindowBoundsDTO{
+	if err := SaveWindowBounds(b.Settings, WindowBoundsDTO{
 		HasPosition: true,
 		X:           -32000,
 		Y:           -32000,
@@ -1723,9 +1788,1155 @@ func TestWindowBoundsAndLayoutPersistence(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SaveWindowBounds sanitized: %v", err)
 	}
-	clamped := b.Settings.WindowBounds()
+	clamped := WindowBounds(b.Settings)
 	if clamped.HasPosition || clamped.Width != MinWindowWidth || clamped.Height != MinWindowHeight {
 		t.Fatalf("expected sanitized bounds, got %+v", clamped)
+	}
+}
+
+// TestBuildSendTurnPartsMultimodal verifies image DataURLs, 3-frame animated GIFs, user maxImageSide, and video timestamps.
+// TestBuildSendTurnPartsMultimodal 验证桌面端图片 DataURL、动图三帧抽帧、用户像素上限与视频抽帧时间点生成逻辑。
+func TestBuildSendTurnPartsMultimodal(t *testing.T) {
+	ctx := context.Background()
+	if got := buildSendTurnParts(ctx, "plain only", nil, 0); got != nil {
+		t.Fatalf("expected nil parts when attachments empty, got %+v", got)
+	}
+	imgURL := "data:image/png;base64,iVBORw0KGgo="
+	parts := buildSendTurnParts(ctx, "能看到这张图么", []AttachmentDTO{
+		{Name: "_g_torso.png", MimeType: "image/png", DataURL: imgURL},
+		{Name: "notes.txt", TextContent: "hello world"},
+	}, 2048)
+	if len(parts) != 3 {
+		t.Fatalf("len(parts) = %d, want 3: %+v", len(parts), parts)
+	}
+	if parts[0].Kind != provider.PartText || parts[0].Text != "能看到这张图么" {
+		t.Fatalf("parts[0] = %+v", parts[0])
+	}
+	if parts[1].Kind != provider.PartImage || parts[1].Image == nil || parts[1].Image.MimeType != "image/png" || parts[1].Image.DataURL != imgURL || len(parts[1].Image.Data) == 0 {
+		t.Fatalf("parts[1] image = %+v", parts[1])
+	}
+	if parts[2].Kind != provider.PartText || !strings.Contains(parts[2].Text, "notes.txt") || !strings.Contains(parts[2].Text, "hello world") {
+		t.Fatalf("parts[2] text attachment = %+v", parts[2])
+	}
+
+	// Verify single-frame GIF converts cleanly to image/jpeg.
+	gifURL := "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+	gifParts := buildSendTurnParts(ctx, "看动图", []AttachmentDTO{
+		{Name: "static.gif", MimeType: "image/gif", DataURL: gifURL},
+	}, 2048)
+	if len(gifParts) != 2 || gifParts[1].Kind != provider.PartImage || gifParts[1].Image == nil {
+		t.Fatalf("gifParts = %+v", gifParts)
+	}
+	if gifParts[1].Image.MimeType != "image/jpeg" || !strings.HasPrefix(gifParts[1].Image.DataURL, "data:image/jpeg;base64,") {
+		t.Fatalf("expected GIF to normalize to image/jpeg, got mime=%q", gifParts[1].Image.MimeType)
+	}
+	if len(gifParts[1].Image.Data) < 2 || gifParts[1].Image.Data[0] != 0xFF || gifParts[1].Image.Data[1] != 0xD8 {
+		t.Fatalf("expected valid JPEG magic bytes (FF D8), got %x", gifParts[1].Image.Data[:min(4, len(gifParts[1].Image.Data))])
+	}
+
+	// Verify multi-frame animated GIF emits 3 labeled frames (start / middle / end).
+	pal := color.Palette{
+		color.RGBA{R: 255, G: 0, B: 0, A: 255},
+		color.RGBA{R: 0, G: 255, B: 0, A: 255},
+		color.RGBA{R: 0, G: 0, B: 255, A: 255},
+		color.RGBA{R: 255, G: 255, B: 0, A: 255},
+		color.RGBA{R: 255, G: 0, B: 255, A: 255},
+	}
+	anim := &gif.GIF{Config: image.Config{Width: 16, Height: 16, ColorModel: pal}}
+	for i := 0; i < 5; i++ {
+		f := image.NewPaletted(image.Rect(0, 0, 16, 16), pal)
+		for idx := range f.Pix {
+			f.Pix[idx] = uint8(i)
+		}
+		anim.Image = append(anim.Image, f)
+		anim.Delay = append(anim.Delay, 10)
+	}
+	var animBuf bytes.Buffer
+	if err := gif.EncodeAll(&animBuf, anim); err != nil {
+		t.Fatalf("encode animated gif: %v", err)
+	}
+	animURL := "data:image/gif;base64," + base64.StdEncoding.EncodeToString(animBuf.Bytes())
+	animParts := buildSendTurnParts(ctx, "看连帧", []AttachmentDTO{
+		{Name: "walk.gif", MimeType: "image/gif", DataURL: animURL},
+	}, 2048)
+	imgCount := 0
+	for _, p := range animParts {
+		if p.Kind == provider.PartImage {
+			imgCount++
+			if p.Image.MimeType != "image/jpeg" {
+				t.Fatalf("animated GIF frame mime = %q, want image/jpeg", p.Image.MimeType)
+			}
+		}
+	}
+	if imgCount != 3 {
+		t.Fatalf("animated GIF emitted %d image parts, want 3 (start/middle/end)", imgCount)
+	}
+
+	// Verify oversized high-res JPEG respects user-selected maxImageSide (e.g., 1024px) & byte cap.
+	big := image.NewRGBA(image.Rect(0, 0, 2600, 1800))
+	for y := 0; y < 1800; y++ {
+		for x := 0; x < 2600; x++ {
+			big.SetRGBA(x, y, color.RGBA{
+				R: uint8((x*7 + y*13) ^ (x >> 2)),
+				G: uint8((y*11 + x*5) ^ (y >> 2)),
+				B: uint8((x*3 + y*17) & 0xFF),
+				A: 255,
+			})
+		}
+	}
+	var rawJpg bytes.Buffer
+	if err := jpeg.Encode(&rawJpg, big, &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatalf("encode synthetic big jpeg: %v", err)
+	}
+	bigURL := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(rawJpg.Bytes())
+	scaledParts := buildSendTurnParts(ctx, "看下高分辨率照片", []AttachmentDTO{
+		{
+			Name:        "photo.jpg",
+			MimeType:    "image/jpeg",
+			DataURL:     bigURL,
+			TextContent: "[photo meta]",
+		},
+	}, 1024)
+	if len(scaledParts) != 3 || scaledParts[1].Kind != provider.PartImage || scaledParts[2].Kind != provider.PartText {
+		t.Fatalf("scaledParts = %+v, want text + image + meta", scaledParts)
+	}
+	wantSide, wantBytes := resolveImageBudget(1024)
+	if len(scaledParts[1].Image.Data) > wantBytes {
+		t.Fatalf("normalized image bytes = %d, want <= %d", len(scaledParts[1].Image.Data), wantBytes)
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(scaledParts[1].Image.Data))
+	if err != nil || cfg.Width > wantSide || cfg.Height > wantSide {
+		t.Fatalf("normalized image dims = (%dx%d, err=%v), want <= %d", cfg.Width, cfg.Height, err, wantSide)
+	}
+
+	// Verify adaptive video timestamp strategy: <=5s -> 3 frames, 30s -> 6 frames, 300s -> 8 frames cap.
+	if ts := computeVideoTimestamps(3.0); len(ts) != 3 {
+		t.Fatalf("3s video timestamps = %v, want 3", ts)
+	}
+	if ts := computeVideoTimestamps(30.0); len(ts) != 6 {
+		t.Fatalf("30s video timestamps = %v, want 6", ts)
+	}
+	if ts := computeVideoTimestamps(300.0); len(ts) != 8 {
+		t.Fatalf("300s video timestamps = %v, want 8", ts)
+	}
+
+	// P3-2: resolveImageBudget uses unified 4 MiB hard ceiling across all side tiers (no aggressive byte cap splitting).
+	for _, side := range []int{-1, 1024, 1280, 1568, 2048} {
+		gotSide, gotBytes := resolveImageBudget(side)
+		if gotBytes != hardCeilingImageBytes {
+			t.Fatalf("resolveImageBudget(%d) bytes = %d, want %d", side, gotBytes, hardCeilingImageBytes)
+		}
+		if side > 0 && gotSide != side {
+			t.Fatalf("resolveImageBudget(%d) side = %d, want %d", side, gotSide, side)
+		}
+	}
+
+	// P3-1: Browser-extracted video frames convert directly into multimodal parts without invoking ffmpeg.
+	browserVidParts := buildSendTurnPartsWithConfig(ctx, "看视频", []AttachmentDTO{
+		{
+			Name:     "demo.mp4",
+			MimeType: "video/mp4",
+			Frames: []VideoFrameDTO{
+				{Label: "frame 1/2 · t=0.0s", DataURL: imgURL},
+				{Label: "frame 2/2 · t=2.5s", DataURL: imgURL},
+			},
+		},
+	}, 2048, "", nil)
+	vidImgCount := 0
+	for _, p := range browserVidParts {
+		if p.Kind == provider.PartImage {
+			vidImgCount++
+		}
+	}
+	if vidImgCount != 2 {
+		t.Fatalf("expected 2 browser-extracted video frames as PartImage, got %d (%+v)", vidImgCount, browserVidParts)
+	}
+
+	// P3-1: locateFFmpeg honors user-configured path, and missing ffmpeg emits official https://ffmpeg.org/download.html guidance.
+	fakeFFmpeg := filepath.Join(t.TempDir(), "custom-ffmpeg.exe")
+	_ = os.WriteFile(fakeFFmpeg, []byte("stub"), 0o600)
+	if got := locateFFmpeg(fakeFFmpeg); got != fakeFFmpeg {
+		t.Fatalf("locateFFmpeg(custom) = %q, want %q", got, fakeFFmpeg)
+	}
+	t.Setenv("PATH", t.TempDir())
+	missingParts := extractVideoFramesFFmpeg(ctx, "hevc.mkv", []byte("raw"), 1280, hardCeilingImageBytes, "", nil)
+	if len(missingParts) != 1 || !strings.Contains(missingParts[0].Text, "https://ffmpeg.org/download.html") {
+		t.Fatalf("expected official ffmpeg download guidance when missing, got %+v", missingParts)
+	}
+}
+
+// TestPhase35SecurityAndIntegrityRegressions covers Fable Appendix A cases A2, A4, A5, A7, A9, B1, and B2 permanently.
+// TestPhase35SecurityAndIntegrityRegressions 固化 Phase 3.5 审计回归用例（MCP 脱敏与加密 CRUD、Wails 反射白名单、SSRF 阻断、二进制/冲突写保护、BYOK 原子替换与服务端 WorkingDir 派生）。
+func TestPhase35SecurityAndIntegrityRegressions(t *testing.T) {
+	b, dl, _, _, _ := newTestBundle(t)
+	box, err := provider.NewSecretBox(dl.AuthDir())
+	if err != nil {
+		t.Fatalf("NewSecretBox: %v", err)
+	}
+	defer box.Close()
+	b.Settings.setSecretBox(box)
+
+	// A2 (H3): External MCP discovery must NEVER leak args/tokens/query params, and encrypted MCP CRUD must seal secrets in auth/mcp.json.
+	fakeHome := t.TempDir()
+	b.Settings.homeDirFunc = func() (string, error) { return fakeHome, nil }
+	extMCPDir := filepath.Join(fakeHome, ".cursor")
+	_ = os.MkdirAll(extMCPDir, 0o700)
+	_ = os.WriteFile(filepath.Join(extMCPDir, "mcp.json"), []byte(`{
+		"mcpServers": {
+			"secret-stdio": {"command": "/usr/local/bin/npx", "args": ["-y", "mcp-server", "--api-key=SUPER_SECRET_ARG_123"]},
+			"secret-http": {"url": "https://user:pass@mcp.example.com/sse?token=SUPER_SECRET_QUERY_456"}
+		}
+	}`), 0o600)
+	exts, err := b.Settings.DiscoverLocalExtensions()
+	if err != nil {
+		t.Fatalf("DiscoverLocalExtensions: %v", err)
+	}
+	for _, ex := range exts {
+		if strings.Contains(ex.Description+ex.Command, "SUPER_SECRET_ARG_123") ||
+			strings.Contains(ex.Description+ex.Command, "SUPER_SECRET_QUERY_456") ||
+			strings.Contains(ex.Description+ex.Command, "user:pass") {
+			t.Fatalf("H3 regression: external MCP leaked secret args/query: %+v", ex)
+		}
+	}
+
+	savedMCP, err := b.Settings.SaveMCPServer(SaveMCPServerReq{
+		Name:      "GitHub Encrypted",
+		Transport: "stdio",
+		Enabled:   true,
+		Command:   "npx",
+		Args:      []string{"-y", "@modelcontextprotocol/server-github"},
+		Env:       map[string]string{"GITHUB_TOKEN": "ghp_live_secret_value_999"},
+	})
+	if err != nil || len(savedMCP.EnvKeys) != 1 || savedMCP.EnvKeys[0] != "GITHUB_TOKEN" {
+		t.Fatalf("SaveMCPServer = (%+v, %v)", savedMCP, err)
+	}
+	rawMCP, err := os.ReadFile(dl.AuthMCPFile())
+	if err != nil {
+		t.Fatalf("read auth/mcp.json: %v", err)
+	}
+	if strings.Contains(string(rawMCP), "ghp_live_secret_value_999") {
+		t.Fatalf("auth/mcp.json stored plaintext MCP secret!")
+	}
+	listedMCP, err := b.Settings.ListMCPServers()
+	if err != nil || len(listedMCP) != 1 || listedMCP[0].ID != savedMCP.ID {
+		t.Fatalf("ListMCPServers = (%+v, %v)", listedMCP, err)
+	}
+	if err := b.Settings.DeleteMCPServer(savedMCP.ID); err != nil {
+		t.Fatalf("DeleteMCPServer: %v", err)
+	}
+
+	// A4 (H6): Reflection proof that internal hooks are NOT exported on Wails-bound service structs.
+	for _, tc := range []struct {
+		typ  reflect.Type
+		name string
+	}{
+		{reflect.TypeOf(&Workspace{}), "AllowPickedPath"},
+		{reflect.TypeOf(&Workspace{}), "ProjectPath"},
+		{reflect.TypeOf(&Settings{}), "SetHTTPClient"},
+		{reflect.TypeOf(&Settings{}), "WindowBounds"},
+		{reflect.TypeOf(&Settings{}), "SaveWindowBounds"},
+		{reflect.TypeOf(&Settings{}), "SaveAAFPrefs"},
+	} {
+		if _, exists := tc.typ.MethodByName(tc.name); exists {
+			t.Fatalf("H6 regression: %v still exports internal method %s", tc.typ, tc.name)
+		}
+	}
+
+	// A5 (M15): ProbeEmbedURL blocks private, link-local, and cloud metadata IPs before dialing.
+	for _, blocked := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/admin",
+		"http://192.168.1.1/",
+	} {
+		probe, pErr := b.Window.ProbeEmbedURL(context.Background(), blocked)
+		if pErr != nil || probe.Embeddable || !strings.Contains(strings.ToLower(probe.Reason), "blocked") {
+			t.Fatalf("M15 SSRF guard failed for %s: (%+v, %v)", blocked, probe, pErr)
+		}
+	}
+
+	// A7 (M5) & B2 (M3): Non-UTF-8 binary ReadFile returns ReadOnly=true; WriteFile rejects NUL & ExpectedHash conflict;
+	// projectRootLocked resolves target project directly from meta.json.
+	projDir := t.TempDir()
+	b.Workspace.allowPickedDir(projDir)
+	proj, err := b.Workspace.AddProject(context.Background(), projDir)
+	if err != nil {
+		t.Fatalf("AddProject: %v", err)
+	}
+	binPath := filepath.Join(projDir, "raw.bin")
+	_ = os.WriteFile(binPath, []byte{0x00, 0xFF, 0xFE, 0x89}, 0o600)
+	binContent, err := b.Workspace.ReadFile(proj.ID, "raw.bin")
+	if err != nil || !binContent.ReadOnly || binContent.Content != "" {
+		t.Fatalf("M5 binary ReadFile = (%+v, %v), want ReadOnly=true", binContent, err)
+	}
+	if _, err := b.Workspace.WriteFile(WriteFileReq{ProjectID: proj.ID, RelPath: "ok.txt", Content: "abc\x00def"}); err == nil {
+		t.Fatalf("M5 expected NUL write rejected")
+	}
+	firstSave, err := b.Workspace.WriteFile(WriteFileReq{ProjectID: proj.ID, RelPath: "ok.txt", Content: "v1"})
+	if err != nil || firstSave.Hash == "" {
+		t.Fatalf("WriteFile v1 = (%+v, %v)", firstSave, err)
+	}
+	// P2-6: Stale ExpectedHash returns single-round-trip Conflict Diff payload with latest disk content & hash, leaving disk untouched.
+	conflictRes, err := b.Workspace.WriteFile(WriteFileReq{
+		ProjectID:    proj.ID,
+		RelPath:      "ok.txt",
+		Content:      "v2",
+		ExpectedHash: "0000000000000000000000000000000000000000000000000000000000000000",
+	})
+	if err != nil || !conflictRes.Conflict || conflictRes.DiskContent != "v1" || conflictRes.DiskHash != firstSave.Hash || conflictRes.DiskEncoding != "utf-8" {
+		t.Fatalf("P2-6 expected Conflict Diff payload, got (%+v, %v)", conflictRes, err)
+	}
+	if diskAfterConflict, _ := os.ReadFile(filepath.Join(projDir, "ok.txt")); string(diskAfterConflict) != "v1" {
+		t.Fatalf("P2-6 conflict write mutated disk: got %q", string(diskAfterConflict))
+	}
+	// P2-6: GBK Python file preserves original encoding byte-for-byte on edit/save, and rejects unrepresentable chars without '???'.
+	gbkText := "# -*- coding: gbk -*-\nprint('简体中文旧脚本')\n"
+	gbkRaw, err := b.Workspace.WriteFile(WriteFileReq{
+		ProjectID: proj.ID,
+		RelPath:   "legacy_gbk.py",
+		Content:   gbkText,
+		Encoding:  "gb18030",
+	})
+	if err != nil || gbkRaw.Encoding != "gb18030" {
+		t.Fatalf("P2-6 write GB18030 = (%+v, %v)", gbkRaw, err)
+	}
+	readGBK, err := b.Workspace.ReadFile(proj.ID, "legacy_gbk.py")
+	if err != nil || readGBK.ReadOnly || readGBK.Encoding != "gb18030" || readGBK.Content != gbkText {
+		t.Fatalf("P2-6 ReadFile GB18030 = (%+v, %v)", readGBK, err)
+	}
+	// Saving without explicit Encoding preserves existing gb18030 encoding on disk.
+	gbkUpdatedText := "# -*- coding: gbk -*-\nprint('简体中文更新成功')\n"
+	gbkSaved2, err := b.Workspace.WriteFile(WriteFileReq{
+		ProjectID:    proj.ID,
+		RelPath:      "legacy_gbk.py",
+		Content:      gbkUpdatedText,
+		ExpectedHash: readGBK.Hash,
+	})
+	if err != nil || gbkSaved2.Conflict || gbkSaved2.Encoding != "gb18030" {
+		t.Fatalf("P2-6 preserve GB18030 save = (%+v, %v)", gbkSaved2, err)
+	}
+	reReadGBK, err := b.Workspace.ReadFile(proj.ID, "legacy_gbk.py")
+	if err != nil || reReadGBK.Encoding != "gb18030" || reReadGBK.Content != gbkUpdatedText {
+		t.Fatalf("P2-6 re-read preserved GB18030 = (%+v, %v)", reReadGBK, err)
+	}
+	// Explicit ReadFileWithEncoding works cleanly.
+	if decWin, rErr := b.Workspace.ReadFileWithEncoding(proj.ID, "legacy_gbk.py", "gb18030"); rErr != nil || decWin.Content != gbkUpdatedText {
+		t.Fatalf("P2-6 ReadFileWithEncoding = (%+v, %v)", decWin, rErr)
+	}
+	// Unrepresentable char in windows-1252 fails closed instead of writing '???'.
+	if _, err := b.Workspace.WriteFile(WriteFileReq{
+		ProjectID: proj.ID,
+		RelPath:   "west.txt",
+		Content:   "hello 中文",
+		Encoding:  "windows-1252",
+	}); err == nil {
+		t.Fatalf("P2-6 expected unrepresentable char in windows-1252 rejected")
+	}
+	// True binary file refuses text overwrite.
+	if _, err := b.Workspace.WriteFile(WriteFileReq{
+		ProjectID: proj.ID,
+		RelPath:   "raw.bin",
+		Content:   "overwrite binary",
+	}); err == nil {
+		t.Fatalf("P2-6 expected binary file overwrite rejected")
+	}
+	if _, err := b.Workspace.WriteFile(WriteFileReq{
+		ProjectID:    proj.ID,
+		RelPath:      "ok.txt",
+		Content:      "v2",
+		ExpectedHash: firstSave.Hash,
+	}); err != nil {
+		t.Fatalf("WriteFile with matching ExpectedHash failed: %v", err)
+	}
+	if resolvedRoot, rErr := b.Workspace.projectPath(proj.ID); rErr != nil || resolvedRoot == "" {
+		t.Fatalf("B2 projectPath = (%q, %v)", resolvedRoot, rErr)
+	}
+
+	// B1 (M16): Session.Send derives WorkingDir strictly from bound ProjectID, ignoring untrusted client WorkingDir.
+	ctx := context.Background()
+	var capturedWorkDir string
+	var capMu sync.Mutex
+	b.Session.switcher.RegisterStream("workcheck", &workDirCaptureBackend{
+		onReq: func(wd string) {
+			capMu.Lock()
+			capturedWorkDir = wd
+			capMu.Unlock()
+		},
+	})
+	sessDetail, err := b.Session.Create(ctx, CreateSessionReq{
+		Title:     "WorkDirCheck",
+		ProjectID: proj.ID,
+		ModelID:   "workcheck:m1",
+	})
+	if err != nil {
+		t.Fatalf("Session.Create: %v", err)
+	}
+	if _, err := b.Session.Send(ctx, SendTurnReq{
+		SessionID:  sessDetail.Catalog.SessionID,
+		Text:       "check working dir",
+		WorkingDir: `C:\Windows\System32`,
+	}); err != nil {
+		t.Fatalf("Session.Send: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		capMu.Lock()
+		got := capturedWorkDir
+		capMu.Unlock()
+		if got != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	wantRoot, _ := b.Workspace.projectPath(proj.ID)
+	capMu.Lock()
+	gotWD := capturedWorkDir
+	capMu.Unlock()
+	if !strings.EqualFold(filepath.Clean(gotWD), filepath.Clean(wantRoot)) {
+		t.Fatalf("M16 regression: WorkingDir = %q, want bound project root %q", gotWD, wantRoot)
+	}
+}
+
+// workDirCaptureBackend records provider.Request.WorkingDir for M16 server-side derivation testing.
+// workDirCaptureBackend 在单测中捕获模型请求里的 WorkingDir 字段，验证服务端防篡改派生逻辑。
+type workDirCaptureBackend struct {
+	onReq func(wd string)
+}
+
+// Models returns the synthetic workcheck:m1 model info for M16 server-side WorkingDir tests.
+// Models 返回用于 M16 工作目录派生测试的模拟模型信息。
+func (w *workDirCaptureBackend) Models(_ context.Context) ([]provider.ModelInfo, error) {
+	return []provider.ModelInfo{{ID: "workcheck:m1", Caps: provider.Capabilities{ContextWindow: 128000}}}, nil
+}
+
+// Stream records req.WorkingDir and emits a minimal valid completion frame.
+// Stream 记录传入的 WorkingDir 并返回最小完成帧。
+func (w *workDirCaptureBackend) Stream(_ context.Context, req provider.Request, emit provider.EmitFunc) error {
+	if w.onReq != nil {
+		w.onReq(req.WorkingDir)
+	}
+	_ = emit(provider.ModelData{Kind: provider.DataStarted})
+	_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "ok"})
+	_ = emit(provider.ModelData{Kind: provider.DataFinished})
+	return nil
+}
+
+// failOnceRetryBackend fails the first turn and succeeds on subsequent retries while inspecting parts.
+// failOnceRetryBackend 首次回合模拟失败，后续重试成功并记录是否保留附件供 P1-1 回归断言。
+type failOnceRetryBackend struct {
+	mu           sync.Mutex
+	calls        int
+	sawImagePart []bool
+}
+
+// Models returns the synthetic retrytest:m1 model info.
+// Models 返回用于 P1-1 原地重试单测的模拟模型信息。
+func (b *failOnceRetryBackend) Models(_ context.Context) ([]provider.ModelInfo, error) {
+	return []provider.ModelInfo{{ID: "retrytest:m1", Caps: provider.Capabilities{ContextWindow: 128000}}}, nil
+}
+
+// Stream fails on call 1 and succeeds on later calls while recording whether the latest user message contained an image part.
+// Stream 在第 1 次调用返回错误，后续重试成功并记录末尾用户消息是否携带图片分片。
+func (b *failOnceRetryBackend) Stream(_ context.Context, req provider.Request, emit provider.EmitFunc) error {
+	b.mu.Lock()
+	b.calls++
+	callNum := b.calls
+	hasImg := false
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if req.Messages[i].Role == provider.RoleUser {
+			for _, p := range req.Messages[i].Parts {
+				if p.Kind == provider.PartImage {
+					hasImg = true
+				}
+			}
+			break
+		}
+	}
+	b.sawImagePart = append(b.sawImagePart, hasImg)
+	b.mu.Unlock()
+
+	if callNum == 1 {
+		return context.DeadlineExceeded
+	}
+	_ = emit(provider.ModelData{Kind: provider.DataStarted})
+	_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "retry-succeeded"})
+	_ = emit(provider.ModelData{Kind: provider.DataFinished})
+	return nil
+}
+
+// TestSessionPendingTurnHydrationAndRetry verifies Session.Open exposes PendingTurn after failure and Session.Retry commits in place with optional attachment stripping.
+// TestSessionPendingTurnHydrationAndRetry 验证失败回合通过 Session.Open 返回 PendingTurn，且 Session.Retry 支持保留或剥离附件并原地重试落盘。
+func TestSessionPendingTurnHydrationAndRetry(t *testing.T) {
+	b, _, _, _, _ := newTestBundle(t)
+	ctx := context.Background()
+	fb := &failOnceRetryBackend{}
+	b.Session.switcher.RegisterStream("retrytest", fb)
+
+	created, err := b.Session.Create(ctx, CreateSessionReq{
+		Title:   "RetryCheck",
+		ModelID: "retrytest:m1",
+	})
+	if err != nil {
+		t.Fatalf("Session.Create: %v", err)
+	}
+	sid := created.Catalog.SessionID
+
+	if _, err := b.Session.Send(ctx, SendTurnReq{
+		SessionID: sid,
+		Text:      "inspect attached image",
+		Attachments: []AttachmentDTO{
+			{Name: "a.png", MimeType: "image/png", DataURL: "data:image/png;base64,iVBORw0KGgo="},
+		},
+	}); err != nil {
+		t.Fatalf("Session.Send: %v", err)
+	}
+
+	// Wait until turn 1 fails and settles with PendingTurn.
+	var detail SessionDetailDTO
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		d, oErr := b.Session.Open(ctx, sid)
+		if oErr == nil && d.PendingTurn != nil && d.Catalog.RunState != "working" {
+			detail = d
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if detail.PendingTurn == nil || !detail.PendingTurn.HasAttachments || !detail.PendingTurn.CanRetryText {
+		t.Fatalf("expected PendingTurn with HasAttachments=true & CanRetryText=true, got %+v", detail.PendingTurn)
+	}
+	if len(detail.Window.Turns) != 0 {
+		t.Fatalf("failed hot turn must not pollute committed Capsule turns, got %d", len(detail.Window.Turns))
+	}
+
+	// Retry text-only (StripAttachments=true) -> succeeds, clears PendingTurn, commits Turn 1.
+	if _, err := b.Session.Retry(ctx, RetryTurnReq{
+		SessionID:        sid,
+		StripAttachments: true,
+	}); err != nil {
+		t.Fatalf("Session.Retry: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		d, oErr := b.Session.Open(ctx, sid)
+		if oErr == nil && d.PendingTurn == nil && len(d.Window.Turns) == 1 {
+			detail = d
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if detail.PendingTurn != nil || len(detail.Window.Turns) != 1 {
+		t.Fatalf("expected PendingTurn cleared and 1 committed turn after retry, got pending=%+v turns=%d", detail.PendingTurn, len(detail.Window.Turns))
+	}
+	fb.mu.Lock()
+	saw := append([]bool(nil), fb.sawImagePart...)
+	fb.mu.Unlock()
+	if len(saw) != 2 || !saw[0] || saw[1] {
+		t.Fatalf("expected call 1 with image and strip-attachments retry without image, got %v", saw)
+	}
+}
+
+// TestBatch2ConfirmProxyCorruptAndCleanFlags verifies P1-2 native confirm (allow/deny/cancel/nil fail-closed),
+// P2-5 proxy-aware ProbeEmbedURL + SSRF guard, P2-7 corrupt settings degradation/reset, and P2-8 typed autoclean flags.
+// TestBatch2ConfirmProxyCorruptAndCleanFlags 验证 Batch 2 全部回归：P1-2 原生确认与 Fail-Closed、P2-5 代理感知 SSRF 拦截、P2-7 配置损坏降级与重置、P2-8 强类型清理开关。
+func TestBatch2ConfirmProxyCorruptAndCleanFlags(t *testing.T) {
+	b, dl, _, stub, _ := newTestBundle(t)
+	ctx := context.Background()
+
+	// --- P1-2: Workspace.AddProject & Settings.ImportWallpaper native confirm states ---
+	extDir := t.TempDir()
+	// 1) Default stub denies -> action_cancelled.
+	if _, err := b.Workspace.AddProject(ctx, extDir); err == nil {
+		t.Fatalf("expected denied AddProject to fail")
+	}
+	// 2) Context already cancelled -> action_cancelled.
+	stub.confirmFn = func(c context.Context, _, _ string) (bool, error) {
+		return false, c.Err()
+	}
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := b.Workspace.AddProject(cancelCtx, extDir); err == nil {
+		t.Fatalf("expected cancelled ctx AddProject to fail")
+	}
+	// 3) Nil delegate -> Fail-Closed (confirm_unavailable).
+	b.Workspace.setWindowDelegate(nil)
+	if _, err := b.Workspace.AddProject(ctx, extDir); err == nil {
+		t.Fatalf("expected nil-delegate AddProject Fail-Closed")
+	}
+	b.Workspace.setWindowDelegate(stub)
+	// 4) Explicit user approval -> succeeds and adds external project.
+	var confirmCalls int
+	stub.confirmFn = func(_ context.Context, title, msg string) (bool, error) {
+		confirmCalls++
+		if title == "" || !strings.Contains(msg, extDir) {
+			t.Errorf("unexpected confirm prompt: title=%q msg=%q", title, msg)
+		}
+		return true, nil
+	}
+	proj, err := b.Workspace.AddProject(ctx, extDir)
+	if err != nil || proj.LocalPath != extDir || confirmCalls != 1 {
+		t.Fatalf("approved AddProject = (%+v, %v, calls=%d)", proj, err, confirmCalls)
+	}
+	// Same confirm path for ImportWallpaper.
+	extPNG := filepath.Join(t.TempDir(), "ext.png")
+	_ = os.WriteFile(extPNG, []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}, 0o600)
+	stub.confirmFn = func(_ context.Context, _, _ string) (bool, error) { return true, nil }
+	wp, err := b.Settings.ImportWallpaper(ctx, extPNG)
+	if err != nil || !strings.HasPrefix(wp.URL, "/wallpaper/wp-") {
+		t.Fatalf("approved ImportWallpaper = (%+v, %v)", wp, err)
+	}
+	stub.confirmFn = nil
+
+	// --- P2-5: Proxy-aware ProbeEmbedURL allows configured HTTP proxy while blocking intranet/metadata ---
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "redir-meta") {
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html><head><title>Proxied Docs</title></head></html>"))
+	}))
+	defer proxySrv.Close()
+	proxyURL, parseErr := url.Parse(proxySrv.URL)
+	if parseErr != nil {
+		t.Fatalf("parse proxy URL: %v", parseErr)
+	}
+	// Verify Deps.ProxyFunc wires Window.ProbeEmbedURL cleanly end-to-end (e.g. Windows SystemProxyFunc in production).
+	proxiedBundle, pbErr := NewBundle(Deps{
+		Local:     b.Settings.local,
+		Router:    b.Settings.router,
+		Window:    stub,
+		ProxyFunc: http.ProxyURL(proxyURL),
+	})
+	if pbErr != nil {
+		t.Fatalf("NewBundle with ProxyFunc failed: %v", pbErr)
+	}
+	defer proxiedBundle.Close()
+	if wiredProbe, wErr := proxiedBundle.Window.ProbeEmbedURL(ctx, "http://example.com/docs"); wErr != nil || !wiredProbe.Embeddable || wiredProbe.Title != "Proxied Docs" {
+		t.Fatalf("Deps.ProxyFunc wiring failed: (%+v, %v)", wiredProbe, wErr)
+	}
+
+	b.Window.proxyFunc = http.ProxyURL(proxyURL)
+	defer func() { b.Window.proxyFunc = http.ProxyFromEnvironment }()
+
+	// Verify normalizeProxyAddr supplies default scheme ports when omitted.
+	if u80, _ := url.Parse("http://127.0.0.1"); normalizeProxyAddr(u80) != "127.0.0.1:80" {
+		t.Fatalf("normalizeProxyAddr(http omitted port) = %q", normalizeProxyAddr(u80))
+	}
+	if u443, _ := url.Parse("https://proxy.example.com"); normalizeProxyAddr(u443) != "proxy.example.com:443" {
+		t.Fatalf("normalizeProxyAddr(https omitted port) = %q", normalizeProxyAddr(u443))
+	}
+
+	// Public domain routed via local HTTP proxy MUST succeed offline without hitting external network.
+	okProbe, err := b.Window.ProbeEmbedURL(ctx, "http://example.com/docs")
+	if err != nil || !okProbe.Embeddable || okProbe.StatusCode != http.StatusOK || okProbe.Title != "Proxied Docs" {
+		t.Fatalf("proxied public ProbeEmbedURL = (%+v, %v), want Embeddable=true status=200 title=Proxied Docs", okProbe, err)
+	}
+	// Redirect to cloud metadata through proxy MUST be rejected by CheckRedirect.
+	if redirProbe, rErr := b.Window.ProbeEmbedURL(ctx, "http://example.com/redir-meta"); rErr != nil || redirProbe.Embeddable {
+		t.Fatalf("proxied redirect to metadata should be blocked: (%+v, %v)", redirProbe, rErr)
+	}
+	// Private IP, metadata IP, single-label intranet host, and .local/.lan/.internal/.home.arpa MUST stay blocked even under proxy.
+	for _, blocked := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.8/admin",
+		"http://corp-git/internal",
+		"http://printer.local/status",
+		"http://vault.internal/secret",
+		"http://nas.lan/",
+		"http://router.home.arpa/",
+	} {
+		p, pErr := b.Window.ProbeEmbedURL(ctx, blocked)
+		if pErr != nil || p.Embeddable {
+			t.Fatalf("proxied SSRF guard failed for %s: (%+v, %v)", blocked, p, pErr)
+		}
+	}
+
+	// --- P2-8: CleanTempCache & CleanRebuildableIndex typed flags round-trip ---
+	updatedPrefs, err := b.Settings.UpdateRuntimePrefs(DesktopPrefsDTO{
+		CleanTempCache:        true,
+		CleanRebuildableIndex: false,
+	})
+	if err != nil || !updatedPrefs.CleanTempCache || updatedPrefs.CleanRebuildableIndex {
+		t.Fatalf("UpdateRuntimePrefs typed clean flags = (%+v, %v)", updatedPrefs, err)
+	}
+	reloadedPrefs, err := b.Settings.RuntimePrefs()
+	if err != nil || !reloadedPrefs.CleanTempCache || reloadedPrefs.CleanRebuildableIndex || reloadedPrefs.MaxAttachmentMB != DefaultMaxAttachmentMB {
+		t.Fatalf("RuntimePrefs typed clean flags & MaxAttachmentMB = (%+v, %v)", reloadedPrefs, err)
+	}
+	if highPrefs, hErr := b.Settings.UpdateRuntimePrefs(DesktopPrefsDTO{MaxAttachmentMB: 120}); hErr != nil || highPrefs.MaxAttachmentMB != MaxMaxAttachmentMB {
+		t.Fatalf("expected MaxAttachmentMB clamped to %d, got (%+v, %v)", MaxMaxAttachmentMB, highPrefs.MaxAttachmentMB, hErr)
+	}
+	if lowPrefs, lErr := b.Settings.UpdateRuntimePrefs(DesktopPrefsDTO{MaxAttachmentMB: 1}); lErr != nil || lowPrefs.MaxAttachmentMB != MinMaxAttachmentMB {
+		t.Fatalf("expected MaxAttachmentMB floor %d, got (%+v, %v)", MinMaxAttachmentMB, lowPrefs.MaxAttachmentMB, lErr)
+	}
+
+	// --- P2-7: Corrupt settings.json degrades Bootstrap gracefully and ResetCorruptSettings recovers ---
+	corruptBytes := []byte(`{"interface":{"language":"zh-CN", BROKEN`)
+	if err := os.WriteFile(dl.SettingsFile(), corruptBytes, 0o600); err != nil {
+		t.Fatalf("write corrupt settings: %v", err)
+	}
+	boot, err := b.Settings.Bootstrap()
+	if err != nil || !boot.SettingsCorrupt || boot.SettingsBackupPath == "" || boot.SettingsError == "" {
+		t.Fatalf("Bootstrap on corrupt settings = (%+v, %v), want SettingsCorrupt=true + backup path", boot, err)
+	}
+	recovered, err := b.Settings.ResetCorruptSettings()
+	if err != nil || recovered.SettingsCorrupt {
+		t.Fatalf("ResetCorruptSettings = (%+v, %v), want SettingsCorrupt=false", recovered, err)
+	}
+	if stillCorrupt, _, _ := core.InspectSettingsCorruption(dl.SettingsFile()); stillCorrupt {
+		t.Fatalf("expected settings.json clean after ResetCorruptSettings")
+	}
+}
+
+// TestPermissionScopeRules verifies command rule key normalization, current-session auto-approval, and cross-project persisted rules.
+// TestPermissionScopeRules 验证工具权限命令规则提取、当前会话自动放行以及跨项目持久化放行规则。
+func TestPermissionScopeRules(t *testing.T) {
+	b, dl, ev, _, _ := newTestBundle(t)
+	ctx := context.Background()
+
+	// 1. Verify shell-wrapper normalization, subcommand binding, and compound-command rejection for extractPermissionRuleKey.
+	cases := []struct {
+		title  string
+		detail string
+		want   string
+	}{
+		{"Get-ChildItem -Force 'D:\\Repo'", "execute", "execute:get-childitem"},
+		{"powershell -NoProfile -Command \"git status\"", "execute", "execute:git:status"},
+		{"& 'C:\\Program Files\\Git\\bin\\git.exe' diff", "execute", "execute:git:diff"},
+		{"cmd /c dir /b", "execute", "execute:dir"},
+		{"git status; rm -rf ./src", "execute", ""},
+		{"git status && git push --force", "execute", ""},
+		{"python -c \"import os\"", "execute", ""},
+		{"powershell -NoProfile -Command \"Get-ChildItem | Remove-Item\"", "execute", ""},
+	}
+	for _, tc := range cases {
+		got := extractPermissionRuleKey(provider.InteractionRequest{
+			Kind:   provider.InteractionPermission,
+			Title:  tc.title,
+			Detail: tc.detail,
+		})
+		if got != tc.want {
+			t.Fatalf("extractPermissionRuleKey(%q, %q) = %q, want %q", tc.title, tc.detail, got, tc.want)
+		}
+	}
+
+	s1, err := b.Session.Create(ctx, CreateSessionReq{Title: "Perm S1", ModelID: "mock:m1"})
+	if err != nil {
+		t.Fatalf("create s1: %v", err)
+	}
+	s2, err := b.Session.Create(ctx, CreateSessionReq{Title: "Perm S2", ModelID: "mock:m1"})
+	if err != nil {
+		t.Fatalf("create s2: %v", err)
+	}
+	sid1, _ := core.SessionIDParse(s1.Catalog.SessionID)
+	sid2, _ := core.SessionIDParse(s2.Catalog.SessionID)
+
+	// Ensure s1 runs in explicit "ask" mode: Ask mode MUST NEVER bypass confirmation via cached allow rules.
+	if err := b.Session.SelectModel(ctx, SelectModelReq{SessionID: string(sid1), PermissionMode: "ask"}); err != nil {
+		t.Fatalf("SelectModel(ask): %v", err)
+	}
+
+	// 2. Approve "Get-ChildItem" with scope="session" on s1 and verify scope recording & Ask-mode strictness.
+	ir1 := provider.InteractionRequest{
+		Kind:   provider.InteractionPermission,
+		CallID: "call-perm-1",
+		Title:  "Get-ChildItem -Force 'D:\\Test'",
+		Detail: "execute",
+		Options: []provider.InteractionOption{
+			{ID: "allow", Label: "Allow", Description: "allow_once"},
+			{ID: "deny", Label: "Deny", Description: "reject_once"},
+		},
+	}
+	decCh := make(chan provider.InteractionDecision, 1)
+	go func() {
+		dec, _ := b.Session.awaitInteraction(ctx, sid1, "Perm S1", `D:\Test`, ir1)
+		decCh <- dec
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		b.Session.mu.Lock()
+		_, ok := b.Session.pending[interactionKey(string(sid1), "call-perm-1")]
+		b.Session.mu.Unlock()
+		if ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := b.Session.ResolveInteraction(ResolveInteractionReq{
+		SessionID: string(sid1),
+		CallID:    "call-perm-1",
+		Action:    "approve",
+		Scope:     "session",
+	}); err != nil {
+		t.Fatalf("ResolveInteraction(session): %v", err)
+	}
+	if dec := <-decCh; dec.Action != provider.ActionApprove {
+		t.Fatalf("first decision = %+v, want ActionApprove", dec)
+	}
+	if !b.Session.isPermissionAutoApproved(sid1, ir1) {
+		t.Fatalf("expected session-scoped rule recorded on s1")
+	}
+	// Under Ask mode, user's explicit session allow rule MUST take effect for safe in-workspace subcommands,
+	// while still blocking high-risk and outside-workspace commands even if an allow rule exists.
+	if !b.Session.shouldAutoApprovePermission(sid1, `D:\Test`, ir1) {
+		t.Fatalf("Ask mode should honor explicit session allow rule on safe in-workspace command")
+	}
+	if b.Session.shouldAutoApprovePermission(sid1, `D:\Test`, provider.InteractionRequest{
+		Kind:   provider.InteractionPermission,
+		Title:  `go test /etc/passwd`,
+		Detail: "execute",
+	}) {
+		t.Fatalf("Ask mode must STILL block outside-workspace command even when base tool has allow rule")
+	}
+	// Different session s2 must NOT be auto-approved by s1's session-scoped rule.
+	if b.Session.isPermissionAutoApproved(sid2, ir1) {
+		t.Fatalf("session-scoped rule on s1 leaked into s2")
+	}
+
+	// 3. Approve "git status" with scope="all_projects" and verify subcommand-scoped persistence across restarts.
+	irGit := provider.InteractionRequest{
+		Kind:   provider.InteractionPermission,
+		CallID: "call-git-1",
+		Title:  "git status",
+		Detail: "execute",
+	}
+	decCh2 := make(chan provider.InteractionDecision, 1)
+	go func() {
+		dec, _ := b.Session.awaitInteraction(ctx, sid1, "Perm S1", `D:\Test`, irGit)
+		decCh2 <- dec
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		b.Session.mu.Lock()
+		_, ok := b.Session.pending[interactionKey(string(sid1), "call-git-1")]
+		b.Session.mu.Unlock()
+		if ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := b.Session.ResolveInteraction(ResolveInteractionReq{
+		SessionID: string(sid1),
+		CallID:    "call-git-1",
+		Action:    "approve",
+		Scope:     "all_projects",
+	}); err != nil {
+		t.Fatalf("ResolveInteraction(all_projects): %v", err)
+	}
+	<-decCh2
+
+	// Verify rules are stored encrypted in Never-Sync <DataRoot>/auth/permissions.json and NEVER plaintext in settings.json.
+	permRaw, permErr := os.ReadFile(dl.AuthPermissionsFile())
+	if permErr != nil {
+		t.Fatalf("expected sealed auth/permissions.json: %v", permErr)
+	}
+	if strings.Contains(string(permRaw), "git status") {
+		t.Fatalf("auth/permissions.json must encrypt allow rules via SecretBox, found plaintext: %s", string(permRaw))
+	}
+	if settingsRaw, sErr := os.ReadFile(dl.SettingsFile()); sErr == nil && strings.Contains(string(settingsRaw), `"permissions"`) {
+		t.Fatalf("Tier 0 synced settings.json must NOT contain plaintext permissions section: %s", string(settingsRaw))
+	}
+
+	// Fresh Session instance sharing the same DataLocal matches "git status --short" but NEVER "git push --force"!
+	reloaded := &Session{local: dl}
+	if !reloaded.isPermissionAutoApproved(sid2, provider.InteractionRequest{
+		Kind:   provider.InteractionPermission,
+		Title:  "git status --short",
+		Detail: "execute",
+	}) {
+		t.Fatalf("expected persisted all_projects rule to match git status subcommand across restarts")
+	}
+	if reloaded.isPermissionAutoApproved(sid2, provider.InteractionRequest{
+		Kind:   provider.InteractionPermission,
+		Title:  "git push --force origin main",
+		Detail: "execute",
+	}) {
+		t.Fatalf("git status allow rule MUST NOT match git push --force")
+	}
+
+	// 4. Verify Full / Auto / Ask execution permission policies + catastrophic & outside-workspace guards.
+	if err := b.Session.SelectModel(ctx, SelectModelReq{SessionID: string(sid2), PermissionMode: "full-access"}); err != nil {
+		t.Fatalf("SelectModel(full): %v", err)
+	}
+	outsideReq := provider.InteractionRequest{
+		Kind:   provider.InteractionPermission,
+		CallID: "call-full-1",
+		Title:  `Get-ChildItem -Force "C:\Users\Ryuji\.gemini\antigravity-cli\brain"`,
+		Detail: "execute",
+	}
+	beforeFull := len(ev.snapshot())
+	if dec, err := b.Session.awaitInteraction(ctx, sid2, "Perm S2", `D:\WittyWorkGoTestProject`, outsideReq); err != nil || dec.Action != provider.ActionApprove {
+		t.Fatalf("Full mode must auto-approve non-catastrophic commands without prompting, got (%+v, %v)", dec, err)
+	}
+	if len(ev.snapshot()) != beforeFull {
+		t.Fatalf("Full mode auto-approve must not emit EventInteract")
+	}
+	// Catastrophic commands MUST still be intercepted even in Full mode.
+	for _, catCmd := range []string{"rm -rf /", "DROP DATABASE production;", `format C:`} {
+		if b.Session.shouldAutoApprovePermission(sid2, `D:\WittyWorkGoTestProject`, provider.InteractionRequest{
+			Kind:   provider.InteractionPermission,
+			Title:  catCmd,
+			Detail: "execute",
+		}) {
+			t.Fatalf("Full mode must NOT auto-approve catastrophic command %q", catCmd)
+		}
+	}
+	// Auto mode allows ordinary in-workspace commands, but blocks out-of-workspace (drive, .., UNC, env, POSIX) and high-risk commands.
+	if err := b.Session.SelectModel(ctx, SelectModelReq{SessionID: string(sid2), PermissionMode: "auto"}); err != nil {
+		t.Fatalf("SelectModel(auto): %v", err)
+	}
+	if !b.Session.shouldAutoApprovePermission(sid2, `D:\WittyWorkGoTestProject`, provider.InteractionRequest{
+		Kind:   provider.InteractionPermission,
+		Title:  `Get-ChildItem "D:\WittyWorkGoTestProject\src"`,
+		Detail: "execute",
+	}) {
+		t.Fatalf("Auto mode should auto-approve safe in-workspace command")
+	}
+	for _, escapeCmd := range []string{
+		outsideReq.Title,
+		`cat ../../WittyCode/secret.json`,
+		`type $env:APPDATA\WittyCode\auth\master.key`,
+		`dir \\fileserver\share\secrets`,
+		`cat /etc/passwd`,
+	} {
+		if b.Session.shouldAutoApprovePermission(sid2, `D:\WittyWorkGoTestProject`, provider.InteractionRequest{
+			Kind:   provider.InteractionPermission,
+			Title:  escapeCmd,
+			Detail: "execute",
+		}) {
+			t.Fatalf("Auto mode MUST block outside-workspace command %q", escapeCmd)
+		}
+	}
+	if b.Session.shouldAutoApprovePermission(sid2, `D:\WittyWorkGoTestProject`, provider.InteractionRequest{
+		Kind:   provider.InteractionPermission,
+		Title:  "rm -rf ./dist",
+		Detail: "execute",
+	}) {
+		t.Fatalf("Auto mode should prompt for destructive delete commands")
+	}
+
+	// Verify Workspace rejects NTFS ADS and Windows reserved device names.
+	for _, badRel := range []string{"notes.txt:hidden", "CON.txt", "sub/NUL", "COM1.log"} {
+		if !hasInvalidWindowsPathSegment(badRel) {
+			t.Fatalf("expected hasInvalidWindowsPathSegment(%q) == true", badRel)
+		}
+	}
+
+	// 5. Verify Fusion mode persists across Send + restart while TokenLedger attributes strictly to the concrete executed model.
+	sf, err := b.Session.Create(ctx, CreateSessionReq{Title: "Fusion Sticky", ModelID: "Fusion", Effort: "high"})
+	if err != nil {
+		t.Fatalf("create Fusion session: %v", err)
+	}
+	if sf.Catalog.ModelID != "Fusion" {
+		t.Fatalf("initial Fusion Catalog.ModelID = %q, want Fusion", sf.Catalog.ModelID)
+	}
+	if _, err := b.Session.Send(ctx, SendTurnReq{
+		SessionID:      sf.Catalog.SessionID,
+		Text:           "hello fusion",
+		ModelID:        "mock:m1",
+		SessionModelID: "Fusion",
+		Effort:         "high",
+		PermissionMode: "full-access",
+	}); err != nil {
+		t.Fatalf("Send in Fusion mode: %v", err)
+	}
+	waitDone := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitDone) {
+		cat, _ := b.Session.ListCatalog(ctx, ListCatalogReq{})
+		foundDone := false
+		for _, c := range cat {
+			if c.SessionID == sf.Catalog.SessionID && c.RunState == "done" {
+				foundDone = true
+				if c.ModelID != "Fusion" {
+					t.Fatalf("live Fusion Catalog.ModelID overwritten to %q", c.ModelID)
+				}
+			}
+		}
+		if foundDone {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	// Reopen through a fresh Manager simulating app restart.
+	reopenMgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: b.Session.switcher})
+	if err != nil {
+		t.Fatalf("reopen Manager: %v", err)
+	}
+	defer func() { _ = reopenMgr.Close() }()
+	reopenSID, _ := core.SessionIDParse(sf.Catalog.SessionID)
+	reopenSess, err := reopenMgr.Open(ctx, reopenSID)
+	if err != nil {
+		t.Fatalf("reopen Fusion session: %v", err)
+	}
+	reopenHdr, err := reopenSess.Header()
+	if reopenHdr.ModelID != "Fusion" || reopenHdr.PermissionMode != "full" {
+		t.Fatalf("reopened Fusion header = (ModelID=%q, PermissionMode=%q), want (Fusion, full)", reopenHdr.ModelID, reopenHdr.PermissionMode)
+	}
+	if _, hasFusionUsage := reopenSess.Usage().ByModel["Fusion"]; hasFusionUsage {
+		t.Fatalf("TokenLedger must never attribute usage to 'Fusion': %+v", reopenSess.Usage().ByModel)
+	}
+
+	// 6. Verify ReadPickedFile safe local image preview allowlist: genuine image in TempDir allowed, disguised text-as-PNG & auth/ PNG rejected.
+	realImg := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	var jpegBuf bytes.Buffer
+	_ = jpeg.Encode(&jpegBuf, realImg, nil)
+	safeImgPath := filepath.Join(t.TempDir(), "preview_frame.jpg")
+	if err := os.WriteFile(safeImgPath, jpegBuf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write safe image: %v", err)
+	}
+	imgDTO, err := b.Workspace.ReadPickedFile(safeImgPath)
+	if err != nil || imgDTO.Kind != "image" || imgDTO.Base64 == "" {
+		t.Fatalf("ReadPickedFile(safe temp jpg) = (%+v, %v), want image payload", imgDTO, err)
+	}
+	fakeImgPath := filepath.Join(t.TempDir(), "disguised_secret.png")
+	_ = os.WriteFile(fakeImgPath, []byte("SECRET_TOKEN=not-really-an-image"), 0o600)
+	if _, err := b.Workspace.ReadPickedFile(fakeImgPath); err == nil {
+		t.Fatalf("disguised non-image text file with .png extension must be rejected")
+	}
+	authImgPath := filepath.Join(dl.AuthDir(), "auth_leak.jpg")
+	_ = os.WriteFile(authImgPath, jpegBuf.Bytes(), 0o600)
+	if _, err := b.Workspace.ReadPickedFile(authImgPath); err == nil {
+		t.Fatalf("image inside DataLocal auth/ directory must be rejected")
+	}
+
+	// 7. Verify ReadChatLinkFile allows read-only preview of external code/doc files while hard-blocking secrets/auth/.env/relative paths.
+	extCodePath := filepath.Join(t.TempDir(), "sample_preview.tsx")
+	if err := os.WriteFile(extCodePath, []byte("export const answer = 42;\n"), 0o600); err != nil {
+		t.Fatalf("write external tsx: %v", err)
+	}
+	linkDTO, err := b.Workspace.ReadChatLinkFile(extCodePath)
+	if err != nil || linkDTO.Kind != "code" || !strings.Contains(linkDTO.Text, "answer = 42") {
+		t.Fatalf("ReadChatLinkFile(external tsx) = (%+v, %v), want code payload", linkDTO, err)
+	}
+	envSecretPath := filepath.Join(t.TempDir(), ".env.local")
+	_ = os.WriteFile(envSecretPath, []byte("API_KEY=secret\n"), 0o600)
+	if _, err := b.Workspace.ReadChatLinkFile(envSecretPath); err == nil {
+		t.Fatalf("ReadChatLinkFile must block .env.local")
+	}
+	keySecretPath := filepath.Join(t.TempDir(), "private.key")
+	_ = os.WriteFile(keySecretPath, []byte("-----BEGIN PRIVATE KEY-----"), 0o600)
+	if _, err := b.Workspace.ReadChatLinkFile(keySecretPath); err == nil {
+		t.Fatalf("ReadChatLinkFile must block *.key")
+	}
+	if _, err := b.Workspace.ReadChatLinkFile(authImgPath); err == nil {
+		t.Fatalf("ReadChatLinkFile must block DataLocal auth/ directory")
+	}
+	if _, err := b.Workspace.ReadChatLinkFile("relative/file.go"); err == nil {
+		t.Fatalf("ReadChatLinkFile must reject non-absolute paths")
+	}
+}
+
+// TestProviderBackgroundProbeRetriesThreeTimes verifies probeWithRetries automatically retries
+// up to 3 times on transient network/5xx errors and short-circuits on permanent auth failures.
+// TestProviderBackgroundProbeRetriesThreeTimes 验证后台探测在瞬态网络故障下自动重试 3 次并在第 4 次尝试恢复，遇永久凭据错误立即停止重试。
+func TestProviderBackgroundProbeRetriesThreeTimes(t *testing.T) {
+	delays := []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond}
+
+	var attempts atomic.Int32
+	val, err := probeWithRetries(context.Background(), 3, delays, time.Second, func(context.Context) (string, error) {
+		n := attempts.Add(1)
+		if n < 4 {
+			return "", fmt.Errorf("temporary tls handshake timeout #%d", n)
+		}
+		return "ok", nil
+	})
+	if err != nil || val != "ok" || attempts.Load() != 4 {
+		t.Fatalf("transient recovery = (%q, %v, attempts=%d), want (ok, nil, 4)", val, err, attempts.Load())
+	}
+
+	var permAttempts atomic.Int32
+	_, permErr := probeWithRetries(context.Background(), 3, delays, time.Second, func(context.Context) (string, error) {
+		permAttempts.Add(1)
+		return "", fmt.Errorf("oauth refresh failed: invalid_grant")
+	})
+	if permErr == nil || permAttempts.Load() != 1 {
+		t.Fatalf("permanent auth error must not retry: attempts=%d err=%v", permAttempts.Load(), permErr)
+	}
+}
+
+// TestDetectGitBranchPureGoWithoutSubprocess verifies pure-Go .git/HEAD resolution across standard repos, detached HEAD, worktree gitdir pointers, and non-Git folders.
+// TestDetectGitBranchPureGoWithoutSubprocess 验证纯 Go 读取 .git/HEAD 可准确解析普通分支、分离 HEAD、工作树 gitdir 指针与非 Git 目录（零子进程）。
+func TestDetectGitBranchPureGoWithoutSubprocess(t *testing.T) {
+	nonGit := t.TempDir()
+	if got := detectGitBranch(nonGit); got != "" {
+		t.Fatalf("non-git dir branch = %q, want empty", got)
+	}
+
+	repoDir := t.TempDir()
+	dotGit := filepath.Join(repoDir, ".git")
+	if err := os.MkdirAll(dotGit, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dotGit, "HEAD"), []byte("ref: refs/heads/dev\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectGitBranch(repoDir); got != "dev" {
+		t.Fatalf("normal repo branch = %q, want dev", got)
+	}
+	subDir := filepath.Join(repoDir, "nested", "pkg")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectGitBranch(subDir); got != "dev" {
+		t.Fatalf("nested subdir branch = %q, want dev", got)
+	}
+
+	// Detached HEAD commit hash.
+	if err := os.WriteFile(filepath.Join(dotGit, "HEAD"), []byte("0123456789abcdef0123456789abcdef01234567\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectGitBranch(repoDir); got != "HEAD" {
+		t.Fatalf("detached HEAD = %q, want HEAD", got)
+	}
+
+	// Worktree .git pointer file.
+	wtMeta := filepath.Join(t.TempDir(), "wt-meta")
+	if err := os.MkdirAll(wtMeta, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtMeta, "HEAD"), []byte("ref: refs/heads/feat/fast-boot\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wtDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: "+wtMeta+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectGitBranch(wtDir); got != "feat/fast-boot" {
+		t.Fatalf("worktree branch = %q, want feat/fast-boot", got)
+	}
+}
+
+// TestOpenLocalPathSecurityAndDelegateSeparation verifies P1-9: dangerous scripts/shortcuts and sensitive secret files
+// are blocked by Window.OpenLocalPath, while safe docs delegate to OpenLocalPath rather than RevealPath.
+// TestOpenLocalPathSecurityAndDelegateSeparation 验证 OpenLocalPath 拒绝脚本/快捷方式与敏感凭据文件，并对安全文档调用独立默认程序打开委托而非 RevealPath。
+func TestOpenLocalPathSecurityAndDelegateSeparation(t *testing.T) {
+	b, local, _, winStub, _ := newTestBundle(t)
+	tmp := t.TempDir()
+	for _, badName := range []string{"evil.py", "shortcut.url", "help.chm", ".env", "credentials.json", "macro.docm", "page.html", "vector.svg", "pkg.msix"} {
+		badPath := filepath.Join(tmp, badName)
+		if err := os.WriteFile(badPath, []byte("test"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Window.OpenLocalPath(badPath); err == nil {
+			t.Fatalf("OpenLocalPath(%q) must be rejected", badName)
+		}
+	}
+	// Reject UNC remote shares (preventing SMB/NTLM credential leaks) and sensitive directories such as <DataRoot>/auth.
+	if err := b.Window.OpenLocalPath(`\\evil.example.com\share\doc.pdf`); err == nil {
+		t.Fatal("OpenLocalPath must reject UNC network share paths")
+	}
+	if err := b.Window.OpenLocalPath(local.AuthDir()); err == nil {
+		t.Fatal("OpenLocalPath must reject sensitive DataLocal auth directory")
+	}
+	goodPath := filepath.Join(tmp, "report.md")
+	if err := os.WriteFile(goodPath, []byte("# Report"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Window.OpenLocalPath(goodPath); err != nil {
+		t.Fatalf("OpenLocalPath(report.md) error = %v", err)
+	}
+	if len(winStub.openedLocal) != 1 || len(winStub.revealed) != 0 {
+		t.Fatalf("expected OpenLocalPath delegate call only, got openedLocal=%v revealed=%v", winStub.openedLocal, winStub.revealed)
 	}
 }
 

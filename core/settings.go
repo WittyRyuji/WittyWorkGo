@@ -14,13 +14,22 @@
 package core
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
 )
+
+// settingsFileMu serializes read-modify-write updates to settings.json within the process so concurrent section saves never clobber sibling keys.
+// settingsFileMu 进程内串行化对 settings.json 的读改写操作，防止并发写入不同配置分区时产生丢失更新。
+var settingsFileMu sync.Mutex
 
 // region Constants & Structs -----------------------------------------------
 
@@ -191,6 +200,7 @@ func LoadSettings(path string) (Settings, error) {
 		}
 		return Settings{}, fmt.Errorf("read settings: %w", err)
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	if strings.TrimSpace(string(raw)) == "" {
 		return DefaultSettings(), nil
 	}
@@ -219,13 +229,95 @@ func LoadSettings(path string) (Settings, error) {
 	return SettingsNormalize(out), nil
 }
 
-// SaveSettings atomically persists normalized settings into path while preserving unrelated legacy JSON keys.
-// SaveSettings 将规范化后的设置原子写回 settings.json，并完整保留文件中未识别的旧版扩展字段。
-func SaveSettings(path string, s Settings) error {
-	s = SettingsNormalize(s)
+// readSettingsMapFailClosed loads the top-level JSON object from path; returns an empty map only on os.ErrNotExist.
+// On JSON corruption it saves a timestamped .bad-<ts> backup and returns ErrInvalidSettings instead of overwriting data.
+// readSettingsMapFailClosed 严格按 fail-closed 语义读取 settings.json 顶层对象；若损坏则先备份 .bad-<ts> 再报错，绝不静默覆盖。
+func readSettingsMapFailClosed(path string) (map[string]json.RawMessage, error) {
 	doc := make(map[string]json.RawMessage)
-	if raw, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(raw)) != "" {
-		_ = json.Unmarshal(raw, &doc)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return doc, nil
+		}
+		return nil, fmt.Errorf("read settings: %w", err)
+	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	if strings.TrimSpace(string(raw)) == "" {
+		return doc, nil
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		backupCorruptFile(path, raw)
+		return nil, fmt.Errorf("%w: %v", ErrInvalidSettings, err)
+	}
+	return doc, nil
+}
+
+// backupCorruptFile writes a SHA-256 deduplicated timestamped backup copy of a corrupt settings file before returning an error.
+// backupCorruptFile 在检测到配置文件损坏时按内容 SHA-256 去重生成带时间戳的 .bad 备份，防止重复写入刷屏并保留用户现场。
+func backupCorruptFile(path string, raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	wantSum := sha256.Sum256(raw)
+	dir := filepath.Dir(path)
+	prefix := filepath.Base(path) + ".bad-"
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasPrefix(ent.Name(), prefix) {
+				continue
+			}
+			cand := filepath.Join(dir, ent.Name())
+			if existing, rErr := os.ReadFile(cand); rErr == nil && sha256.Sum256(existing) == wantSum {
+				return cand
+			}
+		}
+	}
+	bak := fmt.Sprintf("%s.bad-%s-%x", path, time.Now().Format("20060102-150405"), wantSum[:4])
+	if err := os.WriteFile(bak, raw, 0o600); err != nil {
+		return ""
+	}
+	return bak
+}
+
+// InspectSettingsCorruption checks whether settings.json contains invalid JSON; if corrupt, creates a SHA-256 deduplicated backup and returns diagnostic metadata.
+// InspectSettingsCorruption 检测 settings.json 是否损坏；若损坏则按 SHA-256 去重留存备份并返回损坏详情与备份路径，供桌面壳安全降级提示。
+func InspectSettingsCorruption(path string) (corrupt bool, detail string, backupPath string) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, "", ""
+	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	if strings.TrimSpace(string(raw)) == "" {
+		return false, "", ""
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		bak := backupCorruptFile(path, raw)
+		return true, err.Error(), bak
+	}
+	return false, "", ""
+}
+
+// BackupCorruptSettings writes a SHA-256 deduplicated backup of path if it currently exists on disk and returns the backup path.
+// BackupCorruptSettings 对当前存在的配置文件执行 SHA-256 去重备份并返回备份路径，供重置默认设置前保留现场。
+func BackupCorruptSettings(path string) string {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	return backupCorruptFile(path, raw)
+}
+
+// SaveSettings atomically persists normalized settings into path while preserving unrelated legacy JSON keys.
+// Fails closed if the existing file cannot be read or contains corrupt JSON (backing it up to .bad-<ts> first).
+// SaveSettings 将规范化后的设置原子写回 settings.json，保留无关旧字段；若原文件损坏或不可读则 fail-closed 绝不覆盖。
+func SaveSettings(path string, s Settings) error {
+	settingsFileMu.Lock()
+	defer settingsFileMu.Unlock()
+	s = SettingsNormalize(s)
+	doc, err := readSettingsMapFailClosed(path)
+	if err != nil {
+		return err
 	}
 
 	if err := setJSONField(doc, "interface", s.Interface); err != nil {
@@ -267,6 +359,7 @@ func LoadSettingsSection(path, key string, dst any) (bool, error) {
 		}
 		return false, fmt.Errorf("read settings section %q: %w", secKey, err)
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	if strings.TrimSpace(string(raw)) == "" {
 		return false, nil
 	}
@@ -285,17 +378,18 @@ func LoadSettingsSection(path, key string, dst any) (bool, error) {
 }
 
 // SaveSettingsSection atomically updates a single top-level JSON section key in settings.json while preserving all sibling keys.
-// SaveSettingsSection 原子更新 settings.json 中的单个顶层扩展分区 key，并完整保留文件中其余全部同级字段。
+// Fails closed if the existing file is unreadable or corrupt (preserving a .bad-<ts> backup).
+// SaveSettingsSection 原子更新 settings.json 中的单个顶层扩展分区 key，若原文件损坏或不可读则 fail-closed 绝不覆盖。
 func SaveSettingsSection(path, key string, value any) error {
+	settingsFileMu.Lock()
+	defer settingsFileMu.Unlock()
 	secKey := strings.TrimSpace(key)
 	if secKey == "" {
 		return fmt.Errorf("%w: empty settings section key", ErrInvalidSettings)
 	}
-	doc := make(map[string]json.RawMessage)
-	if raw, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(raw)) != "" {
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidSettings, err)
-		}
+	doc, err := readSettingsMapFailClosed(path)
+	if err != nil {
+		return err
 	}
 	if value == nil {
 		delete(doc, secKey)
@@ -391,10 +485,11 @@ func setJSONField(doc map[string]json.RawMessage, key string, value any) error {
 	return nil
 }
 
-// writeJSONAtomic serializes v as indented JSON and replaces path atomically via a temp sibling file.
-// writeJSONAtomic 将对象序列化为缩进 JSON，并通过同目录临时文件原子替换目标文件。
+// writeJSONAtomic serializes v as indented JSON and replaces path atomically via a unique fsynced temp sibling file.
+// writeJSONAtomic 将对象序列化为缩进 JSON，并通过唯一临时文件 + fsync 原子替换目标文件，防止并发写冲突与断电损坏。
 func writeJSONAtomic(path string, v any) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create parent dir: %w", err)
 	}
 	payload, err := json.MarshalIndent(v, "", "  ")
@@ -403,10 +498,28 @@ func writeJSONAtomic(path string, v any) error {
 	}
 	payload = append(payload, '\n')
 
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, payload, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp json: %w", err)
+	}
+	tmp := tmpFile.Name()
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+	}
+	if _, err := tmpFile.Write(payload); err != nil {
+		cleanup()
 		return fmt.Errorf("write temp json: %w", err)
 	}
+	if err := tmpFile.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("sync temp json: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("close temp json: %w", err)
+	}
+	_ = os.Chmod(tmp, 0o600)
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("replace %s: %w", filepath.Base(path), err)
@@ -414,13 +527,17 @@ func writeJSONAtomic(path string, v any) error {
 	return nil
 }
 
-// trimLen caps s at maxLen bytes without breaking ASCII bounds for CSS font stack strings.
-// trimLen 将字符串长度截断在 maxLen 字节以内，防止异常超长字体配置写入。
+// trimLen caps s at maxLen bytes on a valid UTF-8 rune boundary so multi-byte font names are never corrupted.
+// trimLen 按 UTF-8 码点边界将字符串截断在 maxLen 字节以内，防止中文等宽/正文字体名被切碎乱码。
 func trimLen(s string, maxLen int) string {
 	if len(s) <= maxLen {
 		return s
 	}
-	return s[:maxLen]
+	cut := maxLen
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 //endregion -----------------------------------------------------------------

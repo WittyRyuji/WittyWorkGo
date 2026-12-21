@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -75,6 +76,15 @@ type ActivePack struct {
 	Version string `json:"version"`
 }
 
+// InstalledPack summarizes one locally discovered AAF avatar pack and its safe static avatar route.
+// InstalledPack 描述一个本机扫描到的 AAF 形象包及其受控静态头像访问路由。
+type InstalledPack struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Version   string `json:"version"`
+	AvatarURL string `json:"avatarUrl"`
+}
+
 // RuntimeFile models the on-disk %LOCALAPPDATA%\AAF\runtime.json schema (protocolVersion 1.0).
 // RuntimeFile 对应本机 %LOCALAPPDATA%\AAF\runtime.json 文件结构（注意 Token 严禁出 Go 进程）。
 type RuntimeFile struct {
@@ -88,15 +98,16 @@ type RuntimeFile struct {
 // Status is the redacted frontend-safe DTO returned to Wails/React (never exposes Bearer tokens).
 // Status 是返回给前端的脱敏 AAF 状态 DTO（绝不暴露 Bearer Token）。
 type Status struct {
-	ServiceState ServiceState `json:"serviceState"`
-	Enabled      bool         `json:"enabled"`
-	Mode         string       `json:"mode"`
-	ResolvedPath string       `json:"resolvedPath"`
-	CustomPath   string       `json:"customPath"`
-	Addr         string       `json:"addr,omitempty"`
-	PID          int          `json:"pid,omitempty"`
-	ActivePack   *ActivePack  `json:"activePack,omitempty"`
-	ErrorText    string       `json:"errorText,omitempty"`
+	ServiceState   ServiceState    `json:"serviceState"`
+	Enabled        bool            `json:"enabled"`
+	Mode           string          `json:"mode"`
+	ResolvedPath   string          `json:"resolvedPath"`
+	CustomPath     string          `json:"customPath"`
+	Addr           string          `json:"addr,omitempty"`
+	PID            int             `json:"pid,omitempty"`
+	ActivePack     *ActivePack     `json:"activePack,omitempty"`
+	InstalledPacks []InstalledPack `json:"installedPacks,omitempty"`
+	ErrorText      string          `json:"errorText,omitempty"`
 }
 
 // SessionStateEvent is the strongly-typed payload emitted to AAF when a session changes state.
@@ -132,6 +143,7 @@ type Bridge struct {
 	onConfigSaved func(enabled bool, mode, customPath string)
 
 	mu            sync.Mutex
+	gen           uint64
 	enabled       bool
 	mode          string
 	customPath    string
@@ -155,7 +167,15 @@ func NewBridge(cfg Config) *Bridge {
 	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: DefaultProbeTimeout}
+		httpClient = &http.Client{
+			Timeout: DefaultProbeTimeout,
+			Transport: &http.Transport{
+				Proxy: nil,
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	b := &Bridge{
 		defaultPathFn: defaultPathFn,
@@ -192,27 +212,33 @@ func (b *Bridge) Status() Status {
 // Probe 读取 runtime.json、校验本机环回地址并执行轻量探活，同时更新缓存与通知前端状态点。
 func (b *Bridge) Probe(ctx context.Context) Status {
 	b.mu.Lock()
+	probeGen := b.gen
 	enabled := b.enabled
 	mode := b.mode
 	customPath := b.customPath
 	b.mu.Unlock()
 
 	resolvedPath := b.resolveDescriptorPath(mode, customPath)
+	baseDir := ""
+	if resolvedPath != "" {
+		baseDir = filepath.Dir(resolvedPath)
+	} else {
+		baseDir = DefaultBaseDir()
+	}
 	st := Status{
-		ServiceState: StateUnconfigured,
-		Enabled:      enabled,
-		Mode:         mode,
-		ResolvedPath: resolvedPath,
-		CustomPath:   customPath,
+		ServiceState:   StateUnconfigured,
+		Enabled:        enabled,
+		Mode:           mode,
+		ResolvedPath:   resolvedPath,
+		CustomPath:     customPath,
+		InstalledPacks: DiscoverLocalPacks(baseDir),
 	}
 
 	if !enabled {
-		b.commitStatus(st, "", "")
-		return st
+		return b.commitStatus(probeGen, st, "", "")
 	}
 	if resolvedPath == "" {
-		b.commitStatus(st, "", "")
-		return st
+		return b.commitStatus(probeGen, st, "", "")
 	}
 
 	rt, err := ReadRuntimeFile(resolvedPath)
@@ -222,21 +248,18 @@ func (b *Bridge) Probe(ctx context.Context) Status {
 				st.ServiceState = StateError
 				st.ErrorText = b.formatUnreachable(err.Error())
 			}
-			b.commitStatus(st, "", "")
-			return st
+			return b.commitStatus(probeGen, st, "", "")
 		}
 		st.ServiceState = StateError
 		st.ErrorText = b.formatUnreachable(err.Error())
-		b.commitStatus(st, "", "")
-		return st
+		return b.commitStatus(probeGen, st, "", "")
 	}
 
 	cleanAddr, err := ValidateLoopbackAddr(rt.Addr)
 	if err != nil {
 		st.ServiceState = StateError
 		st.ErrorText = b.formatNonLoopback(rt.Addr)
-		b.commitStatus(st, "", "")
-		return st
+		return b.commitStatus(probeGen, st, "", "")
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, DefaultProbeTimeout)
@@ -246,22 +269,21 @@ func (b *Bridge) Probe(ctx context.Context) Status {
 		st.Addr = cleanAddr
 		st.PID = rt.PID
 		st.ErrorText = b.formatUnreachable(err.Error())
-		b.commitStatus(st, "", "")
-		return st
+		return b.commitStatus(probeGen, st, "", "")
 	}
 
 	st.ServiceState = StateOnline
 	st.Addr = cleanAddr
 	st.PID = rt.PID
 	st.ActivePack = cloneActivePack(rt.ActivePack)
-	b.commitStatus(st, cleanAddr, rt.Token)
-	return st
+	return b.commitStatus(probeGen, st, cleanAddr, rt.Token)
 }
 
 // SetEnabled toggles desktop companion linkage and immediately re-probes or enters standby.
 // SetEnabled 切换外部 AAF 桌面伴侣联动开关，并立即重探或进入未启用待机态。
 func (b *Bridge) SetEnabled(ctx context.Context, enabled bool) Status {
 	b.mu.Lock()
+	b.gen++
 	b.enabled = enabled
 	mode := b.mode
 	customPath := b.customPath
@@ -281,6 +303,7 @@ func (b *Bridge) SetConfig(ctx context.Context, mode, customPath string) Status 
 	cleanCustom := strings.TrimSpace(customPath)
 
 	b.mu.Lock()
+	b.gen++
 	b.mode = normMode
 	b.customPath = cleanCustom
 	enabled := b.enabled
@@ -295,11 +318,15 @@ func (b *Bridge) SetConfig(ctx context.Context, mode, customPath string) Status 
 
 // Configure atomically applies enabled, mode, and customPath from persisted settings with a single Probe and no save echo.
 // Configure 从持久化设置同步应用全部 AAF 配置，仅触发单次探活且不反向回调落盘钩子。
-func (b *Bridge) Configure(ctx context.Context, enabled bool, mode, customPath string) Status {
+func Configure(b *Bridge, ctx context.Context, enabled bool, mode, customPath string) Status {
+	if b == nil {
+		return Status{}
+	}
 	normMode := normalizeMode(mode)
 	cleanCustom := strings.TrimSpace(customPath)
 
 	b.mu.Lock()
+	b.gen++
 	b.enabled = enabled
 	b.mode = normMode
 	b.customPath = cleanCustom
@@ -310,16 +337,43 @@ func (b *Bridge) Configure(ctx context.Context, enabled bool, mode, customPath s
 
 // SetConfigSavedHook attaches or replaces the persistence callback invoked after direct SetEnabled/SetConfig calls.
 // SetConfigSavedHook 绑定或替换直接调用 SetEnabled/SetConfig 后触发的配置持久化回调。
-func (b *Bridge) SetConfigSavedHook(fn func(enabled bool, mode, customPath string)) {
+func SetConfigSavedHook(b *Bridge, fn func(enabled bool, mode, customPath string)) {
+	if b == nil {
+		return
+	}
 	b.mu.Lock()
 	b.onConfigSaved = fn
 	b.mu.Unlock()
 }
 
+// SessionNotifier adapts a Bridge into a non-Wails session state notifier so EmitSessionState is never bound to WebView JS.
+// SessionNotifier 将 Bridge 适配为纯 Go 会话状态上报器，避免 EmitSessionState 暴露给前端 WebView JS。
+type SessionNotifier struct {
+	bridge *Bridge
+}
+
+// NewSessionNotifier creates a SessionNotifier forwarding session transitions to b.
+// NewSessionNotifier 构造指向指定 Bridge 的内部会话状态上报器。
+func NewSessionNotifier(b *Bridge) *SessionNotifier {
+	return &SessionNotifier{bridge: b}
+}
+
 // EmitSessionState forwards a session state transition to AAF using a short-timeout loopback POST.
 // Errors are intentionally non-fatal so companion connectivity never stalls conversation streaming.
 // EmitSessionState 以短超时环回 POST 将会话状态跃迁上报给 AAF（非致命上报，绝不阻塞主对话流）。
-func (b *Bridge) EmitSessionState(ctx context.Context, sid, state, title, detail string) {
+func (n *SessionNotifier) EmitSessionState(ctx context.Context, sid, state, title, detail string) {
+	if n == nil || n.bridge == nil {
+		return
+	}
+	EmitSessionState(n.bridge, ctx, sid, state, title, detail)
+}
+
+// EmitSessionState forwards a session state transition to AAF using a short-timeout loopback POST.
+// EmitSessionState 以短超时环回 POST 将会话状态跃迁上报给 AAF（非致命上报，绝不阻塞主对话流）。
+func EmitSessionState(b *Bridge, ctx context.Context, sid, state, title, detail string) {
+	if b == nil {
+		return
+	}
 	b.mu.Lock()
 	enabled := b.enabled
 	addr := b.activeAddr
@@ -345,7 +399,10 @@ func (b *Bridge) EmitSessionState(ctx context.Context, sid, state, title, detail
 
 // StartHeartbeat begins periodic background AAF health probes until ctx cancels or Close is called.
 // StartHeartbeat 启动后台周期性 AAF 轻量探活（仅在启用时探测），直到上下文取消或调用 Close。
-func (b *Bridge) StartHeartbeat(ctx context.Context, interval time.Duration) {
+func StartHeartbeat(b *Bridge, ctx context.Context, interval time.Duration) {
+	if b == nil {
+		return
+	}
 	if interval <= 0 {
 		interval = DefaultHeartbeatInterval
 	}
@@ -382,8 +439,12 @@ func (b *Bridge) StartHeartbeat(ctx context.Context, interval time.Duration) {
 
 // Close halts background heartbeat probes cleanly and clears in-memory credentials.
 // Close 优雅停止后台心跳协程并清空内存中的环回令牌缓存。
-func (b *Bridge) Close() error {
+func Close(b *Bridge) error {
+	if b == nil {
+		return nil
+	}
 	b.mu.Lock()
+	b.gen++
 	b.closed = true
 	stop := b.stopHeartbeat
 	b.stopHeartbeat = nil
@@ -397,10 +458,15 @@ func (b *Bridge) Close() error {
 	return nil
 }
 
-// commitStatus stores the latest redacted status and invokes OnStatus when observers are attached.
-// commitStatus 更新最新脱敏状态与内存连接凭据，并回调前端状态监听函数。
-func (b *Bridge) commitStatus(st Status, addr, token string) {
+// commitStatus stores the latest redacted status when expectedGen still matches the active configuration generation and notifies observers.
+// commitStatus 仅在配置代数 expectedGen 未过期时写入最新脱敏状态与内存凭据，防止并发旧探活结果回写覆盖新配置。
+func (b *Bridge) commitStatus(expectedGen uint64, st Status, addr, token string) Status {
 	b.mu.Lock()
+	if b.closed || b.gen != expectedGen {
+		cur := cloneStatus(b.lastStatus)
+		b.mu.Unlock()
+		return cur
+	}
 	b.lastStatus = cloneStatus(st)
 	b.activeAddr = addr
 	b.activeToken = token
@@ -410,6 +476,7 @@ func (b *Bridge) commitStatus(st Status, addr, token string) {
 	if cb != nil {
 		cb(cloneStatus(st))
 	}
+	return cloneStatus(st)
 }
 
 // resolveDescriptorPath determines which runtime.json path should be read for the active mode.
@@ -465,6 +532,11 @@ func cloneActivePack(p *ActivePack) *ActivePack {
 // cloneStatus 返回 Status 的深拷贝副本。
 func cloneStatus(st Status) Status {
 	st.ActivePack = cloneActivePack(st.ActivePack)
+	if len(st.InstalledPacks) > 0 {
+		cp := make([]InstalledPack, len(st.InstalledPacks))
+		copy(cp, st.InstalledPacks)
+		st.InstalledPacks = cp
+	}
 	return st
 }
 

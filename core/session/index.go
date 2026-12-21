@@ -17,7 +17,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 
 	_ "modernc.org/sqlite"
@@ -33,20 +35,22 @@ import (
 // catalogSchema 与云端 PostgreSQL/PGV `sessions` 表保持 1:1 兼容（标准类型、版本号与软删除墓碑）。
 const catalogSchema = `
 CREATE TABLE IF NOT EXISTS sessions (
-	sid        TEXT PRIMARY KEY,
-	title      TEXT NOT NULL DEFAULT '',
-	wid        TEXT NOT NULL DEFAULT '',
-	pid        TEXT NOT NULL DEFAULT '',
-	meta_id    TEXT NOT NULL DEFAULT '',
-	model_id   TEXT NOT NULL DEFAULT '',
-	effort     TEXT NOT NULL DEFAULT '',
-	turn_count BIGINT NOT NULL DEFAULT 0,
-	pinned     BOOLEAN NOT NULL DEFAULT FALSE,
-	archived   BOOLEAN NOT NULL DEFAULT FALSE,
-	revision   BIGINT NOT NULL DEFAULT 1,
-	created_at BIGINT NOT NULL,
-	updated_at BIGINT NOT NULL,
-	deleted_at BIGINT NOT NULL DEFAULT 0
+	sid             TEXT PRIMARY KEY,
+	title           TEXT NOT NULL DEFAULT '',
+	wid             TEXT NOT NULL DEFAULT '',
+	pid             TEXT NOT NULL DEFAULT '',
+	meta_id         TEXT NOT NULL DEFAULT '',
+	model_id        TEXT NOT NULL DEFAULT '',
+	effort          TEXT NOT NULL DEFAULT '',
+	permission_mode TEXT NOT NULL DEFAULT '',
+	turn_count      BIGINT NOT NULL DEFAULT 0,
+	pinned          BOOLEAN NOT NULL DEFAULT FALSE,
+	archived        BOOLEAN NOT NULL DEFAULT FALSE,
+	revision        BIGINT NOT NULL DEFAULT 1,
+	created_at      BIGINT NOT NULL,
+	updated_at      BIGINT NOT NULL,
+	last_opened_at  BIGINT NOT NULL DEFAULT 0,
+	deleted_at      BIGINT NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_list ON sessions (deleted_at, archived, pinned DESC, updated_at DESC);
@@ -57,20 +61,22 @@ CREATE INDEX IF NOT EXISTS idx_sessions_meta ON sessions (meta_id, deleted_at, u
 // CatalogEntry represents one lightweight sidebar catalog row stored in session/index.db.
 // CatalogEntry 表示全局侧栏目录 session/index.db 中的单条轻量会话摘要记录。
 type CatalogEntry struct {
-	SessionID   core.SessionID   `json:"sid"`
-	Title       string           `json:"title"`
-	WorkspaceID core.WorkspaceID `json:"wid,omitempty"`
-	ProjectID   core.ProjectID   `json:"pid,omitempty"`
-	MetaID      string           `json:"metaId,omitempty"`
-	ModelID     string           `json:"modelId,omitempty"`
-	Effort      provider.Effort  `json:"effort,omitempty"`
-	TurnCount   uint32           `json:"turnCount"`
-	Pinned      bool             `json:"pinned"`
-	Archived    bool             `json:"archived"`
-	Revision    int64            `json:"revision"`
-	CreatedAt   int64            `json:"createdAt"`
-	UpdatedAt   int64            `json:"updatedAt"`
-	DeletedAt   int64            `json:"deletedAt,omitempty"`
+	SessionID      core.SessionID   `json:"sid"`
+	Title          string           `json:"title"`
+	WorkspaceID    core.WorkspaceID `json:"wid,omitempty"`
+	ProjectID      core.ProjectID   `json:"pid,omitempty"`
+	MetaID         string           `json:"metaId,omitempty"`
+	ModelID        string           `json:"modelId,omitempty"`
+	Effort         provider.Effort  `json:"effort,omitempty"`
+	PermissionMode string           `json:"permissionMode,omitempty"`
+	TurnCount      uint32           `json:"turnCount"`
+	Pinned         bool             `json:"pinned"`
+	Archived       bool             `json:"archived"`
+	Revision       int64            `json:"revision"`
+	CreatedAt      int64            `json:"createdAt"`
+	UpdatedAt      int64            `json:"updatedAt"`
+	LastOpenedAt   int64            `json:"lastOpenedAt,omitempty"`
+	DeletedAt      int64            `json:"deletedAt,omitempty"`
 }
 
 // ListFilter filters sidebar catalog queries by workspace, project, archive visibility, and limit.
@@ -91,30 +97,39 @@ type catalogDB struct {
 //endregion -----------------------------------------------------------------
 // region Catalog DB Operations ---------------------------------------------
 
+// catalogSQLiteDSN builds a modernc.org/sqlite file: URI applying WAL, synchronous, and 5s busy_timeout pragmas on every connection.
+// catalogSQLiteDSN 构造带连接级 PRAGMA 参数的 SQLite file: DSN，防止高并发下池内新连接丢失 busy_timeout 与 WAL 配置。
+func catalogSQLiteDSN(dbPath string) string {
+	slashed := filepath.ToSlash(filepath.Clean(dbPath))
+	encoded := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(slashed)
+	u := url.URL{
+		Scheme:   "file",
+		Opaque:   encoded,
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)",
+	}
+	return u.String()
+}
+
 // openCatalogDB opens session/index.db in WAL mode and ensures the PGV-compatible schema exists.
 // openCatalogDB 以 WAL 模式打开 session/index.db 并初始化兼容 PGV 的表与索引。
 func openCatalogDB(dbPath string) (*catalogDB, error) {
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", catalogSQLiteDSN(dbPath))
 	if err != nil {
 		return nil, fmt.Errorf("open session index.db: %w", err)
 	}
 	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
 
-	pragmas := []string{
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA busy_timeout=5000;",
-		"PRAGMA temp_store=MEMORY;",
-	}
-	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("apply catalog pragma %q: %w", p, err)
-		}
-	}
 	if _, err := db.Exec(catalogSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("init session index.db schema: %w", err)
+	}
+	// Idempotent in-place column upgrade for pre-existing session/index.db files.
+	for _, alter := range []string{
+		`ALTER TABLE sessions ADD COLUMN permission_mode TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE sessions ADD COLUMN last_opened_at BIGINT NOT NULL DEFAULT 0`,
+	} {
+		_, _ = db.Exec(alter)
 	}
 	return &catalogDB{db: db}, nil
 }
@@ -133,28 +148,30 @@ func (c *catalogDB) close() error {
 func (c *catalogDB) upsert(e CatalogEntry) error {
 	const q = `
 		INSERT INTO sessions (
-			sid, title, wid, pid, meta_id, model_id, effort,
-			turn_count, pinned, archived, revision, created_at, updated_at, deleted_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			sid, title, wid, pid, meta_id, model_id, effort, permission_mode,
+			turn_count, pinned, archived, revision, created_at, updated_at, last_opened_at, deleted_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (sid) DO UPDATE SET
-			title      = excluded.title,
-			wid        = excluded.wid,
-			pid        = excluded.pid,
-			meta_id    = excluded.meta_id,
-			model_id   = excluded.model_id,
-			effort     = excluded.effort,
-			turn_count = excluded.turn_count,
-			pinned     = excluded.pinned,
-			archived   = excluded.archived,
-			revision   = excluded.revision,
-			updated_at = excluded.updated_at,
-			deleted_at = excluded.deleted_at
+			title           = excluded.title,
+			wid             = excluded.wid,
+			pid             = excluded.pid,
+			meta_id         = excluded.meta_id,
+			model_id        = excluded.model_id,
+			effort          = excluded.effort,
+			permission_mode = excluded.permission_mode,
+			turn_count      = excluded.turn_count,
+			pinned          = excluded.pinned,
+			archived        = excluded.archived,
+			revision        = excluded.revision,
+			updated_at      = excluded.updated_at,
+			last_opened_at  = excluded.last_opened_at,
+			deleted_at      = excluded.deleted_at
 	`
 	_, err := c.db.Exec(
 		q,
 		string(e.SessionID), e.Title, string(e.WorkspaceID), string(e.ProjectID),
-		e.MetaID, e.ModelID, string(e.Effort),
-		int64(e.TurnCount), e.Pinned, e.Archived, e.Revision, e.CreatedAt, e.UpdatedAt, e.DeletedAt,
+		e.MetaID, e.ModelID, string(e.Effort), e.PermissionMode,
+		int64(e.TurnCount), e.Pinned, e.Archived, e.Revision, e.CreatedAt, e.UpdatedAt, e.LastOpenedAt, e.DeletedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("upsert session catalog %s: %w", e.SessionID, err)
@@ -183,8 +200,8 @@ func (c *catalogDB) list(filter ListFilter) ([]CatalogEntry, error) {
 	}
 
 	query := `
-		SELECT sid, title, wid, pid, meta_id, model_id, effort,
-		       turn_count, pinned, archived, revision, created_at, updated_at, deleted_at
+		SELECT sid, title, wid, pid, meta_id, model_id, effort, permission_mode,
+		       turn_count, pinned, archived, revision, created_at, updated_at, last_opened_at, deleted_at
 		FROM sessions
 		WHERE ` + strings.Join(clauses, " AND ") + `
 		ORDER BY pinned DESC, updated_at DESC, sid ASC`
@@ -208,8 +225,8 @@ func (c *catalogDB) list(filter ListFilter) ([]CatalogEntry, error) {
 			turnCount             int64
 		)
 		if err := rows.Scan(
-			&sid, &e.Title, &wid, &pid, &e.MetaID, &e.ModelID, &effort,
-			&turnCount, &e.Pinned, &e.Archived, &e.Revision, &e.CreatedAt, &e.UpdatedAt, &e.DeletedAt,
+			&sid, &e.Title, &wid, &pid, &e.MetaID, &e.ModelID, &effort, &e.PermissionMode,
+			&turnCount, &e.Pinned, &e.Archived, &e.Revision, &e.CreatedAt, &e.UpdatedAt, &e.LastOpenedAt, &e.DeletedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan session catalog row: %w", err)
 		}
@@ -226,8 +243,8 @@ func (c *catalogDB) list(filter ListFilter) ([]CatalogEntry, error) {
 	return out, nil
 }
 
-// rebuildFromSessions scans <DataRoot>/session/*/session_self.db and repopulates sessions atomically.
-// rebuildFromSessions 扫描所有 session/*/session_self.db 会话头并在单事务内重建 session/index.db。
+// rebuildFromSessions scans <DataRoot>/session/*/session.json (with legacy session_self.db fallback) and repopulates sessions atomically.
+// rebuildFromSessions 扫描所有 session/*/session.json（兼容旧版 session_self.db）并在单事务内重建 session/index.db。
 func (c *catalogDB) rebuildFromSessions(ctx context.Context, local *core.DataLocal) (int, error) {
 	entries, err := os.ReadDir(local.SessionRootDir())
 	if err != nil {
@@ -246,11 +263,11 @@ func (c *catalogDB) rebuildFromSessions(ctx context.Context, local *core.DataLoc
 		if parseErr != nil {
 			continue
 		}
-		selfDBPath, pathErr := local.SessionSelfDB(sid)
-		if pathErr != nil || !fileExists(selfDBPath) {
+		sessDir, pathErr := local.SessionDir(sid)
+		if pathErr != nil {
 			continue
 		}
-		hdr, hErr := capsule.ReadHeaderFromDB(selfDBPath, sid)
+		hdr, hErr := capsule.ReadHeaderFromDir(sessDir, sid)
 		if hErr != nil {
 			continue
 		}
@@ -268,9 +285,9 @@ func (c *catalogDB) rebuildFromSessions(ctx context.Context, local *core.DataLoc
 	}
 	const q = `
 		INSERT INTO sessions (
-			sid, title, wid, pid, meta_id, model_id, effort,
-			turn_count, pinned, archived, revision, created_at, updated_at, deleted_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			sid, title, wid, pid, meta_id, model_id, effort, permission_mode,
+			turn_count, pinned, archived, revision, created_at, updated_at, last_opened_at, deleted_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 	stmt, err := tx.Prepare(q)
 	if err != nil {
@@ -281,8 +298,8 @@ func (c *catalogDB) rebuildFromSessions(ctx context.Context, local *core.DataLoc
 	for _, e := range recovered {
 		if _, err := stmt.Exec(
 			string(e.SessionID), e.Title, string(e.WorkspaceID), string(e.ProjectID),
-			e.MetaID, e.ModelID, string(e.Effort),
-			int64(e.TurnCount), e.Pinned, e.Archived, e.Revision, e.CreatedAt, e.UpdatedAt, e.DeletedAt,
+			e.MetaID, e.ModelID, string(e.Effort), e.PermissionMode,
+			int64(e.TurnCount), e.Pinned, e.Archived, e.Revision, e.CreatedAt, e.UpdatedAt, e.LastOpenedAt, e.DeletedAt,
 		); err != nil {
 			return 0, fmt.Errorf("insert rebuilt session %s: %w", e.SessionID, err)
 		}
@@ -297,20 +314,22 @@ func (c *catalogDB) rebuildFromSessions(ctx context.Context, local *core.DataLoc
 // catalogEntryFromHeader 将单会话头直接投影为侧栏目录条目。
 func catalogEntryFromHeader(h capsule.SessionHeader) CatalogEntry {
 	return CatalogEntry{
-		SessionID:   h.SessionID,
-		Title:       h.Title,
-		WorkspaceID: h.WorkspaceID,
-		ProjectID:   h.ProjectID,
-		MetaID:      h.MetaID,
-		ModelID:     h.ModelID,
-		Effort:      h.Effort,
-		TurnCount:   h.TurnCount,
-		Pinned:      h.Pinned,
-		Archived:    h.Archived,
-		Revision:    h.Revision,
-		CreatedAt:   h.CreatedAt,
-		UpdatedAt:   h.UpdatedAt,
-		DeletedAt:   h.DeletedAt,
+		SessionID:      h.SessionID,
+		Title:          h.Title,
+		WorkspaceID:    h.WorkspaceID,
+		ProjectID:      h.ProjectID,
+		MetaID:         h.MetaID,
+		ModelID:        h.ModelID,
+		Effort:         h.Effort,
+		PermissionMode: h.PermissionMode,
+		TurnCount:      h.TurnCount,
+		Pinned:         h.Pinned,
+		Archived:       h.Archived,
+		Revision:       h.Revision,
+		CreatedAt:      h.CreatedAt,
+		UpdatedAt:      h.UpdatedAt,
+		LastOpenedAt:   h.LastOpenedAt,
+		DeletedAt:      h.DeletedAt,
 	}
 }
 

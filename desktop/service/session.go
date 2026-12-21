@@ -16,7 +16,6 @@ package service
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -49,37 +48,57 @@ type ListCatalogReq struct {
 // SessionCatalogDTO enriches session.CatalogEntry with live runtime state ("idle" | "working" | "asking" | "error" | "done").
 // SessionCatalogDTO 在 session/index.db 目录行基础上叠加实时运行态（供 Tab 闪烁与左侧描边使用）。
 type SessionCatalogDTO struct {
-	SessionID   string `json:"id"`
-	Title       string `json:"title"`
-	WorkspaceID string `json:"workspaceId,omitempty"`
-	ProjectID   string `json:"projectId,omitempty"`
-	ModelID     string `json:"modelId,omitempty"`
-	Effort      string `json:"effort,omitempty"`
-	TurnCount   uint32 `json:"turnCount"`
-	Pinned      bool   `json:"pinned"`
-	Archived    bool   `json:"archived"`
-	RunState    string `json:"runState"`
-	CreatedAt   int64  `json:"createdAt"`
-	UpdatedAt   int64  `json:"updatedAt"`
+	SessionID      string `json:"id"`
+	Title          string `json:"title"`
+	WorkspaceID    string `json:"workspaceId,omitempty"`
+	ProjectID      string `json:"projectId,omitempty"`
+	ModelID        string `json:"modelId,omitempty"`
+	Effort         string `json:"effort,omitempty"`
+	PermissionMode string `json:"permissionMode,omitempty"`
+	TurnCount      uint32 `json:"turnCount"`
+	Pinned         bool   `json:"pinned"`
+	Archived       bool   `json:"archived"`
+	RunState       string `json:"runState"`
+	CreatedAt      int64  `json:"createdAt"`
+	UpdatedAt      int64  `json:"updatedAt"`
+	LastOpenedAt   int64  `json:"lastOpenedAt,omitempty"`
 }
 
 // CreateSessionReq carries parameters for creating a new persisted session.
-// CreateSessionReq 承载新建持久化会话的标题、归属项目及默认模型参数。
+// CreateSessionReq 承载新建持久化会话的标题、归属项目、默认模型及执行权限策略参数。
 type CreateSessionReq struct {
-	Title         string `json:"title,omitempty"`
-	WorkspaceID   string `json:"workspaceId,omitempty"`
-	ProjectID     string `json:"projectId,omitempty"`
-	ModelID       string `json:"modelId"`
-	Effort        string `json:"effort,omitempty"`
-	ContextWindow int    `json:"contextWindow,omitempty"`
+	Title          string `json:"title,omitempty"`
+	WorkspaceID    string `json:"workspaceId,omitempty"`
+	ProjectID      string `json:"projectId,omitempty"`
+	ModelID        string `json:"modelId"`
+	Effort         string `json:"effort,omitempty"`
+	PermissionMode string `json:"permissionMode,omitempty"`
+	ContextWindow  int    `json:"contextWindow,omitempty"`
 }
 
-// SessionDetailDTO returns hydrated 3-turn instant window, cumulative TokenLedger, and live state for one open session.
-// SessionDetailDTO 返回单条打开会话的 3 轮秒开窗口、累计 Token 账本与当前运行态。
+// SessionDetailDTO returns hydrated 3-turn instant window, optional active or uncommitted HotCache, cumulative TokenLedger, and live state for one open session.
+// SessionDetailDTO 返回单条打开会话的 3 轮秒开窗口、可选进行中或未下沉热回合快照、累计 Token 账本与当前运行态。
 type SessionDetailDTO struct {
-	Catalog SessionCatalogDTO   `json:"catalog"`
-	Window  capsule.WindowPage  `json:"window"`
-	Usage   session.TokenLedger `json:"usage"`
+	Catalog     SessionCatalogDTO        `json:"catalog"`
+	Window      capsule.WindowPage       `json:"window"`
+	Usage       session.TokenLedger      `json:"usage"`
+	ActiveTurn  *capsule.WindowTurn      `json:"activeTurn,omitempty"`
+	PendingTurn *session.PendingTurnView `json:"pendingTurn,omitempty"`
+}
+
+// RetryTurnReq requests an in-place retry of the session's uncommitted failed or cancelled HotCache.
+// RetryTurnReq 请求原地重跑指定会话当前未下沉的失败或中断热回合（支持去附件纯文本重试、最新指令/压缩偏好、模型覆盖与权限档位）。
+type RetryTurnReq struct {
+	SessionID        string `json:"sid"`
+	StripAttachments bool   `json:"stripAttachments,omitempty"`
+	ModelID          string `json:"modelId,omitempty"`
+	SessionModelID   string `json:"sessionModelId,omitempty"`
+	Effort           string `json:"effort,omitempty"`
+	PermissionMode   string `json:"permissionMode,omitempty"`
+	Instructions     string `json:"instructions,omitempty"`
+	CompactAuto      *bool  `json:"compactAuto,omitempty"`
+	CompactAt        int    `json:"compactAt,omitempty"`
+	MaxImageSide     int    `json:"maxImageSide,omitempty"`
 }
 
 // LoadPageReq requests an older 3-turn page via session_self.db shard byte offsets.
@@ -106,25 +125,51 @@ type ForkSessionReq struct {
 	Title       string `json:"title,omitempty"`
 }
 
-// SelectModelReq queues a lazy A->B model switch target (zero compaction until Send).
-// SelectModelReq 注册 A->B 懒切换目标模型（下拉切换时零压缩、零网络开销）。
+// SelectModelReq queues a lazy A->B model switch target (zero compaction until Send) and optionally updates the session permission mode.
+// SelectModelReq 注册 A->B 懒切换目标模型或持久会话模式（如 "Fusion"），并可同步更新会话执行权限策略（Ask/Auto/Full）。
 type SelectModelReq struct {
-	SessionID     string `json:"sid"`
-	ModelID       string `json:"modelId"`
-	Origin        string `json:"origin,omitempty"`
-	Effort        string `json:"effort,omitempty"`
-	ContextWindow int    `json:"contextWindow,omitempty"`
+	SessionID      string `json:"sid"`
+	ModelID        string `json:"modelId"`
+	Origin         string `json:"origin,omitempty"`
+	Effort         string `json:"effort,omitempty"`
+	ContextWindow  int    `json:"contextWindow,omitempty"`
+	PermissionMode string `json:"permissionMode,omitempty"`
+}
+
+// VideoFrameDTO carries one browser-extracted video keyframe with its timestamp label and JPEG DataURL.
+// VideoFrameDTO 承载前端 WebView 原生抽取的单帧视频关键帧（时间戳标签与 JPEG DataURL）。
+type VideoFrameDTO struct {
+	Label   string `json:"label"`
+	DataURL string `json:"dataUrl"`
+}
+
+// AttachmentDTO carries one user-attached image, video (with optional browser-extracted frames), or text file to Session.Send.
+// AttachmentDTO 承载桌面输入框附加的图片、视频（含可选前端 WebView 已抽取关键帧）或文本文件数据，用于构建多模态 provider.Part。
+type AttachmentDTO struct {
+	Name        string          `json:"name"`
+	MimeType    string          `json:"mimeType,omitempty"`
+	SizeLabel   string          `json:"sizeLabel,omitempty"`
+	DataURL     string          `json:"dataUrl,omitempty"`
+	Frames      []VideoFrameDTO `json:"frames,omitempty"`
+	TextContent string          `json:"textContent,omitempty"`
 }
 
 // SendTurnReq initiates one streaming turn on an open session.
-// SendTurnReq 发起单轮流式对话的输入文本、系统指令、工作目录及可选覆盖模型参数。
+// SendTurnReq 发起单轮流式对话的输入文本、附件、系统指令、工作目录、可选覆盖模型、Fusion 会话模式及权限策略参数。
 type SendTurnReq struct {
-	SessionID    string `json:"sid"`
-	Text         string `json:"text"`
-	Instructions string `json:"instructions,omitempty"`
-	WorkingDir   string `json:"workingDir,omitempty"`
-	ModelID      string `json:"modelId,omitempty"`
-	Effort       string `json:"effort,omitempty"`
+	SessionID       string          `json:"sid"`
+	Text            string          `json:"text"`
+	ClientMessageID string          `json:"clientMessageId,omitempty"`
+	Attachments     []AttachmentDTO `json:"attachments,omitempty"`
+	MaxImageSide    int             `json:"maxImageSide,omitempty"`
+	Instructions    string          `json:"instructions,omitempty"`
+	WorkingDir      string          `json:"workingDir,omitempty"`
+	ModelID         string          `json:"modelId,omitempty"`
+	SessionModelID  string          `json:"sessionModelId,omitempty"`
+	Effort          string          `json:"effort,omitempty"`
+	PermissionMode  string          `json:"permissionMode,omitempty"`
+	CompactAuto     *bool           `json:"compactAuto,omitempty"`
+	CompactAt       int             `json:"compactAt,omitempty"`
 }
 
 // SendAckDTO confirms that a streaming turn has been accepted onto the session's single execution slot.
@@ -132,6 +177,24 @@ type SendTurnReq struct {
 type SendAckDTO struct {
 	SessionID string `json:"sid"`
 	Accepted  bool   `json:"accepted"`
+}
+
+// CompactSessionReq triggers an explicit /compact operation on an idle session using the target model.
+// CompactSessionReq 请求对指定空闲会话执行主动 /compact 上下文瘦身与摘要压缩。
+type CompactSessionReq struct {
+	SessionID string `json:"sid"`
+	ModelID   string `json:"modelId,omitempty"`
+	Effort    string `json:"effort,omitempty"`
+}
+
+// CompactResultDTO reports token counts before and after an explicit /compact operation.
+// CompactResultDTO 返回主动 /compact 执行前后的活跃上下文估算 Token 数与生效状态。
+type CompactResultDTO struct {
+	SessionID      string `json:"sid"`
+	Compacted      bool   `json:"compacted"`
+	TokensBefore   int    `json:"tokensBefore"`
+	TokensAfter    int    `json:"tokensAfter"`
+	ActiveMessages int    `json:"activeMessages"`
 }
 
 // InteractionOptionDTO mirrors provider.InteractionOption for frontend Asking/Approval cards.
@@ -154,12 +217,13 @@ type InteractionEventDTO struct {
 }
 
 // ResolveInteractionReq delivers the user's decision back to a blocked provider.InteractFunc call.
-// ResolveInteractionReq 将用户在前端作出的审批或自由回答结果回传唤醒阻塞中的 ACP 调用。
+// ResolveInteractionReq 将用户在前端作出的审批或自由回答结果回传唤醒阻塞中的 ACP 调用，并支持当前会话/全部项目作用域放行规则。
 type ResolveInteractionReq struct {
 	SessionID string            `json:"sid"`
 	CallID    string            `json:"callId"`
 	Action    string            `json:"action"`
 	OptionID  string            `json:"optionId,omitempty"`
+	Scope     string            `json:"scope,omitempty"`
 	Answers   map[string]string `json:"answers,omitempty"`
 }
 
@@ -175,12 +239,22 @@ type Session struct {
 	switcher       *provider.Switcher
 	events         EventSink
 	companion      CompanionNotifier
+	workspace      *Workspace
+	provider       *Provider
+	secretBox      *provider.SecretBox
 	coalesceWindow time.Duration
 
-	mu             sync.Mutex
-	runStates      map[core.SessionID]string
-	selectedModels map[core.SessionID]session.SwitchTarget
-	pending        map[string]chan provider.InteractionDecision
+	mu                 sync.Mutex
+	permWriteMu        sync.Mutex
+	runStates          map[core.SessionID]string
+	selectedModels     map[core.SessionID]session.SwitchTarget
+	sessionPermissions map[core.SessionID]string
+	pending            map[string]chan provider.InteractionDecision
+	pendingMeta        map[string]provider.InteractionRequest
+	sessionAllowRules  map[core.SessionID]map[string]bool
+	globalAllowRules   map[string]bool
+	globalRulesLoaded  bool
+	ownsSecretBox      bool
 }
 
 // NewSession constructs a Session service backed by core/session.Manager.
@@ -194,16 +268,20 @@ func NewSession(
 	companion CompanionNotifier,
 ) *Session {
 	return &Session{
-		local:          local,
-		router:         router,
-		mgr:            mgr,
-		switcher:       switcher,
-		events:         events,
-		companion:      companion,
-		coalesceWindow: DefaultDeltaCoalesceWindow,
-		runStates:      make(map[core.SessionID]string),
-		selectedModels: make(map[core.SessionID]session.SwitchTarget),
-		pending:        make(map[string]chan provider.InteractionDecision),
+		local:              local,
+		router:             router,
+		mgr:                mgr,
+		switcher:           switcher,
+		events:             events,
+		companion:          companion,
+		coalesceWindow:     DefaultDeltaCoalesceWindow,
+		runStates:          make(map[core.SessionID]string),
+		selectedModels:     make(map[core.SessionID]session.SwitchTarget),
+		sessionPermissions: make(map[core.SessionID]string),
+		pending:            make(map[string]chan provider.InteractionDecision),
+		pendingMeta:        make(map[string]provider.InteractionRequest),
+		sessionAllowRules:  make(map[core.SessionID]map[string]bool),
+		globalAllowRules:   make(map[string]bool),
 	}
 }
 
@@ -249,17 +327,22 @@ func (s *Session) ListCatalog(ctx context.Context, req ListCatalogReq) ([]Sessio
 // Create 创建并落盘一条新会话，返回初始化后的目录摘要、空窗口与账本。
 func (s *Session) Create(ctx context.Context, req CreateSessionReq) (SessionDetailDTO, error) {
 	if s.mgr == nil {
-		return SessionDetailDTO{}, fmt.Errorf("session manager is not configured")
+		return SessionDetailDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.backend_not_configured", locale.NewArg("backend", "session")))
 	}
 	title := strings.TrimSpace(req.Title)
 	if session.IsPlaceholderTitle(title) {
 		title = ""
 	}
+	permMode := ""
+	if strings.TrimSpace(req.PermissionMode) != "" {
+		permMode = normalizePermissionPolicy(req.PermissionMode)
+	}
 	opts := session.CreateOptions{
-		Title:         title,
-		ModelID:       strings.TrimSpace(req.ModelID),
-		Effort:        provider.NormalizeEffort(req.Effort),
-		ContextWindow: req.ContextWindow,
+		Title:          title,
+		ModelID:        strings.TrimSpace(req.ModelID),
+		Effort:         provider.NormalizeEffort(req.Effort),
+		PermissionMode: permMode,
+		ContextWindow:  req.ContextWindow,
 	}
 	if strings.TrimSpace(req.WorkspaceID) != "" {
 		wid, err := core.WorkspaceIDParse(req.WorkspaceID)
@@ -290,6 +373,8 @@ func (s *Session) Open(ctx context.Context, sidStr string) (SessionDetailDTO, er
 	if err != nil {
 		return SessionDetailDTO{}, err
 	}
+	s.mgr.UnloadInactiveHotCacheAttachments(sess.ID())
+	_ = sess.TouchOpened()
 	detail, err := s.hydrateDetail(sess)
 	if err != nil {
 		return SessionDetailDTO{}, err
@@ -425,25 +510,43 @@ func (s *Session) Delete(ctx context.Context, sidStr string) error {
 	s.mu.Lock()
 	delete(s.runStates, sid)
 	delete(s.selectedModels, sid)
+	delete(s.sessionPermissions, sid)
+	delete(s.sessionAllowRules, sid)
 	s.mu.Unlock()
 	return nil
 }
 
-// SelectModel queues a lazy A->B model switch target on the open session without triggering compaction.
-// SelectModel 在目标会话上懒注册切换模型（下拉选中时不触发压缩与网络请求），并缓存为 UI 权威选型防止切页或重开回弹。
+// SelectModel queues a lazy A->B model switch target on the open session, persists header selection (including "Fusion"), and optionally updates the execution permission policy.
+// SelectModel 在目标会话上懒注册切换模型、立即持久化会话头选型（含 "Fusion" 防重启回退）并同步执行权限策略（Ask/Auto/Full）。
 func (s *Session) SelectModel(ctx context.Context, req SelectModelReq) error {
 	sess, err := s.openValidated(ctx, req.SessionID)
 	if err != nil {
 		return err
 	}
-	target := session.SwitchTarget{
-		ModelID:       strings.TrimSpace(req.ModelID),
-		Origin:        strings.TrimSpace(req.Origin),
-		Effort:        provider.NormalizeEffort(req.Effort),
-		ContextWindow: req.ContextWindow,
+	if perm := strings.TrimSpace(req.PermissionMode); perm != "" {
+		norm := normalizePermissionPolicy(perm)
+		s.mu.Lock()
+		if s.sessionPermissions == nil {
+			s.sessionPermissions = make(map[core.SessionID]string)
+		}
+		s.sessionPermissions[sess.ID()] = norm
+		s.mu.Unlock()
+		_ = sess.SetPermissionMode(ctx, norm)
 	}
-	sess.SelectModel(target)
-	if target.ModelID != "" {
+
+	modelID := strings.TrimSpace(req.ModelID)
+	effort := provider.NormalizeEffort(req.Effort)
+	if modelID == "" && effort == "" {
+		return nil
+	}
+	target := s.buildSwitchTarget(modelID, "", strings.TrimSpace(req.Origin), effort, req.ContextWindow)
+	if err := sess.SetHeaderModel(ctx, modelID, effort); err != nil {
+		return err
+	}
+	if modelID != "" && !strings.EqualFold(modelID, "Fusion") {
+		sess.SelectModel(target)
+	}
+	if modelID != "" {
 		s.mu.Lock()
 		s.selectedModels[sess.ID()] = target
 		s.mu.Unlock()
@@ -468,33 +571,66 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 		s.mu.Unlock()
 		return SendAckDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.session_busy"))
 	}
-	if strings.TrimSpace(req.ModelID) != "" {
-		target := session.SwitchTarget{
-			ModelID: strings.TrimSpace(req.ModelID),
-			Effort:  provider.NormalizeEffort(req.Effort),
+	var permToPersist string
+	if perm := strings.TrimSpace(req.PermissionMode); perm != "" {
+		norm := normalizePermissionPolicy(perm)
+		if s.sessionPermissions == nil {
+			s.sessionPermissions = make(map[core.SessionID]string)
 		}
-		sess.SelectModel(target)
-		s.selectedModels[sid] = target
+		s.sessionPermissions[sid] = norm
+		permToPersist = norm
 	}
+	if strings.TrimSpace(req.ModelID) != "" {
+		sessionMode := strings.TrimSpace(req.SessionModelID)
+		target := s.buildSwitchTarget(strings.TrimSpace(req.ModelID), sessionMode, "", provider.NormalizeEffort(req.Effort), 0)
+		sess.SelectModel(target)
+		displayTarget := target
+		if sessionMode != "" {
+			displayTarget.ModelID = sessionMode
+		}
+		s.selectedModels[sid] = displayTarget
+	}
+	prevRunState := s.runStates[sid]
 	s.runStates[sid] = "working"
 	s.mu.Unlock()
+	if permToPersist != "" {
+		_ = sess.SetPermissionMode(ctx, permToPersist)
+	}
 
+	turnCtx := context.WithoutCancel(ctx)
 	if s.companion != nil {
-		go s.companion.EmitSessionState(ctx, string(sid), "working", hdr.Title, "Streaming response")
+		go s.companion.EmitSessionState(turnCtx, string(sid), "working", hdr.Title, "Streaming response")
+	}
+
+	// M16: Derive WorkingDir strictly from the session's bound ProjectID on the Go backend (ignore untrusted client WorkingDir).
+	// For unbound sessions, anchor WorkingDir to DataLocal.Root() so ACP resume CWD never drifts across launch directories.
+	derivedWorkDir := ""
+	if s.workspace != nil && strings.TrimSpace(string(hdr.ProjectID)) != "" {
+		if p, pErr := s.workspace.projectPath(string(hdr.ProjectID)); pErr == nil {
+			derivedWorkDir = p
+		}
+	}
+	if derivedWorkDir == "" && s.local != nil {
+		derivedWorkDir = s.local.Root()
 	}
 
 	coalescer := newDeltaCoalescer(s.coalesceWindow, func(env core.DataWitty) {
 		emitEvent(s.events, EventDataWitty, env)
 	})
 
-	turnCtx := context.WithoutCancel(ctx)
 	go func() {
 		defer coalescer.Flush()
 
-		sendReq := session.SendRequest{
-			Text:         req.Text,
-			Instructions: req.Instructions,
-			WorkingDir:   req.WorkingDir,
+		autoCompactDisabled := req.CompactAuto != nil && !*req.CompactAuto
+		curSendReq := session.SendRequest{
+			Text:                req.Text,
+			Parts:               buildSendTurnPartsWithConfig(turnCtx, req.Text, req.Attachments, req.MaxImageSide, s.loadConfiguredFFmpegPath(), s.router),
+			HasAttachments:      len(req.Attachments) > 0,
+			ClientMessageID:     strings.TrimSpace(req.ClientMessageID),
+			Instructions:        req.Instructions,
+			WorkingDir:          derivedWorkDir,
+			AutoCompactDisabled: autoCompactDisabled,
+			AutoCompactPercent:  req.CompactAt,
 			Shape: provider.Shape{
 				ReasoningSummary:   "auto",
 				EncryptedReasoning: true,
@@ -502,32 +638,373 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 				ParallelToolCalls:  true,
 			},
 			OnInteract: func(iCtx context.Context, ir provider.InteractionRequest) (provider.InteractionDecision, error) {
-				return s.awaitInteraction(iCtx, sid, hdr.Title, ir)
+				return s.awaitInteraction(iCtx, sid, hdr.Title, derivedWorkDir, ir)
 			},
 		}
 
-		sendErr := sess.Send(turnCtx, sendReq, coalescer)
-		coalescer.Flush()
-		curTitle := hdr.Title
-		if freshHdr, hErr := sess.Header(); hErr == nil && strings.TrimSpace(freshHdr.Title) != "" {
-			curTitle = freshHdr.Title
-		}
+		for {
+			sendErr := sess.Send(turnCtx, curSendReq, coalescer)
+			coalescer.Flush()
+			curTitle := hdr.Title
+			if freshHdr, hErr := sess.Header(); hErr == nil && strings.TrimSpace(freshHdr.Title) != "" {
+				curTitle = freshHdr.Title
+			}
 
-		if sendErr != nil {
-			if errors.Is(sendErr, session.ErrSessionBusy) {
+			if sendErr != nil {
+				if errors.Is(sendErr, session.ErrSessionBusy) {
+					if sess.State() == session.StateIdle {
+						fallback := prevRunState
+						if fallback == "" || fallback == "working" {
+							fallback = "idle"
+						}
+						s.setRunState(context.Background(), sid, fallback, curTitle, "")
+					}
+					return
+				}
+				// Drain any queued steer so an aborted/errored turn never leaks a stale pendingSteer into a later unrelated turn.
+				nextReq, nextTarget, hasPendingSteer := sess.TakePendingSteer()
+				if errors.Is(sendErr, context.Canceled) {
+					if hasPendingSteer {
+						if nextTarget != nil {
+							sess.SelectModel(*nextTarget)
+						}
+						curSendReq = nextReq
+						continue
+					}
+					s.setRunState(context.Background(), sid, "idle", curTitle, "Cancelled")
+					return
+				}
+				if errors.Is(sendErr, session.ErrEmptyInput) ||
+					errors.Is(sendErr, session.ErrInvalidConfig) ||
+					errors.Is(sendErr, session.ErrSessionClosed) {
+					if env, envErr := core.NewDataWitty(core.KindSystemError, sid, 0, session.ErrorPayload{Message: sendErr.Error()}); envErr == nil {
+						emitEvent(s.events, EventDataWitty, env)
+					}
+				}
+				s.setRunState(context.Background(), sid, "error", curTitle, sendErr.Error())
 				return
 			}
-			if errors.Is(sendErr, context.Canceled) {
-				s.setRunState(context.Background(), sid, "idle", curTitle, "Cancelled")
-				return
+
+			// Seamlessly continue with any queued sub-step Steer instruction in the same worker goroutine (zero gap / zero busy race).
+			if nextReq, nextTarget, ok := sess.TakePendingSteer(); ok {
+				if nextTarget != nil {
+					sess.SelectModel(*nextTarget)
+				}
+				curSendReq = nextReq
+				continue
 			}
-			s.setRunState(context.Background(), sid, "error", curTitle, sendErr.Error())
+
+			s.setRunState(context.Background(), sid, "done", curTitle, "Turn completed")
 			return
 		}
-		s.setRunState(context.Background(), sid, "done", curTitle, "Turn completed")
 	}()
 
 	return SendAckDTO{SessionID: string(sid), Accepted: true}, nil
+}
+
+// Steer queues a follow-up user instruction to take over cleanly at the active turn's next sub-step safe point without emitting an error card.
+// If the session is already idle when Steer arrives, it transparently dispatches via Send so callers never hit ErrSessionBusy races.
+// Steer 在当前回合的下一个子步安全边界处平滑注入用户引导指令（绝不弹红牌、不销毁远端 ACP 缓存）；若当前会话已空闲则自动转为普通 Send。
+func (s *Session) Steer(ctx context.Context, req SendTurnReq) (SendAckDTO, error) {
+	sess, err := s.openValidated(ctx, req.SessionID)
+	if err != nil {
+		return SendAckDTO{}, err
+	}
+	sid := sess.ID()
+	hdr, _ := sess.Header()
+
+	s.mu.Lock()
+	curState := s.runStates[sid]
+	isIdle := curState != "working" && curState != "asking" && sess.State() == session.StateIdle
+	var permToPersist string
+	if !isIdle {
+		if perm := strings.TrimSpace(req.PermissionMode); perm != "" {
+			norm := normalizePermissionPolicy(perm)
+			if s.sessionPermissions == nil {
+				s.sessionPermissions = make(map[core.SessionID]string)
+			}
+			s.sessionPermissions[sid] = norm
+			permToPersist = norm
+		}
+	}
+	// If the running turn is paused on an interactive prompt, unblock it with a clean deny so Steer can take over.
+	var unblockedChans []chan provider.InteractionDecision
+	if !isIdle {
+		prefix := strings.TrimSpace(string(sid)) + "::"
+		for key, ch := range s.pending {
+			if strings.HasPrefix(key, prefix) {
+				unblockedChans = append(unblockedChans, ch)
+				delete(s.pending, key)
+				delete(s.pendingMeta, key)
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	if isIdle {
+		return s.Send(ctx, req)
+	}
+	if permToPersist != "" {
+		_ = sess.SetPermissionMode(ctx, permToPersist)
+	}
+	for _, ch := range unblockedChans {
+		select {
+		case ch <- provider.InteractionDecision{Action: provider.ActionDeny}:
+		default:
+		}
+	}
+
+	derivedWorkDir := ""
+	if s.workspace != nil && strings.TrimSpace(string(hdr.ProjectID)) != "" {
+		if p, pErr := s.workspace.projectPath(string(hdr.ProjectID)); pErr == nil {
+			derivedWorkDir = p
+		}
+	}
+	if derivedWorkDir == "" && s.local != nil {
+		derivedWorkDir = s.local.Root()
+	}
+	var targetPtr *session.SwitchTarget
+	if strings.TrimSpace(req.ModelID) != "" {
+		sessionMode := strings.TrimSpace(req.SessionModelID)
+		target := s.buildSwitchTarget(strings.TrimSpace(req.ModelID), sessionMode, "", provider.NormalizeEffort(req.Effort), 0)
+		targetPtr = &target
+		displayTarget := target
+		if sessionMode != "" {
+			displayTarget.ModelID = sessionMode
+		}
+		s.mu.Lock()
+		s.selectedModels[sid] = displayTarget
+		s.mu.Unlock()
+	}
+
+	turnCtx := context.WithoutCancel(ctx)
+	steerAutoCompactDisabled := req.CompactAuto != nil && !*req.CompactAuto
+	steerReq := session.SendRequest{
+		Text:                req.Text,
+		Parts:               buildSendTurnPartsWithConfig(turnCtx, req.Text, req.Attachments, req.MaxImageSide, s.loadConfiguredFFmpegPath(), s.router),
+		HasAttachments:      len(req.Attachments) > 0,
+		ClientMessageID:     strings.TrimSpace(req.ClientMessageID),
+		Instructions:        req.Instructions,
+		WorkingDir:          derivedWorkDir,
+		AutoCompactDisabled: steerAutoCompactDisabled,
+		AutoCompactPercent:  req.CompactAt,
+		Shape: provider.Shape{
+			ReasoningSummary:   "auto",
+			EncryptedReasoning: true,
+			CacheKey:           true,
+			ParallelToolCalls:  true,
+		},
+		OnInteract: func(iCtx context.Context, ir provider.InteractionRequest) (provider.InteractionDecision, error) {
+			return s.awaitInteraction(iCtx, sid, hdr.Title, derivedWorkDir, ir)
+		},
+	}
+
+	queued, steerErr := sess.Steer(steerReq, targetPtr)
+	if steerErr != nil {
+		return SendAckDTO{}, steerErr
+	}
+	if !queued {
+		// Reconcile the microsecond handoff window where executeTurn returned StateIdle before the outer goroutine wrote runStates="done".
+		s.mu.Lock()
+		if s.runStates[sid] == "working" || s.runStates[sid] == "asking" {
+			if sess.State() == session.StateIdle {
+				s.runStates[sid] = "idle"
+			}
+		}
+		s.mu.Unlock()
+		ack, sendErr := s.Send(ctx, req)
+		if sendErr != nil && strings.Contains(strings.ToLower(sendErr.Error()), "busy") {
+			// Another concurrent Send/Steer won the microsecond idle slot; retry queueing as a Steer instead of dropping.
+			if retryQueued, retryErr := sess.Steer(steerReq, targetPtr); retryErr == nil && retryQueued {
+				return SendAckDTO{SessionID: string(sid), Accepted: true}, nil
+			}
+		}
+		return ack, sendErr
+	}
+	return SendAckDTO{SessionID: string(sid), Accepted: true}, nil
+}
+
+// Retry re-executes the session's pending failed or cancelled HotCache in place on the single execution slot.
+// Retry 在会话单活槽位上原地重跑未下沉的失败或中断热回合（支持去附件纯文本重试），绝不在 Capsule 产生重复提问。
+func (s *Session) Retry(ctx context.Context, req RetryTurnReq) (SendAckDTO, error) {
+	sess, err := s.openValidated(ctx, req.SessionID)
+	if err != nil {
+		return SendAckDTO{}, err
+	}
+	sid := sess.ID()
+	hdr, _ := sess.Header()
+
+	s.mu.Lock()
+	curState := s.runStates[sid]
+	if curState == "working" || curState == "asking" || sess.State() != session.StateIdle {
+		s.mu.Unlock()
+		return SendAckDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.session_busy"))
+	}
+	var permToPersist string
+	if perm := strings.TrimSpace(req.PermissionMode); perm != "" {
+		norm := normalizePermissionPolicy(perm)
+		if s.sessionPermissions == nil {
+			s.sessionPermissions = make(map[core.SessionID]string)
+		}
+		s.sessionPermissions[sid] = norm
+		permToPersist = norm
+	}
+	if strings.TrimSpace(req.ModelID) != "" {
+		sessionMode := strings.TrimSpace(req.SessionModelID)
+		target := s.buildSwitchTarget(strings.TrimSpace(req.ModelID), sessionMode, "", provider.NormalizeEffort(req.Effort), 0)
+		sess.SelectModel(target)
+		displayTarget := target
+		if sessionMode != "" {
+			displayTarget.ModelID = sessionMode
+		}
+		s.selectedModels[sid] = displayTarget
+	}
+	prevRunState := s.runStates[sid]
+	s.runStates[sid] = "working"
+	s.mu.Unlock()
+	if permToPersist != "" {
+		_ = sess.SetPermissionMode(ctx, permToPersist)
+	}
+
+	derivedWorkDir := ""
+	if s.workspace != nil && strings.TrimSpace(string(hdr.ProjectID)) != "" {
+		if p, pErr := s.workspace.projectPath(string(hdr.ProjectID)); pErr == nil {
+			derivedWorkDir = p
+		}
+	}
+	if derivedWorkDir == "" && s.local != nil {
+		derivedWorkDir = s.local.Root()
+	}
+
+	turnCtx := context.WithoutCancel(ctx)
+	if s.companion != nil {
+		go s.companion.EmitSessionState(turnCtx, string(sid), "working", hdr.Title, "Retrying response")
+	}
+
+	coalescer := newDeltaCoalescer(s.coalesceWindow, func(env core.DataWitty) {
+		emitEvent(s.events, EventDataWitty, env)
+	})
+
+	go func() {
+		defer coalescer.Flush()
+
+		autoCompactDisabled := req.CompactAuto != nil && !*req.CompactAuto
+		retryOpts := session.RetryOptions{
+			StripAttachments:    req.StripAttachments,
+			ModelID:             strings.TrimSpace(req.ModelID),
+			SessionModelID:      strings.TrimSpace(req.SessionModelID),
+			Effort:              provider.NormalizeEffort(req.Effort),
+			Instructions:        req.Instructions,
+			HasInstructions:     strings.TrimSpace(req.Instructions) != "",
+			AutoCompactDisabled: autoCompactDisabled,
+			AutoCompactPercent:  req.CompactAt,
+			OnInteract: func(iCtx context.Context, ir provider.InteractionRequest) (provider.InteractionDecision, error) {
+				return s.awaitInteraction(iCtx, sid, hdr.Title, derivedWorkDir, ir)
+			},
+		}
+
+		turnErr := sess.Retry(turnCtx, retryOpts, coalescer)
+		coalescer.Flush()
+		for {
+			curTitle := hdr.Title
+			if freshHdr, hErr := sess.Header(); hErr == nil && strings.TrimSpace(freshHdr.Title) != "" {
+				curTitle = freshHdr.Title
+			}
+			if turnErr != nil {
+				if errors.Is(turnErr, session.ErrSessionBusy) {
+					if sess.State() == session.StateIdle {
+						fallback := prevRunState
+						if fallback == "" || fallback == "working" {
+							fallback = "idle"
+						}
+						s.setRunState(context.Background(), sid, fallback, curTitle, "")
+					}
+					return
+				}
+				nextReq, nextTarget, hasPendingSteer := sess.TakePendingSteer()
+				if errors.Is(turnErr, context.Canceled) {
+					if hasPendingSteer {
+						if nextTarget != nil {
+							sess.SelectModel(*nextTarget)
+						}
+						turnErr = sess.Send(turnCtx, nextReq, coalescer)
+						coalescer.Flush()
+						continue
+					}
+					s.setRunState(context.Background(), sid, "idle", curTitle, "Cancelled")
+					return
+				}
+				s.setRunState(context.Background(), sid, "error", curTitle, turnErr.Error())
+				return
+			}
+			if nextReq, nextTarget, ok := sess.TakePendingSteer(); ok {
+				if nextTarget != nil {
+					sess.SelectModel(*nextTarget)
+				}
+				turnErr = sess.Send(turnCtx, nextReq, coalescer)
+				coalescer.Flush()
+				continue
+			}
+			s.setRunState(context.Background(), sid, "done", curTitle, "Turn completed")
+			return
+		}
+	}()
+
+	return SendAckDTO{SessionID: string(sid), Accepted: true}, nil
+}
+
+// Compact executes an explicit /compact fold-and-summarize pass on an idle session and resets any bloated remote ACP binding.
+// Compact 对空闲会话执行主动 /compact 折叠与摘要压缩，清理膨胀的远端 ACP 绑定并返回压缩前后 Token 估算值。
+func (s *Session) Compact(ctx context.Context, req CompactSessionReq) (CompactResultDTO, error) {
+	sess, err := s.openValidated(ctx, req.SessionID)
+	if err != nil {
+		return CompactResultDTO{}, err
+	}
+	sid := sess.ID()
+	hdr, _ := sess.Header()
+
+	s.mu.Lock()
+	curState := s.runStates[sid]
+	if curState == "working" || curState == "asking" || sess.State() != session.StateIdle {
+		s.mu.Unlock()
+		return CompactResultDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.session_busy"))
+	}
+	s.runStates[sid] = "working"
+	s.mu.Unlock()
+	defer s.setRunState(context.Background(), sid, "idle", hdr.Title, "Idle")
+
+	modelID := strings.TrimSpace(req.ModelID)
+	effort := provider.NormalizeEffort(req.Effort)
+	if modelID != "" {
+		target := s.buildSwitchTarget(modelID, "", "", effort, 0)
+		modelID = target.ModelID
+		if effort == "" {
+			effort = target.Effort
+		}
+	}
+
+	coalescer := newDeltaCoalescer(s.coalesceWindow, func(env core.DataWitty) {
+		emitEvent(s.events, EventDataWitty, env)
+	})
+	res, cErr := sess.CompactNow(ctx, session.CompactOptions{
+		ModelID: modelID,
+		Effort:  effort,
+	}, coalescer)
+	coalescer.Flush()
+	if cErr != nil {
+		return CompactResultDTO{}, cErr
+	}
+	activeCount := 0
+	if msgs, mErr := sess.Capsule().Messages(); mErr == nil {
+		activeCount = len(msgs)
+	}
+	return CompactResultDTO{
+		SessionID:      string(sid),
+		Compacted:      res.Compacted,
+		TokensBefore:   res.TokensBefore,
+		TokensAfter:    res.TokensAfter,
+		ActiveMessages: activeCount,
+	}, nil
 }
 
 // Cancel aborts an in-progress turn on sidStr immediately.
@@ -541,84 +1018,33 @@ func (s *Session) Cancel(ctx context.Context, sidStr string) error {
 	return nil
 }
 
-// ResolveInteraction wakes a blocked provider.InteractFunc waiting on callId with the user's choice or answer.
-// ResolveInteraction 用前端提交的审批或回答结果唤醒对应 callId 的阻塞交互通道。
-func (s *Session) ResolveInteraction(req ResolveInteractionReq) error {
-	key := interactionKey(req.SessionID, req.CallID)
-	s.mu.Lock()
-	ch, ok := s.pending[key]
-	if ok {
-		delete(s.pending, key)
+// buildSwitchTarget assembles a session.SwitchTarget enriched with cached/configured model capabilities (SupportsImages, ContextWindow, Efforts).
+// buildSwitchTarget 构造并自动注入模型缓存/配置中的多模态与上下文窗口能力，避免跨模型切换清洗历史时误删图片。
+func (s *Session) buildSwitchTarget(modelID, sessionModelID, origin string, effort provider.Effort, ctxWindow int) session.SwitchTarget {
+	target := session.SwitchTarget{
+		ModelID:        strings.TrimSpace(modelID),
+		SessionModelID: strings.TrimSpace(sessionModelID),
+		Origin:         strings.TrimSpace(origin),
+		Effort:         effort,
+		ContextWindow:  ctxWindow,
 	}
-	s.mu.Unlock()
-	if !ok {
-		return formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.interaction_not_found", locale.NewArg("id", req.CallID)))
+	if s.provider != nil && target.ModelID != "" && !strings.EqualFold(target.ModelID, "Fusion") {
+		if caps, ok := s.provider.lookupModelCapabilities(target.ModelID); ok {
+			target.Caps = caps
+			target.CapsResolved = true
+			if target.ContextWindow <= 0 && caps.ContextWindow > 0 {
+				target.ContextWindow = caps.ContextWindow
+			}
+		}
 	}
-	decision := provider.InteractionDecision{
-		Action:   provider.InteractionAction(strings.TrimSpace(req.Action)),
-		OptionID: strings.TrimSpace(req.OptionID),
-		Answers:  req.Answers,
-	}
-	select {
-	case ch <- decision:
-	default:
-	}
-	return nil
-}
-
-// awaitInteraction registers a one-shot decision channel, emits EventInteract, and blocks until resolved or cancelled.
-// awaitInteraction 注册一次性审批通道、向前端推送 EventInteract 并等待用户确认或上下文取消。
-func (s *Session) awaitInteraction(
-	ctx context.Context,
-	sid core.SessionID,
-	title string,
-	ir provider.InteractionRequest,
-) (provider.InteractionDecision, error) {
-	callID := strings.TrimSpace(ir.CallID)
-	if callID == "" {
-		callID = fmt.Sprintf("ask-%d", time.Now().UnixNano())
-	}
-	key := interactionKey(string(sid), callID)
-	ch := make(chan provider.InteractionDecision, 1)
-
-	s.mu.Lock()
-	s.pending[key] = ch
-	s.mu.Unlock()
-
-	defer func() {
-		s.mu.Lock()
-		delete(s.pending, key)
-		s.mu.Unlock()
-	}()
-
-	opts := make([]InteractionOptionDTO, 0, len(ir.Options))
-	for _, o := range ir.Options {
-		opts = append(opts, InteractionOptionDTO{ID: o.ID, Label: o.Label, Description: o.Description})
-	}
-	s.setRunState(ctx, sid, "asking", title, ir.Title)
-	emitEvent(s.events, EventInteract, InteractionEventDTO{
-		SessionID: string(sid),
-		CallID:    callID,
-		Kind:      string(ir.Kind),
-		Title:     ir.Title,
-		Detail:    ir.Detail,
-		Options:   opts,
-	})
-
-	select {
-	case dec := <-ch:
-		s.setRunState(ctx, sid, "working", title, "Resumed")
-		return dec, nil
-	case <-ctx.Done():
-		return provider.InteractionDecision{Action: provider.ActionCancel}, ctx.Err()
-	}
+	return target
 }
 
 // openValidated validates sidStr and opens the corresponding Session handle from core/session.Manager.
 // openValidated 校验会话 ID 并从 core/session.Manager 打开对应会话句柄。
 func (s *Session) openValidated(ctx context.Context, sidStr string) (*session.Session, error) {
 	if s.mgr == nil {
-		return nil, fmt.Errorf("session manager is not configured")
+		return nil, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.backend_not_configured", locale.NewArg("backend", "session")))
 	}
 	sid, err := s.parseSID(sidStr)
 	if err != nil {
@@ -656,22 +1082,26 @@ func (s *Session) hydrateDetail(sess *session.Session) (SessionDetailDTO, error)
 		return SessionDetailDTO{}, err
 	}
 	cat := s.catalogDTO(session.CatalogEntry{
-		SessionID:   hdr.SessionID,
-		Title:       hdr.Title,
-		WorkspaceID: hdr.WorkspaceID,
-		ProjectID:   hdr.ProjectID,
-		ModelID:     hdr.ModelID,
-		Effort:      hdr.Effort,
-		TurnCount:   hdr.TurnCount,
-		Pinned:      hdr.Pinned,
-		Archived:    hdr.Archived,
-		CreatedAt:   hdr.CreatedAt,
-		UpdatedAt:   hdr.UpdatedAt,
+		SessionID:      hdr.SessionID,
+		Title:          hdr.Title,
+		WorkspaceID:    hdr.WorkspaceID,
+		ProjectID:      hdr.ProjectID,
+		ModelID:        hdr.ModelID,
+		Effort:         hdr.Effort,
+		PermissionMode: hdr.PermissionMode,
+		TurnCount:      hdr.TurnCount,
+		Pinned:         hdr.Pinned,
+		Archived:       hdr.Archived,
+		CreatedAt:      hdr.CreatedAt,
+		UpdatedAt:      hdr.UpdatedAt,
+		LastOpenedAt:   hdr.LastOpenedAt,
 	})
 	return SessionDetailDTO{
-		Catalog: cat,
-		Window:  win,
-		Usage:   sess.Usage(),
+		Catalog:     cat,
+		Window:      win,
+		Usage:       sess.Usage(),
+		ActiveTurn:  sess.ActiveTurn(),
+		PendingTurn: sess.PendingTurn(),
 	}, nil
 }
 
@@ -681,6 +1111,7 @@ func (s *Session) catalogDTO(e session.CatalogEntry) SessionCatalogDTO {
 	s.mu.Lock()
 	rs := s.runStates[e.SessionID]
 	sel, hasSel := s.selectedModels[e.SessionID]
+	livePerm := s.sessionPermissions[e.SessionID]
 	s.mu.Unlock()
 	if rs == "" {
 		rs = "idle"
@@ -693,19 +1124,25 @@ func (s *Session) catalogDTO(e session.CatalogEntry) SessionCatalogDTO {
 			effort = string(sel.Effort)
 		}
 	}
+	permMode := strings.TrimSpace(e.PermissionMode)
+	if livePerm != "" {
+		permMode = livePerm
+	}
 	return SessionCatalogDTO{
-		SessionID:   string(e.SessionID),
-		Title:       e.Title,
-		WorkspaceID: string(e.WorkspaceID),
-		ProjectID:   string(e.ProjectID),
-		ModelID:     modelID,
-		Effort:      effort,
-		TurnCount:   e.TurnCount,
-		Pinned:      e.Pinned,
-		Archived:    e.Archived,
-		RunState:    rs,
-		CreatedAt:   e.CreatedAt,
-		UpdatedAt:   e.UpdatedAt,
+		SessionID:      string(e.SessionID),
+		Title:          e.Title,
+		WorkspaceID:    string(e.WorkspaceID),
+		ProjectID:      string(e.ProjectID),
+		ModelID:        modelID,
+		Effort:         effort,
+		PermissionMode: permMode,
+		TurnCount:      e.TurnCount,
+		Pinned:         e.Pinned,
+		Archived:       e.Archived,
+		RunState:       rs,
+		CreatedAt:      e.CreatedAt,
+		UpdatedAt:      e.UpdatedAt,
+		LastOpenedAt:   e.LastOpenedAt,
 	}
 }
 

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -131,6 +132,38 @@ func (c *Capsule) ReadRecordAt(ptr ShardPointer) (Record, error) {
 		return Record{}, ErrClosed
 	}
 	return c.readRecordAtLocked(ptr)
+}
+
+// ReadRecordBySeq resolves seq through session_self.db's live pointer table and reads the record safely across shard prunes.
+// ReadRecordBySeq 通过不可变逻辑主键 seq 查询 session_self.db 最新偏移后读取记录，完全免疫分片裁剪导致的偏移漂移。
+func (c *Capsule) ReadRecordBySeq(seq uint64) (Record, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return Record{}, ErrClosed
+	}
+	ptr, err := c.idx.lookupRecordPointer(seq)
+	if err != nil {
+		return Record{}, err
+	}
+	return c.readRecordAtLocked(ptr)
+}
+
+// ReadToolReceipt resolves a ToolReceipt using its immutable RecordSeq (falling back to legacy CallID/Pointer) and reads its record.
+// ReadToolReceipt 优先按不可变逻辑主键 RecordSeq（旧回执自动回退 CallID 或原始 Pointer）读取对应工具输出记录。
+func (c *Capsule) ReadToolReceipt(receipt ToolReceipt) (Record, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return Record{}, ErrClosed
+	}
+	if receipt.RecordSeq > 0 {
+		ptr, err := c.idx.lookupRecordPointer(receipt.RecordSeq)
+		if err == nil {
+			return c.readRecordAtLocked(ptr)
+		}
+	}
+	return c.readRecordAtLocked(receipt.Pointer)
 }
 
 // PruneToolOutputs strips bulky bodies from historical tool_output records older than keepRecentTurns
@@ -336,6 +369,11 @@ func (c *Capsule) pruneShardLocked(shardNo uint32, cutoffTurn uint32) (int, int6
 		})
 		offset += int64(len(line))
 	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return 0, 0, fmt.Errorf("sync pruned shard %d: %w", shardNo, err)
+	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return 0, 0, fmt.Errorf("close pruned shard %d: %w", shardNo, err)
@@ -352,11 +390,200 @@ func (c *Capsule) pruneShardLocked(shardNo uint32, cutoffTurn uint32) (int, int6
 	return prunedCount, saved, nil
 }
 
+// needsShardPointerRebuildLocked detects crash-induced drift between shard file sizes on disk and max indexed byte offsets in session_self.db.
+// needsShardPointerRebuildLocked 检测裁剪重写或写入中途崩溃导致的分片实际字节数与 session_self.db 偏移指针不一致，以便启动时自动修复。
+func (c *Capsule) needsShardPointerRebuildLocked() bool {
+	indexedEnds, err := c.idx.shardEndOffsets()
+	if err != nil {
+		return false
+	}
+	shards, err := c.listShardNumbersLocked()
+	if err != nil {
+		return false
+	}
+	for _, shardNo := range shards {
+		shardPath, pErr := c.cfg.Local.SessionContextShard(c.cfg.SessionID, shardNo)
+		if pErr != nil {
+			continue
+		}
+		diskSize := fileSizeOrZero(shardPath)
+		idxEnd := indexedEnds[shardNo]
+		if diskSize < idxEnd {
+			return true
+		}
+		if diskSize > idxEnd && c.tailHasValidRecordLocked(shardNo, idxEnd) {
+			return true
+		}
+	}
+	for shardNo, idxEnd := range indexedEnds {
+		if idxEnd <= 0 {
+			continue
+		}
+		shardPath, pErr := c.cfg.Local.SessionContextShard(c.cfg.SessionID, shardNo)
+		if pErr != nil {
+			continue
+		}
+		diskSize := fileSizeOrZero(shardPath)
+		if diskSize < idxEnd {
+			return true
+		}
+		if diskSize > idxEnd && c.tailHasValidRecordLocked(shardNo, idxEnd) {
+			return true
+		}
+	}
+	return false
+}
+
+// tailHasValidRecordLocked checks whether bytes [startOffset, EOF) of a shard contain at least one parseable JSONL Record.
+// Skipping trailing blank/corrupt lines prevents infinite RebuildIndex loops after scanShardFileLocked tolerates corrupt lines.
+// tailHasValidRecordLocked 检查分片偏移 startOffset 之后是否存在至少一条可解析记录，避免跳过损坏残行后每次重启触发无限全量重建索引。
+func (c *Capsule) tailHasValidRecordLocked(shardNo uint32, startOffset int64) bool {
+	shardPath, err := c.cfg.Local.SessionContextShard(c.cfg.SessionID, shardNo)
+	if err != nil {
+		return false
+	}
+	f, err := os.Open(shardPath)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	if startOffset > 0 {
+		if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
+			return false
+		}
+	}
+	reader := bufio.NewReaderSize(f, 32*1024)
+	for {
+		line, readErr := readBoundedLine(reader, int64(c.cfg.MaxReadBytes))
+		if len(line) > 0 {
+			trimmed := strings.TrimSpace(string(line))
+			if trimmed != "" {
+				var rec Record
+				if json.Unmarshal([]byte(trimmed), &rec) == nil {
+					return true
+				}
+			}
+		}
+		if errors.Is(readErr, io.EOF) || errors.Is(readErr, ErrReadGateExceeded) || readErr != nil {
+			return false
+		}
+	}
+}
+
+// readBoundedLine reads one newline-delimited line from r without buffering more than maxBytes in memory.
+// When a single line exceeds maxBytes, it drains the remainder of that line up to '\n' or EOF without buffering
+// and returns (nil, ErrReadGateExceeded) with exact skipped byte count via drainLineRemainder.
+// readBoundedLine 按最大字节上限安全读取单行 JSONL，超出 maxBytes 立即停止缓冲并返回 ErrReadGateExceeded，防止无换行损坏大文件 OOM。
+func readBoundedLine(r *bufio.Reader, maxBytes int64) ([]byte, error) {
+	line, _, _, err := readBoundedLineInfo(r, maxBytes)
+	return line, err
+}
+
+// readBoundedLineInfo reads one line up to maxBytes; on ErrReadGateExceeded it drains to '\n' or EOF and reports
+// total line bytes plus whether EOF was reached without a trailing newline (for safe tail-only truncation).
+// readBoundedLineInfo 安全读取单行；超限时继续流式排空至换行或 EOF（不占内存），返回总字节数与是否触达文件末尾供尾部修复安全判别。
+func readBoundedLineInfo(r *bufio.Reader, maxBytes int64) (line []byte, totalBytes int64, hitEOF bool, err error) {
+	if maxBytes <= 0 {
+		maxBytes = int64(MaxReadBytes)
+	}
+	var buf []byte
+	for {
+		frag, rErr := r.ReadSlice('\n')
+		totalBytes += int64(len(frag))
+		if int64(len(buf))+int64(len(frag)) > maxBytes {
+			// Oversized line: stop buffering immediately and drain the remainder of this line to '\n' or EOF.
+			buf = nil
+			for errors.Is(rErr, bufio.ErrBufferFull) {
+				var more []byte
+				more, rErr = r.ReadSlice('\n')
+				totalBytes += int64(len(more))
+			}
+			return nil, totalBytes, errors.Is(rErr, io.EOF), fmt.Errorf("%w: line > %d", ErrReadGateExceeded, maxBytes)
+		}
+		if len(frag) > 0 {
+			buf = append(buf, frag...)
+		}
+		if errors.Is(rErr, bufio.ErrBufferFull) {
+			continue
+		}
+		return buf, totalBytes, errors.Is(rErr, io.EOF), rErr
+	}
+}
+
 // scannedShardRecord pairs one decoded Record with its exact ShardPointer discovered while scanning a shard.
 // scannedShardRecord 保存扫描分片时还原的单条记录及其字节偏移指针。
 type scannedShardRecord struct {
 	rec Record
 	ptr ShardPointer
+}
+
+// repairShardTailLocked checks the active shard for an interrupted trailing partial/corrupt JSONL line and truncates ONLY that trailing line.
+// repairShardTailLocked 在打开胶囊时检测活跃分片最末一行是否存在崩溃残留的半截坏行，严格仅截断末尾残缺行，绝不误删中间坏行之后的正常历史。
+func (c *Capsule) repairShardTailLocked(shardNo uint32) error {
+	shardPath, err := c.cfg.Local.SessionContextShard(c.cfg.SessionID, shardNo)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(shardPath, os.O_RDWR, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return err
+	}
+	reader := bufio.NewReaderSize(f, 64*1024)
+	var offset int64
+	for {
+		line, lineBytes, hitEOF, readErr := readBoundedLineInfo(reader, int64(c.cfg.MaxReadBytes))
+		if errors.Is(readErr, ErrReadGateExceeded) {
+			lineEnd := offset + lineBytes
+			isLastLine := hitEOF || lineEnd >= info.Size()
+			if isLastLine && offset < info.Size() {
+				// Truncate ONLY if the oversized corrupt line is actually the trailing line at EOF.
+				if tErr := f.Truncate(offset); tErr != nil {
+					return tErr
+				}
+				return f.Sync()
+			}
+			// Mid-file oversized line: preserve intact subsequent records and keep scanning.
+			log.Printf("capsule: preserving shard %d after oversized mid-file line (%d bytes) at offset %d", shardNo, lineBytes, offset)
+			offset = lineEnd
+			continue
+		}
+		if len(line) > 0 {
+			lineEnd := offset + int64(len(line))
+			isLastLine := errors.Is(readErr, io.EOF) || lineEnd >= info.Size()
+			trimmed := strings.TrimSpace(string(line))
+			if trimmed != "" {
+				var rec Record
+				valid := strings.HasSuffix(string(line), "\n") && json.Unmarshal([]byte(trimmed), &rec) == nil
+				if !valid {
+					if isLastLine {
+						// Truncate ONLY the corrupt/incomplete trailing line at offset; never delete records after a mid-file corrupt line.
+						if tErr := f.Truncate(offset); tErr != nil {
+							return tErr
+						}
+						return f.Sync()
+					}
+					log.Printf("capsule: preserving shard %d after mid-file corrupt line at offset %d", shardNo, offset)
+				}
+			}
+			offset = lineEnd
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return readErr
+		}
+	}
+	return nil
 }
 
 // scanShardFileLocked reads every JSONL line from context.<shardNo>.jsonl with accurate byte offsets.
@@ -375,27 +602,44 @@ func (c *Capsule) scanShardFileLocked(shardNo uint32) ([]scannedShardRecord, err
 	reader := bufio.NewReaderSize(f, 64*1024)
 	var out []scannedShardRecord
 	var offset int64
+	var corruptLines int
+	var firstCorruptErr error
 
 	for {
-		line, readErr := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			if uint32(len(line)) > c.cfg.MaxReadBytes {
-				return nil, fmt.Errorf("%w: line %d > %d", ErrReadGateExceeded, len(line), c.cfg.MaxReadBytes)
+		line, lineBytes, hitEOF, readErr := readBoundedLineInfo(reader, int64(c.cfg.MaxReadBytes))
+		if errors.Is(readErr, ErrReadGateExceeded) {
+			corruptLines++
+			if firstCorruptErr == nil {
+				firstCorruptErr = readErr
 			}
+			log.Printf("capsule: skipping oversized JSONL line in shard %d (%d bytes) at offset %d", shardNo, lineBytes, offset)
+			offset += lineBytes
+			if hitEOF {
+				break
+			}
+			continue
+		}
+		if len(line) > 0 {
 			trimmed := strings.TrimSpace(string(line))
 			if trimmed != "" {
 				var rec Record
 				if err := json.Unmarshal([]byte(trimmed), &rec); err != nil {
-					return nil, fmt.Errorf("%w: shard %d offset %d: %v", ErrShardCorrupt, shardNo, offset, err)
+					corruptLines++
+					if firstCorruptErr == nil {
+						firstCorruptErr = fmt.Errorf("%w: shard %d offset %d: %v", ErrShardCorrupt, shardNo, offset, err)
+					}
+					// Skip isolated mid-file corrupt lines preserved by repairShardTailLocked so RebuildIndex/PruneToolOutputs recover intact history.
+					log.Printf("capsule: skipping corrupt JSONL line in shard %d at offset %d: %v", shardNo, offset, err)
+				} else {
+					out = append(out, scannedShardRecord{
+						rec: rec,
+						ptr: ShardPointer{
+							ShardNo:    shardNo,
+							ByteOffset: offset,
+							ByteLen:    uint32(len(line)),
+						},
+					})
 				}
-				out = append(out, scannedShardRecord{
-					rec: rec,
-					ptr: ShardPointer{
-						ShardNo:    shardNo,
-						ByteOffset: offset,
-						ByteLen:    uint32(len(line)),
-					},
-				})
 			}
 			offset += int64(len(line))
 		}
@@ -405,6 +649,9 @@ func (c *Capsule) scanShardFileLocked(shardNo uint32) ([]scannedShardRecord, err
 		if readErr != nil {
 			return nil, fmt.Errorf("scan shard %d: %w", shardNo, readErr)
 		}
+	}
+	if len(out) == 0 && corruptLines > 0 && firstCorruptErr != nil {
+		return nil, firstCorruptErr
 	}
 	return out, nil
 }

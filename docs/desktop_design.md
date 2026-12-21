@@ -1,7 +1,7 @@
-# WittyWorkGo Phase 3 — Wails v3 Windows Native Shell & Interface Contract (`desktop/`)
+# WittyWorkGo Phase 3 & 3.5 — Wails v3 Windows Native Shell & Interface Contract (`desktop/`)
 
-> Status: **IMPLEMENTED & VERIFIED (Phase 3 — Wails v3.1.0 Windows `CGO_ENABLED=0` + Live Go Bridge)**  
-> Date: 2026-12-16  
+> Status: **IMPLEMENTED & VERIFIED (Phase 3 + Phase 3.5 DONE — Wails v3.1.0 Windows `CGO_ENABLED=0` + Live Go Bridge + Full-Repo 6D Audit Closure)**  
+> Date: 2026-12-21  
 > Target Platform: **Windows x64 Native (`CGO_ENABLED=0`, Go `1.27.5`, Wails v3 + WebView2 COM)** — macOS/Linux desktop webviews deferred until Windows stabilizes.  
 > Frozen Boundary: `package temp` stays **strictly frozen** (kept only as `--legacy` fallback until deleted cleanly at the end of Phase 7).
 
@@ -12,7 +12,7 @@
 1. **Zero Wails Leakage into `core/`**:
    - `core`, `core/locale`, `core/provider/*`, `core/capsule`, and `core/session` NEVER import Wails or `desktop`.
    - Inside `package desktop`, **only** `desktop/launch_windows.go` (`//go:build windows && desktop`) imports `github.com/wailsapp/wails/v3/pkg/application`.
-   - `desktop/desktop.go`, `desktop/assets.go`, `desktop/service/*` (`package service`), and `desktop/aaf/*` (`package aaf`) stay **100% pure Go stdlib + `core/*`**, obeying a strictly unidirectional DAG (`main -> desktop -> {desktop/service, desktop/aaf} -> core/*`).
+   - `desktop/desktop.go`, `desktop/assets.go`, `desktop/logger.go`, `desktop/service/*` (`package service`), and `desktop/aaf/*` (`package aaf`) stay **100% pure Go stdlib + `core/*`** (with `desktop/assets.go` reading local AAF pack avatar paths through `desktop/aaf`), obeying a strictly unidirectional DAG (`main -> desktop -> {desktop/service, desktop/aaf} -> core/*`).
    - `core/settings.go` stays lean (`language`, `proxy`, `defaults`, shared base `interface` + generic atomic `LoadSettingsSection`/`SaveSettingsSection`); all desktop-exclusive visual prefs, shortcuts, AAF config, and pre-defined Phase 7 Fusion contracts live in `desktop/service/settings.go` under `settings.json["desktop"]`.
 2. **Strict Strong Typing Across IPC**:
    - Every Go Service method accepts and returns concrete typed structs with explicit `json:"..."` tags — **zero `map[string]any`** across the Wails IPC boundary.
@@ -23,7 +23,7 @@
    - Global **Iris** desktop companion runs as an external native AAF process discovered automatically via **`%LOCALAPPDATA%\AAF\runtime.json`** (or user-configured custom path in `Settings -> External Programs`), verified against the live schema `{ protocolVersion, addr, token, pid, activePack }`.
    - Right Panel **`Team`** tab remains strictly **Session-Scoped** (`SessionAgentFlow` + collapsed L2D portrait & 3D starlight orbit + Sub-Agent inspector).
 5. **Single Source of Truth for Localization (`core/locale`)**:
-   - `core/locale/desktop/{en-US,zh-CN}.md` is the canonical desktop catalog; `SettingsService.GetLocaleBundle(lang)` delivers the active key/value map to React, replacing hardcoded frontend catalog duplication.
+   - `core/locale/desktop/{en-US,zh-CN}.md` is the canonical desktop catalog; `Settings.LocaleBundle(lang)` delivers the active key/value map to React, replacing hardcoded frontend catalog duplication.
 
 ---
 
@@ -38,32 +38,43 @@ WittyWorkGo/
 │   └── locale/desktop/{en-US,zh-CN}.md  # [M3.1 DONE] Complete SurfaceDesktop=1 key parity covering locked UI
 └── desktop/                          # package desktop (minimal shell assembly + AssetHandler; bilingual comments on all declarations)
     ├── desktop.go                    # [DONE] .h-style header: Config, App, NewApp, AssetHandler, Close()
-    ├── assets.go                     # [DONE] Safe /wallpaper/* & /avatar/* (single-segment + nosniff) + embedded ui/dist SPA fallback
-    ├── desktop_test.go               # [DONE] Shell assembly, AAF restart persistence, and AssetHandler security tests
+    ├── assets.go                     # [DONE] Safe /wallpaper/*, /avatar/* & /aaf-pack/<packId>/avatar (single-segment + nosniff) + embedded ui/dist SPA fallback
+    ├── logger.go                     # [DONE] Sanitized 2 MiB rolling <DataRoot>/log/{info,error}.YYYYMMDD.XXXX.log diagnostics writer
+    ├── desktop_test.go               # [DONE] Shell assembly, AAF restart persistence, rolling logger, and AssetHandler security tests
     ├── launch_windows.go             # [DONE] //go:build windows && desktop — Wails v3 application.New, frameless WebView2 window, //go:embed all:ui/dist
+    ├── win32_windows.go              # [DONE] //go:build windows && desktop — Pure-Go Win32 syscalls, sibling clipping, taskbar badge PNG renderer & MessageBoxW (zero Wails imports)
     ├── launch_stub.go                # [DONE] //go:build !(windows && desktop) — headless CI stub
+    ├── lock_windows.go               # [DONE] Single-instance Named Mutex + IPC wake-up pipe on Windows
+    ├── lock_unix.go                  # [DONE] Single-instance flock guard on macOS/Linux
     ├── aaf/                          # [DONE] package aaf — dedicated external AAF companion bridge (future pack/behavior/IPC expansion)
     │   ├── aaf.go                    # aaf.Bridge (Wails service): Probe, SetEnabled, SetConfig, EmitSessionState, 10s heartbeat
     │   ├── discovery.go              # %LOCALAPPDATA%\AAF\runtime.json reader, 127.0.0.1 SSRF guard, short-timeout HTTP transport
     │   └── aaf_test.go               # Loopback SSRF, Bearer redaction, probe, event emission & heartbeat tests
-    ├── devapi/                       # [DONE] package devapi — opt-in loopback --desktop-api dev HTTP JSON-RPC + SSE bridge
+    ├── devapi/                       # [DONE] package devapi — opt-in loopback --desktop-api dev HTTP JSON-RPC (85 routes) + SSE bridge
     │   ├── devapi.go                 # Serve, NewHandler, SSEEventHub, strict url.Parse loopback CORS
-    │   └── devapi_test.go            # CORS bypass regression, 22-RPC route matrix, SSE & Serve lifecycle tests
+    │   └── devapi_test.go            # CORS bypass regression, 85-RPC route matrix, SSE & Serve lifecycle tests
     ├── service/                      # [DONE] package service — 5 pure-Go core UI services (zero Wails import, zero service_ stutter)
     │   ├── service.go                # .h-style header: Deps, EventSink, WindowDelegate, CompanionNotifier, Bundle
     │   ├── window.go                 # service.Window: frameless Min/Max/Close, Win32 resize, docked WS_CHILD browser, native pickers, allowlisted RevealPath
-    │   ├── settings.go               # service.Settings: desktop-only appearance (>=90% density), runtime prefs, core/locale bundle, wallpaper/avatar/skill cache, disk stats
-    │   ├── provider.go               # service.Provider: 4-backend BFF aggregator (api/gpt/grok/acp), cold-start disk cache, SecretBox redaction
-    │   ├── session.go                # service.Session: core/session facade, 24ms DataWitty delta coalescing, lazy A->B switch, ResolveInteraction wakeup
-    │   ├── workspace.go              # service.Workspace: workspace.json, EvalSymlinks-confined file tree, PRO atomic write + pure-Go go/format, Git HEAD diff
-    │   ├── proc_windows.go           # HideWindow: true for Git subprocesses on Windows
-    │   ├── proc_other.go             # Non-Windows subprocess helper
+    │   ├── settings.go               # service.Settings: desktop-only appearance (>=90% density), runtime prefs, core/locale bundle, wallpaper/avatar import
+    │   ├── prefs_normalize.go        # Default builders and strict bounds clamping for appearance, window geometry, Fusion roster & runtime prefs
+    │   ├── skill_market.go           # GitHub Skill Market discovery, SKILL.md frontmatter parser, and confined DataLocal/cache/skill install/uninstall
+    │   ├── extension_scan.go         # Read-only local Skill/MCP discovery across installed clients and DataLocal StorageStats accounting
+    │   ├── mcp_store.go              # SecretBox-sealed <DataRoot>/auth/mcp.json CRUD for managed MCP servers & redacted secrets
+    │   ├── provider.go               # service.Provider: 4-backend BFF aggregator (api/gpt/grok/acp), BYOK CRUD, SecretBox redaction
+    │   ├── provider_auth.go          # OAuth PKCE/Device sign-in orchestration and auth/acp.json custom binary path persistence
+    │   ├── provider_probe.go         # Cold-start disk model cache, bounded background probe retries, and capability lookup
+    │   ├── session.go                # service.Session: core/session facade, 24ms DataWitty delta coalescing, lazy A->B switch
+    │   ├── permission_store.go       # Interaction approval gateway, core/safety adapter, and SecretBox-sealed auth/permissions.json persistence
+    │   ├── attachment_prep.go        # Composer AttachmentDTO adapter delegating image/GIF/video prep to Layer 1 core/tool/media.go
+    │   ├── workspace.go              # service.Workspace: workspace.json & project catalog CRUD, picked-path auth, Git branch cache
+    │   ├── workspace_file.go         # EvalSymlinks-confined file tree, lossless core/tool encoding read/write, chat-link preview & go/format
     │   └── service_test.go           # Consolidated white-box tests covering all 5 services (CGO_ENABLED=0 WITTYCODE_OFFLINE=1)
     └── ui/                           # [DONE] Self-contained React 19 + TS + Vite frontend root (zero Node/Vite files at desktop/ root)
-        ├── asset/{icon,image,sound}/ # Categorized static media served via Vite publicDir: "asset" (zero dead media or legacy shims)
-        ├── bridge/                   # Dual transport adapter: Wails v3 runtime | Dev HTTP+SSE (--desktop-api) | Vite mock fallback
-        ├── component/                # Locked ADE UI components & tokens.css
-        ├── src/                      # React 19 application entry (App.tsx, main.tsx)
+        ├── asset/{icon,image,sound}/ # Categorized static media (incl. 16 canonical AI-tan close-ups) served via Vite publicDir: "asset"
+        ├── bridge/                   # Modular bridge: client, events, locale, mappers barrel + {modelCatalog,fusionReadiness,activityExtractor,personaCatalog,windowHydrator,streamReducer}
+        ├── component/                # ADE UI components: chat/*, rightpanel/*, settings/*, AppSettingsHost, NewProjectModal, GlobalEditContextMenu, tokens.css
+        ├── src/                      # React 19 application entry (App.tsx, main.tsx) + hooks/{bootCache,useFusionRoster,useRightPaneModules,useProviderCatalog,useWorkspaceExplorer,useSessionCrud,useTurnExecution,useLiveBootstrap}
         ├── index.html                # HTML shell referencing ./icon/favicon.ico
         ├── package.json              # Frontend package manifest + node_modules/ (gitignored)
         ├── tsconfig.json             # Strict TS config covering src/, component/, bridge/
@@ -80,7 +91,7 @@ powershell -ExecutionPolicy Bypass -File scripts/verify_gates.ps1
 powershell -ExecutionPolicy Bypass -File scripts/build_desktop.ps1 -Out "$env:TEMP\wittyworkgo.exe"
 ```
 
-> **Dependency Note (`go.mod`)**: Adding Wails v3 (`github.com/wailsapp/wails/v3`) introduces the second approved third-party module alongside `modernc.org/sqlite` — strictly isolated behind `//go:build windows && desktop` in `desktop/launch_windows.go`, zero CGo required on Windows.
+> **Dependency Note (`go.mod`)**: Pure-Go third-party modules active through Phase 3.5 are strictly `modernc.org/sqlite`, `github.com/wailsapp/wails/v3` (isolated behind `//go:build windows && desktop` in `desktop/launch_windows.go`), and `golang.org/x/text` (Layer 1 `core/tool/encoding.go`) — zero CGo required.
 
 ---
 
@@ -100,10 +111,13 @@ Supports the locked frameless Chrome-tab titlebar (`wails-drag` / `wails-no-drag
 | `StartResize(edge string)` | `"e"\|"w"\|"n"\|"s"\|"ne"\|"nw"\|"se"\|"sw"` | `void` | Posts Win32 `WM_NCLBUTTONDOWN` for large frameless resize hit-targets |
 | `PickDirectory(title string)` | `title` | `PathPickDTO { path: string, cancelled: bool }` | Used by `Add Project` & `Custom Path` |
 | `PickFile(req FilePickReq)` | `{ title, filters[] }` | `PathPickDTO` | Used by Wallpaper, Avatar, Sound & AAF custom path |
-| `RevealPath(kind, projectId string)` | `"datalocal" \| "logs" \| "project"` + optional `projectId` | `void` | Powers clickable `DataLocal & Logs` links in `Settings -> About` (validates path allowlist) |
+| `RevealPath(kind, projectId string)` | `"datalocal" \| "logs" \| "project"` + optional `projectId` | `void` | Powers clickable `DataLocal & Logs` links in `Settings -> About` (highlights via `explorer.exe /select,`, validates path allowlist) |
+| `OpenLocalPath(absPath string)` | Local file path | `void` | Opens safe local files in the OS default handler after rejecting executable/script/shortcut extensions and `isSensitivePreviewPath` credential files |
 | `OpenExternalURL(url string)` | `url` (`https://` / `http://` only) | `void` | Opens OAuth authorize URLs & About contact/docs safely |
-| `SyncEmbeddedBrowser(req)` | `EmbeddedBrowserSyncReq { visible, url, x, y, width, height, viewportWidth, viewportHeight }` | `void` | Docks frameless `WS_CHILD` WebView2 directly inside Right Panel Browser pane (no popup windows, bypasses `X-Frame-Options`) |
-| `EmbeddedBrowserNav(action string)` | `"back" \| "forward" \| "reload"` | `void` | Dispatches navigation commands to docked in-pane WebView2 |
+| `SyncEmbeddedBrowser(req)` | `EmbeddedBrowserSyncReq { tabId, visible, url, x, y, width, height, viewportWidth, viewportHeight }` | `void` | Docks frameless `WS_CHILD` WebView2 directly inside Right Panel Browser pane (no popup windows, bypasses `X-Frame-Options`) |
+| `CloseEmbeddedBrowserTab(tabId string)` | `tabId` | `void` | Destroys a closed docked browser tab's native `WS_CHILD` WebView2 instance cleanly |
+| `EmbeddedBrowserNav(tabId, action)` | `tabId`, `"back" \| "forward" \| "reload"` | `void` | Dispatches navigation commands to docked in-pane WebView2 |
+| `SetTaskbarBadge(count int)` | `count` | `void` | Renders native Win32 `ITaskbarList3` red numeric badge for sessions awaiting attention |
 | `ProbeEmbedURL(ctx, url string)` | `url` (`http`/`https`) | `WebProbeDTO { url, embeddable, title?, reason?, statusCode? }` | Inspects `X-Frame-Options` & CSP `frame-ancestors` using shared reusable HTTP client |
 
 ### 3.2 `service.Settings` (`desktop/service/settings.go`)
@@ -114,14 +128,16 @@ Owns `<DataRoot>/settings.json["desktop"]` atomic IO, `core/locale` (`SurfaceDes
 | :--- | :--- | :--- | :--- |
 | `Bootstrap()` | — | `BootstrapDTO` | Single cold-start RPC returning `{ interface, prefs, locale, availableLanguages, dataLocalDir, version }` |
 | `LocaleBundle(lang string)` | `lang` (`"en-US"`, `"zh-CN"`, ...) | `LocaleBundleDTO { language, baseLanguage, entries[] }` | Served directly from embedded `core/locale` (`SurfaceDesktop`) |
-| `Interface()` / `UpdateInterface(patch)` / `ResetInterface()` | Partial `InterfacePatchDTO` | `DesktopInterfaceDTO` | Clamps `panelDensity ∈ [0.90, 1.00]`, `backgroundOpacity ∈ [0, 1.00]`, `backgroundBlur ∈ [0, 24]`, `rightWidth ∈ [340, 2400]` |
+| `Interface()` / `UpdateInterface(patch)` / `ResetInterface()` / `ResetCorruptSettings()` | Partial `InterfacePatchDTO` | `DesktopInterfaceDTO` | Clamps `panelDensity ∈ [0.90, 1.00]`, `backgroundOpacity ∈ [0, 1.00]`, `backgroundBlur ∈ [0, 24]`, `rightWidth ∈ [340, 2400]`; `ResetCorruptSettings` backs up corrupt JSON and resets cleanly |
 | `RuntimePrefs()` / `UpdateRuntimePrefs(next)` | `DesktopPrefsDTO` (startupBehavior, lastActiveSessionId, followUpMode, fusion pools/groups/identities, AAF, storage, shortcuts) | `DesktopPrefsDTO` | Persists cleanly in `settings.json["desktop"]`; triggers `onAAFConfig` strictly when AAF fields change |
 | `ImportWallpaper(sourcePath)` / `ClearWallpaper()` | Local image (`png/jpg/webp/gif`, `<= 16 MiB`) | `WallpaperDTO { url: "/wallpaper/<file>", bytes }` | Copies into `DataLocal.CacheWallpaperDir()`, served zero-copy via `AssetHandler` |
 | `ImportAvatar(sourcePath)` | Local image/GIF (`<= 16 MiB`) | `WallpaperDTO { url: "/avatar/<file>", bytes }` | Copies into `DataLocal.CacheAvatarDir()`, updates `defaultAgentAvatar` |
 | `CheckForUpdates()` | — | `UpdateStatusDTO` | Reserved online updater snapshot (`currentVersion`, `latestVersion`, `releaseUrl`) |
 | `StorageStats()` | — | `StorageStatsDTO { maxGiB, historyMiB, dumpMiB, cacheMiB, indexMiB, totalMiB }` | Exact non-overlapping disk usage across `session`, `cache`, `log`, `memory` |
 | `DiscoverLocalExtensions()` | — | `[]LocalExtensionDTO` | Read-only scan of `DataLocal.CacheSkillDir()` + local AI client skill/MCP metadata (never reads env/secrets) |
+| `FetchOnlineSkills(ctx, repo)` / `FetchSkillContent(ctx, rawUrl)` | GitHub `owner/repo` / allowlisted GitHub raw URL | `[]OnlineSkillDTO` / `string` | Queries GitHub Git Trees API for `SKILL.md` entries and fetches verified previews |
 | `InstallMarketSkill(req)` / `UninstallMarketSkill(slug)` | `InstallSkillReq` / `slug` | `LocalExtensionDTO` / `void` | Confined under `DataLocal.CacheSkillDir()` (`<DataRoot>/cache/skill/<slug>/SKILL.md`) |
+| `ListMCPServers()` / `SaveMCPServer(req)` / `DeleteMCPServer(id)` | `SaveMCPServerReq` / `id` | `[]MCPServerDTO` / `MCPServerDTO` / `void` | Manages SecretBox-encrypted custom MCP servers in `<DataRoot>/auth/mcp.json` (`mcp_store.go`), returning redacted key names only |
 
 ### 3.3 `service.Provider` (`desktop/service/provider.go`)
 
@@ -129,7 +145,7 @@ Thin, stateless facade over Phase 1 `core/provider` (`Switcher`, `api`, `gpt`, `
 
 | Method | Request DTO | Response DTO | Notes |
 | :--- | :--- | :--- | :--- |
-| `ListProviders()` | — | `[]ProviderSummaryDTO` | Strictly non-blocking (`<1ms`); serves local BYOK + `cache/provider_models.json`, then refreshes OAuth/ACP asynchronously |
+| `ListProviders()` / `RefreshProviders()` | — | `[]ProviderSummaryDTO` | `ListProviders` is strictly non-blocking (`<1ms`) using local BYOK + `cache/provider_models.json`; `RefreshProviders` forces live reachability & catalog probe |
 | `ListModels(refresh bool)` | `refresh` | `ModelCatalogDTO { models: []ModelInfoDTO, warnings: []string }` | Queries `Switcher.Models(ctx)` + `LookupBuiltinSpec` (context windows, efforts, vision) |
 | `SaveByokProvider(req SaveByokProviderReq)` | `{ id?, name, apiProtocol, baseUrl, keyMode, envVar?, plaintextKey?, models[] }` | `ProviderSummaryDTO` | Seals `plaintextKey` via `SecretBox` (preserving existing sealed key on edit when protocol+baseURL unchanged) |
 | `DeleteByokProvider(providerId string)` | `providerId` | `void` | Removes BYOK provider & its sealed slots |
@@ -151,11 +167,12 @@ Thin facade over Phase 2 `core/session.Manager` & `core/capsule`.
 | `Create(req CreateSessionReq)` | `{ title?, workspaceId?, projectId?, modelId, effort?, contextWindow? }` | `SessionDetailDTO` | Allocates `core.SessionID`, opens Capsule, returns initial hydrated session |
 | `Open(sid string)` | `sid` | `SessionDetailDTO` | Calls `Manager.Open` + `Session.LoadWindow()` (latest 3 turns) + cumulative `TokenLedger` |
 | `LoadPageBefore(req LoadPageReq)` | `{ sid, beforeTurnSeq, pageSize }` | `capsule.WindowPage` | Lazy 3-turn upward scroll pagination via `session_self.db` byte offsets |
-| `Rename(sid, title)` / `SetPinned(sid, pinned)` / `SetArchived(sid, archived)` / `Delete(sid)` | `sid` + value | `void` | Persists across `session_self.db` & `session/index.db` (tombstone delete) |
+| `Rename(sid, title)` / `SetPinned(sid, pinned)` / `SetArchived(sid, archived)` / `SetProject(sid, pid)` / `Fork(sid)` / `Delete(sid)` | `sid` + value | `void` / `SessionDetailDTO` | Persists across `session.json` & `session/index.db` (tombstone delete, branch fork, and project binding) |
 | `SelectModel(req SelectModelReq)` | `{ sid, modelId, origin?, effort?, contextWindow? }` | `void` | Registers **lazy** `A → B` switch target + UI authority overlay (zero compaction until Send) |
-| `Send(req SendTurnReq)` | `{ sid, text, instructions?, workingDir?, modelId?, effort? }` | `SendAckDTO { sid, accepted: true }` | Atomically reserves single slot, streams timer-backed 24ms coalesced `DataWitty` frames, mirrors to `CompanionNotifier` |
+| `Send(req SendTurnReq)` / `Steer(req SendTurnReq)` / `Retry(req RetryTurnReq)` | `{ sid, text, clientMessageId?, attachments?, workingDir?, modelId?, effort? }` | `SendAckDTO { sid, accepted: true }` | Atomically reserves single slot, supports sub-step safe-point `Steer` handoff & `HotCache` in-place retry, streams 24ms coalesced `DataWitty` frames, mirrors to `CompanionNotifier` |
+| `Compact(req CompactSessionReq)` | `{ sid, modelId?, effort? }` | `CompactResultDTO` | Folds bulky tool outputs, runs target-model summary compaction into `[compacted_context]`, and resets stale remote ACP bindings |
 | `Cancel(sid string)` | `sid` | `void` | Calls `Session.Cancel()` immediately |
-| `ResolveInteraction(req ResolveInteractionReq)` | `{ sid, callId, action, optionId?, answers? }` | `void` | Wakes blocked ACP `provider.InteractFunc` channel |
+| `ResolveInteraction(req ResolveInteractionReq)` | `{ sid, callId, action, optionId?, scope?, answers? }` | `void` | Wakes blocked ACP `provider.InteractFunc` channel and seals cross-project allow rules into `<DataRoot>/auth/permissions.json` |
 
 ### 3.5 `service.Workspace` (`desktop/service/workspace.go`)
 
@@ -167,7 +184,7 @@ Confined workspace, project, and lightweight PRO editor IO (`workspace.json` + `
 | `ListProjects()` / `AddProject(localPath)` / `AddProjectToWorkspace(req)` | `localPath` / `{ workspaceId, localPath, createIfMissing }` | `[]ProjectDTO` / `ProjectDTO` | Mounts or creates directory, writes `project/<pid>/meta.json`, detects Git branch (`HideWindow: true`) |
 | `RemoveProject(pid)` / `RemoveProjectFromWorkspace(wid, pid)` | `wid`, `pid` | `void` | Unmounts metadata pointer only (never deletes user disk files) |
 | `ListFiles(pid, maxDepth)` | `pid`, `maxDepth` | `[]FileTreeNodeDTO` | Skips `.git`, `node_modules`, `dist`; confined strictly inside project root |
-| `ReadFile(pid, relPath)` | `pid`, `relPath` | `FileContentDTO` | `EvalSymlinks` prefix guard; `originalContent` from `git show HEAD:<relPath>` when tracked |
+| `ReadFile(pid, relPath)` / `ReadFileWithEncoding(pid, relPath)` / `ReadBinaryFile(pid, relPath)` / `ReadPickedFile(absPath)` / `ReadChatLinkFile(absPath)` | `pid` + `relPath` / `absPath` | `FileContentDTO` / `BinaryFileDTO` | `EvalSymlinks` prefix guard, lossless `core/tool` encoding preservation, picker/chat-link secret denylist, and `git show HEAD:<relPath>` diff baseline |
 | `WriteFile(req WriteFileReq)` | `{ projectId, relPath, content, formatGo }` | `FileSaveDTO` | Unique `os.CreateTemp` atomic write inside mounted `pid`; optional pure-Go `go/format.Source` |
 | `FormatContent(req FormatContentReq)` | `{ path, content }` | `FormatContentDTO` | In-memory formatter (`gofmt`, `json.Indent`, whitespace normalization) without extra trailing blank line |
 | `CreateEntry(req CreateEntryReq)` | `{ projectId, relPath, kind: "file" \| "folder" }` | `FileTreeNodeDTO` | Safely creates new file or folder inside project root |
@@ -202,10 +219,12 @@ Instead of inventing a second event protocol, Phase 3 directly forwards Phase 2'
 
 | Channel Name | Payload Type | Direction | Consumer |
 | :--- | :--- | :--- | :--- |
-| `witty:data` | `core.DataWitty` (`{ seq, ts, kind, domain, sid, payload }`) | Go → Frontend | `desktop/bridge/events.ts` routes by `sid` & `kind`: `KindModelTextDelta` (stream Markdown), `KindModelReasonDelta` (dynamic Thought capsule), `KindModelUsage` (live Token pie + TPS + Context ring), `KindSessionState` (Tab blink + Left sidebar rim + Iris silhouette tint), `KindSessionSwitched` (toast & model badge), `KindSessionTurnDone` (commit turn), `KindSystemError` (Error card) |
+| `witty:data` | `core.DataWitty` (`{ seq, ts, kind, domain, sid, payload }`) | Go → Frontend | `desktop/ui/bridge/streamReducer.ts` routes by `sid` & `kind`: `KindModelTextDelta` (stream Markdown), `KindModelReasonDelta` (dynamic Thought capsule), `KindModelUsage` (live Token pie + TPS + Context ring + `SubModels` / `Sub*` ledger), `KindSessionState` (Tab blink + Left sidebar rim + Iris silhouette tint), `KindSessionSwitched` (toast & model badge), `KindSessionTurnDone` (commit turn), `KindSystemError` (Error card) |
 | `witty:interact` | `InteractionEventDTO { sid, callId, kind, title, detail, options[] }` | Go → Frontend | Renders interactive `Asking` / `Approval` card in `ChatStream`; user reply calls `SessionService.ResolveInteraction` |
 | `witty:aaf` | `AafStatusDTO` | Go → Frontend | Live background heartbeat (`10s` interval + on-demand `Re-probe AAF`) updating the `5.5px` top-left service dot (`green / gray / red`) |
 | `witty:auth` | `AuthProgressDTO { backend, state, email?, errorText? }` | Go → Frontend | Updates OAuth sign-in state in `Settings -> Accounts & Models` when browser PKCE / Device Code completes |
+| `witty:browser` | `BrowserEventDTO { tabId, url?, title?, loading, progress }` | Go → Frontend | Mirrors docked `WS_CHILD` WebView2 navigation state back into the Right Panel embedded browser address bar |
+| `witty:window-state` | `{ maximized: boolean }` | Go → Frontend | Synchronizes native Win32 maximize/restore state with the frameless Titlebar controls |
 
 ---
 
@@ -217,15 +236,40 @@ Instead of inventing a second event protocol, Phase 3 directly forwards Phase 2'
 2. **`core/data_local.go`**:
    - Adds centralized local-only cache resolvers strictly beneath the locked `<DataRoot>/cache/` singular directory: `CacheWallpaperDir()`, `CacheAvatarDir()`, `CacheSkillDir()`, and `CacheProviderModelsFile()`.
 3. **`core/locale/desktop/{en-US,zh-CN}.md`**:
-   - Synchronizes 100% of desktop UI keys from `desktop/bridge/locale.ts` (including AAF, Settings, Telemetry, and Phase 3 security error keys) validated by `go test ./core/locale/...`.
+   - Synchronizes 100% of desktop UI keys with `desktop/ui/bridge/locale.ts` (including AAF, Settings, Telemetry, and Phase 3/3.5 security error keys) validated by `go test ./core/locale/...` and `scripts/audit_repo.go`.
 
 ---
 
-## 6. Phase 3 Incremental Implementation Milestones
+## 6. Phase 3 & 3.5 Incremental Implementation Milestones (ALL DONE)
 
 | Milestone | Deliverable | Verification Gate |
 | :--- | :--- | :--- |
-| **M3.1 · `core` Schema + 6 Pure-Go Services** | Extend `core/settings.go` & `core/locale/desktop/*.md`; implement `desktop/desktop.go`, `assets.go`, all 6 `service_*.go`, and `desktop_test.go` (headless, zero Wails import yet) | `CGO_ENABLED=0 WITTYCODE_OFFLINE=1 go test -cover -count=1 ./...` 100% green, bilingual comment audit = 0, path-confinement & secret-redaction tests pass |
-| **M3.2 · Wails v3 Windows `CGO_ENABLED=0` Shell** | Add `github.com/wailsapp/wails/v3` to `go.mod`; implement `desktop/launch_windows.go` (`//go:build windows && desktop`), `desktop/launch_stub.go` (`--desktop-api` loopback server), and `main.go` mode dispatch | `CGO_ENABLED=0 go build -tags desktop` produces standalone Windows `.exe` launching native frameless WebView2 window; headless CI build (`without -tags desktop`) stays green |
-| **M3.3 · Frontend Bridge Cutover (`desktop/bridge/`)** | Wire `desktop/bridge/client.ts` & `events.ts` to live Wails v3 bindings (with graceful dev fallback): real `Settings -> Appearance / Accounts & Models / External Programs (AAF & ACP)`, real project tree + PRO edit/save, real `DataWitty` streaming chat + lazy `A → B` model switching | End-to-end live native Windows smoke test: launch `.exe` → configure/verify provider → create session → stream real reply → switch model → edit & save file in PRO → verify real AAF `runtime.json` green service dot |
-| **M3.4 · Stabilization & Handoff** | Update `docs/HANDOFF.md` with Phase 3 completion notes, verify `temp/` remains completely untouched, full `gofmt` + `go vet` + `go test` + `npm run build` | All automated checks & live Windows native verification green |
+| **M3.1 · `core` Schema + Pure-Go Services** | Extend `core/settings.go` & `core/locale/desktop/*.md`; implement `desktop/desktop.go`, `assets.go`, modular `desktop/service/*`, `desktop/aaf/*`, and `desktop_test.go` (headless, zero Wails import) | `CGO_ENABLED=0 WITTYCODE_OFFLINE=1 go test -cover -count=1 ./...` 100% green, bilingual comment audit = 0, path-confinement & secret-redaction tests pass |
+| **M3.2 · Wails v3 Windows `CGO_ENABLED=0` Shell** | Add `github.com/wailsapp/wails/v3` to `go.mod`; implement `desktop/launch_windows.go` (`//go:build windows && desktop`), `desktop/launch_stub.go` (headless stub), `desktop/devapi/` (`--desktop-api` loopback server), and `main.go` mode dispatch | `CGO_ENABLED=0 go build -tags desktop` produces standalone Windows `.exe` launching native frameless WebView2 window; headless CI build (`without -tags desktop`) stays green |
+| **M3.3 · Frontend Bridge Cutover (`desktop/ui/bridge/`)** | Wire `desktop/ui/bridge/{client,events,streamReducer,windowHydrator,modelCatalog,personaCatalog}.ts` to live Wails v3 bindings (with graceful dev/mock fallback): real `Settings`, real project tree + PRO edit/save, real `DataWitty` streaming chat + lazy `A → B` model switching | End-to-end live native Windows smoke test: launch `.exe` → configure/verify provider → create session → stream real reply → switch model → edit & save file in PRO → verify real AAF `runtime.json` green service dot |
+| **M3.4 · Phase 3.5 Stabilization & 6D Audit Closure** | `HotCache`, `session.json` truth separation, Layer 1 `core/tool` & `core/safety`, ACP sidecar sub-agent model/token telemetry, `TokenLedger` `Sub*` conservation, modularization & `React.lazy`, full docs sync (`docs/HANDOFF.md`, `README*`, `docs/fusion_discussion.md`) | All 7 strict gates (`scripts/verify_gates.ps1`), `go vet -tags desktop ./desktop/...`, 32/32 frontend tests, 18/18 pure-Go packages, 6-OS cross-compile & trimmed Windows `.exe` green |
+
+---
+
+## 7. Trust Boundary & Security Model (Phase 3.5 Locked)
+
+WittyWorkGo treats the Go backend process as the sole **trusted computing base (TCB)** and enforces defense-in-depth between the main SPA WebView2, docked embedded third-party browser tabs, and the optional development loopback API:
+
+1. **WebView Window Isolation (S0-1)**:
+   - The main application window is named `"main"`; docked right-panel browser tabs are created as `"embed-<tabId>"` with `DevToolsEnabled: false`, autofill/password-save disabled, and all 7 WebView2 device/clipboard permissions explicitly set to `Deny`.
+   - `wailsEventSink.Emit` unicasts backend events exclusively to `mainWin.DispatchWailsEvent(...)` — never global `app.Event.Emit(...)` — so untrusted pages in docked tabs can never eavesdrop on streaming tokens, prompts, or approvals.
+   - `Assets.Middleware` checks `x-wails-window-name` and `x-wails-window-id` on every AssetServer request and returns `403 Forbidden` for any non-main window, blocking child tabs from reaching `/wails/runtime*`, `/wallpaper/*`, or `/avatar/*`.
+2. **Main WebView XSS & CSP Hardening (S0-2)**:
+   - All Markdown-to-HTML previews (`FilePreviewPane.tsx`, `ProEditor.tsx`) pass through a strict DOM whitelist sanitizer (`sanitizeHtml.ts`) that drops `<script>`, `<iframe>`, `<object>`, `<embed>`, `<svg>`, `<math>`, `on*` handlers, `style`, and unsafe schemes; `file:///` links are rewritten onto `data-local-href` (`href="#local-file"`) so WebView2 never navigates directly to local URIs, and clicks are intercepted via `handleSafeMarkdownClick` to route either to `onOpenLocalFile` (local preview) or `Window.OpenExternalURL` (`http(s)`).
+   - `AssetHandler` serves HTML/SPA responses with `Content-Security-Policy` (`script-src 'self' 'wasm-unsafe-eval'`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`), `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
+3. **Development Loopback API Protection (`--desktop-api`, S0-3)**:
+   - Disabled in production builds unless explicitly passed on the CLI; strictly bound to loopback (`127.0.0.1` / `localhost` / `::1`).
+   - Enforces four checks on every request: loopback `Host` header (`403`, defeats DNS rebinding), non-loopback `Origin` rejection (`403`, defeats browser CSRF), `Content-Type: application/json` on `/api/call` (`415`), and a cryptographically random 32-byte per-launch Bearer token (`401`).
+4. **Minimized Wails RPC Surface, Native Picker Allowlists & Local Open Isolation (H6)**:
+   - Internal Go wiring hooks (`AllowPickedPath`, `SetHTTPClient`, `WindowBounds`, `SaveWindowBounds`, `SaveAAFPrefs`, `ProjectPath`, and `aaf.Bridge` lifecycle helpers `Configure`, `SetConfigSavedHook`, `EmitSessionState`, `StartHeartbeat`, `Close`) are unexported or package-level Go functions and never bound to WebView JS.
+   - `Workspace.AddProject` / `AddProjectToWorkspace`, `Settings.ImportWallpaper`, and `Settings.ImportAvatar` strictly require prior explicit authorization from the native OS `PickFile` / `PickDirectory` dialog; `Workspace.ReadPickedFile` authorizes either dialog-picked files or verified raster images (extension + symlink confinement + magic-byte validation inside safe project/cache/temp/agent artifact roots, excluding `auth/` and credential dirs).
+   - `Window.RevealPath` highlights files via `explorer.exe /select,<path>` without executing them; `Window.OpenLocalPath` delegates separately to the OS default handler only after rejecting executable/script/shortcut extensions and `isSensitivePreviewPath` credential files.
+5. **Credential, Diagnostic Log & Secret Isolation**:
+   - Provider API keys, OAuth tokens (ChatGPT under canonical `<DataLocal>/auth/gpt/`, Grok under `auth/grok.json`), custom MCP `env`/`headers`, and cross-project tool/command allow rules (`<DataLocal>/auth/permissions.json`) are encrypted at rest via `provider.SecretBox` (AES-256-GCM under local-only Never-Sync `<DataLocal>/auth/`, zeroed in memory on `App.Close()`). External MCP/CLI discoveries expose only server name, transport type, and executable basename and are never persisted into `settings.json`.
+   - `desktop/logger.go` mirrors Go runtime diagnostics into sanitized 2 MiB rolling `<DataLocal>/log/{info,error}.YYYYMMDD.XXXX.log` shards with Bearer/API-key redaction so `-H=windowsgui` desktop builds preserve full black-box forensics without leaking secrets.
+

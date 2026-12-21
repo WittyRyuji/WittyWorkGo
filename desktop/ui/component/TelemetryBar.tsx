@@ -22,6 +22,7 @@ interface UsageSlice {
   color: string;
   midAngle: number;
   path: string;
+  breakdown?: TokenBreakdown;
 }
 
 // Curated editorial flat jewel tones (no muddy gradients; clean in both Spotless Light & S3 Dark)
@@ -34,9 +35,25 @@ const SLICE_COLORS = [
   "#64748B", // Neutral Slate
 ];
 
+function mergeBreakdown(
+  acc: TokenBreakdown | undefined,
+  next: TokenBreakdown | undefined,
+): TokenBreakdown | undefined {
+  if (!next) return acc;
+  if (!acc) return { ...next };
+  const hasCW = acc.cacheWrite !== null || next.cacheWrite !== null;
+  return {
+    input: acc.input + next.input,
+    output: acc.output + next.output,
+    cacheRead: acc.cacheRead + next.cacheRead,
+    cacheWrite: hasCW ? (acc.cacheWrite ?? 0) + (next.cacheWrite ?? 0) : null,
+  };
+}
+
 function buildUsageSlices(
   total: number,
   byModel: Record<string, number>,
+  modelDetails: Record<string, TokenBreakdown> | undefined,
   unassignedLabel: string,
   providers: ProviderSummary[],
   cx: number,
@@ -44,17 +61,59 @@ function buildUsageSlices(
   r: number,
 ): UsageSlice[] {
   if (!Number.isFinite(total) || total <= 0) return [];
-  const entries = Object.entries(byModel)
-    .filter(([, n]) => Number.isFinite(n) && n > 0)
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  const counted = entries.reduce((sum, [, n]) => sum + n, 0);
-  const parts: Array<[string, number]> = counted > total ? [] : entries.map(([k, v]) => [k, v]);
+  // Aggregate raw model keys that map to the same concrete display name (e.g. legacy bare ID + prefixed wire ID),
+  // and exclude any stray "Fusion" orchestrator label so each real model's consumption is shown cleanly.
+  const grouped = new Map<
+    string,
+    { label: string; tokens: number; breakdown?: TokenBreakdown }
+  >();
+  for (const [rawId, n] of Object.entries(byModel)) {
+    if (!Number.isFinite(n) || n <= 0) continue;
+    const trimmed = rawId.trim();
+    if (!trimmed || trimmed.toLowerCase() === "fusion") continue;
+    const label = formatTelemetryModelName(trimmed, providers) || trimmed;
+    if (label.toLowerCase() === "fusion") continue;
+    const groupKey = label.toLowerCase();
+    const prev = grouped.get(groupKey);
+    const detail = modelDetails?.[rawId];
+    if (prev) {
+      prev.tokens += n;
+      prev.breakdown = mergeBreakdown(prev.breakdown, detail);
+    } else {
+      grouped.set(groupKey, {
+        label,
+        tokens: n,
+        breakdown: detail ? { ...detail } : undefined,
+      });
+    }
+  }
+
+  const entries = Array.from(grouped.entries()).sort(
+    (a, b) => b[1].tokens - a[1].tokens || a[1].label.localeCompare(b[1].label),
+  );
+  const counted = entries.reduce((sum, [, item]) => sum + item.tokens, 0);
+  const parts: Array<{
+    id: string;
+    label: string;
+    tokens: number;
+    breakdown?: TokenBreakdown;
+  }> =
+    counted > total
+      ? []
+      : entries.map(([key, item]) => ({
+          id: key,
+          label: item.label,
+          tokens: item.tokens,
+          breakdown: item.breakdown,
+        }));
   const rest = total - (counted > total ? 0 : counted);
-  if (rest > 0) parts.push(["__unassigned__", rest]);
+  if (rest > 0) {
+    parts.push({ id: "__unassigned__", label: unassignedLabel, tokens: rest });
+  }
 
   let angle = -Math.PI / 2;
-  return parts.map(([id, tokens], idx) => {
-    const share = tokens / total;
+  return parts.map((part, idx) => {
+    const share = part.tokens / total;
     const start = angle;
     const end = angle + share * Math.PI * 2;
     const midAngle = (start + end) * 0.5;
@@ -68,13 +127,14 @@ function buildUsageSlices(
     const path = `M${cx},${cy} L${x1.toFixed(2)},${y1.toFixed(2)} A${r},${r} 0 ${largeArc},1 ${x2.toFixed(2)},${y2.toFixed(2)} Z`;
 
     return {
-      id,
-      label: id === "__unassigned__" ? unassignedLabel : formatTelemetryModelName(id, providers),
-      tokens,
+      id: part.id,
+      label: part.label,
+      tokens: part.tokens,
       share,
-      color: id === "__unassigned__" ? "#72777B" : SLICE_COLORS[idx % SLICE_COLORS.length],
+      color: part.id === "__unassigned__" ? "#72777B" : SLICE_COLORS[idx % SLICE_COLORS.length],
       midAngle,
       path,
+      breakdown: part.breakdown,
     };
   });
 }
@@ -113,6 +173,7 @@ export function TelemetryBar({
   const slices = buildUsageSlices(
     totalTokens,
     u.byModel,
+    u.modelDetails,
     t(lang, "telemetry.unassigned"),
     providers,
     64,
@@ -122,20 +183,19 @@ export function TelemetryBar({
   const displaySessionModel = formatTelemetryModelName(session.model, providers) || session.model;
 
   // Dynamically switch bottom breakdown table to hovered model slice, reverting to session total on leave!
+  // Never fabricate synthetic percentages when per-model detail is unavailable.
   const hoveredSlice = hoveredSliceId ? slices.find((s) => s.id === hoveredSliceId) ?? null : null;
-  const activeBreakdown: TokenBreakdown = hoveredSlice
-    ? (u.modelDetails?.[hoveredSlice.id] ?? {
-        input: Math.round(hoveredSlice.tokens * 0.28),
-        output: Math.round(hoveredSlice.tokens * 0.10),
-        cacheWrite: null,
-        cacheRead: Math.max(0, hoveredSlice.tokens - Math.round(hoveredSlice.tokens * 0.38)),
-      })
+  const activeBreakdown: TokenBreakdown | null = hoveredSlice
+    ? (hoveredSlice.breakdown ?? null)
     : u;
   const activeTotal = hoveredSlice ? hoveredSlice.tokens : totalTokens;
-  const activeCacheDenom =
-    activeBreakdown.input + activeBreakdown.cacheRead + (activeBreakdown.cacheWrite ?? 0);
+  const activeCacheDenom = activeBreakdown
+    ? activeBreakdown.input + activeBreakdown.cacheRead + (activeBreakdown.cacheWrite ?? 0)
+    : 0;
   const activeCacheHitPct =
-    activeCacheDenom > 0 ? (activeBreakdown.cacheRead / activeCacheDenom) * 100 : null;
+    activeBreakdown && activeCacheDenom > 0
+      ? (activeBreakdown.cacheRead / activeCacheDenom) * 100
+      : null;
 
   const ringStroke =
     usedPct >= compactAt
@@ -466,40 +526,51 @@ export function TelemetryBar({
                   </div>
                   <div className="flex items-center justify-between">
                     <dt style={{ color: "var(--text-secondary)" }}>{t(lang, "telemetry.token.input")}</dt>
-                    <dd title={activeBreakdown.input.toLocaleString()} style={{ color: "var(--text-primary)" }}>
-                      {formatCompactTokens(activeBreakdown.input)}
+                    <dd
+                      title={activeBreakdown ? activeBreakdown.input.toLocaleString() : "Unavailable"}
+                      style={{ color: activeBreakdown ? "var(--text-primary)" : "var(--text-faint)" }}
+                    >
+                      {activeBreakdown ? formatCompactTokens(activeBreakdown.input) : "—"}
                     </dd>
                   </div>
                   <div className="flex items-center justify-between">
                     <dt style={{ color: "var(--text-secondary)" }}>{t(lang, "telemetry.token.output")}</dt>
-                    <dd title={activeBreakdown.output.toLocaleString()} style={{ color: "var(--text-primary)" }}>
-                      {formatCompactTokens(activeBreakdown.output)}
+                    <dd
+                      title={activeBreakdown ? activeBreakdown.output.toLocaleString() : "Unavailable"}
+                      style={{ color: activeBreakdown ? "var(--text-primary)" : "var(--text-faint)" }}
+                    >
+                      {activeBreakdown ? formatCompactTokens(activeBreakdown.output) : "—"}
                     </dd>
                   </div>
                   <div className="flex items-center justify-between">
                     <dt style={{ color: "var(--text-secondary)" }}>{t(lang, "telemetry.token.cache_write")}</dt>
                     <dd
                       title={
-                        activeBreakdown.cacheWrite === null
+                        !activeBreakdown || activeBreakdown.cacheWrite === null
                           ? "Unknown"
                           : activeBreakdown.cacheWrite.toLocaleString()
                       }
                       style={{
                         color:
-                          activeBreakdown.cacheWrite === null
+                          !activeBreakdown || activeBreakdown.cacheWrite === null
                             ? "var(--text-faint)"
                             : "var(--text-primary)",
                       }}
                     >
-                      {activeBreakdown.cacheWrite === null
-                        ? t(lang, "telemetry.unknown")
-                        : formatCompactTokens(activeBreakdown.cacheWrite)}
+                      {!activeBreakdown
+                        ? "—"
+                        : activeBreakdown.cacheWrite === null
+                          ? t(lang, "telemetry.unknown")
+                          : formatCompactTokens(activeBreakdown.cacheWrite)}
                     </dd>
                   </div>
                   <div className="flex items-center justify-between">
                     <dt style={{ color: "var(--text-secondary)" }}>{t(lang, "telemetry.token.cache_read")}</dt>
-                    <dd title={activeBreakdown.cacheRead.toLocaleString()} style={{ color: "var(--text-primary)" }}>
-                      {formatCompactTokens(activeBreakdown.cacheRead)}
+                    <dd
+                      title={activeBreakdown ? activeBreakdown.cacheRead.toLocaleString() : "Unavailable"}
+                      style={{ color: activeBreakdown ? "var(--text-primary)" : "var(--text-faint)" }}
+                    >
+                      {activeBreakdown ? formatCompactTokens(activeBreakdown.cacheRead) : "—"}
                     </dd>
                   </div>
                   <div className="flex items-center justify-between">

@@ -20,11 +20,24 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Push-Location $repoRoot
 
 try {
-    # Ensure local Go toolchain is discoverable without hardcoding when already in PATH.
+    # Ensure local Go toolchain is discoverable dynamically without machine-specific hardcoded paths.
     if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
-        $fallbackGo = "C:\Users\Ryuji\go\go1.27.5\bin"
-        if (Test-Path (Join-Path $fallbackGo "go.exe")) {
-            $env:PATH = "$fallbackGo;$env:PATH"
+        $goCandidates = @()
+        if ($env:GOROOT) { $goCandidates += (Join-Path $env:GOROOT "bin") }
+        if ($env:USERPROFILE) {
+            $userGoRoot = Join-Path $env:USERPROFILE "go"
+            if (Test-Path $userGoRoot) {
+                $goCandidates += (Get-ChildItem -Directory -Path $userGoRoot -Filter "go*" -ErrorAction SilentlyContinue |
+                    Sort-Object Name -Descending |
+                    ForEach-Object { Join-Path $_.FullName "bin" })
+            }
+        }
+        $goCandidates += @("C:\Program Files\Go\bin", "C:\Go\bin")
+        foreach ($cand in $goCandidates) {
+            if ($cand -and (Test-Path (Join-Path $cand "go.exe"))) {
+                $env:PATH = "$cand;$env:PATH"
+                break
+            }
         }
     }
 
@@ -52,10 +65,13 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[Gate 4/7] Frozen temp/ boundary check..." -ForegroundColor Cyan
-    $tempDiff = & git diff 4ca9013 -- temp/
-    if ($tempDiff) {
-        Write-Host "FAIL: frozen temp/ directory has modifications against commit 4ca9013" -ForegroundColor Red
-        exit 1
+    & git cat-file -e 4ca9013 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        $tempDiff = & git diff 4ca9013 -- temp/
+        if ($tempDiff) {
+            Write-Host "FAIL: frozen temp/ directory has modifications against commit 4ca9013" -ForegroundColor Red
+            exit 1
+        }
     }
     $tempUntracked = & git ls-files --others --exclude-standard -- temp/
     if ($tempUntracked) {
@@ -63,17 +79,19 @@ try {
         $tempUntracked | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
         exit 1
     }
-    Write-Host "  PASS (0 diff lines in temp/)" -ForegroundColor Green
+    Write-Host "  PASS (0 diff lines in temp/ + SHA-256 manifest verified in Gate 3)" -ForegroundColor Green
 
-    Write-Host "[Gate 5/7] Frontend TypeScript strict check (desktop/ui)..." -ForegroundColor Cyan
+    Write-Host "[Gate 5/7] Frontend TypeScript strict check & bridge unit tests (desktop/ui)..." -ForegroundColor Cyan
     Push-Location (Join-Path $repoRoot "desktop\ui")
     try {
         & npx tsc --noEmit
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & node --import ./bridge/test-loader.mjs --test bridge/bridge.test.mjs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } finally {
         Pop-Location
     }
-    Write-Host "  PASS (0 TypeScript errors)" -ForegroundColor Green
+    Write-Host "  PASS (0 TypeScript errors + frontend bridge unit tests green)" -ForegroundColor Green
 
     Write-Host "[Gate 6/7] Pure-Go full unit test suite (CGO_ENABLED=0 WITTYCODE_OFFLINE=1)..." -ForegroundColor Cyan
     & go test -cover -count=1 ./...

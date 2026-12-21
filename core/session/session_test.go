@@ -16,14 +16,17 @@ package session
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"wittycode/core"
+	"wittycode/core/capsule"
 	"wittycode/core/provider"
 )
 
@@ -630,6 +633,1186 @@ func TestSessionSetProjectAndForkBranch(t *testing.T) {
 	bHdr, _ := branched.Header()
 	if bHdr.TurnCount != 2 || bHdr.Title != "Original (Branch #2)" {
 		t.Fatalf("branch header = %+v", bHdr)
+	}
+}
+
+// TestPerModelTokenLedgerPersistenceAndLegacyBackfill verifies per-model token totals persist across restarts
+// and automatically reconstruct from persisted TurnRecords when opening legacy sessions without ByModel.
+// TestPerModelTokenLedgerPersistenceAndLegacyBackfill 验证分模型 Token 账本可跨重启持久化，且打开旧版会话时能从历史分片自动重建分模型明细。
+func TestPerModelTokenLedgerPersistenceAndLegacyBackfill(t *testing.T) {
+	ctx := context.Background()
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDataLocal: %v", err)
+	}
+	sw := provider.NewSwitcher()
+	sw.RegisterStream("gpt", &fakeStreamBackend{})
+
+	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	sess, err := mgr.Create(ctx, CreateOptions{Title: "Ledger Test", ModelID: "gpt:gpt-a"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	sid := sess.ID()
+	if err := sess.Send(ctx, SendRequest{Text: "turn 1 on A"}, nil); err != nil {
+		t.Fatalf("Send turn 1: %v", err)
+	}
+	sess.SelectModel(SwitchTarget{ModelID: "gpt:gpt-b"})
+	if err := sess.Send(ctx, SendRequest{Text: "turn 2 on B"}, nil); err != nil {
+		t.Fatalf("Send turn 2: %v", err)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("Close mgr1: %v", err)
+	}
+
+	// 1. Reopen on a fresh Manager and verify both models' usage survived restart intact.
+	mgr2, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager 2: %v", err)
+	}
+	reopened, err := mgr2.Open(ctx, sid)
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	u := reopened.Usage()
+	if len(u.ByModel) != 2 || u.ByModel["gpt:gpt-a"].Input <= 0 || u.ByModel["gpt:gpt-b"].Input <= 0 {
+		t.Fatalf("expected both gpt:gpt-a and gpt:gpt-b in persisted ByModel, got %+v", u)
+	}
+
+	// 2. Simulate legacy UsageLedgerJSON without ByModel and verify Open automatically backfills from shards.
+	if err := reopened.cap.UpdateHeader(func(h *capsule.SessionHeader) {
+		h.UsageLedgerJSON = `{"totalInput":200,"totalOutput":40,"totalCached":0,"totalCacheWrite":0}`
+	}); err != nil {
+		t.Fatalf("UpdateHeader legacy: %v", err)
+	}
+	_ = mgr2.Close()
+
+	mgr3, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager 3: %v", err)
+	}
+	defer func() { _ = mgr3.Close() }()
+	backfilled, err := mgr3.Open(ctx, sid)
+	if err != nil {
+		t.Fatalf("Open 3: %v", err)
+	}
+	u3 := backfilled.Usage()
+	if len(u3.ByModel) != 2 || u3.ByModel["gpt:gpt-a"].Output <= 0 || u3.ByModel["gpt:gpt-b"].Output <= 0 {
+		t.Fatalf("expected legacy backfill to restore both models, got %+v", u3)
+	}
+}
+
+// blockingCancelBackend emits a partial delta then blocks until ctx cancels so A6/H1 durability is deterministically verified.
+// blockingCancelBackend 输出部分流式片段后阻塞等待上下文取消，用于确定性验证中断落盘与关闭同步。
+type blockingCancelBackend struct {
+	started chan struct{}
+}
+
+// Models returns the synthetic gpt-5 model for blockingCancelBackend.
+// Models 返回用于取消回归单测的模拟模型信息。
+func (b *blockingCancelBackend) Models(_ context.Context) ([]provider.ModelInfo, error) {
+	return []provider.ModelInfo{{ID: "gpt:gpt-5", Caps: provider.Capabilities{ContextWindow: 128000}}}, nil
+}
+
+// Stream emits one partial text delta and waits for ctx cancellation.
+// Stream 推送一段增量正文后等待取消并返回 ctx.Err()。
+func (b *blockingCancelBackend) Stream(ctx context.Context, _ provider.Request, emit provider.EmitFunc) error {
+	_ = emit(provider.ModelData{Kind: provider.DataStarted})
+	_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "partial-answer-before-stop"})
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestHotCacheRecoveryDualRetryCloseSyncAndCap verifies P1-1 & P3-6 end-to-end:
+// cancelled/failed turns persist solely to local hot_cache.json without polluting Capsule or current_context.jsonl,
+// concurrent Session.Close waits outside s.mu with single-writer ownership, reopen restores PendingTurn,
+// UnloadInactiveHotCacheAttachments reloads on demand, in-place Retry (with/without attachments) avoids duplicate turns,
+// new Send sinks prior failed turn first, and runaway output hits MaxHotCacheBytes safely without OOM.
+// TestHotCacheRecoveryDualRetryCloseSyncAndCap 完整验证 P1-1/P3-6：中断/失败热回合原子落盘、并发 Close 零竞态、重启恢复、大附件卸载回读、原地双模式重试、新消息先下沉与内存硬顶截断。
+func TestHotCacheRecoveryDualRetryCloseSyncAndCap(t *testing.T) {
+	ctx := context.Background()
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDataLocal: %v", err)
+	}
+
+	// 1. Cancelled turn + concurrent Session.Close persists ONLY to hot_cache.json (never Capsule).
+	cancelBe := &blockingCancelBackend{started: make(chan struct{}, 1)}
+	okBe := &fakeStreamBackend{}
+	sw := provider.NewSwitcher()
+	sw.RegisterStream("cancel", cancelBe)
+	sw.RegisterStream("gpt", okBe)
+
+	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	sess, err := mgr.Create(ctx, CreateOptions{Title: "HotCacheTest", ModelID: "cancel:m1"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	sid := sess.ID()
+
+	imgBytes := bytes.Repeat([]byte{0x89, 0x50, 0x4E, 0x47}, 128)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- sess.Send(ctx, SendRequest{
+			Text:           "analyze this screenshot",
+			HasAttachments: true,
+			Parts: []provider.Part{
+				{Kind: provider.PartText, Text: "analyze this screenshot"},
+				{Kind: provider.PartImage, Image: &provider.ImagePart{
+					MimeType: "image/png",
+					Data:     imgBytes,
+					DataURL:  "data:image/png;base64,iVBORw0KGgo=",
+				}},
+			},
+		}, nil)
+	}()
+	<-cancelBe.started
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close during active turn: %v", err)
+	}
+	if sendErr := <-errCh; !errors.Is(sendErr, context.Canceled) {
+		t.Fatalf("Send err = %v, want context.Canceled", sendErr)
+	}
+
+	// Verify hot_cache.json exists and Capsule / current_context.jsonl remain completely clean.
+	hotPath, err := dl.SessionHotCache(sid)
+	if err != nil {
+		t.Fatalf("SessionHotCache: %v", err)
+	}
+	if _, err := os.Stat(hotPath); err != nil {
+		t.Fatalf("expected hot_cache.json on cancel, stat err: %v", err)
+	}
+
+	reopened, err := mgr.Open(ctx, sid)
+	if err != nil {
+		t.Fatalf("Reopen after cancel: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	win, err := reopened.Capsule().LoadWindow()
+	if err != nil || len(win.Turns) != 0 {
+		t.Fatalf("Capsule window must stay clean after cancelled turn, got (%d turns, %v)", len(win.Turns), err)
+	}
+	ctxMsgs, err := reopened.Capsule().Messages()
+	if err != nil || len(ctxMsgs) != 0 {
+		t.Fatalf("current_context.jsonl must stay clean after cancelled turn, got (%d msgs, %v)", len(ctxMsgs), err)
+	}
+
+	// Reopen must recover PendingTurn with user text, partial assistant output, and attachment flags.
+	pv := reopened.PendingTurn()
+	if pv == nil || pv.Turn.Status != TurnStatusCancelled || !pv.HasAttachments || !pv.CanRetryText {
+		t.Fatalf("PendingTurn after reopen = %+v, want cancelled + hasAttachments + canRetryText", pv)
+	}
+	if len(pv.Turn.UserBlocks) == 0 || pv.Turn.UserBlocks[0].Text != "analyze this screenshot" {
+		t.Fatalf("PendingTurn user prompt lost: %+v", pv.Turn.UserBlocks)
+	}
+	if len(pv.Turn.AssistantBlocks) == 0 || pv.Turn.AssistantBlocks[0].Text != "partial-answer-before-stop" {
+		t.Fatalf("PendingTurn partial assistant output lost: %+v", pv.Turn.AssistantBlocks)
+	}
+
+	// Unload heavy attachments from RAM for inactive sessions, then verify transparent reload on demand.
+	otherSess, err := mgr.Create(ctx, CreateOptions{Title: "Other", ModelID: "gpt:gpt-5"})
+	if err != nil {
+		t.Fatalf("Create other session: %v", err)
+	}
+	mgr.UnloadInactiveHotCacheAttachments(otherSess.ID())
+	reopened.mu.Lock()
+	unloadedFlag := reopened.hotCacheUnloaded
+	reopened.mu.Unlock()
+	if !unloadedFlag {
+		t.Fatalf("expected UnloadInactiveHotCacheAttachments to mark inactive session unloaded")
+	}
+	if pvReloaded := reopened.PendingTurn(); pvReloaded == nil || !pvReloaded.HasAttachments {
+		t.Fatalf("PendingTurn reload after unload = %+v", pvReloaded)
+	}
+
+	// 2. In-place Retry (StripAttachments=true) sends ONLY plain text, succeeds, deletes hot_cache.json, and commits 1 turn.
+	if err := reopened.Retry(ctx, RetryOptions{
+		StripAttachments: true,
+		ModelID:          "gpt:gpt-5",
+	}, nil); err != nil {
+		t.Fatalf("Retry(StripAttachments=true): %v", err)
+	}
+	if _, err := os.Stat(hotPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected hot_cache.json removed after successful retry, got err=%v", err)
+	}
+	if reopened.PendingTurn() != nil {
+		t.Fatalf("expected PendingTurn nil after successful retry")
+	}
+	if okBe.count() != 1 {
+		t.Fatalf("expected 1 backend call on retry, got %d", okBe.count())
+	}
+	lastReq := okBe.requests[len(okBe.requests)-1]
+	lastUserMsg := lastReq.Messages[len(lastReq.Messages)-1]
+	for _, p := range lastUserMsg.Parts {
+		if p.Kind == provider.PartImage {
+			t.Fatalf("Retry(StripAttachments=true) must NOT send image attachments")
+		}
+	}
+	win1, err := reopened.Capsule().LoadWindow()
+	if err != nil || len(win1.Turns) != 1 {
+		t.Fatalf("expected exactly 1 committed turn after in-place retry, got (%d, %v)", len(win1.Turns), err)
+	}
+
+	// 3. Upstream error -> Retry(StripAttachments=false) keeps attachments and avoids duplicate turns.
+	failOnce := true
+	flakyBe := &fakeStreamBackend{
+		onStream: func(_ context.Context, req provider.Request, emit provider.EmitFunc) error {
+			if failOnce {
+				failOnce = false
+				_ = emit(provider.ModelData{Kind: provider.DataStarted})
+				return errors.New("upstream 413 payload too large")
+			}
+			_ = emit(provider.ModelData{Kind: provider.DataStarted})
+			_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "retry-with-att-ok"})
+			_ = emit(provider.ModelData{Kind: provider.DataTextDone, Text: "retry-with-att-ok"})
+			return emit(provider.ModelData{Kind: provider.DataFinished, Finish: &provider.FinishInfo{StopReason: "stop"}})
+		},
+	}
+	sw.RegisterStream("flaky", flakyBe)
+	reopened.SelectModel(SwitchTarget{ModelID: "flaky:m1"})
+
+	sendErr := reopened.Send(ctx, SendRequest{
+		Text:           "check this diagram",
+		HasAttachments: true,
+		Parts: []provider.Part{
+			{Kind: provider.PartText, Text: "check this diagram"},
+			{Kind: provider.PartImage, Image: &provider.ImagePart{
+				MimeType: "image/png",
+				Data:     []byte{0x89, 0x50, 0x4E, 0x47},
+				DataURL:  "data:image/png;base64,iVBORw==",
+			}},
+		},
+	}, nil)
+	if sendErr == nil || !strings.Contains(sendErr.Error(), "413") {
+		t.Fatalf("expected 413 error, got %v", sendErr)
+	}
+	if pvErr := reopened.PendingTurn(); pvErr == nil || pvErr.Turn.Status != TurnStatusError || !pvErr.HasAttachments {
+		t.Fatalf("expected error PendingTurn with attachments, got %+v", pvErr)
+	}
+	if err := reopened.Retry(ctx, RetryOptions{StripAttachments: false}, nil); err != nil {
+		t.Fatalf("Retry(StripAttachments=false): %v", err)
+	}
+	retryReq := flakyBe.requests[len(flakyBe.requests)-1]
+	foundImg := false
+	for _, p := range retryReq.Messages[len(retryReq.Messages)-1].Parts {
+		if p.Kind == provider.PartImage {
+			foundImg = true
+		}
+	}
+	if !foundImg {
+		t.Fatalf("Retry(StripAttachments=false) must retain original image attachment")
+	}
+	win2, err := reopened.Capsule().LoadWindow()
+	if err != nil || len(win2.Turns) != 2 {
+		t.Fatalf("expected 2 total turns after retry-with-attachments, got (%d, %v)", len(win2.Turns), err)
+	}
+
+	// 4. Skipping Retry and sending a brand-new message sinks prior failed HotCache into Capsule first.
+	alwaysFail := &fakeStreamBackend{
+		onStream: func(_ context.Context, _ provider.Request, emit provider.EmitFunc) error {
+			_ = emit(provider.ModelData{Kind: provider.DataStarted})
+			return errors.New("temporary outage")
+		},
+	}
+	sw.RegisterStream("fail", alwaysFail)
+	reopened.SelectModel(SwitchTarget{ModelID: "fail:m1"})
+	if err := reopened.Send(ctx, SendRequest{Text: "failed turn before new msg"}, nil); err == nil {
+		t.Fatalf("expected error from alwaysFail backend")
+	}
+	reopened.SelectModel(SwitchTarget{ModelID: "gpt:gpt-5"})
+	if err := reopened.Send(ctx, SendRequest{Text: "fresh follow-up turn"}, nil); err != nil {
+		t.Fatalf("new Send after failed HotCache: %v", err)
+	}
+	win4, err := reopened.Capsule().LoadWindow()
+	if err != nil || len(win4.Turns) < 2 {
+		t.Fatalf("expected failed turn sunk + new turn committed, got (%d, %v)", len(win4.Turns), err)
+	}
+	hdrAfter, err := reopened.Header()
+	if err != nil || hdrAfter.TurnCount != 4 {
+		t.Fatalf("TurnCount = %d (err=%v), want 4 (2 previous + 1 sunk failed + 1 fresh)", hdrAfter.TurnCount, err)
+	}
+
+	// 5. Runaway streaming output exceeding MaxHotCacheBytes is capped and terminated cleanly without OOM.
+	runawayBe := &fakeStreamBackend{
+		onStream: func(sCtx context.Context, _ provider.Request, emit provider.EmitFunc) error {
+			_ = emit(provider.ModelData{Kind: provider.DataStarted})
+			chunk := strings.Repeat("X", 512*1024)
+			for i := 0; i < 40; i++ {
+				if err := sCtx.Err(); err != nil {
+					return err
+				}
+				if err := emit(provider.ModelData{Kind: provider.DataTextDelta, Text: chunk}); err != nil {
+					return err
+				}
+			}
+			return emit(provider.ModelData{Kind: provider.DataFinished, Finish: &provider.FinishInfo{StopReason: "stop"}})
+		},
+	}
+	sw.RegisterStream("runaway", runawayBe)
+	capSess, err := mgr.Create(ctx, CreateOptions{Title: "CapTest", ModelID: "runaway:m1"})
+	if err != nil {
+		t.Fatalf("Create capSess: %v", err)
+	}
+	capErr := capSess.Send(ctx, SendRequest{Text: "trigger runaway output"}, nil)
+	if capErr == nil || !strings.Contains(capErr.Error(), "memory cap") {
+		t.Fatalf("expected memory cap error, got %v", capErr)
+	}
+	capSess.mu.Lock()
+	wasTruncated := capSess.hotCache != nil && capSess.hotCache.Truncated
+	capSess.mu.Unlock()
+	if !wasTruncated {
+		t.Fatalf("expected hotCache.Truncated=true when output exceeded MaxHotCacheBytes")
+	}
+}
+
+// TestEnrichSwitchTargetPreservesACPImages verifies ACP models default to multimodal image support unless explicitly marked non-vision.
+// TestEnrichSwitchTargetPreservesACPImages 验证动态发现的 ACP 模型默认保留图片能力（不再误删历史图片），同时严格尊重显式非视觉标记。
+func TestEnrichSwitchTargetPreservesACPImages(t *testing.T) {
+	acpTarget := enrichSwitchTarget(SwitchTarget{ModelID: "acp:antigravity:gemini-4-carbon"})
+	if !acpTarget.Caps.Images {
+		t.Fatalf("expected dynamically discovered ACP model to default Caps.Images=true, got %+v", acpTarget.Caps)
+	}
+	nonVisionACP := enrichSwitchTarget(SwitchTarget{
+		ModelID:      "acp:devin:mock-text-only",
+		Caps:         provider.Capabilities{Images: false},
+		CapsResolved: true,
+	})
+	if nonVisionACP.Caps.Images {
+		t.Fatalf("expected explicit CapsResolved=true Images=false to be preserved, got %+v", nonVisionACP.Caps)
+	}
+}
+
+// TestOpenDiscardsStaleCommittedHotCache verifies Manager.Open removes leftover hot_cache.json whose TurnSeq is already committed in Capsule.
+// TestOpenDiscardsStaleCommittedHotCache 验证重启打开会话时若残留 hot_cache.json 的 TurnSeq 已在 Capsule 中提交，则自动丢弃并清理以杜绝重复落盘。
+func TestOpenDiscardsStaleCommittedHotCache(t *testing.T) {
+	ctx := context.Background()
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDataLocal: %v", err)
+	}
+	sw := provider.NewSwitcher()
+	sw.RegisterStream("gpt", &fakeStreamBackend{})
+
+	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	sess, err := mgr.Create(ctx, CreateOptions{Title: "DedupTest", ModelID: "gpt:gpt-5"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	sid := sess.ID()
+	if err := sess.Send(ctx, SendRequest{Text: "first committed turn"}, nil); err != nil {
+		t.Fatalf("Send 1: %v", err)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+
+	// Simulate crash right after AppendTurn committed TurnSeq=1 before os.Remove(hot_cache.json) completed.
+	if err := writeHotCacheAtomic(dl, sid, &HotCache{
+		TurnSeq:   1,
+		Status:    TurnStatusError,
+		ModelID:   "gpt:gpt-5",
+		Text:      "first committed turn",
+		ErrorText: "stale crash leftover",
+	}); err != nil {
+		t.Fatalf("seed stale hot_cache.json: %v", err)
+	}
+
+	mgr2, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager 2: %v", err)
+	}
+	defer func() { _ = mgr2.Close() }()
+	reopened, err := mgr2.Open(ctx, sid)
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	if pt := reopened.PendingTurn(); pt != nil {
+		t.Fatalf("expected stale committed hot_cache.json to be discarded on Open, got %+v", pt)
+	}
+	if err := reopened.Send(ctx, SendRequest{Text: "second turn"}, nil); err != nil {
+		t.Fatalf("Send 2: %v", err)
+	}
+	hdr, err := reopened.Header()
+	if err != nil || hdr.TurnCount != 2 {
+		t.Fatalf("expected exactly 2 committed turns (no duplicate), got hdr=%+v err=%v", hdr, err)
+	}
+}
+
+// TestActiveTurnReturnsRunningHotCache verifies ActiveTurn exposes the live running user message mid-turn and clears to nil once committed.
+// TestActiveTurnReturnsRunningHotCache 验证流式执行期间 ActiveTurn 返回正在进行中的用户输入快照，提交落盘后归零为 nil。
+func TestActiveTurnReturnsRunningHotCache(t *testing.T) {
+	ctx := context.Background()
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDataLocal: %v", err)
+	}
+	startedCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	sw := provider.NewSwitcher()
+	sw.RegisterStream("gpt", &fakeStreamBackend{
+		onStream: func(ctx context.Context, req provider.Request, emit provider.EmitFunc) error {
+			close(startedCh)
+			<-releaseCh
+			_ = emit(provider.ModelData{Kind: provider.DataStarted})
+			_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "done"})
+			_ = emit(provider.ModelData{Kind: provider.DataFinished})
+			return nil
+		},
+	})
+	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+	sess, err := mgr.Create(ctx, CreateOptions{Title: "ActiveTurnTest", ModelID: "gpt:gpt-5"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	sendDone := make(chan error, 1)
+	go func() {
+		sendDone <- sess.Send(ctx, SendRequest{Text: "mid-turn user prompt"}, nil)
+	}()
+	<-startedCh
+	active := sess.ActiveTurn()
+	if active == nil || len(active.UserBlocks) == 0 || active.UserBlocks[0].Text != "mid-turn user prompt" {
+		close(releaseCh)
+		t.Fatalf("expected ActiveTurn with user prompt mid-turn, got %+v", active)
+	}
+	close(releaseCh)
+	if err := <-sendDone; err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if after := sess.ActiveTurn(); after != nil {
+		t.Fatalf("expected ActiveTurn nil after commit, got %+v", after)
+	}
+}
+
+// TestSteerSubStepSafePointNoErrorCard verifies Steer waits for an in-flight tool call to complete,
+// cancels politely with IsGracefulSteerCanceled=true, commits Turn 1 without emitting KindSystemError,
+// and exposes the queued follow-up turn via TakePendingSteer.
+// TestSteerSubStepSafePointNoErrorCard 验证 Steer 等待在途工具收口后以优雅标记取消旧回合、正常提交历史且绝不发射 KindSystemError 红牌。
+func TestSteerSubStepSafePointNoErrorCard(t *testing.T) {
+	ctx := context.Background()
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDataLocal: %v", err)
+	}
+	toolRunningCh := make(chan struct{})
+	finishToolCh := make(chan struct{})
+	var sawGracefulCancel bool
+	var mu sync.Mutex
+	var sawSystemError bool
+
+	sw := provider.NewSwitcher()
+	sw.RegisterStream("gpt", &fakeStreamBackend{
+		onStream: func(sCtx context.Context, req provider.Request, emit provider.EmitFunc) error {
+			_ = emit(provider.ModelData{Kind: provider.DataStarted})
+			if strings.Contains(req.Messages[len(req.Messages)-1].Parts[0].Text, "turn-1") {
+				_ = emit(provider.ModelData{
+					Kind:     provider.DataToolCallBegun,
+					ToolCall: &provider.ToolCall{ID: "tc-1", Name: "read_file"},
+				})
+				close(toolRunningCh)
+				<-finishToolCh
+				// While tool was running, steer MUST NOT have canceled sCtx yet.
+				if sCtx.Err() != nil {
+					t.Errorf("steer canceled turn prematurely before in-flight tool completed")
+				}
+				_ = emit(provider.ModelData{
+					Kind:     provider.DataToolCallDone,
+					ToolCall: &provider.ToolCall{ID: "tc-1", Name: "read_file", Arguments: `{"path":"a.go"}`},
+				})
+				<-sCtx.Done()
+				sawGracefulCancel = provider.IsGracefulSteerCanceled(sCtx)
+				return sCtx.Err()
+			}
+			_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "steered-reply"})
+			_ = emit(provider.ModelData{Kind: provider.DataFinished})
+			return nil
+		},
+	})
+	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+	sess, err := mgr.Create(ctx, CreateOptions{Title: "SteerTest", ModelID: "gpt:gpt-5"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	emitter := core.DataEmitterFunc(func(_ context.Context, env core.DataWitty) error {
+		mu.Lock()
+		if env.Kind == core.KindSystemError {
+			sawSystemError = true
+		}
+		mu.Unlock()
+		return nil
+	})
+	turn1Done := make(chan error, 1)
+	go func() {
+		turn1Done <- sess.Send(ctx, SendRequest{Text: "turn-1", ClientMessageID: "u-1"}, emitter)
+	}()
+	<-toolRunningCh
+
+	queued, err := sess.Steer(SendRequest{Text: "turn-2-steer", ClientMessageID: "u-2"}, nil)
+	if err != nil || !queued {
+		t.Fatalf("Steer = (%v, %v), want (true, nil)", queued, err)
+	}
+	close(finishToolCh)
+	if err := <-turn1Done; err != nil {
+		t.Fatalf("turn 1 graceful steer returned error: %v", err)
+	}
+	if !sawGracefulCancel {
+		t.Fatalf("expected provider.IsGracefulSteerCanceled(ctx) == true on safe-point steer")
+	}
+	if sawSystemError {
+		t.Fatalf("graceful steer must NEVER emit KindSystemError")
+	}
+	if pt := sess.PendingTurn(); pt != nil {
+		t.Fatalf("graceful steer must commit Turn 1 cleanly without leaving failed PendingTurn, got %+v", pt)
+	}
+	nextReq, _, ok := sess.TakePendingSteer()
+	if !ok || nextReq.Text != "turn-2-steer" || nextReq.ClientMessageID != "u-2" {
+		t.Fatalf("TakePendingSteer = (%+v, %v), want turn-2-steer / u-2", nextReq, ok)
+	}
+	if err := sess.Send(ctx, nextReq, emitter); err != nil {
+		t.Fatalf("turn 2 Send: %v", err)
+	}
+	hdr, err := sess.Header()
+	if err != nil || hdr.TurnCount != 2 {
+		t.Fatalf("expected 2 committed turns after steer handoff, got hdr=%+v err=%v", hdr, err)
+	}
+}
+
+// TestSteerPersistsACPToolProgressSnapshot verifies that steering during a pure-tool ACP turn
+// synthesizes PartToolCall + PartToolResult into Capsule (canonical +2 messages) so session reopen preserves steps.
+// TestSteerPersistsACPToolProgressSnapshot 验证纯工具 ACP 阶段被 Steer 引导后仍将工具步骤快照落盘进 Capsule（保持标准 +2 消息数），重启/重开不丢步骤胶囊。
+func TestSteerPersistsACPToolProgressSnapshot(t *testing.T) {
+	ctx := context.Background()
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDataLocal: %v", err)
+	}
+	toolStartedCh := make(chan struct{})
+	finishToolCh := make(chan struct{})
+
+	sw := provider.NewSwitcher()
+	sw.RegisterStream("gpt", &fakeStreamBackend{
+		onStream: func(sCtx context.Context, req provider.Request, emit provider.EmitFunc) error {
+			_ = emit(provider.ModelData{Kind: provider.DataStarted})
+			_ = emit(provider.ModelData{
+				Kind: provider.DataToolProgress,
+				ToolProgress: &provider.ToolProgress{
+					CallID: "acp-call-1",
+					Name:   "read_file",
+					Title:  "Read tokens.css",
+					Status: "in_progress",
+					Input:  []byte(`{"path":"tokens.css"}`),
+				},
+			})
+			close(toolStartedCh)
+			<-finishToolCh
+			_ = emit(provider.ModelData{
+				Kind: provider.DataToolProgress,
+				ToolProgress: &provider.ToolProgress{
+					CallID: "acp-call-1",
+					Name:   "read_file",
+					Title:  "Read tokens.css",
+					Status: "completed",
+					Output: "ok-read-tokens",
+				},
+			})
+			<-sCtx.Done()
+			return sCtx.Err()
+		},
+	})
+	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+	sess, err := mgr.Create(ctx, CreateOptions{Title: "ACPSteerPersist", ModelID: "gpt:gpt-5"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	turn1Done := make(chan error, 1)
+	go func() {
+		turn1Done <- sess.Send(ctx, SendRequest{Text: "inspect tokens.css", ClientMessageID: "u-acp-1"}, nil)
+	}()
+	<-toolStartedCh
+	queued, err := sess.Steer(SendRequest{Text: "steer-next", ClientMessageID: "u-acp-2"}, nil)
+	if err != nil || !queued {
+		t.Fatalf("Steer = (%v, %v), want (true, nil)", queued, err)
+	}
+	close(finishToolCh)
+	if err := <-turn1Done; err != nil {
+		t.Fatalf("turn 1 graceful steer returned error: %v", err)
+	}
+
+	msgs, err := sess.cap.Messages()
+	if err != nil {
+		t.Fatalf("Messages: %v", err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("expected canonical 2 messages (user + assistant) for steered pure-tool ACP turn, got %d", len(msgs))
+	}
+	if len(msgs[1].Parts) == 0 || msgs[1].Parts[0].Kind != provider.PartText || !strings.Contains(msgs[1].Parts[0].Text, "Read tokens.css") {
+		t.Fatalf("expected folded compact tool manifest in current_context.jsonl, got parts=%+v", msgs[1].Parts)
+	}
+	// Verify verbatim synthesized PartToolCall and PartToolResult are preserved in the cold shard (and UI window).
+	turns, err := sess.cap.ExportTurnsUpTo(0)
+	if err != nil || len(turns) != 1 || len(turns[0].Messages) != 2 {
+		t.Fatalf("ExportTurnsUpTo = (len=%d, err=%v)", len(turns), err)
+	}
+	var sawCall, sawResult bool
+	for _, p := range turns[0].Messages[1].Parts {
+		if p.Kind == provider.PartToolCall && p.ToolCall != nil && p.ToolCall.ID == "acp-call-1" && p.ToolCall.Name == "read_file" {
+			sawCall = true
+		}
+		if p.Kind == provider.PartToolResult && p.ToolResult != nil && p.ToolResult.CallID == "acp-call-1" && p.ToolResult.Output == "ok-read-tokens" {
+			sawResult = true
+		}
+	}
+	if !sawCall || !sawResult {
+		t.Fatalf("expected synthesized PartToolCall and PartToolResult in cold shard turn, got parts=%+v", turns[0].Messages[1].Parts)
+	}
+}
+
+// TestACPTimelinePreservesToolBeforeTextAndPairsUnfinishedSteer verifies:
+// 1. LoadWindow() preserves strict chronological order [tool_call, tool_result, text] (never flips text above tool steps).
+// 2. Arguments are always valid JSON objects and names satisfy ^[A-Za-z0-9_-]{1,64}$.
+// 3. Unfinished in-progress ACP tools interrupted by Steer still get a paired PartToolResult (zero orphan tool calls).
+// TestACPTimelinePreservesToolBeforeTextAndPairsUnfinishedSteer 验证 ACP 回合按真实时间序落盘 [tool_call, tool_result, text]、参数恒为合法 JSON 且未完成工具在 Steer 超时中断后仍有配对结果。
+func TestACPTimelinePreservesToolBeforeTextAndPairsUnfinishedSteer(t *testing.T) {
+	ctx := context.Background()
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDataLocal: %v", err)
+	}
+	sw := provider.NewSwitcher()
+	sw.RegisterStream("gpt", &fakeStreamBackend{
+		onStream: func(sCtx context.Context, req provider.Request, emit provider.EmitFunc) error {
+			_ = emit(provider.ModelData{Kind: provider.DataStarted})
+			_ = emit(provider.ModelData{
+				Kind: provider.DataToolProgress,
+				ToolProgress: &provider.ToolProgress{
+					CallID: "acp-step-1",
+					Name:   "read_file",
+					Title:  `File D:\WittyWorkGoTestProject\test.py`,
+					Status: "completed",
+					Output: "print('ok')",
+				},
+			})
+			_ = emit(provider.ModelData{
+				Kind: provider.DataToolProgress,
+				ToolProgress: &provider.ToolProgress{
+					CallID: "acp-step-2",
+					Name:   "weird tool/name with spaces",
+					Title:  "Run slow check",
+					Status: "in_progress",
+				},
+			})
+			_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "最终结论"})
+			_ = emit(provider.ModelData{Kind: provider.DataFinished})
+			return nil
+		},
+	})
+	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+	sess, err := mgr.Create(ctx, CreateOptions{Title: "ACPTimeline", ModelID: "gpt:gpt-5"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := sess.Send(ctx, SendRequest{Text: "check repo"}, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	page, err := sess.LoadWindow()
+	if err != nil || len(page.Turns) != 1 {
+		t.Fatalf("LoadWindow = (%+v, %v), want 1 turn", page, err)
+	}
+	blks := page.Turns[0].AssistantBlocks
+	if len(blks) != 5 {
+		t.Fatalf("expected 5 chronological blocks [tc1, tr1, tc2, tr2, text], got %d: %+v", len(blks), blks)
+	}
+	if blks[0].Kind != "tool_call" || blks[1].Kind != "tool_result" || blks[2].Kind != "tool_call" || blks[3].Kind != "tool_result" || blks[4].Kind != "text" {
+		t.Fatalf("wrong chronological block order: %+v", blks)
+	}
+	if blks[4].Text != "最终结论" {
+		t.Fatalf("expected final text last, got %q", blks[4].Text)
+	}
+	if !json.Valid([]byte(blks[0].Args)) || !strings.HasPrefix(blks[0].Args, "{") {
+		t.Fatalf("expected valid JSON object args for acp-step-1, got %q", blks[0].Args)
+	}
+	if blks[2].ToolName != "weird_tool_name_with_spaces" {
+		t.Fatalf("expected sanitized tool name, got %q", blks[2].ToolName)
+	}
+	if blks[3].Text != "(interrupted by user steer)" {
+		t.Fatalf("expected paired fallback output for unfinished tool, got %q", blks[3].Text)
+	}
+}
+
+// TestHotCacheMemoryCapTruncationNoPanic verifies P0-2: hitting outputBudget with a short delta smaller than the truncation marker must never panic on slice bounds and must record the marker cleanly.
+// TestHotCacheMemoryCapTruncationNoPanic 验证 P0-2：触达单轮内存上限且当前增量短于截断标记长度时绝不越界崩溃，并完整保留截断提示。
+func TestHotCacheMemoryCapTruncationNoPanic(t *testing.T) {
+	// 1. Direct white-box boundary check: remaining=5, len(delta)=11 -> written=50 > len(delta).
+	var buf strings.Builder
+	chunk, written, capped := appendBoundedString(&buf, "abcdefghijk", 5)
+	if !capped || written != len(chunk) || !strings.HasPrefix(chunk, "abcde") || !strings.Contains(chunk, "turn memory cap reached") {
+		t.Fatalf("appendBoundedString unexpected result: chunk=%q written=%d capped=%v", chunk, written, capped)
+	}
+
+	// 2. End-to-end turn check: force outputBudget down to minHotOutputBudgetBytes (1 MiB) via large user payload,
+	// then stream (1 MiB - 5) bytes followed by an 11-byte delta that previously panicked on d.Text[:written].
+	ctx := context.Background()
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDataLocal: %v", err)
+	}
+	bigPrefix := strings.Repeat("a", minHotOutputBudgetBytes-5)
+	sw := provider.NewSwitcher()
+	sw.RegisterStream("gpt", &fakeStreamBackend{
+		onStream: func(sCtx context.Context, req provider.Request, emit provider.EmitFunc) error {
+			_ = emit(provider.ModelData{Kind: provider.DataStarted})
+			_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: bigPrefix})
+			_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "abcdefghijk"})
+			_ = emit(provider.ModelData{Kind: provider.DataFinished})
+			return nil
+		},
+	})
+	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	sess, err := mgr.Create(ctx, CreateOptions{Title: "CapTest", ModelID: "gpt:gpt-5"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	err = sess.Send(ctx, SendRequest{
+		Parts: []provider.Part{{Kind: provider.PartText, Text: strings.Repeat("u", MaxHotCacheBytes)}},
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "memory cap") {
+		t.Fatalf("Send err = %v, want turn memory cap error", err)
+	}
+	sess.mu.Lock()
+	hc := cloneHotCache(sess.hotCache)
+	sess.mu.Unlock()
+	if hc == nil || !hc.Truncated || hc.Assistant == nil || len(hc.Assistant.Parts) == 0 {
+		t.Fatalf("expected truncated HotCache snapshot with assistant text, got %+v", hc)
+	}
+	if !strings.Contains(hc.Assistant.Parts[0].Text, "turn memory cap reached") {
+		t.Fatalf("expected truncation marker in assistant text, got tail=%q", hc.Assistant.Parts[0].Text[max(0, len(hc.Assistant.Parts[0].Text)-80):])
+	}
+}
+
+// TestDeletedSessionSkipsLateHotCacheWrite verifies P1-8: once a session is deleted, a late persistHotCacheAtomic call cannot resurrect hot_cache.json on disk.
+// TestDeletedSessionSkipsLateHotCacheWrite 验证 P1-8：会话被删除后，迟到的热缓存落盘调用绝不会把 hot_cache.json 写回磁盘。
+func TestDeletedSessionSkipsLateHotCacheWrite(t *testing.T) {
+	ctx := context.Background()
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDataLocal: %v", err)
+	}
+	sw := provider.NewSwitcher()
+	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	sess, err := mgr.Create(ctx, CreateOptions{Title: "DeleteGuard", ModelID: "gpt:gpt-5"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	sid := sess.ID()
+	hotPath, err := dl.SessionHotCache(sid)
+	if err != nil {
+		t.Fatalf("SessionHotCache: %v", err)
+	}
+	if err := mgr.Delete(ctx, sid); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if err := sess.persistHotCacheAtomic(&HotCache{TurnSeq: 1, Status: TurnStatusError}); err != nil {
+		t.Fatalf("persistHotCacheAtomic after Delete returned unexpected error: %v", err)
+	}
+	if _, statErr := os.Stat(hotPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected hot_cache.json to remain absent after Delete, statErr=%v", statErr)
+	}
+}
+
+// TestTurnStartTimeoutFailsSendingPromptly verifies that a hung backend failing to acknowledge DataStarted
+// aborts with ErrTurnStartTimeout, while a backend that emits DataStarted promptly is allowed to stream longer.
+// TestTurnStartTimeoutFailsSendingPromptly 验证卡死在 Sending 阶段未返回首包确认的后端会在 StartTimeout 后自动超时失败，而已确认启动的长回合不受限制。
+func TestTurnStartTimeoutFailsSendingPromptly(t *testing.T) {
+	ctx := context.Background()
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDataLocal: %v", err)
+	}
+	sw := provider.NewSwitcher()
+	sw.RegisterStream("hung", &fakeStreamBackend{
+		onStream: func(sCtx context.Context, req provider.Request, emit provider.EmitFunc) error {
+			<-sCtx.Done()
+			return sCtx.Err()
+		},
+	})
+	sw.RegisterStream("slowok", &fakeStreamBackend{
+		onStream: func(sCtx context.Context, req provider.Request, emit provider.EmitFunc) error {
+			_ = emit(provider.ModelData{Kind: provider.DataStarted})
+			time.Sleep(140 * time.Millisecond)
+			_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "completed after start"})
+			_ = emit(provider.ModelData{Kind: provider.DataFinished})
+			return nil
+		},
+	})
+	mgr, err := NewManager(ManagerConfig{
+		Local:        dl,
+		Switcher:     sw,
+		StartTimeout: 80 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	sessHung, err := mgr.Create(ctx, CreateOptions{Title: "HungSending", ModelID: "hung:m1"})
+	if err != nil {
+		t.Fatalf("Create hung: %v", err)
+	}
+	var sawErrEvent bool
+	err = sessHung.Send(ctx, SendRequest{Text: "hello hung"}, core.DataEmitterFunc(func(_ context.Context, env core.DataWitty) error {
+		if env.Kind == core.KindSystemError {
+			sawErrEvent = true
+		}
+		return nil
+	}))
+	if !errors.Is(err, ErrTurnStartTimeout) {
+		t.Fatalf("hung Send err = %v, want ErrTurnStartTimeout", err)
+	}
+	if !sawErrEvent {
+		t.Fatalf("expected KindSystemError event on Sending start timeout")
+	}
+	sessHung.mu.Lock()
+	hc := cloneHotCache(sessHung.hotCache)
+	sessHung.mu.Unlock()
+	if hc == nil || hc.Status != TurnStatusError {
+		t.Fatalf("expected TurnStatusError HotCache on timeout, got %+v", hc)
+	}
+
+	sessSlow, err := mgr.Create(ctx, CreateOptions{Title: "SlowAfterStart", ModelID: "slowok:m1"})
+	if err != nil {
+		t.Fatalf("Create slow: %v", err)
+	}
+	if err := sessSlow.Send(ctx, SendRequest{Text: "hello slow"}, nil); err != nil {
+		t.Fatalf("expected turn that emitted DataStarted promptly to complete beyond StartTimeout, got %v", err)
+	}
+}
+
+// fakeResumableAgentBackend implements provider.AgentBackend + provider.RemoteSessionResumer for testing remote ACP resume bypass.
+// fakeResumableAgentBackend 实现 AgentBackend 与 RemoteSessionResumer，验证命中远端 ACP 会话时直接续聊且跳过本地重压。
+type fakeResumableAgentBackend struct {
+	hasRemote bool
+	runCalls  int
+}
+
+// Models returns a stub ACP model entry for testing.
+// Models 返回测试用占位 ACP 模型元数据。
+func (f *fakeResumableAgentBackend) Models(_ context.Context) ([]provider.ModelInfo, error) {
+	return nil, nil
+}
+
+// HasRemoteSession reports the stubbed remote-session presence flag.
+// HasRemoteSession 返回测试预设的远端会话存在标记。
+func (f *fakeResumableAgentBackend) HasRemoteSession(_, _, _ string, _ int) bool {
+	return f.hasRemote
+}
+
+// ClearRemoteSession clears the stubbed remote-session flag.
+// ClearRemoteSession 清理测试预设的远端会话存在标记。
+func (f *fakeResumableAgentBackend) ClearRemoteSession(_ string) {
+	f.hasRemote = false
+}
+
+// RunAgent records invocations and completes with a short reply.
+// RunAgent 记录调用次数并立即返回正常流式回复。
+func (f *fakeResumableAgentBackend) RunAgent(_ context.Context, req provider.Request, emit provider.EmitFunc, _ provider.InteractFunc) error {
+	f.runCalls++
+	_ = emit(provider.ModelData{Kind: provider.DataStarted})
+	_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "resumed ok"})
+	_ = emit(provider.ModelData{Kind: provider.DataFinished})
+	return nil
+}
+
+// TestRemoteResumableACPSkipsLocalCompaction verifies that an ACP session with a matching live remote session
+// skips redundant local compaction even when local history exceeds defaultContextWindow.
+// TestRemoteResumableACPSkipsLocalCompaction 验证拥有匹配远端会话的 ACP 对话即使本地上下文估算超窗也直接远端续聊而不触发阻塞压缩。
+func TestRemoteResumableACPSkipsLocalCompaction(t *testing.T) {
+	ctx := context.Background()
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDataLocal: %v", err)
+	}
+	agent := &fakeResumableAgentBackend{hasRemote: true}
+	sw := provider.NewSwitcher()
+	sw.RegisterAgent("acp", agent)
+
+	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	sess, err := mgr.Create(ctx, CreateOptions{Title: "LargeACP", ModelID: "acp:antigravity:gemini-4-carbon"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	// Seed oversized history (>128K tokens) directly into current_context.jsonl.
+	hugeText := strings.Repeat("audit output line ", 40000)
+	if err := sess.cap.WriteCurrentContext([]provider.Message{
+		{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "audit repo"}}},
+		{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: hugeText}}},
+	}); err != nil {
+		t.Fatalf("WriteCurrentContext: %v", err)
+	}
+	var sawCompactStart bool
+	err = sess.Send(ctx, SendRequest{Text: "review again", WorkingDir: `D:\WittyWorkGoTestProject`}, core.DataEmitterFunc(func(_ context.Context, env core.DataWitty) error {
+		if env.Kind == core.KindCapsuleCompactStart {
+			sawCompactStart = true
+		}
+		return nil
+	}))
+	if err != nil {
+		t.Fatalf("Send failed: %v", err)
+	}
+	if sawCompactStart {
+		t.Fatalf("expected remote-resumable ACP session to bypass local compaction")
+	}
+	if agent.runCalls != 1 {
+		t.Fatalf("expected exactly 1 RunAgent call (no compaction subprocess), got %d", agent.runCalls)
+	}
+}
+
+// TestShouldFallbackCompactSummarySemantics verifies P1-C: deterministic compaction fallback runs ONLY on empty summary,
+// compaction timeout, or payload-too-large/invalid-request errors, never swallowing auth, rate-limit, or network failures.
+// TestShouldFallbackCompactSummarySemantics 验证 P1-C：仅在摘要为空、压缩超时或超窗 400/413 时启用确定性截断兜底，绝不吞掉 401/429/网络断连错误。
+func TestShouldFallbackCompactSummarySemantics(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		compactErr error
+		trimmed    string
+		want       bool
+	}{
+		{"empty_summary_ok_err", nil, nil, "", true},
+		{"non_empty_summary_ok", nil, nil, "valid summary", false},
+		{"compact_timeout", context.DeadlineExceeded, context.DeadlineExceeded, "", true},
+		{"context_limit_kind", &provider.Error{Kind: provider.ErrContextLimit, Message: "context window exceeded"}, nil, "", true},
+		{"http_413_payload_too_large", &provider.Error{Kind: provider.ErrInvalidRequest, StatusCode: 413, Message: "too large"}, nil, "", true},
+		{"http_400_bad_param_must_surface", &provider.Error{Kind: provider.ErrInvalidRequest, StatusCode: 400, Message: "invalid reasoning_effort"}, nil, "", false},
+		{"http_401_auth_must_surface", &provider.Error{Kind: provider.ErrAuth, StatusCode: 401, Message: "token expired"}, nil, "", false},
+		{"http_429_rate_limit_must_surface", &provider.Error{Kind: provider.ErrRateLimit, StatusCode: 429, Message: "rate limited"}, nil, "", false},
+		{"network_error_must_surface", &provider.Error{Kind: provider.ErrNetwork, Message: "connection reset"}, nil, "", false},
+		{"generic_502_must_surface", &provider.Error{Kind: provider.ErrProvider, StatusCode: 502, Message: "bad gateway"}, nil, "", false},
+	}
+	for _, tc := range cases {
+		if got := shouldFallbackCompactSummary(tc.err, tc.compactErr, tc.trimmed); got != tc.want {
+			t.Fatalf("%s: shouldFallbackCompactSummary = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestCompactNowFoldsToolsAndClearsRemoteSession verifies explicit /compact folds bulky legacy ACP tool dumps,
+// compacts context cleanly, emits KindCapsuleCompactDone, and clears any stale remote ACP session binding.
+// TestCompactNowFoldsToolsAndClearsRemoteSession 验证主动 /compact 会折叠历史大工具输出、完成摘要压缩、发出完成事件并清理旧远端 ACP 会话绑定。
+func TestCompactNowFoldsToolsAndClearsRemoteSession(t *testing.T) {
+	ctx := context.Background()
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDataLocal: %v", err)
+	}
+	agent := &fakeResumableAgentBackend{hasRemote: true}
+	sw := provider.NewSwitcher()
+	sw.RegisterAgent("acp", agent)
+
+	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	sess, err := mgr.Create(ctx, CreateOptions{Title: "ManualCompact", ModelID: "acp:antigravity:gemini-4-carbon"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	bloated := []provider.Message{
+		{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "turn 1"}}},
+		{Role: provider.RoleAssistant, Parts: []provider.Part{
+			{Kind: provider.PartToolCall, ToolCall: &provider.ToolCall{ID: "c1", Name: "read_file", Arguments: `{"path":"a.go"}`, Origin: "acp"}},
+			{Kind: provider.PartToolResult, ToolResult: &provider.ToolResult{CallID: "c1", Name: "read_file", Output: strings.Repeat("giant file dump\n", 5000)}},
+			{Kind: provider.PartText, Text: "Turn 1 verdict"},
+		}},
+		{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "turn 2"}}},
+		{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "Turn 2 verdict"}}},
+	}
+	if err := sess.cap.WriteCurrentContext(bloated); err != nil {
+		t.Fatalf("WriteCurrentContext: %v", err)
+	}
+
+	var sawDone bool
+	res, err := sess.CompactNow(ctx, CompactOptions{
+		ModelID: "acp:antigravity:gemini-4-carbon",
+		Effort:  provider.EffortHigh,
+		Summarizer: capsule.SummarizerFunc(func(_ context.Context, _ capsule.SummarizeRequest) (string, error) {
+			return "Compact summary of turn 1.", nil
+		}),
+	}, core.DataEmitterFunc(func(_ context.Context, env core.DataWitty) error {
+		if env.Kind == core.KindCapsuleCompactDone {
+			sawDone = true
+		}
+		return nil
+	}))
+	if err != nil {
+		t.Fatalf("CompactNow: %v", err)
+	}
+	if !res.Compacted || res.TokensAfter >= res.TokensBefore || !sawDone {
+		t.Fatalf("CompactNow = %+v sawDone=%v", res, sawDone)
+	}
+	if agent.hasRemote {
+		t.Fatalf("CompactNow must clear stale remote ACP session binding")
+	}
+
+	// Verify P1-B1: Steer returns ErrSessionBusy and Cancel aborts an in-flight CompactNow cleanly.
+	if err := sess.cap.WriteCurrentContext(bloated); err != nil {
+		t.Fatalf("WriteCurrentContext 2: %v", err)
+	}
+	startedCh := make(chan struct{})
+	errCh := make(chan error, 1)
+	go func() {
+		_, cErr := sess.CompactNow(ctx, CompactOptions{
+			ModelID: "acp:antigravity:gemini-4-carbon",
+			Effort:  provider.EffortHigh,
+			Summarizer: capsule.SummarizerFunc(func(sCtx context.Context, _ capsule.SummarizeRequest) (string, error) {
+				close(startedCh)
+				<-sCtx.Done()
+				return "", sCtx.Err()
+			}),
+		}, nil)
+		errCh <- cErr
+	}()
+	<-startedCh
+	if queued, sErr := sess.Steer(SendRequest{Text: "do not hijack"}, nil); queued || !errors.Is(sErr, ErrSessionBusy) {
+		t.Fatalf("Steer during CompactNow = (%v, %v), want (false, ErrSessionBusy)", queued, sErr)
+	}
+	sess.Cancel()
+	if cErr := <-errCh; !errors.Is(cErr, context.Canceled) {
+		t.Fatalf("Cancel during CompactNow err = %v, want context.Canceled", cErr)
+	}
+}
+
+// TestLedgerSubModelsConservationAndRootContextIsolation verifies Law #1 & Law #2:
+// committing a turn with Usage.SubModels accounts for L1 + all subagents in TokenLedger totals & ByModel,
+// rebuildLedgerFromTurns reproduces 1:1 identical totals, and persisted ContextUsed stays strictly root-only.
+// TestLedgerSubModelsConservationAndRootContextIsolation 验证带 SubModels 的回合入账、历史重算 1:1 闭合以及主会话 ContextUsed 不受子代理污染。
+func TestLedgerSubModelsConservationAndRootContextIsolation(t *testing.T) {
+	const rootModel = "acp:antigravity:gemini-4-carbon"
+	const subModel = "acp:antigravity:gemini-helium-tiered-xhigh"
+
+	turnUsage := provider.Usage{
+		InputTokens:   100000,
+		CachedTokens:  400000,
+		OutputTokens:  20000,
+		ContextUsed:   120000,
+		ContextWindow: 1000000,
+		SubModels: map[string]provider.ModelUsage{
+			subModel: {
+				InputTokens:  50000,
+				CachedTokens: 250000,
+				OutputTokens: 10000,
+			},
+		},
+	}
+
+	var ledger TokenLedger
+	ledger.RecordTurnUsageForModel(rootModel, cloneUsage(turnUsage))
+
+	// Law #1: aggregate totals == L1 + subagent; SubInput/SubCached/SubOutput and ByModel hold exact breakdowns.
+	if ledger.TotalInput != 150000 || ledger.TotalCached != 650000 || ledger.TotalOutput != 30000 {
+		t.Fatalf("ledger totals = (in=%d, cached=%d, out=%d), want (150000, 650000, 30000)", ledger.TotalInput, ledger.TotalCached, ledger.TotalOutput)
+	}
+	if ledger.SubInput != 50000 || ledger.SubCached != 250000 || ledger.SubOutput != 10000 {
+		t.Fatalf("ledger sub totals = (in=%d, cached=%d, out=%d), want (50000, 250000, 10000)", ledger.SubInput, ledger.SubCached, ledger.SubOutput)
+	}
+	if got := ledger.ByModel[rootModel]; got.Input != 100000 || got.Cached != 400000 || got.Output != 20000 {
+		t.Fatalf("root ByModel = %+v, want (100000, 400000, 20000)", got)
+	}
+	if got := ledger.ByModel[subModel]; got.Input != 50000 || got.Cached != 250000 || got.Output != 10000 {
+		t.Fatalf("sub ByModel = %+v, want (50000, 250000, 10000)", got)
+	}
+
+	// Persisted Capsule turn + rebuildLedgerFromTurns must match 1:1 and keep ContextUsed strictly root-only.
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dl.EnsureBaseDirs(); err != nil {
+		t.Fatal(err)
+	}
+	sid, err := core.NewSessionID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	capInst, err := capsule.New(capsule.Config{Local: dl, SessionID: sid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = capInst.Close() }()
+
+	uCopy := cloneUsage(turnUsage)
+	if _, _, err := capInst.AppendTurn(context.Background(), capsule.TurnRecord{
+		TurnSeq: 1,
+		ModelID: rootModel,
+		Status:  TurnStatusCompleted,
+		Messages: []provider.Message{
+			{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "audit"}}},
+			{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "done"}}},
+		},
+		Usage: &uCopy,
+	}); err != nil {
+		t.Fatalf("AppendTurn: %v", err)
+	}
+	turns, err := capInst.ExportTurnsUpTo(0)
+	if err != nil || len(turns) != 1 || turns[0].Usage == nil {
+		t.Fatalf("ExportTurnsUpTo = (%+v, %v)", turns, err)
+	}
+	if turns[0].Usage.ContextUsed != 120000 {
+		t.Fatalf("persisted ContextUsed = %d, want root-only 120000", turns[0].Usage.ContextUsed)
+	}
+	rebuilt := rebuildLedgerFromTurns(turns)
+	if rebuilt.TotalInput != ledger.TotalInput || rebuilt.TotalCached != ledger.TotalCached || rebuilt.TotalOutput != ledger.TotalOutput ||
+		rebuilt.SubInput != ledger.SubInput || rebuilt.SubCached != ledger.SubCached || rebuilt.SubOutput != ledger.SubOutput ||
+		rebuilt.ByModel[rootModel] != ledger.ByModel[rootModel] || rebuilt.ByModel[subModel] != ledger.ByModel[subModel] {
+		t.Fatalf("rebuildLedgerFromTurns mismatch:\n got=%+v\nwant=%+v", rebuilt, ledger)
 	}
 }
 

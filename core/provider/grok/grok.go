@@ -175,9 +175,37 @@ func (c *Client) Models(ctx context.Context) ([]provider.ModelInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	models, err := c.fetchModels(ctx, token)
-	if err != nil {
-		return nil, err
+	var models []provider.ModelInfo
+	for attempt := 0; attempt < 2; attempt++ {
+		reqCtx := ctx
+		var reqCancel context.CancelFunc
+		var stopParentCancel func() bool
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < 5*time.Second && ctx.Err() == nil {
+			reqCtx, reqCancel = context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
+			stopParentCancel = context.AfterFunc(ctx, func() {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					reqCancel()
+				}
+			})
+		}
+		models, err = c.fetchModels(reqCtx, token)
+		if stopParentCancel != nil {
+			stopParentCancel()
+		}
+		if reqCancel != nil {
+			reqCancel()
+		}
+		if err == nil {
+			break
+		}
+		var provErr *provider.Error
+		if !errors.As(err, &provErr) || provErr.StatusCode != http.StatusUnauthorized || attempt > 0 {
+			return nil, err
+		}
+		token, err = c.accessTokenWithRejected(ctx, token)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	c.mu.Lock()
@@ -208,9 +236,37 @@ func (c *Client) FetchLiveModels(ctx context.Context) ([]provider.ModelInfo, err
 	if err != nil {
 		return nil, err
 	}
-	models, err := c.fetchModels(ctx, token)
-	if err != nil {
-		return nil, err
+	var models []provider.ModelInfo
+	for attempt := 0; attempt < 2; attempt++ {
+		reqCtx := ctx
+		var reqCancel context.CancelFunc
+		var stopParentCancel func() bool
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < 5*time.Second && ctx.Err() == nil {
+			reqCtx, reqCancel = context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
+			stopParentCancel = context.AfterFunc(ctx, func() {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					reqCancel()
+				}
+			})
+		}
+		models, err = c.fetchModels(reqCtx, token)
+		if stopParentCancel != nil {
+			stopParentCancel()
+		}
+		if reqCancel != nil {
+			reqCancel()
+		}
+		if err == nil {
+			break
+		}
+		var provErr *provider.Error
+		if !errors.As(err, &provErr) || provErr.StatusCode != http.StatusUnauthorized || attempt > 0 {
+			return nil, err
+		}
+		token, err = c.accessTokenWithRejected(ctx, token)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(models) == 0 {
 		return nil, &provider.Error{
@@ -246,25 +302,45 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 		return err
 	}
 
-	headers := http.Header{
-		"Authorization":         []string{"Bearer " + token},
-		"X-XAI-Token-Auth":      []string{ProxyTokenAuthValue},
-		"x-grok-client-version": []string{ProxyClientVersion},
-		"x-grok-model-override": []string{native},
+	runOnce := func(accessTok string) (bool, error) {
+		emittedAny := false
+		wrappedEmit := func(d provider.ModelData) error {
+			emittedAny = true
+			return emit(d)
+		}
+		headers := http.Header{
+			"Authorization":         []string{"Bearer " + accessTok},
+			"X-XAI-Token-Auth":      []string{ProxyTokenAuthValue},
+			"x-grok-client-version": []string{ProxyClientVersion},
+			"x-grok-model-override": []string{native},
+		}
+		streamErr := wire.StreamResponses(ctx, c.httpClient, wire.Options{
+			ProviderName:     "grok",
+			BaseURL:          c.proxyBaseURL,
+			NativeModel:      native,
+			Headers:          headers,
+			SupportsImages:   true,
+			StripCacheKey:    true,
+			StripServiceTier: true,
+			SendNoneEffort:   true,
+		}, req, wrappedEmit)
+		return emittedAny, streamErr
 	}
 
-	err = wire.StreamResponses(ctx, c.httpClient, wire.Options{
-		ProviderName:     "grok",
-		BaseURL:          c.proxyBaseURL,
-		NativeModel:      native,
-		Headers:          headers,
-		SupportsImages:   true,
-		StripCacheKey:    true,
-		StripServiceTier: true,
-		SendNoneEffort:   true,
-	}, req, emit)
+	emittedAny, err := runOnce(token)
 	if err == nil {
 		return nil
+	}
+	// If the upstream rejected a stale token with 401 before emitting any frames, force-refresh once and retry cleanly.
+	var pErr *provider.Error
+	if !emittedAny && errors.As(err, &pErr) && (pErr.StatusCode == http.StatusUnauthorized || pErr.Kind == provider.ErrAuth) {
+		if refreshed, rErr := c.accessTokenWithRejected(ctx, token); rErr == nil && refreshed != "" {
+			_, retryErr := runOnce(refreshed)
+			if retryErr == nil {
+				return nil
+			}
+			err = retryErr
+		}
 	}
 	return annotateProxyError(err)
 }

@@ -1,32 +1,37 @@
 /*
     WITTYCODE APPLICATION
 
-	Stateless standard ACP JSON-RPC 2.0 protocol translation layer
+	ACP JSON-RPC session lifecycle (initialize, new/resume/load, prompt) and prompt block assembly
 
     File    : core/provider/acp/protocol.go
 	Author	: Ryuji
 	GitHub	: ryuji@wittyloong.com
 	Version	: 0.0.1 alpha
-	Update	: 2026/12/11 - 16:08
-	Note	: Translates initialize/session/prompt/session/update to ModelData and forwards permissions upward via InteractFunc.
+	Update	: 2026/12/20 - 05:25
+	Note	: Pure Go layer 0 ACP JSON-RPC 2.0 wire types, session lifecycle, and prompt assembly.
 */
 
 package acp
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"os"
+	"log"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
 
 	"wittycode/core/provider"
 )
 
-// region Structs -----------------------------------------------------------
+// region Wire Structs ------------------------------------------------------
 
 // acpClientInfo identifies WittyCode during the ACP initialize handshake.
 // acpClientInfo 在 ACP initialize 握手阶段上报客户端名称与版本。
@@ -35,19 +40,44 @@ type acpClientInfo struct {
 	Version string `json:"version"`
 }
 
+// acpClientCapabilities advertises client capabilities during ACP initialize (including form elicitation for Devin).
+// acpClientCapabilities 在 ACP initialize 握手时声明客户端能力（包含表单提问支持，确保 Devin 可触发用户追问）。
+type acpClientCapabilities struct {
+	FS          *acpFSCapabilities          `json:"fs,omitempty"`
+	Terminal    bool                        `json:"terminal"`
+	Elicitation *acpElicitationCapabilities `json:"elicitation,omitempty"`
+}
+
+// acpFSCapabilities declares client filesystem RPC delegation flags during ACP initialize.
+// acpFSCapabilities 声明客户端在 ACP 握手阶段是否接管文件系统读写回调。
+type acpFSCapabilities struct {
+	ReadTextFile  bool `json:"readTextFile"`
+	WriteTextFile bool `json:"writeTextFile"`
+}
+
+// acpElicitationCapabilities declares supported elicitation interaction modes during ACP initialize.
+// acpElicitationCapabilities 声明客户端支持的追问交互模式（如表单输入）。
+type acpElicitationCapabilities struct {
+	Form map[string]any `json:"form,omitempty"`
+}
+
 // acpInitializeParams encodes the standard ACP initialize request payload.
 // acpInitializeParams 编码标准 ACP initialize 握手请求参数。
 type acpInitializeParams struct {
-	ProtocolVersion int           `json:"protocolVersion"`
-	ClientInfo      acpClientInfo `json:"clientInfo"`
+	ProtocolVersion    int                    `json:"protocolVersion"`
+	ClientCapabilities *acpClientCapabilities `json:"clientCapabilities,omitempty"`
+	ClientInfo         acpClientInfo          `json:"clientInfo"`
 }
 
 // acpInitializeResult decodes capabilities returned by the ACP agent on initialize.
-// acpInitializeResult 解码 ACP 代理在握手阶段声明的能力集。
+// acpInitializeResult 解码 ACP 代理在握手阶段声明的能力集（含 loadSession 与 sessionCapabilities.resume）。
 type acpInitializeResult struct {
 	ProtocolVersion   int `json:"protocolVersion"`
 	AgentCapabilities *struct {
-		LoadSession bool `json:"loadSession"`
+		LoadSession         bool `json:"loadSession"`
+		SessionCapabilities *struct {
+			Resume json.RawMessage `json:"resume,omitempty"`
+		} `json:"sessionCapabilities,omitempty"`
 	} `json:"agentCapabilities"`
 }
 
@@ -89,12 +119,56 @@ type acpSessionModelsState struct {
 	AvailableModels []acpAvailableModel `json:"availableModels"`
 }
 
-// acpSessionNewResult decodes the remote sessionId and optional advertised models returned by session/new.
-// acpSessionNewResult 解码 session/new 返回的远端会话 ID 与可选模型目录信息。
+// acpConfigOptionChoiceMeta decodes vendor metadata attached to one configOptions select choice (e.g. Cognition supportsImages).
+// acpConfigOptionChoiceMeta 解码 configOptions 单个下拉项附带的厂商元数据（如 Devin 的图片支持标记）。
+type acpConfigOptionChoiceMeta struct {
+	SupportsImages *bool `json:"cognition.ai/supportsImages,omitempty"`
+}
+
+// acpConfigOptionChoice decodes one selectable option value inside an ACP configOptions select entry.
+// acpConfigOptionChoice 解码 ACP configOptions 单个配置下拉列表中的一条可选项。
+type acpConfigOptionChoice struct {
+	Value string                     `json:"value"`
+	Name  string                     `json:"name"`
+	Meta  *acpConfigOptionChoiceMeta `json:"_meta,omitempty"`
+}
+
+// acpConfigOption decodes one session-level select option returned by ACP session/new or session/set_config_option (used by Devin ACP).
+// acpConfigOption 解码 Devin 等代理在 session/new 或 session/set_config_option 返回的配置项（如 model / thought_level）。
+type acpConfigOption struct {
+	ID           string                  `json:"id"`
+	Name         string                  `json:"name,omitempty"`
+	CurrentValue string                  `json:"currentValue,omitempty"`
+	Options      []acpConfigOptionChoice `json:"options,omitempty"`
+}
+
+// acpSessionSetConfigOptionParams encodes ACP session/set_config_option parameters for selecting model or thought_level.
+// acpSessionSetConfigOptionParams 编码 ACP session/set_config_option 请求参数（用于切换 Devin 的模型与思考档位）。
+type acpSessionSetConfigOptionParams struct {
+	SessionID string `json:"sessionId"`
+	ConfigID  string `json:"configId"`
+	Value     string `json:"value"`
+}
+
+// acpSessionSetConfigOptionResult decodes the refreshed configOptions returned after session/set_config_option.
+// acpSessionSetConfigOptionResult 解码调用 session/set_config_option 后返回的最新配置项列表。
+type acpSessionSetConfigOptionResult struct {
+	ConfigOptions []acpConfigOption `json:"configOptions,omitempty"`
+}
+
+// acpSessionDeleteParams encodes ACP session/delete parameters used to clean up scratch probe sessions.
+// acpSessionDeleteParams 编码清理临时探测会话所需的 ACP session/delete 请求参数。
+type acpSessionDeleteParams struct {
+	SessionID string `json:"sessionId"`
+}
+
+// acpSessionNewResult decodes the remote sessionId and optional advertised models or configOptions returned by session/new.
+// acpSessionNewResult 解码 session/new 返回的远端会话 ID、可选模型目录及 Devin 风格 configOptions。
 type acpSessionNewResult struct {
 	SessionID       string                 `json:"sessionId"`
 	Models          *acpSessionModelsState `json:"models,omitempty"`
 	AvailableModels []acpAvailableModel    `json:"availableModels,omitempty"`
+	ConfigOptions   []acpConfigOption      `json:"configOptions,omitempty"`
 }
 
 // acpSessionSetModelParams encodes optional ACP session/set_model parameters when a specific model is requested.
@@ -107,8 +181,17 @@ type acpSessionSetModelParams struct {
 // acpSessionLoadParams encodes parameters for ACP session/load when resuming an external session ID.
 // acpSessionLoadParams 编码恢复已有外部会话时发往 session/load 的参数。
 type acpSessionLoadParams struct {
-	SessionID string `json:"sessionId"`
-	CWD       string `json:"cwd,omitempty"`
+	SessionID  string `json:"sessionId"`
+	CWD        string `json:"cwd,omitempty"`
+	MCPServers []any  `json:"mcpServers"`
+}
+
+// acpSessionResumeParams encodes parameters for lightweight ACP session/resume (no history replay notifications).
+// acpSessionResumeParams 编码轻量恢复外部会话的 ACP session/resume 请求参数（不触发全量历史回放流）。
+type acpSessionResumeParams struct {
+	SessionID  string `json:"sessionId"`
+	CWD        string `json:"cwd"`
+	MCPServers []any  `json:"mcpServers"`
 }
 
 // acpContentBlock encodes one typed user prompt block sent via session/prompt.
@@ -146,15 +229,25 @@ type acpPromptResult struct {
 	Meta       json.RawMessage `json:"_meta,omitempty"`
 }
 
-// acpTurnMetrics tracks live streamed character counts and reported ACP context/usage snapshots across one turn.
-// acpTurnMetrics 汇总单轮 ACP 对话的流式输出字符统计与代理上报的上下文及用量快照。
+// acpTurnMetrics tracks live streamed character counts, reported ACP context/usage snapshots, and sidecar subagent telemetry across one turn.
+// acpTurnMetrics 汇总单轮 ACP 对话的流式输出字符统计、代理上报的上下文及用量快照，以及 Antigravity/Devin 子代理侧车计量状态。
 type acpTurnMetrics struct {
-	textChars     int
-	reasonChars   int
-	contextUsed   int
-	contextWindow int
-	hasUsage      bool
-	usage         provider.Usage
+	profileID         string
+	acpSessionID      string
+	resumed           bool
+	textChars         int
+	reasonChars       int
+	contextUsed       int
+	contextWindow     int
+	hasUsage          bool
+	usageIsEstimate   bool
+	usage             provider.Usage
+	rootTranscript    *transcriptCursor
+	subagents         map[string]*trackedSubagent
+	devinSubModels    map[string]provider.ModelUsage
+	lastLiveUsageEmit time.Time
+	offsetLookup      func(string) int64
+	subSnapLookup     func(string) acpSubagentSeatSnapshot
 }
 
 // acpCancelParams encodes the ACP session/cancel notification payload.
@@ -164,25 +257,24 @@ type acpCancelParams struct {
 }
 
 // acpSessionUpdateParams decodes streaming session/update notifications from an ACP agent.
-// acpSessionUpdateParams 解码外部 ACP 代理推送的 session/update 流式更新通知。
+// Content uses json.RawMessage because message/thought chunks encode an object while tool_call/tool_call_update encode an array.
+// acpSessionUpdateParams 解码外部 ACP 代理推送的 session/update 流式更新通知（Content 使用 json.RawMessage 以同时兼容文本块对象与工具输出数组）。
 type acpSessionUpdateParams struct {
 	SessionID string `json:"sessionId"`
 	Update    *struct {
-		SessionUpdate string `json:"sessionUpdate"`
-		Content       *struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-		ToolCallID string          `json:"toolCallId"`
-		Title      string          `json:"title"`
-		Kind       string          `json:"kind"`
-		Status     string          `json:"status"`
-		RawInput   json.RawMessage `json:"rawInput"`
-		RawOutput  json.RawMessage `json:"rawOutput"`
-		Used       int             `json:"used"`
-		Size       int             `json:"size"`
-		Usage      *acpUsageFields `json:"usage,omitempty"`
-		Meta       json.RawMessage `json:"_meta,omitempty"`
+		SessionUpdate string          `json:"sessionUpdate"`
+		Content       json.RawMessage `json:"content,omitempty"`
+		Entries       json.RawMessage `json:"entries,omitempty"`
+		ToolCallID    string          `json:"toolCallId"`
+		Title         string          `json:"title"`
+		Kind          string          `json:"kind"`
+		Status        string          `json:"status"`
+		RawInput      json.RawMessage `json:"rawInput"`
+		RawOutput     json.RawMessage `json:"rawOutput"`
+		Used          int             `json:"used"`
+		Size          int             `json:"size"`
+		Usage         *acpUsageFields `json:"usage,omitempty"`
+		Meta          json.RawMessage `json:"_meta,omitempty"`
 	} `json:"update"`
 }
 
@@ -225,7 +317,7 @@ type acpElicitationReply struct {
 }
 
 //endregion -----------------------------------------------------------------
-// region Functions ---------------------------------------------------------
+// region Session Lifecycle & Prompt Flow -----------------------------------
 
 // runACPTurn executes one full stateless ACP handshake + session/prompt turn over stdout/stdin pipes.
 // runACPTurn 在标准输入输出管道上完成 ACP 握手、会话就绪、流式翻译、反向审批委托及干净关闭。
@@ -246,6 +338,7 @@ func runACPTurn(
 	var emitMu sync.Mutex
 	var emitErr error
 	var metrics acpTurnMetrics
+	var acceptUpdates atomic.Bool
 	recordEmitErr := func(err error) {
 		if err != nil && emitErr == nil {
 			emitErr = err
@@ -253,7 +346,7 @@ func runACPTurn(
 	}
 
 	onNotify := func(method string, params json.RawMessage) {
-		if method != "session/update" {
+		if method != "session/update" || !acceptUpdates.Load() {
 			return
 		}
 		var upd acpSessionUpdateParams
@@ -280,6 +373,11 @@ func runACPTurn(
 	var initRes acpInitializeResult
 	err := rpc.Call(initCtx, "initialize", acpInitializeParams{
 		ProtocolVersion: profile.ProtocolVersion,
+		ClientCapabilities: &acpClientCapabilities{
+			FS:          &acpFSCapabilities{ReadTextFile: false, WriteTextFile: false},
+			Terminal:    false,
+			Elicitation: &acpElicitationCapabilities{Form: map[string]any{}},
+		},
 		ClientInfo: acpClientInfo{
 			Name:    h.clientName,
 			Version: h.clientVersion,
@@ -289,55 +387,136 @@ func runACPTurn(
 	if err != nil {
 		return wrapACPError(origin, false, "initialize", err)
 	}
+	// ACP subprocess is alive and initialized: disarm the outer cold-start timer so slow session/resume fallback + setup never false-triggers timeout.
+	if err := em.MarkStarted(); err != nil {
+		return err
+	}
 
-	// 2. Resume existing external session if supported, otherwise open a fresh ACP session.
-	sessionID := strings.TrimSpace(req.SessionID)
+	// 2. Strictly separate localSessionId from remoteAcpSessionId:
+	//    - Only resume a previously returned remote ACP UUID when profile, cwd, and prior message count match (zero 10s failed session/load on local IDs).
+	//    - Prefer lightweight session/resume over history-replaying session/load; drop replay updates until session/prompt starts.
+	//    - Otherwise open a fresh session/new and inject sanitized same-session history once ahead of the user prompt.
+	cwd := normalizeACPCWD(req.WorkingDir)
+	priorMsgCount := countPriorACPMessages(req.Messages)
+
+	var sessionID string
+	var sessionMeta acpSessionNewResult
+	resumed := false
+
+	canResume := initRes.AgentCapabilities != nil &&
+		initRes.AgentCapabilities.SessionCapabilities != nil &&
+		len(initRes.AgentCapabilities.SessionCapabilities.Resume) > 0 &&
+		strings.TrimSpace(string(initRes.AgentCapabilities.SessionCapabilities.Resume)) != "null"
 	canLoad := initRes.AgentCapabilities != nil && initRes.AgentCapabilities.LoadSession
-	if sessionID != "" && canLoad {
-		loadErr := rpc.Call(ctx, "session/load", acpSessionLoadParams{
-			SessionID: sessionID,
-			CWD:       req.WorkingDir,
-		}, nil)
-		if loadErr != nil {
-			sessionID = ""
+
+	if cachedRemoteID, ok := h.lookupRemoteSession(req.SessionID, profile.ID, cwd, priorMsgCount); ok {
+		if canResume {
+			resCtx, resCancel := context.WithTimeout(ctx, h.initTimeout)
+			if rErr := rpc.Call(resCtx, "session/resume", acpSessionResumeParams{
+				SessionID:  cachedRemoteID,
+				CWD:        cwd,
+				MCPServers: []any{},
+			}, &sessionMeta); rErr == nil {
+				sessionID = cachedRemoteID
+				resumed = true
+			} else {
+				log.Printf("acp: %s session/resume failed for sid=%s remote=%s (%v); falling back to session/new", profile.ID, req.SessionID, cachedRemoteID, rErr)
+			}
+			resCancel()
+		} else if canLoad {
+			loadCtx, loadCancel := context.WithTimeout(ctx, h.initTimeout)
+			if lErr := rpc.Call(loadCtx, "session/load", acpSessionLoadParams{
+				SessionID:  cachedRemoteID,
+				CWD:        cwd,
+				MCPServers: []any{},
+			}, &sessionMeta); lErr == nil {
+				sessionID = cachedRemoteID
+				resumed = true
+			} else {
+				log.Printf("acp: %s session/load failed for sid=%s remote=%s (%v); falling back to session/new", profile.ID, req.SessionID, cachedRemoteID, lErr)
+			}
+			loadCancel()
 		}
 	}
-	if sessionID == "" {
-		cwd := strings.TrimSpace(req.WorkingDir)
-		if cwd == "" {
-			if wd, wdErr := os.Getwd(); wdErr == nil && strings.TrimSpace(wd) != "" {
-				cwd = wd
-			} else {
-				cwd = "."
-			}
-		}
-		var newRes acpSessionNewResult
+
+	setupTimeout := h.initTimeout
+	if setupTimeout < 45*time.Second {
+		setupTimeout = 45 * time.Second
+	}
+
+	if !resumed {
 		initialWireModel := h.resolveWireModel(profile.ID, modelOverride, req.Effort, nil)
-		if err := rpc.Call(ctx, "session/new", acpSessionNewParams{
+		newCtx, newCancel := context.WithTimeout(ctx, setupTimeout)
+		err := rpc.Call(newCtx, "session/new", acpSessionNewParams{
 			CWD:        cwd,
 			MCPServers: []any{},
 			Model:      initialWireModel,
-		}, &newRes); err != nil {
+		}, &sessionMeta)
+		newCancel()
+		if err != nil {
 			return wrapACPError(origin, false, "session/new", err)
 		}
-		sessionID = strings.TrimSpace(newRes.SessionID)
-
-		// Index any live availableModels returned by session/new so folded effort variants resolve accurately even on cold start.
-		var liveVariants map[string]map[provider.Effort]string
-		if rawModels := extractRawACPModels(newRes); len(rawModels) > 0 {
-			_, liveVariants = buildFoldedACPModels(profile, rawModels)
-			h.setEffortVariants(profile.ID, liveVariants)
-		}
-		finalWireModel := h.resolveWireModel(profile.ID, modelOverride, req.Effort, liveVariants)
-		if finalWireModel != "" && sessionID != "" &&
-			(newRes.Models == nil || !strings.EqualFold(newRes.Models.CurrentModelID, finalWireModel)) {
-			// Best-effort standard ACP session/set_model; ignore if the agent does not expose it.
-			_ = rpc.Call(ctx, "session/set_model", acpSessionSetModelParams{
-				SessionID: sessionID,
-				ModelID:   finalWireModel,
-			}, nil)
-		}
+		sessionID = strings.TrimSpace(sessionMeta.SessionID)
 	}
+
+	// Negotiate target model and reasoning effort on both newly created and resumed sessions.
+	var liveVariants map[string]map[provider.Effort]string
+	if rawModels := extractRawACPModels(sessionMeta); len(rawModels) > 0 {
+		_, liveVariants = buildFoldedACPModels(profile, rawModels)
+		h.setEffortVariants(profile.ID, liveVariants)
+	}
+	finalWireModel := h.resolveWireModel(profile.ID, modelOverride, req.Effort, liveVariants)
+	if hasConfigOption(sessionMeta.ConfigOptions, "model") {
+		// Devin-style ACP negotiates model and thought_level through session/set_config_option.
+		activeOpts := sessionMeta.ConfigOptions
+		if finalWireModel != "" && sessionID != "" &&
+			!strings.EqualFold(configOptionCurrentValue(activeOpts, "model"), finalWireModel) {
+			var setRes acpSessionSetConfigOptionResult
+			optCtx, optCancel := context.WithTimeout(ctx, setupTimeout)
+			setErr := rpc.Call(optCtx, "session/set_config_option", acpSessionSetConfigOptionParams{
+				SessionID: sessionID,
+				ConfigID:  "model",
+				Value:     finalWireModel,
+			}, &setRes)
+			optCancel()
+			if setErr == nil && len(setRes.ConfigOptions) > 0 {
+				activeOpts = setRes.ConfigOptions
+			}
+		}
+		if sessionID != "" && req.Effort != provider.EffortDefault {
+			if wireEffort, ok := matchConfigThoughtLevel(activeOpts, req.Effort); ok &&
+				!strings.EqualFold(configOptionCurrentValue(activeOpts, "thought_level"), wireEffort) {
+				effCtx, effCancel := context.WithTimeout(ctx, setupTimeout)
+				_ = rpc.Call(effCtx, "session/set_config_option", acpSessionSetConfigOptionParams{
+					SessionID: sessionID,
+					ConfigID:  "thought_level",
+					Value:     wireEffort,
+				}, nil)
+				effCancel()
+			}
+		}
+	} else if finalWireModel != "" && sessionID != "" &&
+		(sessionMeta.Models == nil || !strings.EqualFold(sessionMeta.Models.CurrentModelID, finalWireModel)) {
+		// Best-effort standard ACP session/set_model; ignore if the agent does not expose it.
+		modCtx, modCancel := context.WithTimeout(ctx, setupTimeout)
+		_ = rpc.Call(modCtx, "session/set_model", acpSessionSetModelParams{
+			SessionID: sessionID,
+			ModelID:   finalWireModel,
+		}, nil)
+		modCancel()
+	}
+
+	// Anchor Antigravity sidecar root transcript at pre-prompt EOF so resumed sessions count strictly this turn's new steps.
+	emitMu.Lock()
+	metrics.profileID = strings.ToLower(strings.TrimSpace(profile.ID))
+	metrics.acpSessionID = sessionID
+	metrics.resumed = resumed
+	metrics.offsetLookup = h.lookupTranscriptOffset
+	metrics.subSnapLookup = h.lookupSubagentSnapshot
+	anchorRootAntigravityTranscript(&metrics, sessionID)
+	emitMu.Unlock()
+
+	acceptUpdates.Store(true)
 
 	emitMu.Lock()
 	startErr := em.MarkStarted()
@@ -360,10 +539,13 @@ func runACPTurn(
 	}()
 
 	// 3. Execute session/prompt and await turn completion.
+	// When opening a fresh session/new (e.g. cross-model switch into ACP or stateless CLI turn),
+	// prepend sanitized prior conversation history so the ACP agent sees the same-session context;
+	// skip history injection when session/load actually resumed native agent state to avoid duplication.
 	var promptRes acpPromptResult
 	promptErr := rpc.Call(ctx, "session/prompt", acpPromptParams{
 		SessionID: sessionID,
-		Prompt:    extractACPPromptBlocks(req),
+		Prompt:    buildACPPromptBlocks(req, !resumed),
 	}, &promptRes)
 	close(cancelDone)
 
@@ -373,12 +555,36 @@ func runACPTurn(
 		return emitErr
 	}
 	if promptErr != nil {
+		isSteerCancel := provider.IsGracefulSteerCanceled(ctx) && errors.Is(promptErr, context.Canceled)
+		keepRemote := isSteerCancel || (resumed && !isACPSessionInvalidError(promptErr))
+		if keepRemote {
+			// Flush sidecar telemetry and advance offsets BEFORE returning so Steer commits and hot_cache.json never lose tail subagent tokens or double-bill next turn.
+			_ = flushACPTranscriptTelemetry(em, &metrics, h, true)
+			if finalUsage, ok := finalizeACPUsage(&metrics, promptRes.Usage, promptRes.Meta); ok {
+				_ = em.EmitUsage(finalUsage)
+			}
+		}
+		if isSteerCancel {
+			if sessionID != "" {
+				h.saveRemoteSession(req.SessionID, profile.ID, cwd, sessionID, priorMsgCount+2)
+			}
+		} else if !resumed || isACPSessionInvalidError(promptErr) {
+			// Only drop the remote session binding when a fresh session/new never completed or the remote session itself is invalid.
+			// User Stop / transient timeouts on an established resumed session preserve the binding for clean Retry/resume.
+			h.clearRemoteSession(req.SessionID)
+		}
 		return wrapACPError(origin, true, "session/prompt", promptErr)
+	}
+	if sessionID != "" {
+		h.saveRemoteSession(req.SessionID, profile.ID, cwd, sessionID, priorMsgCount+2)
 	}
 
 	stopReason := strings.TrimSpace(promptRes.StopReason)
 	if stopReason == "" {
 		stopReason = "end_turn"
+	}
+	if err := flushACPTranscriptTelemetry(em, &metrics, h, false); err != nil {
+		return err
 	}
 	if finalUsage, ok := finalizeACPUsage(&metrics, promptRes.Usage, promptRes.Meta); ok {
 		em.SetUsage(finalUsage)
@@ -389,713 +595,378 @@ func runACPTurn(
 	})
 }
 
-// probeACPModels performs ACP initialize + session/new over stdio to collect advertised models without running a prompt.
-// probeACPModels 通过标准 ACP initialize + session/new 握手探测外部代理支持的模型清单（不发起对话推理）。
-func probeACPModels(
-	ctx context.Context,
-	h *Host,
-	profile Profile,
-	stdout io.ReadCloser,
-	stdin io.WriteCloser,
-) ([]provider.ModelInfo, error) {
-	rpc := provider.NewRPCClient(stdout, stdin, nil, nil)
-	defer func() { _ = rpc.Close() }()
+// region Prompt Block & History Assembly -----------------------------------
 
-	var initRes acpInitializeResult
-	if err := rpc.Call(ctx, "initialize", acpInitializeParams{
-		ProtocolVersion: profile.ProtocolVersion,
-		ClientInfo: acpClientInfo{
-			Name:    h.clientName,
-			Version: h.clientVersion,
-		},
-	}, &initRes); err != nil {
-		return nil, err
+// countPriorACPMessages returns the count of messages preceding the latest user message in msgs.
+// countPriorACPMessages 计算最新用户消息之前的历史消息条数，用于校验远端 ACP 会话是否与本地上下文同步。
+func countPriorACPMessages(msgs []provider.Message) int {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == provider.RoleUser {
+			return i
+		}
 	}
-
-	probeCWD := "."
-	if wd, wdErr := os.Getwd(); wdErr == nil && strings.TrimSpace(wd) != "" {
-		probeCWD = wd
-	}
-	var newRes acpSessionNewResult
-	if err := rpc.Call(ctx, "session/new", acpSessionNewParams{
-		CWD:        probeCWD,
-		MCPServers: []any{},
-	}, &newRes); err != nil {
-		return nil, err
-	}
-
-	rawModels := extractRawACPModels(newRes)
-	if len(rawModels) == 0 {
-		return nil, nil
-	}
-	folded, variants := buildFoldedACPModels(profile, rawModels)
-	h.setEffortVariants(profile.ID, variants)
-	return folded, nil
+	return 0
 }
 
-// extractRawACPModels returns the raw availableModels list from either nested models.availableModels or top-level availableModels.
-// extractRawACPModels 从 session/new 响应的嵌套或顶层字段中提取原始可用模型列表。
-func extractRawACPModels(res acpSessionNewResult) []acpAvailableModel {
-	if res.Models != nil && len(res.Models.AvailableModels) > 0 {
-		return res.Models.AvailableModels
+// ACP history preamble UTF-8 byte ceilings protecting stdin JSON-RPC framing from AGY's ~180 KiB truncation wall.
+// Completed historical turns emit only a <=1 KiB tool manifest + full PartText conclusions so step-0 replay stays lean.
+// ACP 新建会话注入历史上下文时的 UTF-8 字节硬顶与单条工具清单上限（<=1 KiB），彻底剔除历史工具大段原文，确保首包轻量且绝不截断用户新指令。
+const (
+	maxACPHistoryToolManifestBytes = 1024
+	maxACPHistoryTotalBytes        = 64 * 1024
+)
+
+// Historical image attachment caps for fresh ACP session hydration so models see recent images (e.g. GIF keyframes) without blowing up payload size.
+// 新建 ACP 会话历史注入时的图片保留上限，确保跨模型切换或重建后模型仍可直视近期图片原图（如 GIF 抽帧）且不爆载荷。
+const (
+	maxACPHistoryImages     = 6
+	maxACPHistoryImageBytes = 6 * 1024 * 1024
+)
+
+// buildACPPromptBlocks builds the ACP session/prompt content blocks from req.
+// When includeHistory is true (fresh session/new), prior turns in req.Messages and req.Instructions are
+// serialized once as a clean conversation transcript plus up to 6 recent historical images ahead of the latest user turn; resumed sessions send only the latest turn.
+// buildACPPromptBlocks 构造 ACP session/prompt 内容块；新会话（session/new）会自动附带同会话历史文本及近期历史原图块，已恢复会话仅发本轮最新输入以防重复膨胀。
+func buildACPPromptBlocks(req provider.Request, includeHistory bool) []acpContentBlock {
+	lastUserIdx := -1
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if req.Messages[i].Role == provider.RoleUser {
+			lastUserIdx = i
+			break
+		}
 	}
-	if len(res.AvailableModels) > 0 {
-		return res.AvailableModels
+	if lastUserIdx < 0 {
+		return nil
 	}
-	return nil
+
+	var blocks []acpContentBlock
+	if includeHistory {
+		history := req.Messages[:lastUserIdx]
+		if preamble := formatACPHistoryPreamble(req.Instructions, history); preamble != "" {
+			blocks = append(blocks, acpContentBlock{Type: "text", Text: preamble})
+		}
+		if histImages := extractRecentACPHistoryImageBlocks(history); len(histImages) > 0 {
+			blocks = append(blocks, acpContentBlock{
+				Type: "text",
+				Text: fmt.Sprintf("[Attached %d recent image(s) from earlier turns in this session for visual reference]", len(histImages)),
+			})
+			blocks = append(blocks, histImages...)
+		}
+	}
+
+	for _, p := range req.Messages[lastUserIdx].Parts {
+		switch p.Kind {
+		case provider.PartText:
+			if p.Text != "" {
+				blocks = append(blocks, acpContentBlock{Type: "text", Text: p.Text})
+			}
+		case provider.PartImage:
+			if imgBlock, ok := encodeACPImageBlock(p.Image); ok {
+				blocks = append(blocks, imgBlock)
+			}
+		}
+	}
+	return blocks
 }
 
-// buildFoldedACPModels converts raw ACP availableModels into enriched ModelInfo entries and folds per-effort model variants.
-// buildFoldedACPModels 将原始 ACP 模型列表转换为标准 ModelInfo，并自动折叠以思考等级拆分的模型变体。
-func buildFoldedACPModels(profile Profile, rawModels []acpAvailableModel) ([]provider.ModelInfo, map[string]map[provider.Effort]string) {
-	seen := make(map[string]struct{}, len(rawModels))
-	unfolded := make([]provider.ModelInfo, 0, len(rawModels))
-	for _, rm := range rawModels {
-		native := strings.TrimSpace(rm.ModelID)
-		if native == "" {
-			native = strings.TrimSpace(rm.ID)
-		}
-		if native == "" {
-			continue
-		}
-		if _, dup := seen[native]; dup {
-			continue
-		}
-		seen[native] = struct{}{}
-
-		display := strings.TrimSpace(rm.Name)
-		if display == "" {
-			display = strings.TrimSpace(rm.DisplayName)
-		}
-		if display == "" {
-			display = native
-		}
-		caps := provider.Capabilities{
-			Images: true,
-			Tools:  true,
-		}
-		if rm.Meta != nil && rm.Meta.Factory != nil {
-			for _, rawEff := range rm.Meta.Factory.SupportedReasoningEfforts {
-				ef := provider.NormalizeEffort(rawEff)
-				if ef != provider.EffortDefault {
-					caps.Efforts = append(caps.Efforts, ef)
-				}
-			}
-			if defEff := provider.NormalizeEffort(rm.Meta.Factory.DefaultReasoningEffort); defEff != provider.EffortDefault {
-				caps.DefaultEffort = defEff
-			}
-		}
-		unfolded = append(unfolded, provider.ModelInfo{
-			ID:           "acp:" + profile.ID + ":" + native,
-			NativeID:     native,
-			DisplayName:  display,
-			ProviderID:   "acp:" + profile.ID,
-			ProviderName: profile.Name,
-			Kind:         provider.BackendACP,
-			Caps:         caps,
-		})
+// encodeACPImageBlock converts one provider.ImagePart into an ACP base64 image content block.
+// encodeACPImageBlock 将单张 provider.ImagePart 编码为标准 ACP image 内容块。
+func encodeACPImageBlock(img *provider.ImagePart) (acpContentBlock, bool) {
+	if img == nil {
+		return acpContentBlock{}, false
 	}
-	return FoldModelInfos(profile.ID, unfolded)
+	mime := strings.TrimSpace(img.MimeType)
+	raw := img.Data
+	if len(raw) == 0 && strings.TrimSpace(img.DataURL) != "" {
+		if parsedMime, decoded, ok := provider.ParseDataURL(img.DataURL); ok {
+			if mime == "" {
+				mime = parsedMime
+			}
+			raw = decoded
+		}
+	}
+	if len(raw) == 0 {
+		return acpContentBlock{}, false
+	}
+	if mime == "" {
+		mime = "image/png"
+	}
+	return acpContentBlock{
+		Type:     "image",
+		MimeType: mime,
+		Data:     base64.StdEncoding.EncodeToString(raw),
+	}, true
 }
 
-// FoldModelInfos collapses effort-suffixed ACP model entries (e.g. "Gemini 4 Neon (High)/(XHigh)/(Medium)/(Low)")
-// into single canonical models with populated Caps.Efforts, while returning the baseNativeID -> effort -> rawWireID map.
-// FoldModelInfos 将按思考等级拆分为多个独立模型 ID 的 ACP 模型条目（如 AGY 的 High/XHigh/Medium/Low）归并为单一逻辑模型，
-// 并返回基础模型 ID 与各思考等级对应的底层线缆 modelId 映射表；非思考等级后缀（如 Orchestrator (Neon)）保持原样不误合并。
-func FoldModelInfos(profileID string, models []provider.ModelInfo) ([]provider.ModelInfo, map[string]map[provider.Effort]string) {
-	if len(models) == 0 {
-		return nil, nil
+// extractRecentACPHistoryImageBlocks collects up to maxACPHistoryImages most recent historical images within maxACPHistoryImageBytes in chronological order.
+// extractRecentACPHistoryImageBlocks 按时间顺序提取历史消息中最近的图片块（受张数与总字节预算双重约束），供新建 ACP 会话保留视觉上下文。
+func extractRecentACPHistoryImageBlocks(history []provider.Message) []acpContentBlock {
+	type picked struct {
+		block acpContentBlock
+		size  int
 	}
-	normProfile := strings.ToLower(strings.TrimSpace(profileID))
-	type parsedItem struct {
-		orig       provider.ModelInfo
-		native     string
-		baseNative string
-		baseDisp   string
-		effort     provider.Effort
-		strongPair bool
-		key        string
-	}
-	type groupBucket struct {
-		baseNative string
-		baseDisp   string
-		template   provider.ModelInfo
-		efforts    map[provider.Effort]string
-		strongAny  bool
-		items      []parsedItem
-	}
-
-	parsed := make([]parsedItem, 0, len(models))
-	groups := make(map[string]*groupBucket)
-	order := make([]string, 0, len(models))
-
-	for _, m := range models {
-		native := strings.TrimSpace(m.NativeID)
-		if native == "" {
-			_, native = parseACPModelID(m.ID)
-		}
-		item := parsedItem{orig: m, native: native}
-		// Only consider entries that do not already declare explicit multi-effort capabilities via ACP metadata.
-		if len(m.Caps.Efforts) == 0 {
-			if baseNat, baseDisp, eff, strong := parseACPEffortVariant(native, m.DisplayName); eff != provider.EffortDefault && baseNat != "" {
-				item.baseNative = baseNat
-				item.baseDisp = baseDisp
-				item.effort = eff
-				item.strongPair = strong
-				item.key = strings.ToLower(baseNat)
+	var rev []picked
+	totalBytes := 0
+	for i := len(history) - 1; i >= 0 && len(rev) < maxACPHistoryImages; i-- {
+		parts := history[i].Parts
+		for j := len(parts) - 1; j >= 0 && len(rev) < maxACPHistoryImages; j-- {
+			if parts[j].Kind != provider.PartImage || parts[j].Image == nil {
+				continue
 			}
-		}
-		parsed = append(parsed, item)
-		if item.key != "" {
-			b, ok := groups[item.key]
+			blk, ok := encodeACPImageBlock(parts[j].Image)
 			if !ok {
-				b = &groupBucket{
-					baseNative: item.baseNative,
-					baseDisp:   item.baseDisp,
-					template:   m,
-					efforts:    make(map[provider.Effort]string),
-				}
-				groups[item.key] = b
-				order = append(order, item.key)
+				continue
 			}
-			b.items = append(b.items, item)
-			if _, exists := b.efforts[item.effort]; !exists {
-				b.efforts[item.effort] = item.native
+			rawLen := (len(blk.Data) * 3) / 4
+			if totalBytes+rawLen > maxACPHistoryImageBytes {
+				continue
 			}
-			if item.strongPair {
-				b.strongAny = true
-			}
-			if b.baseDisp == "" && item.baseDisp != "" {
-				b.baseDisp = item.baseDisp
-			}
+			totalBytes += rawLen
+			rev = append(rev, picked{block: blk, size: rawLen})
 		}
 	}
-
-	emittedGroup := make(map[string]bool, len(groups))
-	variants := make(map[string]map[provider.Effort]string)
-	out := make([]provider.ModelInfo, 0, len(models))
-
-	for _, item := range parsed {
-		if item.key == "" {
-			out = append(out, provider.EnrichModelInfo(item.orig))
-			continue
-		}
-		b := groups[item.key]
-		shouldFold := len(b.efforts) >= 2 || b.strongAny
-		if !shouldFold {
-			out = append(out, provider.EnrichModelInfo(item.orig))
-			continue
-		}
-		if emittedGroup[item.key] {
-			continue
-		}
-		emittedGroup[item.key] = true
-
-		effList := make([]provider.Effort, 0, len(b.efforts))
-		for ef := range b.efforts {
-			effList = append(effList, ef)
-		}
-		sortACPEffortsAsc(effList)
-
-		defEff := chooseDefaultACPEffort(effList)
-		folded := b.template
-		folded.NativeID = b.baseNative
-		folded.ID = "acp:" + normProfile + ":" + b.baseNative
-		if b.baseDisp != "" {
-			folded.DisplayName = b.baseDisp
-		}
-		folded.Caps.Efforts = effList
-		folded.Caps.DefaultEffort = defEff
-		out = append(out, provider.EnrichModelInfo(folded))
-
-		cpMap := make(map[provider.Effort]string, len(b.efforts))
-		for ef, rawID := range b.efforts {
-			cpMap[ef] = rawID
-		}
-		variants[item.key] = cpMap
-	}
-	_ = order
-	return out, variants
-}
-
-// parseACPEffortVariant extracts an optional trailing reasoning effort from nativeID ("...-xhigh") and/or displayName ("... (XHigh)").
-// parseACPEffortVariant 从原始 ACP 模型 ID 或展示名末尾识别标准思考等级后缀，非思考等级括号后缀（如 Neon/Carbon/Argon）严格忽略。
-func parseACPEffortVariant(nativeID, displayName string) (baseNative, baseDisplay string, eff provider.Effort, strong bool) {
-	nat := strings.TrimSpace(nativeID)
-	disp := strings.TrimSpace(displayName)
-
-	var idBase string
-	idEff := provider.EffortDefault
-	if idx := strings.LastIndexAny(nat, "-_:/"); idx > 0 && idx < len(nat)-1 {
-		cand := provider.NormalizeEffort(nat[idx+1:])
-		if cand != provider.EffortDefault {
-			idBase = strings.TrimSpace(nat[:idx])
-			idEff = cand
-		}
-	}
-
-	var dispBase string
-	dispEff := provider.EffortDefault
-	if strings.HasSuffix(disp, ")") {
-		if open := strings.LastIndexByte(disp, '('); open > 0 {
-			inner := strings.TrimSpace(disp[open+1 : len(disp)-1])
-			cand := provider.NormalizeEffort(inner)
-			if cand != provider.EffortDefault {
-				dispBase = strings.TrimSpace(disp[:open])
-				dispEff = cand
-			}
-		}
-	}
-
-	switch {
-	case idEff != provider.EffortDefault && dispEff != provider.EffortDefault:
-		if idEff != dispEff {
-			return "", "", provider.EffortDefault, false
-		}
-		return idBase, dispBase, idEff, true
-	case idEff != provider.EffortDefault:
-		cleanDisp := disp
-		if cleanDisp == "" || strings.EqualFold(cleanDisp, nat) {
-			cleanDisp = idBase
-		}
-		return idBase, cleanDisp, idEff, false
-	case dispEff != provider.EffortDefault:
-		return slugifyACPModelName(dispBase), dispBase, dispEff, false
-	default:
-		return "", "", provider.EffortDefault, false
-	}
-}
-
-// slugifyACPModelName builds a deterministic ASCII slug when an ACP agent uses opaque IDs with "(Effort)" display names.
-// slugifyACPModelName 在 ACP 代理采用不透明模型 ID 且仅在展示名标注思考等级时生成稳定的基础模型标识。
-func slugifyACPModelName(name string) string {
-	var b strings.Builder
-	prevDash := false
-	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' {
-			b.WriteRune(r)
-			prevDash = false
-		} else if !prevDash && b.Len() > 0 {
-			b.WriteByte('-')
-			prevDash = true
-		}
-	}
-	return strings.Trim(b.String(), "-")
-}
-
-// sortACPEffortsAsc orders canonical Effort values from lowest intensity (off) to highest (max).
-// sortACPEffortsAsc 按思考强度从低到高对标准 Effort 列表排序。
-func sortACPEffortsAsc(efforts []provider.Effort) {
-	rank := func(e provider.Effort) int {
-		switch e {
-		case provider.EffortOff:
-			return 0
-		case provider.EffortMinimal:
-			return 1
-		case provider.EffortLow:
-			return 2
-		case provider.EffortMedium:
-			return 3
-		case provider.EffortHigh:
-			return 4
-		case provider.EffortXHigh:
-			return 5
-		case provider.EffortMax:
-			return 6
-		default:
-			return 99
-		}
-	}
-	sort.Slice(efforts, func(i, j int) bool {
-		return rank(efforts[i]) < rank(efforts[j])
-	})
-}
-
-// chooseDefaultACPEffort selects the default reasoning effort for a folded ACP model (preferring medium -> high -> first available).
-// chooseDefaultACPEffort 为归并后的 ACP 模型挑选默认思考等级（优先 medium，其次 high，再回落首个可用等级）。
-func chooseDefaultACPEffort(sorted []provider.Effort) provider.Effort {
-	for _, pref := range []provider.Effort{provider.EffortMedium, provider.EffortHigh, provider.EffortLow} {
-		for _, e := range sorted {
-			if e == pref {
-				return e
-			}
-		}
-	}
-	if len(sorted) > 0 {
-		return sorted[0]
-	}
-	return provider.EffortDefault
-}
-
-// pickVariantForEffort resolves the exact raw ACP modelId matching requested effort, clamping cleanly to the nearest supported tier.
-// pickVariantForEffort 根据目标思考等级从变体映射表中挑选最匹配的底层 ACP modelId，超界时平滑钳位至最接近的可用档位。
-func pickVariantForEffort(effMap map[provider.Effort]string, requested provider.Effort) string {
-	if requested != provider.EffortDefault {
-		if raw, ok := effMap[requested]; ok && raw != "" {
-			return raw
-		}
-	}
-	supported := make([]provider.Effort, 0, len(effMap))
-	for ef := range effMap {
-		supported = append(supported, ef)
-	}
-	sortACPEffortsAsc(supported)
-	if requested != provider.EffortDefault {
-		clamped := provider.ClampEffort(requested, supported)
-		if raw, ok := effMap[clamped]; ok && raw != "" {
-			return raw
-		}
-	}
-	def := chooseDefaultACPEffort(supported)
-	if raw, ok := effMap[def]; ok && raw != "" {
-		return raw
-	}
-	for _, ef := range supported {
-		if raw := effMap[ef]; raw != "" {
-			return raw
-		}
-	}
-	return ""
-}
-
-// applyACPUpdate maps one ACP session/update notification into StreamEmitter calls and updates turn telemetry.
-// applyACPUpdate 将单条 ACP session/update 通知映射为统一 StreamEmitter 事件，并记录上下文窗口与 Token 计量。
-func applyACPUpdate(em *provider.StreamEmitter, upd acpSessionUpdateParams, metrics *acpTurnMetrics) error {
-	u := upd.Update
-	switch u.SessionUpdate {
-	case "agent_message_chunk":
-		if u.Content != nil && u.Content.Text != "" {
-			if isACPThoughtContentType(u.Content.Type) {
-				if metrics != nil {
-					metrics.reasonChars += len([]rune(u.Content.Text))
-				}
-				return em.PushReasoning("acp_rsn", u.Content.Text)
-			}
-			if metrics != nil {
-				metrics.textChars += len([]rune(u.Content.Text))
-			}
-			return em.PushText("acp_msg", u.Content.Text)
-		}
-	case "agent_thought_chunk", "thought_chunk", "reasoning_chunk":
-		if u.Content != nil && u.Content.Text != "" {
-			if metrics != nil {
-				metrics.reasonChars += len([]rune(u.Content.Text))
-			}
-			return em.PushReasoning("acp_rsn", u.Content.Text)
-		}
-	case "usage_update":
-		if metrics != nil {
-			recordACPUsageUpdate(metrics, u.Used, u.Size, u.Usage, u.Meta)
-			if metrics.hasUsage {
-				em.SetUsage(metrics.usage)
-			}
-		}
-	case "tool_call", "tool_call_update":
-		outText := strings.TrimSpace(string(u.RawOutput))
-		if outText == "null" {
-			outText = ""
-		}
-		return em.EmitToolProgress(provider.ToolProgress{
-			CallID: u.ToolCallID,
-			Name:   u.Kind,
-			Status: u.Status,
-			Title:  u.Title,
-			Input:  u.RawInput,
-			Output: outText,
-		})
-	}
-	return nil
-}
-
-// isACPThoughtContentType reports whether an ACP content block type represents hidden reasoning/thinking text.
-// isACPThoughtContentType 判断 ACP 内容块类型是否属于应折叠隐藏的思考/推理文本。
-func isACPThoughtContentType(kind string) bool {
-	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "thinking", "reasoning", "thought", "redacted_thinking":
-		return true
-	default:
-		return false
-	}
-}
-
-// recordACPUsageUpdate merges ACP usage_update fields (standard used/size plus optional vendor token breakdowns) into metrics.
-// recordACPUsageUpdate 合并 ACP usage_update 上报的上下文占用（used/size）与可选原厂 Token 明细到单轮计量器。
-func recordACPUsageUpdate(m *acpTurnMetrics, used, size int, explicit *acpUsageFields, rawMeta json.RawMessage) {
-	if used > 0 {
-		m.contextUsed = used
-	}
-	if size > 0 {
-		m.contextWindow = size
-	}
-	parsed := parseACPUsageMeta(explicit, rawMeta)
-	if parsed != nil {
-		u := *parsed
-		if m.contextUsed > 0 {
-			u.ContextUsed = m.contextUsed
-		}
-		if m.contextWindow > 0 {
-			u.ContextWindow = m.contextWindow
-		}
-		m.usage = u
-		m.hasUsage = true
-		return
-	}
-	if m.contextUsed > 0 || m.contextWindow > 0 {
-		estOut := estimateACPTokens(m.textChars + m.reasonChars)
-		if m.contextUsed > 0 && estOut > m.contextUsed {
-			estOut = m.contextUsed
-		}
-		estIn := m.contextUsed - estOut
-		if estIn < 0 {
-			estIn = 0
-		}
-		m.usage = provider.Usage{
-			InputTokens:   estIn,
-			OutputTokens:  estOut,
-			ContextUsed:   m.contextUsed,
-			ContextWindow: m.contextWindow,
-		}
-		m.hasUsage = true
-	}
-}
-
-// finalizeACPUsage reconciles final turn usage with optional promptResult usage/meta and streamed output length.
-// finalizeACPUsage 在回合结束前汇总 session/prompt 返回的终态用量与流式输出统计，确保 Context/Token/TPS 均有可靠数据。
-func finalizeACPUsage(m *acpTurnMetrics, promptUsage *acpUsageFields, promptMeta json.RawMessage) (provider.Usage, bool) {
-	if m == nil {
-		return provider.Usage{}, false
-	}
-	if parsed := parseACPUsageMeta(promptUsage, promptMeta); parsed != nil {
-		u := *parsed
-		if m.contextUsed > 0 && u.ContextUsed == 0 {
-			u.ContextUsed = m.contextUsed
-		}
-		if m.contextWindow > 0 && u.ContextWindow == 0 {
-			u.ContextWindow = m.contextWindow
-		}
-		return u, true
-	}
-	if m.hasUsage {
-		u := m.usage
-		if u.OutputTokens == 0 && (m.textChars+m.reasonChars) > 0 {
-			estOut := estimateACPTokens(m.textChars + m.reasonChars)
-			if m.contextUsed > 0 && estOut > m.contextUsed {
-				estOut = m.contextUsed
-			}
-			u.OutputTokens = estOut
-			if m.contextUsed > 0 {
-				u.InputTokens = max(0, m.contextUsed-estOut)
-			}
-		}
-		return u, true
-	}
-	if m.textChars+m.reasonChars > 0 {
-		estOut := estimateACPTokens(m.textChars + m.reasonChars)
-		return provider.Usage{
-			OutputTokens:  estOut,
-			ContextUsed:   m.contextUsed,
-			ContextWindow: m.contextWindow,
-		}, true
-	}
-	return provider.Usage{}, false
-}
-
-// parseACPUsageMeta extracts explicit token breakdown counters from structured usage or vendor _meta payloads.
-// parseACPUsageMeta 从结构化 usage 字段或厂商扩展 _meta 字典中提取精确的输入/输出/缓存 Token 计数。
-func parseACPUsageMeta(explicit *acpUsageFields, rawMeta json.RawMessage) *provider.Usage {
-	if explicit != nil && (explicit.InputTokens > 0 || explicit.OutputTokens > 0 || explicit.CachedReadTokens > 0 || explicit.TotalTokens > 0) {
-		inTok := explicit.InputTokens
-		outTok := explicit.OutputTokens
-		if inTok == 0 && explicit.TotalTokens > outTok {
-			inTok = explicit.TotalTokens - outTok
-		}
-		return &provider.Usage{
-			InputTokens:      inTok,
-			OutputTokens:     outTok,
-			CachedTokens:     explicit.CachedReadTokens,
-			ReasoningTokens:  explicit.ReasoningTokens,
-			CacheWriteTokens: explicit.CacheWriteTokens,
-		}
-	}
-	if len(strings.TrimSpace(string(rawMeta))) == 0 || strings.TrimSpace(string(rawMeta)) == "null" {
+	if len(rev) == 0 {
 		return nil
 	}
-	var m map[string]any
-	if json.Unmarshal(rawMeta, &m) != nil || len(m) == 0 {
-		return nil
+	out := make([]acpContentBlock, len(rev))
+	for i := range rev {
+		out[i] = rev[len(rev)-1-i].block
 	}
-	readInt := func(keys ...string) (int, bool) {
-		for _, k := range keys {
-			if raw, ok := m[k]; ok {
-				switch v := raw.(type) {
-				case float64:
-					if v >= 0 {
-						return int(v), true
+	return out
+}
+
+// formatACPHistoryPreamble renders session instructions and prior same-session messages into a UTF-8 byte-bounded neutral transcript for a fresh ACP session.
+// Deducts instructions length from maxACPHistoryTotalBytes and keeps newest messages (and tail prose on single-message overflow) so current user prompts are never truncated.
+// formatACPHistoryPreamble 按 UTF-8 字节上限（扣除指令长度）渲染历史转录文本，优先保留最新轮次及单轮尾部正文结论，杜绝突破 ACP 180 KB 截断线。
+func formatACPHistoryPreamble(instructions string, history []provider.Message) string {
+	inst := strings.TrimSpace(instructions)
+	histBudget := maxACPHistoryTotalBytes - len(inst) - 256
+	if histBudget < 8*1024 {
+		histBudget = 8 * 1024
+	}
+	type renderedMsg struct {
+		text  string
+		bytes int
+	}
+	rendered := make([]renderedMsg, 0, len(history))
+	for _, msg := range history {
+		body := formatACPHistoryMessage(msg)
+		if body == "" {
+			continue
+		}
+		roleLabel := "User"
+		switch msg.Role {
+		case provider.RoleSystem:
+			roleLabel = "System"
+		case provider.RoleAssistant:
+			roleLabel = "Assistant"
+		case provider.RoleTool:
+			roleLabel = "Tool"
+		}
+		entry := "[" + roleLabel + "]\n" + body + "\n\n"
+		rendered = append(rendered, renderedMsg{text: entry, bytes: len(entry)})
+	}
+	// Walk backwards so recent turns always fit inside the UTF-8 byte budget; older turns are omitted cleanly with a marker.
+	usedBytes := 0
+	startIdx := len(rendered)
+	for i := len(rendered) - 1; i >= 0; i-- {
+		if usedBytes+rendered[i].bytes > histBudget && startIdx < len(rendered) {
+			break
+		}
+		usedBytes += rendered[i].bytes
+		startIdx = i
+	}
+	var histBuf strings.Builder
+	if startIdx > 0 {
+		histBuf.WriteString(fmt.Sprintf("[... %d earlier message(s) omitted to stay within ACP context transfer budget ...]\n\n", startIdx))
+	}
+	for i := startIdx; i < len(rendered); i++ {
+		if i == startIdx && rendered[i].bytes > histBudget {
+			// Preserve the TAIL of a single oversized message so the assistant's final PartText conclusion survives instead of early tool dumps.
+			histBuf.WriteString("[... earlier portion truncated ...]\n")
+			histBuf.WriteString(trimACPTailUTF8Bytes(rendered[i].text, histBudget))
+			histBuf.WriteString("\n\n")
+			continue
+		}
+		histBuf.WriteString(rendered[i].text)
+	}
+	histText := strings.TrimSpace(histBuf.String())
+	if inst == "" && histText == "" {
+		return ""
+	}
+	var out strings.Builder
+	if inst != "" {
+		out.WriteString("[Session Instructions]\n")
+		out.WriteString(inst)
+		out.WriteString("\n\n")
+	}
+	if histText != "" {
+		out.WriteString("[Prior conversation context in this same session — continue seamlessly from here]\n")
+		out.WriteString(histText)
+		out.WriteString("\n[End of prior conversation context — respond directly to the user's current message below]")
+	}
+	return strings.TrimSpace(out.String())
+}
+
+// formatACPHistoryMessage formats one prior provider.Message into lean plain text:
+// preserves 100% of PartText prose replies while collapsing completed tool calls/results into a concise <=1 KiB manifest.
+// formatACPHistoryMessage 将单条历史消息格式化为精简纯文本：完整保留全部正文回复，将已完成工具轨迹折叠为不超过 1 KiB 的工具清单，绝不回放旧工具大段原文。
+func formatACPHistoryMessage(msg provider.Message) string {
+	var prose []string
+	var toolNames []string
+	toolCounts := make(map[string]int)
+	var targets []string
+	seenTarget := make(map[string]bool)
+	totalToolCalls := 0
+	imgCount := 0
+
+	for _, p := range msg.Parts {
+		switch p.Kind {
+		case provider.PartText:
+			if t := strings.TrimSpace(p.Text); t != "" {
+				prose = append(prose, t)
+			}
+		case provider.PartImage:
+			imgCount++
+		case provider.PartToolCall:
+			if p.ToolCall != nil {
+				name := strings.TrimSpace(p.ToolCall.Name)
+				if name == "" {
+					name = "tool"
+				}
+				totalToolCalls++
+				if toolCounts[name] == 0 {
+					toolNames = append(toolNames, name)
+				}
+				toolCounts[name]++
+				if len(targets) < 8 {
+					if target := extractACPHistoryToolTarget(p.ToolCall.Arguments); target != "" && !seenTarget[target] {
+						seenTarget[target] = true
+						targets = append(targets, target)
 					}
 				}
 			}
+		case provider.PartToolResult:
+			if totalToolCalls == 0 && p.ToolResult != nil {
+				name := strings.TrimSpace(p.ToolResult.Name)
+				if name == "" {
+					name = "tool"
+				}
+				if toolCounts[name] == 0 {
+					toolNames = append(toolNames, name)
+				}
+				toolCounts[name]++
+			}
 		}
-		return 0, false
 	}
-	inTok, hasIn := readInt("inputTokens", "input_tokens", "cognition.ai/inputTokens", "factory/inputTokens")
-	outTok, hasOut := readInt("outputTokens", "output_tokens", "cognition.ai/outputTokens", "factory/outputTokens")
-	cachedTok, hasCached := readInt("cachedReadTokens", "cached_read_tokens", "cachedTokens", "cognition.ai/cachedReadTokens")
-	reasonTok, _ := readInt("reasoningTokens", "reasoning_tokens", "thoughtTokens")
-	cwTok, hasCW := readInt("cacheWriteTokens", "cache_write_tokens", "cachedWriteTokens")
-	if !hasIn && !hasOut && !hasCached {
-		return nil
-	}
-	u := &provider.Usage{
-		InputTokens:     inTok,
-		OutputTokens:    outTok,
-		CachedTokens:    cachedTok,
-		ReasoningTokens: reasonTok,
-	}
-	if hasCW {
-		v := cwTok
-		u.CacheWriteTokens = &v
-	}
-	return u
-}
 
-// estimateACPTokens approximates output token count from streamed rune length when an ACP agent only reports aggregate context used/size.
-// estimateACPTokens 在 ACP 代理仅上报汇总上下文占用（used/size）时，按流式字符数保守估算输出 Token 数以支撑 TPS 展示。
-func estimateACPTokens(runes int) int {
-	if runes <= 0 {
-		return 0
-	}
-	est := (runes + 2) / 3
-	if est < 1 {
-		return 1
-	}
-	return est
-}
-
-// handleACPReverseRequest delegates permission prompts and user questions upward to core/session via onInteract.
-// handleACPReverseRequest 将代理反向发起的权限审批与提问直接委托给上层 core/session（缺省安全拒绝）。
-func handleACPReverseRequest(
-	ctx context.Context,
-	method string,
-	params json.RawMessage,
-	onInteract provider.InteractFunc,
-) (any, error) {
-	switch method {
-	case "session/request_permission":
-		var req acpPermissionParams
-		if err := json.Unmarshal(params, &req); err != nil {
-			return nil, &provider.RPCError{Code: -32602, Message: "invalid permission params"}
-		}
-
-		var reply acpPermissionReply
-		if onInteract == nil {
-			reply.Outcome.Outcome = "cancelled"
-			return reply, nil
-		}
-
-		ir := provider.InteractionRequest{Kind: provider.InteractionPermission}
-		if req.ToolCall != nil {
-			ir.CallID = req.ToolCall.ToolCallID
-			ir.Title = req.ToolCall.Title
-			ir.Detail = req.ToolCall.Kind
-		}
-		for _, opt := range req.Options {
-			ir.Options = append(ir.Options, provider.InteractionOption{
-				ID:          opt.OptionID,
-				Label:       opt.Name,
-				Description: opt.Kind,
-			})
-		}
-
-		dec, err := onInteract(ctx, ir)
-		if err != nil || dec.Action == provider.ActionCancel {
-			reply.Outcome.Outcome = "cancelled"
-			return reply, nil
-		}
-
-		optionID := strings.TrimSpace(dec.OptionID)
-		if optionID == "" {
-			optionID = matchPermissionOption(req, dec.Action)
-		}
-		if optionID == "" {
-			reply.Outcome.Outcome = "cancelled"
-			return reply, nil
-		}
-		reply.Outcome.Outcome = "selected"
-		reply.Outcome.OptionID = optionID
-		return reply, nil
-
-	case "elicitation/create":
-		var req acpElicitationParams
-		if err := json.Unmarshal(params, &req); err != nil {
-			return nil, &provider.RPCError{Code: -32602, Message: "invalid elicitation params"}
-		}
-		if onInteract == nil {
-			return acpElicitationReply{Action: "cancel"}, nil
-		}
-		dec, err := onInteract(ctx, provider.InteractionRequest{
-			Kind:   provider.InteractionQuestion,
-			Title:  req.Message,
-			Detail: req.Message,
+	parts := make([]string, 0, len(prose)+2)
+	if len(toolNames) > 0 {
+		sort.Slice(toolNames, func(i, j int) bool {
+			if toolCounts[toolNames[i]] != toolCounts[toolNames[j]] {
+				return toolCounts[toolNames[i]] > toolCounts[toolNames[j]]
+			}
+			return toolNames[i] < toolNames[j]
 		})
-		if err != nil || dec.Action == provider.ActionCancel || dec.Action == provider.ActionDeny {
-			return acpElicitationReply{Action: "cancel"}, nil
+		countTotal := totalToolCalls
+		if countTotal == 0 {
+			for _, c := range toolCounts {
+				countTotal += c
+			}
 		}
-		return acpElicitationReply{Action: "accept", Content: dec.Answers}, nil
-
-	default:
-		return nil, &provider.RPCError{Code: -32601, Message: fmt.Sprintf("unsupported client method %q", method)}
+		var stats []string
+		for i, name := range toolNames {
+			if i >= 6 {
+				stats = append(stats, fmt.Sprintf("+%d more", len(toolNames)-6))
+				break
+			}
+			stats = append(stats, fmt.Sprintf("%s x%d", name, toolCounts[name]))
+		}
+		var mb strings.Builder
+		mb.WriteString(fmt.Sprintf("[Tools used (%d): %s", countTotal, strings.Join(stats, ", ")))
+		if len(targets) > 0 {
+			mb.WriteString(" — ")
+			mb.WriteString(strings.Join(targets, "; "))
+		}
+		mb.WriteString("]")
+		manifest := mb.String()
+		if len(manifest) > maxACPHistoryToolManifestBytes {
+			manifest = trimACPPrefixUTF8Bytes(manifest, maxACPHistoryToolManifestBytes-6) + "...]"
+		}
+		parts = append(parts, manifest)
 	}
+	parts = append(parts, prose...)
+	if imgCount > 0 {
+		parts = append(parts, fmt.Sprintf("[%d image attachment(s) from earlier turn]", imgCount))
+	}
+	return strings.Join(parts, "\n")
 }
 
-// matchPermissionOption selects the closest ACP optionId matching core/session's approve/deny action.
-// matchPermissionOption 当上层未显式给出 optionId 时，按批准/拒绝动作匹配最贴近的 ACP 选项 ID。
-func matchPermissionOption(req acpPermissionParams, action provider.InteractionAction) string {
-	wantPrefixes := []string{"reject"}
-	switch action {
-	case provider.ActionApproveAlways:
-		wantPrefixes = []string{"allow_always", "allow"}
-	case provider.ActionApprove:
-		wantPrefixes = []string{"allow_once", "allow"}
-	case provider.ActionDeny:
-		wantPrefixes = []string{"reject_once", "reject"}
+// extractACPHistoryToolTarget extracts a compact target label (title, path, or command) from JSON tool args for history manifests.
+// extractACPHistoryToolTarget 从历史工具 JSON 参数中提取简短可读的文件路径、标题或命令标签。
+func extractACPHistoryToolTarget(rawArgs string) string {
+	trimmed := strings.TrimSpace(rawArgs)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return ""
 	}
-	for _, pref := range wantPrefixes {
-		for _, opt := range req.Options {
-			if strings.HasPrefix(strings.ToLower(opt.Kind), pref) {
-				return opt.OptionID
+	var obj map[string]any
+	if json.Unmarshal([]byte(trimmed), &obj) != nil {
+		return ""
+	}
+	for _, key := range []string{"_title", "path", "Path", "file_path", "target_file", "CommandLine", "command", "query"} {
+		if v, ok := obj[key]; ok {
+			if s, ok := v.(string); ok {
+				s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " "))
+				if s != "" {
+					if len(s) > 64 {
+						s = trimACPPrefixUTF8Bytes(s, 64) + "…"
+					}
+					return s
+				}
 			}
 		}
 	}
 	return ""
 }
 
-// extractACPPromptBlocks builds the prompt array from the latest user message in req.Messages.
-// extractACPPromptBlocks 从请求消息末尾提取最新一条用户消息的文本与图片块作为 ACP prompt。
-func extractACPPromptBlocks(req provider.Request) []acpContentBlock {
-	var blocks []acpContentBlock
-	for i := len(req.Messages) - 1; i >= 0; i-- {
-		if req.Messages[i].Role != provider.RoleUser {
-			continue
-		}
-		for _, p := range req.Messages[i].Parts {
-			switch p.Kind {
-			case provider.PartText:
-				if p.Text != "" {
-					blocks = append(blocks, acpContentBlock{Type: "text", Text: p.Text})
-				}
-			case provider.PartImage:
-				if p.Image != nil && p.Image.DataURL != "" {
-					blocks = append(blocks, acpContentBlock{
-						Type:     "image",
-						MimeType: p.Image.MimeType,
-						Data:     p.Image.DataURL,
-					})
-				}
-			}
-		}
-		break
+// isACPSessionInvalidError reports whether an ACP RPC error indicates the remote session UUID no longer exists or is unusable.
+// isACPSessionInvalidError 判断 ACP RPC 错误是否明确指向远端会话失效或不存在（区别于用户手动 Stop 或瞬态超时）。
+func isACPSessionInvalidError(err error) bool {
+	if err == nil {
+		return false
 	}
-	return blocks
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "session not found") ||
+		strings.Contains(msg, "unknown session") ||
+		strings.Contains(msg, "invalid session") ||
+		strings.Contains(msg, "session expired") ||
+		strings.Contains(msg, "session closed")
+}
+
+// trimACPPrefixUTF8Bytes returns the UTF-8 valid leading slice of s within maxBytes bytes.
+// trimACPPrefixUTF8Bytes 按 UTF-8 字节上限安全截取字符串前缀，绝不腰斩多字节字符。
+func trimACPPrefixUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// trimACPTailUTF8Bytes returns the UTF-8 valid trailing slice of s within maxBytes bytes.
+// trimACPTailUTF8Bytes 按 UTF-8 字节上限安全截取字符串尾部，避免截断多字节中文字符。
+func trimACPTailUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
 }
 
 // wrapACPError converts an ACP JSON-RPC or transport failure into a normalized provider.Error.

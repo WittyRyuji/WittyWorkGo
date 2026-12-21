@@ -32,12 +32,13 @@ type StatePayload struct {
 	State State `json:"state"`
 }
 
-// TurnStartPayload marks the start of one turn on KindSessionTurnStart.
-// TurnStartPayload 在 KindSessionTurnStart 事件上携带回合序号、目标模型与推理档位。
+// TurnStartPayload marks the start of one turn on KindSessionTurnStart, carrying optional clientMessageId for exact frontend ack matching.
+// TurnStartPayload 在 KindSessionTurnStart 事件上携带回合序号、目标模型、推理档位与前端消息匹配 ID。
 type TurnStartPayload struct {
-	TurnSeq uint32          `json:"turnSeq"`
-	ModelID string          `json:"modelId"`
-	Effort  provider.Effort `json:"effort,omitempty"`
+	TurnSeq         uint32          `json:"turnSeq"`
+	ModelID         string          `json:"modelId"`
+	Effort          provider.Effort `json:"effort,omitempty"`
+	ClientMessageID string          `json:"clientMessageId,omitempty"`
 }
 
 // TurnDonePayload marks durable turn commit on KindSessionTurnDone.

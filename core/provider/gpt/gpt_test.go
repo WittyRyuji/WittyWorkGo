@@ -354,4 +354,98 @@ func TestFetchLiveModelsErrorsOnUnreachableAndAuthFailure(t *testing.T) {
 	}
 }
 
+// TestFetchLiveModelsRefreshesStaleTokenOn401 verifies FetchLiveModels forces one refresh-token rotation
+// and retries GET /models with the originator header when a cached access token returns HTTP 401 on cold start.
+// TestFetchLiveModelsRefreshesStaleTokenOn401 验证冷启动遇到 401 失效 Access Token 时，FetchLiveModels 自动触发一次令牌刷新并携带 originator 头重试成功。
+func TestFetchLiveModelsRefreshesStaleTokenOn401(t *testing.T) {
+	var refreshCalls atomic.Int32
+	var modelCalls atomic.Int32
+	var sawOriginator atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/accounts/oauth/token":
+			refreshCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"access_token":"acc_fresh_2","refresh_token":"ref_fresh_2","expires_in":3600}`))
+		case "/v1/models":
+			modelCalls.Add(1)
+			if r.Header.Get("originator") == "wittywork" {
+				sawOriginator.Store(true)
+			}
+			if r.Header.Get("Authorization") != "Bearer acc_fresh_2" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"message":"stale access token"}}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-5.4","display_name":"GPT-5.4"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	client := New(Config{
+		StoreDir:   t.TempDir(),
+		BaseURL:    srv.URL + "/v1",
+		Endpoints:  EndpointsForIssuer(srv.URL, srv.URL+"/v1"),
+		Originator: "wittywork",
+		HTTP:       provider.NewHTTPClient(provider.HTTPConfig{IdleTimeout: 5 * time.Second}),
+		Now:        func() time.Time { return now },
+	})
+	if err := client.Store().SaveAndActivate(AccountRecord{
+		Email:        "coldstart@example.com",
+		ClientID:     "client_cold_1",
+		AccessToken:  "acc_stale_1",
+		RefreshToken: "ref_stale_1",
+		TokenType:    "Bearer",
+		ExpiresIn:    3600,
+		Scopes:       DefaultScopes,
+		SavedAt:      float64(now.Unix()),
+	}); err != nil {
+		t.Fatalf("SaveAndActivate: %v", err)
+	}
+
+	models, err := client.FetchLiveModels(context.Background())
+	if err != nil {
+		t.Fatalf("FetchLiveModels expected 401 refresh recovery, got err = %v", err)
+	}
+	if len(models) != 1 || models[0].ID != "gpt:gpt-5.4" {
+		t.Fatalf("unexpected models: %+v", models)
+	}
+	if refreshCalls.Load() != 1 || modelCalls.Load() != 2 || !sawOriginator.Load() {
+		t.Fatalf("calls = (refresh=%d, models=%d, originator=%v), want (1, 2, true)", refreshCalls.Load(), modelCalls.Load(), sawOriginator.Load())
+	}
+}
+
+// TestOAuthCallbackCSRFStateBeforeError verifies that a forged ?error= callback with a mismatched CSRF state returns HTTP 400 without aborting the active sign-in session.
+// TestOAuthCallbackCSRFStateBeforeError 验证伪造的 ?error= 回调在 state 不匹配时仅返回 400 且不会中止正在进行的登录会话。
+func TestOAuthCallbackCSRFStateBeforeError(t *testing.T) {
+	client := New(Config{
+		StoreDir: t.TempDir(),
+		HTTP:     provider.NewHTTPClient(provider.HTTPConfig{IdleTimeout: 5 * time.Second}),
+	})
+	sess := &signInSession{
+		state:        "expected_csrf_state_token",
+		initClientID: "issued_client_abc",
+		doneCh:       make(chan signInResult, 1),
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:1455/auth/callback?error=access_denied&state=wrong_state", nil)
+	rec := httptest.NewRecorder()
+	sess.handleCallback(context.Background(), client, rec, req)
+
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "state mismatch") {
+		t.Fatalf("forged error callback = (%d, %q), want (400, state mismatch)", rec.Code, rec.Body.String())
+	}
+	select {
+	case outcome := <-sess.doneCh:
+		t.Fatalf("forged callback with wrong state unexpectedly finished signInSession: %+v", outcome)
+	default:
+	}
+}
+
 //endregion -----------------------------------------------------------------

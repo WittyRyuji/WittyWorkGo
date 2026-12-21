@@ -1,8 +1,8 @@
 # WittyWorkGo — Locked Directory, `package core` & Storage Specification
 
-> Status: **LOCKED** (2026-12-12)  
+> Status: **LOCKED** (Updated 2026-12-21)  
 > Scope: Complete **Local UserData (`core.DataLocal`)** on-disk layout, **`package core` API contract**, **Tier 0–2 Cloud Sync model**, and **Go Repository (`WittyWorkGo/`)** package layout across Phases 1–8.  
-> Hard Scope Rule: **Phases 1–8 contain ZERO experimental feature implementations.** Any experimental ideas are parked strictly in the Appendix outside the 8-phase roadmap.
+> Hard Scope Rule: **Phases 1–8 contain ZERO experimental feature implementations.** Any experimental ideas (including PGV-dependent $Q/K/\text{Warm}$ dynamic scoring, Weekly Dreaming procedural skills, `HyperMemory`, and `WittyFabric`) are parked strictly in the Appendix outside the 8-phase roadmap.
 
 ---
 
@@ -19,31 +19,40 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 
 ```text
 <DataRoot>/
-├── settings.json                       # Global app preferences (interface: language/theme/fontFamily/monoFontFamily/fontSize/zoom, proxy, default model/permission; zero secrets)
+├── settings.json                       # Global app preferences (interface: language/theme/fontFamily/monoFontFamily/fontSize/zoom, proxy, default model/permission; Phase 5 adds networkPolicy; zero secrets)
 ├── workspace.json                      # Logical Workspace definitions (wid, name, mounted [pid_1, pid_2...] pointers; 0 projects allowed)
-├── auth/                               # [LOCAL ONLY — NEVER SYNC] Machine-bound SecretBox encrypted credentials & local CLI paths
-│   ├── master.key                      # 256-bit AES-GCM master key wrapped to local host+user (0600)
-│   ├── models.json                     # BYOK model definitions
+├── auth/                               # [LOCAL ONLY — NEVER SYNC] Machine-bound SecretBox encrypted credentials, CLI paths & sealed security policies
+│   ├── master.key                      # 256-bit random AES-GCM MasterKey wrapped via local host+user HKDF (default) or optional Phase 5 Argon2id Master Passphrase (0600; zero OS DPAPI/Keychain dependency)
+│   ├── models.json                     # BYOK model definitions (with user-overridable contextWindow & reasoningEfforts)
 │   ├── providers.json                  # BYOK provider endpoints & SecretBox encrypted key slots
 │   ├── gpt/                            # ChatGPT Plan OAuth PKCE multi-account store (host.json, state.json, <cid>.json)
 │   ├── grok.json                       # xAI Grok Build device-code OAuth sealed credential
-│   ├── acp.json                        # Local ACP CLI binary paths & toggles (Antigravity / Devin / Factory)
+│   ├── acp.json                        # Local ACP CLI binary paths, (path, mtime, size) fingerprints (P4) & toggles (Antigravity / Devin / Factory)
+│   ├── mcp.json                        # [Phase 3.5/5] Custom MCP servers (SecretBox encrypted env/headers + Phase 5 SHA-256 pinned tool schemas)
+│   ├── permissions.json                # [Phase 3.5 baseline / Phase 5 Layer 1 migration] SecretBox AEAD-sealed persistent command & repo-config authorizations (anti-tamper)
 │   └── account.json                    # [Phase 8] WittyCode cloud account token (UserID: 8-char case-sensitive Base62)
-├── cache/                              # [LOCAL ONLY — NEVER SYNC] Disposable rebuildable caches
-│   ├── model_spec.json                 # 24h TTL public OpenRouter model specs cache (window / efforts / cost)
+├── cache/                              # [LOCAL ONLY — NEVER SYNC] Local caches (NOTE: wallpaper/, avatar/, skill/ are PERMANENTLY EXEMPT from StorageAutoclean)
+│   ├── model_spec.json                 # 24h TTL public OpenRouter model specs cache (lazy-fetched on demand in Personal mode; disabled in Strict/Offline mode)
+│   ├── provider_models.json            # <1ms cold-start discovered provider/ACP model catalog snapshot
+│   ├── acp_sessions.json               # Local-only v2 ACP cache: remote sessionId mapping + bounded (512) sidecar transcript offsets & cumulative subagent seat baselines (rebuildable)
+│   ├── wallpaper/                      # User-imported custom desktop wallpapers (protected from auto-clean)
+│   ├── avatar/                         # User-imported custom agent avatars (protected from auto-clean)
+│   ├── skill/                          # Locally installed / cached market SKILL.md packages (protected from auto-clean)
 │   └── sync_cursor.db                  # [Phase 8] Local machine cloud sync cursor (deleting only triggers remote re-pull)
 ├── session/                            # [Phase 2] Self-contained session storage (NO separate output/ folder!)
-│   ├── index.db                        # [Tier 0 SYNC metadata] Sidebar catalog index (sid, title, wid, pid, meta_id, updated_at, pinned)
+│   ├── index.db                        # [Tier 0 SYNC metadata] Global sidebar catalog index (sid, title, wid, pid, meta_id, model_id, effort, permission_mode, updated_at, last_opened_at, pinned; rebuilt from session/*/session.json)
 │   └── <sid>/                          # SessionID: 12-char lowercase Base36 (xxxx-xxxx-xxxx, Windows NTFS case-safe)
-│       ├── session_self.db             # Per-session SQLite (modernc.org/sqlite): shard/offset pointers + FTS5 trigram + nullable meta_id
+│       ├── session.json                # [Tier 0 SYNC — SOLE TRUTH] Human-readable session basic metadata (title, wid, pid, metaId, modelId/Fusion, effort, permissionMode, turnCount, pinned, archived, revision, usage ledger, createdAt/updatedAt/lastOpenedAt)
+│       ├── session_self.db             # Disposable per-session Context index SQLite (modernc.org/sqlite): context_state shard cursors + shard/offset pointers + FTS5 trigram (100% rebuildable from context.*.jsonl)
 │       ├── current_context.jsonl       # [Tier 1 SYNC] Fixed-name active/compacted LLM context snapshot (neutral provider.Message)
 │       ├── current_window.jsonl        # [Tier 1 SYNC] Structured UI render cache of latest 3 turns (instant open on new machine)
+│       ├── hot_cache.json              # [Phase 3.5 — LOCAL ONLY, NEVER SYNC] Single-slot failed/cancelled/exit turn recovery snapshot; deleted upon Capsule sink
 │       └── context.0000.jsonl          # [Tier 2 LAZY SYNC] 0-based verbatim turns + >4K tool outputs (8MB/90% roll, 15.9MB cap, 16MB gate)
 ├── project/                            # [Phase 2 / 8] Physical per-project metadata (ProjectID: 8-char lowercase Base36 xxxx-xxxx)
 │   └── <pid>/
 │       └── meta.json                   # Local path mapping (local-only) + Phase 8 immutable MetaId & multi-signal fingerprint
-├── memory/                             # [Phase 6] 100% self-contained cross-provider local shared memory (L0 → L1 recall)
-│   ├── index.db                        # L0 minimal core memory summary + YYMMDD + mid + source_sid + ranking + FTS5
+├── memory/                             # [Phase 6 — Simplified Deterministic Local Memory] 100% self-contained cross-provider shared memory (L0 → L1 recall)
+│   ├── index.db                        # L0 minimal core memory summary + YYMMDD + mid + source_sid + deterministic tags/scope + FTS5 trigram (PGV 1:1 schema)
 │   ├── journal.jsonl                   # Append-only mutation & undo log (also Phase 8 incremental sync stream)
 │   └── YYMMDD/                         # Self-contained daily memory bucket
 │       ├── mem.ax82.md                 # L1 full Markdown memory + frontmatter + ./asset/... relative link (MemoryID: 4-char Base36)
@@ -58,11 +67,12 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 
 | Path | Sync Tier | Sync Mechanism & QoS Policy |
 | :--- | :---: | :--- |
-| `auth/` | **Never Sync** | Machine-bound `master.key`, secrets, OS-specific CLI paths |
-| `cache/` | **Never Sync** | Disposable & rebuildable locally |
+| `auth/` | **Never Sync** | Machine-bound `master.key`, sealed secrets, OS-specific CLI paths, local `permissions.json` & `mcp.json` |
+| `cache/` | **Never Sync** | Local caches (`wallpaper/`, `avatar/`, `skill/` protected from local auto-clean; `model_spec.json` & `sync_cursor.db` rebuildable) |
 | `log/` | **Never Sync** | Machine diagnostics only |
+| `session/<sid>/hot_cache.json` | **Never Sync** | Transient local interrupted/failed single-turn recovery state |
 | `settings.json`, `workspace.json`, `project/<pid>/meta.json` | **Tier 0** | Lightweight config & `MetaId` / fingerprint (local disk paths stripped) |
-| `session/index.db` *(logical catalog metadata)* | **Tier 0 (Highest)** | Synced first via Cloud PGV metadata table (or append-only manifest on BYO Git/WebDAV/Drive — never raw SQLite WAL overwrite) so sidebar loads in `< 1s` (`~80 KB` compressed for 1,500 sessions) |
+| `session/<sid>/session.json` + `session/index.db` *(logical catalog metadata)* | **Tier 0 (Highest)** | `session.json` is the human-readable single source of truth per session; `session/index.db` mirrors sidebar rows for `<1ms` startup and rebuilds from `session/*/session.json` (synced via Cloud PGV metadata table or append-only manifest — never raw SQLite WAL overwrite) |
 | `session/<sid>/current_context.jsonl` + `current_window.jsonl` | **Tier 1 (Instant Open)** | Tiny (`~10–40 KB` compressed/session); opening a session on a new machine pulls both in `3–5s` for immediate 3-turn UI rendering + instant continuation |
 | `session/<sid>/context.0000.jsonl`.. | **Tier 2 (Reverse Lazy + Priority)** | Background trickle downloads shards in **reverse order** (newest first) while a session is open. On explicit user scroll or model `recall`, background trickle suspends immediately so the requested shard downloads with elevated priority. Immutable completed shards never re-upload. |
 | `memory/` (`index.db`, `journal.jsonl`, `YYMMDD/`) | **Tier 0/1** | L0 index + remote PGV sync + self-contained daily L1 `.md` & `asset/` |
@@ -72,11 +82,12 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 - During Phases 1–7 while `temp/` remains frozen as a legacy fallback/parity reference, Phase 1 files currently at `<DataRoot>/` root (`models.json`, `providers.json`, `master.key`, `chatgpt/`, `grok.json`, `model-specs-cache.json`, `chatgpt_prefs.json`, `antigravity_prefs.json`) remain compatible in-place so existing signed-in credentials never break.
 - `core/data_local.go` (`core.DataLocal`) is the sole path resolver and handles smooth migration into `auth/` and `cache/` when `temp/` is deleted at the end of Phase 7 (or via one-time migration when Phase 2 activates `core.DataLocal`).
 
-### 1.4 Context Sharding, Instant Window, Inline Tool Outputs & Model Switching Rules
+### 1.4 Context Sharding, Instant Window, Inline Tool Outputs, SQLite Concurrency & Model Switching Rules
 
-1. **Two-Tier Session Storage (`session/index.db` + `session/<sid>/session_self.db`)**:
-   - `session/index.db` holds sidebar catalog fields (`sid, title, wid, pid, meta_id, updated_at, pinned`) so startup never scans every session directory; corrupt local DB rebuilds from `session/*/session_self.db` or Tier 0 remote catalog.
-   - `session/<sid>/session_self.db` stores lightweight metadata, single-format shard byte-offset pointers `(shard, offset, len)`, FTS5 `trigram` index, and nullable `meta_id TEXT DEFAULT ''` ONLY — **never** verbatim transcripts or large tool outputs.
+1. **Clean Separation: `session.json` (Metadata Truth) + `session_self.db` (Context Index) + `session/index.db` (Sidebar Catalog Index)**:
+   - `session/<sid>/session.json` is the sole human-readable source of truth for session basic metadata (`sid, title, wid, pid, metaId, modelId, effort, permissionMode, turnCount, pinned, archived, revision, usage, createdAt, updatedAt, lastOpenedAt, deletedAt`).
+   - `session/index.db` caches sidebar catalog rows so startup never scans every session directory; corrupt or missing `index.db` rebuilds directly from `session/*/session.json` (or Tier 0 remote catalog).
+   - `session/<sid>/session_self.db` is strictly a disposable Context index storing `context_state` (`active_shard, last_turn_seq, compaction_upto`), single-format shard byte-offset pointers `(shard_no, byte_offset, byte_len)`, and FTS5 `trigram` index ONLY — **never** session basic metadata, verbatim transcripts, or large tool outputs; deleting it triggers 100% lossless rebuild from `context.*.jsonl`.
 2. **Unified Shard Storage for `> 4K token` Tool Outputs (Zero `output/` Small-File Explosion)**:
    - Tool outputs `<= 4K tokens` stay inline in `current_context.jsonl` and `context.XXXX.jsonl`.
    - Tool outputs `> 4K tokens` are capped at a realistic **4 MB** hard safety ceiling in `core/tool` (head/tail truncated with `[truncated]` notice if a runaway command emits more) and appended directly into `context.XXXX.jsonl` as a `tool_output` JSONL record, recording `(shard, offset, len)` in `session_self.db`. (`7.2 MB + 4 MB = 11.2 MB < 15.9 MB` hard cap.)
@@ -95,14 +106,20 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
    - Read neutral `current_context.jsonl` + `provider.SanitizeHistory`.
    - Fits **Model B**'s context window → send directly to **B** (zero compaction, never call **A**).
    - Exceeds **B**'s window → run compaction using **Model B** at its **normal quality reasoning level** (never force `EffortOff`, never call dead/quota-exhausted Model **A**), update `current_context.jsonl`, then answer.
-6. **Memory L0 → L1 Self-Containment (Phase 6)**:
-   - **`memory/index.db`** stores the **L0 minimal core memory summary** + `day` (`YYMMDD`) + `mid` (4-char lowercase Base36, $36^4 = 1,679,616$/day) + `source_sid` (provenance only) + ranking + FTS5. Fast retrieval scans L0 first without reading files.
+6. **Memory L0 → L1 Self-Containment (Phase 6 Simplified Deterministic Scope)**:
+   - **`memory/index.db`** stores the **L0 minimal core memory summary** + `day` (`YYMMDD`) + `mid` (4-char lowercase Base36, $36^4 = 1,679,616$/day) + `source_sid` (provenance pointer to session shards) + deterministic scope/tags + PGV-compatible `content_hash` / `revision` / `deleted_at` + FTS5 `trigram`. Fast retrieval scans L0 first without reading files.
    - Drilling into a hit resolves **`memory/<YYMMDD>/mem.<mid>.md`** (L1 full detail) deterministically from `day + mid`.
    - Attached media is copied independently into **`memory/<YYMMDD>/asset/`** and linked via relative `./asset/<file>`; `memory/` never references `session/` or `project/` files.
+   - **Scope Boundary**: Phase 6 implements clean deterministic CRUD, FTS5 recall, provenance linking, and PGV-compatible ANSI SQL schema only — **excluding** PGV-dependent $Q/K/\text{Warm}$ online scoring and Weekly Dreaming procedural skill generation (parked in Appendix).
+7. **SQLite Dual-Handle & Single-Writer Group-Commit Pattern (Phase 6+ Concurrency Rule)**:
+   - Under `CGO_ENABLED=0` (`modernc.org/sqlite` in WAL mode), SQLite supports concurrent readers alongside a single writer when Go's `database/sql` pool does not serialize reads behind one connection.
+   - Each concurrent local SQLite database (`memory/index.db`, and `session/index.db` / `session_self.db` under Phase 7 multi-seat load) applies the same **independent per-package dual-handle pattern** (without cross-domain imports from `core/session` or `core/capsule` into `core/memory`):
+     1. **`writerDB`**: `SetMaxOpenConns(1)`, owned by a single background writer Goroutine draining a bounded MPSC channel into micro-batched `BEGIN IMMEDIATE ... COMMIT` transactions (eliminating `SQLITE_BUSY` contention and reducing `fsync` overhead).
+     2. **`readerDB`**: read-only DSN (`mode=ro`), `SetMaxOpenConns(4..8)`, serving non-blocking concurrent FTS5 queries and UI pagination alongside background writes.
 
 ### 1.5 Windows / UNC `MAX_PATH` (260-Char) Budget
 
-- Longest relative path across the entire `DataRoot`: `session\a7k2-m9p4-x3q8\current_context.jsonl` (**44 chars**).
+- Longest relative path across the entire `DataRoot`: `session\a7k2-m9p4-x3q8\current_context.jsonl` (**44 chars**; `hot_cache.json` is **37 chars**).
 - Standard Windows AppData (`C:\Users\alice\AppData\Roaming\WittyCode`, 39 chars): worst-case **84 / 260 (32%)**.
 - Deep Enterprise UNC (`\\nas-01.example.local\homes\alice\AppData\Roaming\WittyCode`, 68 chars): worst-case **113 / 260 (43%)**.
 
@@ -110,7 +127,11 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 
 ## 2. Go Repository Directory Specification (`WittyWorkGo/`)
 
-Module: `module wittycode` · Go `1.27` · `CGO_ENABLED=0` · Sole approved 3rd-party dependency: `modernc.org/sqlite` (starting Phase 2).
+Module: `module wittycode` · Go `1.27` · `CGO_ENABLED=0` · Explicitly approved pure-Go dependencies:
+1. `modernc.org/sqlite` (Phase 2+, active — SQLite & FTS5 `trigram`)
+2. `github.com/wailsapp/wails/v3` (Phase 3+, active — Windows native WebView2 shell, isolated to `desktop/launch_windows.go`)
+3. `golang.org/x/text` (Phase 3.5+, active — Layer 1 `core/tool/encoding.go` lossless text encoding detection & conversion)
+4. `golang.org/x/crypto` (**Planned in Phase 5** — Layer 1 `core/safety/passphrase.go` optional Argon2id Master Passphrase key derivation)
 
 ### 2.1 Locked Repository Tree
 
@@ -118,45 +139,53 @@ Module: `module wittycode` · Go `1.27` · `CGO_ENABLED=0` · Sole approved 3rd-
 WittyWorkGo/
 ├── main.go                             # Single executable entrypoint (CLI / stdio host + Mode Dispatch; Phase 3+ native Wails v3 desktop + CLI assembly)
 ├── main_test.go                        # Entrypoint unit tests
-├── go.mod / go.sum                     # Stdlib + modernc.org/sqlite (P2+)
+├── go.mod / go.sum                     # Pure-Go approved allowlist only (CGO_ENABLED=0)
 ├── AGENTS.md                           # Iris persona, thinking style, working methods & Git craft
 ├── LICENSE / .gitignore / .gitattributes
 ├── .github/workflows/                  # ci.yml & release.yml (actions/checkout@v7 for Git SHA-256)
 ├── docs/                               # Architecture & design docs (non-build)
+│   ├── asset/                          # Persona reference artwork referenced by AGENTS.md (non-build; never embedded)
 │   ├── guideline.md                    # Authoritative project engineering rules, security & pre-push checks
 │   ├── go_style_guide.md               # Go style, no-stutter snake_case.go & New<Type>/<Type><Action> naming rules
 │   ├── layout_spec.md                  # This locked DataLocal + package core + Repository layout spec
 │   ├── HANDOFF.md                      # Cross-machine status & next phase handoff
 │   ├── provider_design.md              # Phase 1 design spec
+│   ├── session_design.md               # Phase 2 design spec
+│   ├── desktop_design.md               # Phase 3 & 3.5 design spec
+│   ├── fusion_discussion.md            # Phase 7 core/fusion pending discussion draft (to be locked as fusion_design.md)
 │   └── ...                             # One <phase>_design.md per phase
 ├── core/                               # Domain kernel & packages (NO internal/, all single lowercase singular words)
 │   ├── core.go                         # [Phase 2 — DONE] .h-style header: WittyDomain (0..8, DomainCloud=8, DomainPlan=64), WittyKind, DataEmitter
 │   ├── core_test.go                    # [Phase 2 — DONE] Consolidated unit tests for package core
-│   ├── data_local.go                   # [Phase 2 — DONE] DataLocal struct, DataLocalDefaultDir, NewDataLocal, safe typed path resolvers
+│   ├── data_local.go                   # [Phase 2/3.5 — DONE] DataLocal struct, DataLocalDefaultDir, NewDataLocal, safe typed path resolvers (incl. SessionHotCache)
 │   ├── data_witty.go                   # [Phase 2 — DONE] DataWitty envelope, NewDataWitty, DataWittyValidate, DataSequence, NewDataSequence
 │   ├── id_codec.go                     # [Phase 2 — DONE] SessionID / ProjectID / WorkspaceID / MemoryID / UserID + New*ID / *IDParse / *IDValidate + Day*
-│   ├── settings.go                     # [Phase 2 — DONE] Strongly-typed settings.json (InterfaceSettings default en-US), workspace.json & project meta.json IO
-│   ├── locale/                         # [Phase 1 — DONE] Layer 0 multi-surface localization router (locale.go, router.go, cli/*.md, desktop/*.md; SurfaceCLI=0, SurfaceDesktop=1; default en-US)
-│   ├── provider/                       # [Phase 1 — DONE] Switcher, ModelData, SecretBox, Discovery, message.go (stdlib only)
-│   │   ├── wire/                       # 5 streaming codecs + shared SSE frame reader (responses, chat, anthropic, bedrock, gemini, sse)
+│   ├── settings.go                     # [Phase 2/3 — DONE] Strongly-typed settings.json, Load/SaveSettingsSection, workspace.json & project meta.json IO
+│   ├── locale/                         # [Phase 1 — DONE] Layer 0 multi-surface localization router (locale.go, router.go, cli/*.md, desktop/*.md; default en-US)
+│   ├── provider/                       # [Phase 1/3.5 — DONE] Switcher, ModelData, SecretBox, Discovery, message.go, proxy_*.go (stdlib only; safety hooks injected at Layer 4)
+│   │   ├── wire/                       # 3 streaming codecs + shared SSE frame reader (responses, chat, gemini, sse)
 │   │   ├── api/                        # BYOK API backend & encrypted key store
 │   │   ├── gpt/                        # ChatGPT Plan OAuth PKCE multi-account backend
 │   │   ├── grok/                       # xAI Grok Build device-code OAuth backend
-│   │   └── acp/                        # Stateless ACP CLI host (Antigravity / Devin / Factory)
-│   ├── capsule/                        # [Phase 2 — DONE] Context engineering (capsule.go, index.go, shard.go, window.go, history.go)
-│   ├── session/                        # [Phase 2 — DONE] Session runtime & sync state machine (session.go, index.go, stream.go, switch.go, sync.go)
+│   │   └── acp/                        # ACP CLI host (acp.go, protocol.go, probe.go, stream_decode.go, subagent_log.go, locate_*.go); P3.5 sidecar telemetry; P4 binary fingerprint; P5 stateless remoteSessionID move to SessionHeader
+│   ├── capsule/                        # [Phase 2/3.5 — DONE] Context engineering (capsule.go, index.go w/ session.json truth + immutable=1 legacy read, shard.go, window.go, history.go)
+│   ├── session/                        # [Phase 2/3.5 — DONE] Session runtime, HotCache, Steer, TokenLedger (incl. Sub* conservation), sidebar catalog & sync state machine
 │   ├── harness/                        # [Phase 4] Single-model Agent Engine (harness.go, router.go, loop.go, ask.go, fallback.go, plan.go)
-│   ├── sandbox/                        # [Phase 5] Standalone OS-level sandbox isolation & System Memory Safe guards (sandbox.go, policy.go, guard_*.go)
-│   ├── tool/                           # [Phase 4–5] PermissionRouter (AlwaysAsk/Automatic/Full; P4 runs Full), basic IO/Shell (4MB cap)
-│   │   ├── browser/                    # [Phase 5] Off-screen Web-Browser automation
-│   │   └── screen/                     # [Phase 5] Computer Use & Off-Screen Testing
-│   ├── memory/                         # [Phase 6] Local cross-provider shared memory (memory.go, index.go, journal.go, asset.go)
-│   ├── fusion/                         # [Phase 7] Local multi-model seat orchestration (built ON TOP OF core/harness) & local Fusion Drive (fusion.go, seat.go, drive.go)
-│   └── cloud/                          # [Phase 8] Layer 1 cloud client driven by session runtime SyncDriver (cloud.go, auth.go, drive.go, meta.go, pgv.go, qos.go)
+│   ├── safety/                         # [Phase 3.5 baseline DONE — safety.go; Phase 5 expansion] Shell tokenizer & Ask/Auto/Full boundary (P3.5); egress gate, Argon2id passphrase, scrubber, Layer-1 permissions store & SHA-256 pinning (P5)
+│   ├── sandbox/                        # [Phase 5 — Planned] Standalone OS-level sandbox isolation, <DataRoot>/auth/ read-block & System Memory Safe guards
+│   ├── tool/                           # [Phase 3.5 DONE — encoding.go, media.go, proc_*.go; Phase 4–5] Lossless text codec, media budget/GIF/ffmpeg & console guards (P3.5); stateless incremental edit & WriteScope (P4), PermissionRouter, IO/Shell (4MB cap)
+│   │   ├── browser/                    # [Phase 5 — Planned] Off-screen Web-Browser automation
+│   │   └── screen/                     # [Phase 5 — Planned] Computer Use & Off-Screen Testing
+│   ├── memory/                         # [Phase 6 — Planned] Simplified deterministic local cross-provider shared memory & per-package SQLite dual-handle store
+│   ├── fusion/                         # [Phase 7 — Planned] Local multi-model seat orchestration (built ON TOP OF core/harness) & local Fusion Drive
+│   └── cloud/                          # [Phase 8 — Planned] Layer 1 cloud client driven by session runtime SyncDriver (cloud.go, auth.go, drive.go, meta.go, pgv.go, qos.go)
 ├── desktop/                            # [Phase 3–8] Wails v3 desktop host + UX-Reborn (P3 native base -> P4–P8 vertical UI per domain)
-│   ├── desktop.go                      # Go desktop shell assembly, AssetHandler, lifecycle Close()
-│   ├── assets.go                       # Safe /wallpaper/* & /avatar/* streaming + embedded SPA fallback
+│   ├── desktop.go                      # Go desktop shell assembly, AssetHandler, lifecycle Close() (incl. SecretBox zeroing)
+│   ├── assets.go                       # Safe /wallpaper/*, /avatar/* & custom-aafPath /aaf-pack/*/avatar streaming + embedded SPA fallback
+│   ├── logger.go                       # [Phase 3.5 — DONE] Sanitized 2 MiB rolling file logger under <DataRoot>/log/{info,error}.YYYYMMDD.XXXX.log
 │   ├── launch_windows.go               # Sole file importing Wails v3.1.0 & //go:embed all:ui/dist
+│   ├── win32_windows.go                # Pure-Go Win32 frameless resize, taskbar badge & window geometry helpers
+│   ├── lock_windows.go / lock_unix.go  # Single-instance DataRoot & Windows GUI mutex guards
 │   ├── launch_stub.go                  # Headless CI stub (non-desktop builds)
 │   ├── desktop_test.go                 # Consolidated desktop shell & asset security tests
 │   ├── aaf/                            # package aaf — external AAF companion bridge
@@ -165,7 +194,7 @@ WittyWorkGo/
 │   └── ui/                             # Self-contained React 19 + TS + Vite frontend root
 │       ├── asset/{icon,image,sound}/   # Categorized static media (zero uncategorized files or dead media)
 │       ├── bridge/                     # Dual-transport Go <-> Frontend bridge & locale mirror
-│       ├── component/                  # Locked ADE UI components & tokens.css
+│       ├── component/                  # Locked ADE UI components, modular settings/* tabs (P3.5 DONE) & tokens.css
 │       └── src/                        # React application root (App.tsx, main.tsx)
 ├── scripts/                            # Automated verification & auto-clean build scripts (verify_gates.ps1, build_desktop.ps1, audit_repo.go)
 ├── temp/                               # [Phase 1–7 TEMPORARY, frozen after Phase 1] Electron/Python Strangler-Fig fallback (DELETE ENTIRELY at end of Phase 7)
@@ -184,7 +213,7 @@ Naming convention across `package core` (and future value-type helpers):
 | :--- | :--- | :--- | :--- |
 | **`core/core.go`** | `WittyDomain` (`0=System`, `1=Model`, `2=Session`, `3=Capsule`, `4=Harness`, `5=Tool`, `6=Memory`, `7=Fusion`, `8=Cloud`, `64=Plan`), `WittyKind`, `DataEmitter`, `DataEmitterFunc` | — | `WittyDomainValidate(d) error`<br>`WittyKindToDomain(k) WittyDomain`<br>`WittyKindValidate(k) error` |
 | **`core/data_witty.go`** | `DataWitty`, `DataSequence` | `NewDataWitty(kind, sid, seq, payload)`<br>`NewDataSequence()` | `DataWittyValidate(d) error`<br>`(*DataSequence).Next(kind, sid, payload)`<br>`(*DataSequence).NextSeq() uint32` |
-| **`core/data_local.go`** | `DataLocal` | `NewDataLocal(root)` | `DataLocalDefaultDir() (string, error)`<br>`(*DataLocal)` typed path & `EnsureBaseDirs()` methods (`SessionIndexDB`, `SessionSelfDB`, `SessionCurrentContext`, `SessionCurrentWindow`, `SessionContextShard`, `ProjectMetaFile`, `MemoryIndexDB`, `MemoryJournalFile`, `MemoryNoteFile`, `MemoryAssetDir`, `LogErrorFile`, `LogInfoFile`) |
+| **`core/data_local.go`** | `DataLocal` | `NewDataLocal(root)` | `DataLocalDefaultDir() (string, error)`<br>`(*DataLocal)` typed path & `EnsureBaseDirs()` methods (`AuthGPTDir`, `AuthMCPFile`, `AuthPermissionsFile`, `SessionIndexDB`, `SessionMetaFile`, `SessionSelfDB`, `SessionCurrentContext`, `SessionCurrentWindow`, `SessionHotCache` *[P3.5]*, `SessionContextShard`, `ProjectMetaFile`, `MemoryIndexDB`, `MemoryJournalFile`, `MemoryNoteFile`, `MemoryAssetDir`, `CacheWallpaperDir`, `CacheAvatarDir`, `CacheSkillDir`, `CacheProviderModelsFile`, `CacheACPSessionsFile`, `LogErrorFile`, `LogInfoFile`) |
 | **`core/id_codec.go`** | `SessionID` (`xxxx-xxxx-xxxx` Base36)<br>`ProjectID` (`xxxx-xxxx` Base36)<br>`WorkspaceID` (`xxxx-xxxx` Base36)<br>`MemoryID` (`xxxx` Base36)<br>`UserID` (`xxxxxxxx` Base62) | `NewSessionID()`<br>`NewProjectID()`<br>`NewWorkspaceID()`<br>`NewMemoryID()` | `SessionIDParse` / `SessionIDValidate`<br>`ProjectIDParse` / `ProjectIDValidate`<br>`WorkspaceIDParse` / `WorkspaceIDValidate`<br>`MemoryIDParse` / `MemoryIDValidate`<br>`UserIDParse` / `UserIDValidate`<br>`DayFormat(t)` / `DayValidate(day)` |
 | **`core/core_test.go`** | — | — | Consolidated white-box unit tests |
 
@@ -194,29 +223,35 @@ Naming convention across `package core` (and future value-type helpers):
   - **Single-Model branch**: routes **directly into `core/harness`** (independent since Phase 4; zero dependency on `core/fusion`).
   - **Multi-Model branch**: routes into **`core/fusion`** (Phase 7), which **depends downward on `core/harness`** to drive multiple coordinated agent seats.
   - `core/harness` **never** imports `core/fusion`.
+- **Dependency Inversion for Layer 0 `core/provider` ↔ Layer 1 `core/safety`**:
+  - `core/provider` stays strictly at Layer 0 (Go stdlib only) and **never** imports `core/safety`. Outbound `EgressCheck func(*url.URL) error` and Master Passphrase key-unsealing hooks are injected into `core/provider` by `main.go` / `desktop` at assembly time.
 - **Session-Driven Cloud Sync (`core/session` Runtime State Machine → `core/cloud`)**:
-  - `core/cloud` sits cleanly at **Layer 1** (depending **only on `core`** + Go stdlib `net/http` — **zero** coupling to `core/provider` or `core/fusion`; proxy `*http.Client` and a tiny 2-method `Sealer` interface are injected by `main.go` at assembly time).
+  - `core/cloud` sits cleanly at **Layer 1** (depending **only on `core`** + Go stdlib `net/http` — **zero** coupling to `core/provider`, `core/safety`, `core/memory`, or `core/fusion`; proxy `*http.Client` and a tiny 2-method `Sealer` interface are injected by `main.go` at assembly time).
   - **`core/session`'s runtime state machine** (and memory sync hook) invokes `core/cloud` automatically according to session open / scroll / recall / idle state — so **any** session (pure chat, single-model Harness, or multi-model Fusion) gets identical Tier 0–2 lazy sync with priority preemption with zero import cycles.
 
 | Layer | Packages | Allowed Internal Imports |
 | :---: | :--- | :--- |
-| **Layer 0** | `core`, `core/locale`, `core/provider` (`wire`, `api`, `gpt`, `grok`, `acp`) | **None** (Go stdlib only) |
-| **Layer 1** | `core/capsule`, `core/sandbox`, `core/tool` (`browser`, `screen`), `core/memory`, **`core/cloud`** | `core` (+ `core/provider` for `capsule` neutral `Message` only; `tool` may import `sandbox`; **`cloud` has ZERO dependency on `provider`**) |
-| **Layer 2** | `core/session`, `core/harness` | Layer 0–1 (`session` runtime state machine invokes `cloud`; `harness` may import `session`; `session` never imports `harness`) |
+| **Layer 0** | `core`, `core/locale`, `core/provider` (`wire`, `api`, `gpt`, `grok`, `acp`) | Go stdlib only (`core`: none; `core/locale`: `core`; `core/provider`: `core`, `core/locale`) |
+| **Layer 1** | **`core/safety`**, `core/capsule`, `core/sandbox`, `core/tool` (`browser`, `screen`), `core/memory`, **`core/cloud`** | `core`, `core/locale` (+ `core/provider` for `capsule` neutral `Message` & `safety` `SecretBox` only; `tool` may import `safety` & `sandbox`; **`cloud` has ZERO dependency on `provider`, `safety`, `memory`, or `fusion`**; `capsule` never imports `memory`) |
+| **Layer 2** | `core/session`, `core/harness` | Layer 0–1 (`session` runtime state machine invokes `cloud`, never imports `harness` or `memory`; `harness` may import `session`, `tool`, `safety`) |
 | **Layer 3** | `core/fusion` | Layer 0–2 (`fusion` depends on `harness` + `session`; neither `harness` nor `cloud` imports `fusion`) |
 | **Layer 4** | `main.go`, `desktop/` (`aaf/`, `devapi/`, `service/`, `ui/`), `temp/` | Layer 0–3 (Mode Dispatch branches directly to `harness` for single-model OR `fusion` for multi-model) |
 
 ### 2.4 Per-Package Structural Rules (`docs/go_style_guide.md`)
 
 1. **No `internal/`** anywhere in the repository.
-2. **All Go package names** are single lowercase singular words (`core`, `locale`, `provider`, `capsule`, `session`, `harness`, `sandbox`, `tool`, `browser`, `screen`, `memory`, `cloud`, `fusion`, `desktop`, `temp`). Plural folders exist **only** for top-level non-build directories (`docs/`, `tests/`).
+2. **All Go package names** are single lowercase singular words (`core`, `locale`, `provider`, `capsule`, `session`, `harness`, `safety`, `sandbox`, `tool`, `browser`, `screen`, `memory`, `cloud`, `fusion`, `desktop`, `temp`). Plural folders exist **only** for top-level non-build directories (`docs/`, `tests/`, `scripts/`).
 3. **One `<packageName>.go`** per package as a `.h`-style crisp contract header, paired with **one `<packageName>_test.go`** consolidating white-box unit tests with `// region ...` / `//endregion` markers.
-4. **No `<packageName>_` stutter on package files**: name files concisely by role (`index.go`, `shard.go`, `history.go`, `stream.go`, `qos.go`), and use `<submodule>_<role>.go` (`snake_case.go`) only to cluster multi-file sub-modules inside a package (e.g. `core/data_local.go`, `core/data_witty.go`, `core/id_codec.go`, `acp/locate_windows.go`, `acp/locate_unix.go`).
+4. **No `<packageName>_` stutter on package files**: name files concisely by role (`index.go`, `shard.go`, `history.go`, `stream.go`, `encoding.go`, `qos.go`), and use `<submodule>_<role>.go` (`snake_case.go`) only to cluster multi-file sub-modules inside a package (e.g. `core/data_local.go`, `core/data_witty.go`, `core/id_codec.go`, `acp/locate_windows.go`, `acp/locate_unix.go`).
 5. **Mandatory bilingual comments** (English above, Chinese below) on every `struct`, `interface`, `func`, method, package-level `var`, and `const`.
 
 ---
 
 ## Appendix: Future Experimental Backlog (Strictly Excluded from Phases 1–8)
 
-The following concepts were discussed during architecture exploration and are **explicitly NOT part of Phases 1–8**:
-- **Experimental — 3-Tier Memory Scope Isolation & Workspace Agent Persona**: Binding distinct Agent identities (personas) and isolated memory scopes (`ws:<wid>` vs `proj:<pid>`) per Workspace, plus a strictly user-gated global `soul` memory tier with Curator promotion proposals. Revisit only after Phase 8 stabilizes.
+The following concepts were explored during long-term architecture research and are **explicitly NOT part of Phases 1–8** (to be revisited only after Phase 8 stabilizes):
+
+1. **Experimental — 3-Tier Memory Scope Isolation & Workspace Agent Persona**: Binding distinct Agent identities (personas) and isolated memory scopes (`ws:<wid>` vs `proj:<pid>`) per Workspace, plus a strictly user-gated global `soul` memory tier with Curator promotion proposals.
+2. **Experimental — `HyperMemory` (PGV H-Space Projection, $Q/K/\text{Warm}$ Online Evolution & Weekly Dreaming Procedural Skills)**: Upgrading Phase 6/8 deterministic memory into full `HyperMemory` backed by PostgreSQL + pgvector (`PGV`), including UserSpace projection $P_{u,s}$ & dynamic $W_q$ activation, version-scoped $Q_i$ online quality learning with `Error × Warm` negative-feedback acceleration, and Weekly Dreaming extraction of high-$Q/K$ trajectories into transparent internal procedural skills.
+3. **Experimental — `WittyFabric` Distributed Personal Domain Experts (`HyperExpert` + `HyperNexus`)**: Sequence-level distillation and local orchestration of specialized lightweight 4B–8B domain experts (e.g., Python/Math experts deployed on consumer multi-GPU workstations) unified with `HyperNexus` cognition control and `HyperMemory`.
+4. **Future Enterprise Tier — System-Wide Managed Policy & Hardware KMS**: OS-protected read-only `policy.json` (`ProgramData` / `/etc`), hardware KMS private keys, 2FA, and ISO/SOC enterprise audit reporting.

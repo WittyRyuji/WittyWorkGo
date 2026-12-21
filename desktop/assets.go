@@ -22,15 +22,18 @@ import (
 	"strings"
 
 	"wittycode/core"
+	"wittycode/desktop/aaf"
 )
 
 // region Constants ---------------------------------------------------------
 
 // Media URL route prefixes mapped exclusively to confined local cache directories.
-// 映射到本机壁纸与头像缓存目录的唯一路由前缀常量。
+// 映射到本机壁纸、头像缓存目录及 AAF 形象包头像的唯一路由前缀常量。
 const (
 	wallpaperURLPrefix = "/wallpaper/"
 	avatarURLPrefix    = "/avatar/"
+	aafPackURLPrefix   = "/aaf-pack/"
+	desktopCSPHeader   = "default-src 'self' wails: http://wails.localhost https://wails.localhost; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:* http://wails.localhost https://wails.localhost https:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* http://wails.localhost https://wails.localhost ws://127.0.0.1:* ws://localhost:*; frame-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'"
 )
 
 //endregion -----------------------------------------------------------------
@@ -59,15 +62,25 @@ func NewAssetHandler(local *core.DataLocal, distFS fs.FS) http.Handler {
 			serveConfinedMedia(w, r, local, "avatar", strings.TrimPrefix(reqPath, avatarURLPrefix))
 			return
 		}
+		if strings.HasPrefix(reqPath, aafPackURLPrefix) {
+			serveAAFPackAvatar(w, r, local, strings.TrimPrefix(reqPath, aafPackURLPrefix))
+			return
+		}
 
 		if distFS == nil || staticHandler == nil {
 			http.NotFound(w, r)
 			return
 		}
 
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+
 		cleanPath := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 		if cleanPath == "" {
 			cleanPath = "index.html"
+		}
+		if strings.EqualFold(path.Ext(cleanPath), ".html") {
+			w.Header().Set("Content-Security-Policy", desktopCSPHeader)
 		}
 		if f, err := distFS.Open(cleanPath); err == nil {
 			_ = f.Close()
@@ -79,7 +92,7 @@ func NewAssetHandler(local *core.DataLocal, distFS fs.FS) http.Handler {
 		if !strings.Contains(path.Base(cleanPath), ".") {
 			if raw, err := fs.ReadFile(distFS, "index.html"); err == nil {
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
-				w.Header().Set("X-Content-Type-Options", "nosniff")
+				w.Header().Set("Content-Security-Policy", desktopCSPHeader)
 				_, _ = w.Write(raw)
 				return
 			}
@@ -137,6 +150,39 @@ func isSafeWallpaperFilename(name string) bool {
 	}
 	ext := strings.ToLower(filepath.Ext(name))
 	return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif"
+}
+
+// serveAAFPackAvatar streams a locally installed AAF pack's preview portrait from /aaf-pack/<packId>/avatar with strict confinement.
+// serveAAFPackAvatar 为 /aaf-pack/<packId>/avatar 路由安全返回本机已安装 AAF 形象包的预览头像，自动兼容用户自定义的 AAF 目录并严防路径穿越。
+func serveAAFPackAvatar(w http.ResponseWriter, r *http.Request, local *core.DataLocal, rest string) {
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) != 2 || parts[1] != "avatar" {
+		http.NotFound(w, r)
+		return
+	}
+	baseDir := aaf.DefaultBaseDir()
+	if local != nil {
+		if enabled, mode, customPath := loadInitialAAFPrefs(local); enabled && strings.EqualFold(strings.TrimSpace(mode), "custom") && strings.TrimSpace(customPath) != "" {
+			cleaned := filepath.Clean(strings.TrimSpace(customPath))
+			if info, err := os.Stat(cleaned); err == nil && !info.IsDir() {
+				cleaned = filepath.Dir(cleaned)
+			} else if strings.EqualFold(filepath.Ext(cleaned), ".json") {
+				cleaned = filepath.Dir(cleaned)
+			}
+			baseDir = cleaned
+		}
+	}
+	target, ok := aaf.ResolveLocalPackAvatar(baseDir, parts[0])
+	if !ok && baseDir != aaf.DefaultBaseDir() {
+		target, ok = aaf.ResolveLocalPackAvatar(aaf.DefaultBaseDir(), parts[0])
+	}
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	http.ServeFile(w, r, target)
 }
 
 //endregion -----------------------------------------------------------------

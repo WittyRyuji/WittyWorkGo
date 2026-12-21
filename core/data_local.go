@@ -162,6 +162,18 @@ func (d *DataLocal) AuthACPFile() string {
 	return filepath.Join(d.AuthDir(), "acp.json")
 }
 
+// AuthMCPFile returns <DataRoot>/auth/mcp.json (SecretBox-encrypted custom MCP server definitions).
+// AuthMCPFile 返回经 SecretBox 加密的自定义 MCP 服务器配置文件 <DataRoot>/auth/mcp.json。
+func (d *DataLocal) AuthMCPFile() string {
+	return filepath.Join(d.AuthDir(), "mcp.json")
+}
+
+// AuthPermissionsFile returns <DataRoot>/auth/permissions.json (SecretBox-encrypted local-only tool/command allow rules; Never Sync).
+// AuthPermissionsFile 返回经 SecretBox 加密的本机工具/命令放行规则文件 <DataRoot>/auth/permissions.json（严禁跨设备云同步）。
+func (d *DataLocal) AuthPermissionsFile() string {
+	return filepath.Join(d.AuthDir(), "permissions.json")
+}
+
 // AuthAccountFile returns <DataRoot>/auth/account.json (Phase 8 cloud token).
 // AuthAccountFile 返回云端账号令牌文件路径 <DataRoot>/auth/account.json。
 func (d *DataLocal) AuthAccountFile() string {
@@ -210,6 +222,12 @@ func (d *DataLocal) CacheProviderModelsFile() string {
 	return filepath.Join(d.CacheDir(), "provider_models.json")
 }
 
+// CacheACPSessionsFile returns <DataRoot>/cache/acp_sessions.json for local-only ACP remote session UUID persistence across restarts.
+// CacheACPSessionsFile 返回跨重启复用远端 ACP 会话 UUID 的本机缓存路径 <DataRoot>/cache/acp_sessions.json（永不同步）。
+func (d *DataLocal) CacheACPSessionsFile() string {
+	return filepath.Join(d.CacheDir(), "acp_sessions.json")
+}
+
 //endregion -----------------------------------------------------------------
 // region Session & Project Paths -------------------------------------------
 
@@ -234,14 +252,24 @@ func (d *DataLocal) SessionDir(sid SessionID) (string, error) {
 	return filepath.Join(d.SessionRootDir(), string(sid)), nil
 }
 
-// SessionSelfDB returns <DataRoot>/session/<sid>/session_self.db.
-// SessionSelfDB 返回单会话指针与 FTS5 索引库路径 <DataRoot>/session/<sid>/session_self.db。
+// SessionSelfDB returns <DataRoot>/session/<sid>/session_self.db (per-session context pointer & FTS5 index).
+// SessionSelfDB 返回单会话上下文分片指针与 FTS5 索引库路径 <DataRoot>/session/<sid>/session_self.db。
 func (d *DataLocal) SessionSelfDB(sid SessionID) (string, error) {
 	dir, err := d.SessionDir(sid)
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(dir, "session_self.db"), nil
+}
+
+// SessionMetaFile returns <DataRoot>/session/<sid>/session.json (human-readable single source of truth for session basic metadata).
+// SessionMetaFile 返回单会话基本信息唯一真相源文件路径 <DataRoot>/session/<sid>/session.json。
+func (d *DataLocal) SessionMetaFile(sid SessionID) (string, error) {
+	dir, err := d.SessionDir(sid)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "session.json"), nil
 }
 
 // SessionCurrentContext returns <DataRoot>/session/<sid>/current_context.jsonl.
@@ -262,6 +290,16 @@ func (d *DataLocal) SessionCurrentWindow(sid SessionID) (string, error) {
 		return "", err
 	}
 	return filepath.Join(dir, "current_window.jsonl"), nil
+}
+
+// SessionHotCache returns <DataRoot>/session/<sid>/hot_cache.json (local-only uncommitted turn recovery snapshot).
+// SessionHotCache 返回单会话未下沉热回合恢复快照路径 hot_cache.json（仅限本机，永不同步，下沉 Capsule 后即删）。
+func (d *DataLocal) SessionHotCache(sid SessionID) (string, error) {
+	dir, err := d.SessionDir(sid)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "hot_cache.json"), nil
 }
 
 // SessionContextShard returns <DataRoot>/session/<sid>/context.XXXX.jsonl (0-based shard index).

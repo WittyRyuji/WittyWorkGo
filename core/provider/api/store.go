@@ -14,7 +14,6 @@
 package api
 
 import (
-	"bufio"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
@@ -107,15 +106,6 @@ type SidecarRecord struct {
 	Region  string `json:"region,omitempty"`
 }
 
-// bedrockAccess holds resolved runtime credentials (either Bearer token or SigV4 key triple) for AWS Bedrock.
-// bedrockAccess 保存运行时解析出的 AWS Bedrock 鉴权信息（Bearer 密钥或 SigV4 密钥三元组）。
-type bedrockAccess struct {
-	AccessKey    string
-	SecretKey    string
-	SessionToken string
-	BearerToken  string
-}
-
 // groupKey uniquely groups customModels entries into one logical API provider.
 // groupKey 用于将扁平的 customModels 条目按协议和端点归组为逻辑 Provider。
 type groupKey struct {
@@ -166,19 +156,56 @@ func (c *Client) SaveSidecar(records []SidecarRecord) error {
 	}
 	encoded = append(encoded, '\n')
 
-	tmp := c.sidecarFile + ".tmp"
-	if err := os.WriteFile(tmp, encoded, 0o600); err != nil {
-		return fmt.Errorf("write sidecar temp file: %w", err)
-	}
-	if err := os.Rename(tmp, c.sidecarFile); err != nil {
-		_ = os.Remove(tmp)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := writeAPIFileAtomic(c.sidecarFile, encoded); err != nil {
 		return fmt.Errorf("replace providers.json: %w", err)
 	}
-
-	c.mu.Lock()
 	c.loadedOnce = false
-	c.mu.Unlock()
 	return nil
+}
+
+// writeAPIFileAtomic writes payload to a unique fsynced temp sibling file and atomically renames it over target with brief retry backoff.
+// writeAPIFileAtomic 使用唯一临时文件 + Sync 原子替换目标配置文件（带退避重试且绝不先删原文件），防止并发覆写损坏。
+func writeAPIFileAtomic(target string, payload []byte) error {
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, filepath.Base(target)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	_ = tmp.Chmod(0o600)
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	var renameErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if renameErr = os.Rename(tmpPath, target); renameErr == nil {
+			cleanup = false
+			return nil
+		}
+		if attempt < 2 {
+			time.Sleep(time.Duration(attempt+1) * 15 * time.Millisecond)
+		}
+	}
+	return renameErr
 }
 
 // LoadSidecarList returns all valid SidecarRecord entries from providers.json.
@@ -268,18 +295,12 @@ func (c *Client) SaveModels(doc ModelsDocument) error {
 	}
 	encoded = append(encoded, '\n')
 
-	tmp := c.modelsFile + ".tmp"
-	if err := os.WriteFile(tmp, encoded, 0o600); err != nil {
-		return fmt.Errorf("write models temp file: %w", err)
-	}
-	if err := os.Rename(tmp, c.modelsFile); err != nil {
-		_ = os.Remove(tmp)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := writeAPIFileAtomic(c.modelsFile, encoded); err != nil {
 		return fmt.Errorf("replace models.json: %w", err)
 	}
-
-	c.mu.Lock()
 	c.loadedOnce = false
-	c.mu.Unlock()
 	return nil
 }
 
@@ -585,136 +606,14 @@ func (c *Client) lookupRequiredEnv(name, providerName string) (string, error) {
 	}
 }
 
-// resolveBedrockAccess resolves region, base URL, and either Bearer token or AWS credentials for Bedrock.
-// resolveBedrockAccess 按 AWS 标准优先级解析 Bedrock 区服、覆盖地址与 Bearer/SigV4 凭据。
-func (c *Client) resolveBedrockAccess(cfg *BedrockConfig) (bedrockAccess, string, string, error) {
-	region, err := c.expandEnvText(cfg.AWSRegion, "bedrock")
-	if err != nil {
-		return bedrockAccess{}, "", "", err
-	}
-	profile, err := c.expandEnvText(cfg.AWSProfile, "bedrock")
-	if err != nil {
-		return bedrockAccess{}, "", "", err
-	}
-	baseURL, err := c.expandEnvText(cfg.BedrockBaseURL, "bedrock")
-	if err != nil {
-		return bedrockAccess{}, "", "", err
-	}
-
-	if region == "" {
-		if v, ok := c.envLookup("AWS_REGION"); ok && v != "" {
-			region = v
-		} else if v, ok := c.envLookup("AWS_DEFAULT_REGION"); ok && v != "" {
-			region = v
-		}
-	}
-
-	effectiveProfile := profile
-	if effectiveProfile == "" {
-		if v, ok := c.envLookup("AWS_PROFILE"); ok && v != "" {
-			effectiveProfile = v
-		} else {
-			effectiveProfile = "default"
-		}
-	}
-	profileVals := c.loadAWSProfile(effectiveProfile)
-	if region == "" {
-		region = profileVals["region"]
-	}
-	if region == "" && baseURL == "" {
-		return bedrockAccess{}, "", "", &provider.Error{
-			Kind:     provider.ErrInvalidRequest,
-			Provider: "bedrock",
-			Message:  "aws region is required (set bedrock.awsRegion, AWS_REGION, or ~/.aws/config)",
-		}
-	}
-
-	// 1. Explicit environment-api-key or implicit AWS_BEARER_TOKEN_BEDROCK.
-	if cfg.AuthMethod == "environment-api-key" {
-		tok, err := c.lookupRequiredEnv("AWS_BEARER_TOKEN_BEDROCK", "bedrock")
-		if err != nil {
-			return bedrockAccess{}, "", "", err
-		}
-		return bedrockAccess{BearerToken: tok}, region, baseURL, nil
-	}
-	if cfg.AuthMethod == "" {
-		if tok, ok := c.envLookup("AWS_BEARER_TOKEN_BEDROCK"); ok && strings.TrimSpace(tok) != "" {
-			return bedrockAccess{BearerToken: strings.TrimSpace(tok)}, region, baseURL, nil
-		}
-	}
-
-	// 2. Environment variables when no explicit awsProfile is pinned.
-	if profile == "" {
-		ak, ok1 := c.envLookup("AWS_ACCESS_KEY_ID")
-		sk, ok2 := c.envLookup("AWS_SECRET_ACCESS_KEY")
-		if ok1 && ok2 && ak != "" && sk != "" {
-			st, _ := c.envLookup("AWS_SESSION_TOKEN")
-			return bedrockAccess{
-				AccessKey:    strings.TrimSpace(ak),
-				SecretKey:    strings.TrimSpace(sk),
-				SessionToken: strings.TrimSpace(st),
-			}, region, baseURL, nil
-		}
-	}
-
-	// 3. Shared ~/.aws/credentials + ~/.aws/config profile keys.
-	if profileVals["aws_access_key_id"] != "" && profileVals["aws_secret_access_key"] != "" {
-		return bedrockAccess{
-			AccessKey:    profileVals["aws_access_key_id"],
-			SecretKey:    profileVals["aws_secret_access_key"],
-			SessionToken: profileVals["aws_session_token"],
-		}, region, baseURL, nil
-	}
-
-	return bedrockAccess{}, "", "", &provider.Error{
-		Kind:     provider.ErrAuth,
-		Provider: "bedrock",
-		Message:  fmt.Sprintf("no AWS credentials found for profile %q", effectiveProfile),
-	}
-}
-
-// loadAWSProfile reads matching sections from ~/.aws/config and ~/.aws/credentials (credentials take precedence).
-// loadAWSProfile 从 ~/.aws/config 与 ~/.aws/credentials 读取指定 profile 配置（credentials 优先）。
-func (c *Client) loadAWSProfile(profile string) map[string]string {
-	home := c.awsHome
-	if home == "" {
-		home, _ = os.UserHomeDir()
-	}
-	credPath, ok := c.envLookup("AWS_SHARED_CREDENTIALS_FILE")
-	if !ok || credPath == "" {
-		credPath = filepath.Join(home, ".aws", "credentials")
-	}
-	cfgPath, ok := c.envLookup("AWS_CONFIG_FILE")
-	if !ok || cfgPath == "" {
-		cfgPath = filepath.Join(home, ".aws", "config")
-	}
-
-	merged := make(map[string]string)
-	cfgSections := parseINIFile(cfgPath)
-	if profile == "default" {
-		for k, v := range cfgSections["default"] {
-			merged[k] = v
-		}
-	}
-	for k, v := range cfgSections["profile "+profile] {
-		merged[k] = v
-	}
-
-	credSections := parseINIFile(credPath)
-	for k, v := range credSections[profile] {
-		merged[k] = v
-	}
-	return merged
-}
-
 //endregion -----------------------------------------------------------------
 // region Functions ---------------------------------------------------------
 
-// isSupportedRoute reports whether kind is one of the five supported BYOK protocol routes.
-// isSupportedRoute 判断协议名是否属于支持的五种 BYOK 路由之一。
+// isSupportedRoute reports whether kind is one of the three supported BYOK protocol routes.
+// isSupportedRoute 判断协议名是否属于受支持的三种 BYOK 路由（OpenAI Responses、OpenAI Chat、Gemini）。
 func isSupportedRoute(kind RouteKind) bool {
 	switch kind {
-	case RouteOpenAI, RouteChat, RouteAnthropic, RouteBedrock, RouteGemini:
+	case RouteOpenAI, RouteChat, RouteGemini:
 		return true
 	default:
 		return false
@@ -722,28 +621,22 @@ func isSupportedRoute(kind RouteKind) bool {
 }
 
 // isUsableRecord validates whether one customModels record contains enough valid fields to execute.
-// isUsableRecord 校验一条 customModels 原始记录是否满足可执行的基本条件（跳过占位符或非法组合）。
+// isUsableRecord 校验一条 customModels 原始记录是否满足可执行的基本条件（跳过占位符、不支持的协议或直连 Anthropic 端点）。
 func isUsableRecord(rec RawModelRecord) bool {
 	if strings.TrimSpace(rec.Model) == "" {
 		return false
 	}
 	kind := RouteKind(strings.TrimSpace(rec.Provider))
-	if !isSupportedRoute(kind) {
+	if !isSupportedRoute(kind) || rec.Bedrock != nil || IsUnsupportedDirectEndpoint(kind, rec.BaseURL) {
 		return false
 	}
 	if placeholderKeys[strings.TrimSpace(rec.APIKey)] {
 		return false
 	}
-	if kind == RouteBedrock && rec.Bedrock == nil {
+	if kind != RouteGemini && strings.TrimSpace(rec.BaseURL) == "" {
 		return false
 	}
-	if rec.Bedrock != nil && kind == RouteChat {
-		return false
-	}
-	if kind != RouteGemini && strings.TrimSpace(rec.BaseURL) == "" && rec.Bedrock == nil {
-		return false
-	}
-	if strings.EqualFold(strings.TrimSpace(rec.AuthMode), "bearer") && (kind != RouteAnthropic || rec.Bedrock != nil) {
+	if strings.EqualFold(strings.TrimSpace(rec.AuthMode), "bearer") {
 		return false
 	}
 	return true
@@ -843,42 +736,6 @@ func mergeReasoningAndExtraArgs(
 		merged[k] = v
 	}
 	return json.Marshal(merged)
-}
-
-// parseINIFile reads a minimal AWS INI config/credentials file into section -> key -> value maps.
-// parseINIFile 轻量解析 AWS INI 格式的 credentials/config 文件为分节键值表。
-func parseINIFile(path string) map[string]map[string]string {
-	sections := make(map[string]map[string]string)
-	f, err := os.Open(path)
-	if err != nil {
-		return sections
-	}
-	defer func() { _ = f.Close() }()
-
-	current := ""
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-			continue
-		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			current = strings.TrimSpace(line[1 : len(line)-1])
-			if _, ok := sections[current]; !ok {
-				sections[current] = make(map[string]string)
-			}
-			continue
-		}
-		if current == "" {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		sections[current][strings.TrimSpace(k)] = strings.TrimSpace(v)
-	}
-	return sections
 }
 
 // fileModTime returns path's modification timestamp, or the zero time if the file cannot be stat'd.
