@@ -3,10 +3,12 @@ import type { Dispatch, RefObject, SetStateAction } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   AlertCircle,
+  AlertTriangle,
   AtSign,
   ChevronDown,
   CornerDownLeft,
   CornerUpRight,
+  ExternalLink,
   FileCode2,
   Folder,
   ListOrdered,
@@ -97,9 +99,11 @@ export interface ChatComposerProps {
   insertAgentMention: (ag: AgentSeat) => void;
   composerStatusCap: ComposerStatusCapSpec | null;
   hasStatusCap: boolean;
+  hasNoClaudeCap: boolean;
   hasGoalCap: boolean;
   hasQueueCap: boolean;
   hasTopCap: boolean;
+  onOpenInEmbeddedBrowser?: (url: string) => void;
   queuedList: NonNullable<SessionRecord["queuedMessages"]>;
   blockedPulseTick: number;
   retryingProviders: boolean;
@@ -178,9 +182,11 @@ export function ChatComposer({
   insertAgentMention,
   composerStatusCap,
   hasStatusCap,
+  hasNoClaudeCap,
   hasGoalCap,
   hasQueueCap,
   hasTopCap,
+  onOpenInEmbeddedBrowser,
   queuedList,
   blockedPulseTick,
   retryingProviders,
@@ -439,7 +445,64 @@ export function ChatComposer({
           )}
         </AnimatePresence>
 
-        {/* Active Goal & Multi-Queue Stacked Header Caps seamlessly docked above Composer (#6) */}
+        {/* Permanent No Claude Community Appeal & Active Goal Stacked Header Caps docked above Composer */}
+        <AnimatePresence initial={false}>
+          {hasNoClaudeCap && (
+            <motion.div
+              data-no-claude-bar="true"
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 4 }}
+              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+              className={`flex items-center justify-between gap-2.5 border border-b-0 px-3.5 py-1.5 text-[12px] select-none ${
+                hasStatusCap ? "rounded-none" : "rounded-t-[11px]"
+              }`}
+              style={{
+                background:
+                  resolvedTheme === "dark"
+                    ? "rgba(217, 119, 6, 0.14)"
+                    : "rgba(217, 119, 6, 0.08)",
+                borderColor: "var(--border-strong)",
+                backdropFilter: "blur(14px)",
+              }}
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <span
+                  className="inline-flex shrink-0 items-center gap-1 font-semibold"
+                  style={{ color: resolvedTheme === "dark" ? "#FBBF24" : "#B45309" }}
+                >
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span>{t(lang, "chat.no_claude.badge")}:</span>
+                </span>
+                <span
+                  data-no-claude-text="true"
+                  className="truncate font-medium"
+                  title={t(lang, "chat.no_claude.message")}
+                  style={{ color: "var(--text-primary)" }}
+                >
+                  {t(lang, "chat.no_claude.message")}
+                </span>
+              </div>
+              {onOpenInEmbeddedBrowser && (
+                <button
+                  type="button"
+                  data-no-claude-link="true"
+                  onClick={() => onOpenInEmbeddedBrowser("https://no-claude.com/")}
+                  className="calm-ctl inline-flex shrink-0 cursor-pointer items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium"
+                  style={{
+                    background: "var(--bg-card)",
+                    borderColor: "var(--border-strong)",
+                    color: resolvedTheme === "dark" ? "#FBBF24" : "#B45309",
+                  }}
+                >
+                  <span>{t(lang, "chat.no_claude.link")}</span>
+                  <ExternalLink className="h-2.5 w-2.5" />
+                </button>
+              )}
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         <AnimatePresence initial={false}>
           {hasGoalCap && (
             <motion.div
@@ -449,7 +512,7 @@ export function ChatComposer({
               exit={{ opacity: 0, y: 4 }}
               transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
               className={`flex items-center justify-between gap-2.5 border border-b-0 px-3.5 py-1.5 text-[12px] select-none ${
-                hasStatusCap ? "rounded-none" : "rounded-t-[11px]"
+                hasStatusCap || hasNoClaudeCap ? "rounded-none" : "rounded-t-[11px]"
               }`}
               style={{
                 background:
@@ -503,7 +566,7 @@ export function ChatComposer({
               exit={{ opacity: 0, y: 4 }}
               transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
               className={`border border-b-0 text-[12px] select-none ${
-                hasStatusCap || hasGoalCap ? "rounded-none" : "rounded-t-[11px]"
+                hasStatusCap || hasNoClaudeCap || hasGoalCap ? "rounded-none" : "rounded-t-[11px]"
               }`}
               style={{
                 background:

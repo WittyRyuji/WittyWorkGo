@@ -19,11 +19,11 @@
                        ┌─────────────────────┼─────────────────────┐
                        │                     │                     │
               core/provider/wire             │             core/provider/acp
-             (纯无状态 5 协议编解码)           │          (标准 ACP 宿主与协议桥)
+             (纯无状态 3 协议编解码)           │          (标准 ACP 宿主与协议桥)
               ▲        ▲        ▲            │   (无审批策略; 过渡期 remoteSessionID 映射于 P5 迁入 SessionHeader)
               │        │        │            │
      provider/api  provider/gpt  provider/grok
-     (BYOK 5线)    (Plan SIWC)   (机器码 OAuth)
+     (BYOK 3线)    (Plan SIWC)   (机器码 OAuth)
 ```
 
 - **唯一出口**：`provider.Switcher`（内部 `map` 按后端前缀切换，绝不反向 `import` 子包；由 `main.go` 装配期调用 `RegisterStream` / `RegisterAgent` 注入）。
@@ -48,17 +48,15 @@
 | `proxy_windows.go` / `proxy_other.go` | 跨平台系统代理探测与配置覆盖：`SystemProxyFunc`、`ProxyFuncFromSetting`（零依赖冻结 `temp/`，环回始终直连） |
 | `provider_test.go` | 父包唯一汇总单测（`// region` 分区） |
 
-### 2.2 `core/provider/wire/`（`package wire` — 纯无状态 5 协议编解码）
+### 2.2 `core/provider/wire/`（`package wire` — 纯无状态 3 协议编解码）
 | 文件 | 职责 |
 | :--- | :--- |
 | `wire.go` | 公共编解码辅助、图片 DataURL 转换与安全字节上限 |
 | `sse.go` | 流式 SSE 帧解码器：`SSEReader`、`SSEFrame`、`NewSSEReader`、`Next(ctx)`（突破 64 KiB 行长上限与空闲超时守护） |
 | `responses.go` | OpenAI **Responses** 协议编解码（供 `api/openai`、BYOK xAI、`gpt`、`grok` 共用） |
 | `chat.go` | Generic **Chat Completions** 协议编解码（DeepSeek / Qwen / OpenRouter / Ollama） |
-| `anthropic.go` | **Anthropic Messages** 协议编解码（Prompt Cache 断点 + Extended Thinking `signature`） |
-| `bedrock.go` | **AWS Bedrock Converse Stream**（纯 Go SigV4 + 二进制 EventStream prelude/CRC32 解码） |
 | `gemini.go` | **Google Gemini 原生 REST/SSE**（`streamGenerateContent?alt=sse`、`thoughtSignature`、`thinkingConfig`、`usageMetadata`、`inlineData`） |
-| `wire_test.go` | 5 条协议线离线假流/二进制帧表驱动单测 |
+| `wire_test.go` | 3 条协议线离线假流表驱动单测 |
 
 ### 2.3 `core/provider/api/`（`package api` — BYOK 配置、密钥与分发）
 - `api.go`：`Config`、`Client`、`RouteKind`（5 种）、`ProviderEntry`、`ModelEntry`、`New(cfg)`、`Stream`、`Models`
@@ -102,7 +100,7 @@
 ## 4. 推进里程碑
 
 1. **Step 1**：`core/provider` 父包 + `provider_test.go`
-2. **Step 2**：`core/provider/wire` 5 条纯 HTTP 协议线（优先含 Gemini 原生 SSE 与 OpenAI Responses）+ `wire_test.go`
+2. **Step 2**：`core/provider/wire` 3 条纯 HTTP 协议线（Gemini 原生 SSE、OpenAI Responses 与 Chat Completions）+ `wire_test.go`
 3. **Step 3**：`core/provider/api` + `api_test.go`
 4. **Step 4**：`core/provider/gpt` + `gpt_test.go`
 5. **Step 5**：`core/provider/grok` + `grok_test.go`

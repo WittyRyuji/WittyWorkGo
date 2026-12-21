@@ -10,6 +10,8 @@ import {
   extractSessionPlanFromTool,
   formatAgentMentionHandle,
   formatTelemetryModelName,
+  isClaudeModelActiveInSession,
+  isClaudeModelSpec,
   mapDefaultPermissionToMode,
   mapGoSessionDetail,
   mergeDesktopPrefsFromGo,
@@ -2432,5 +2434,53 @@ describe("bridge/activitySteps (grouped collapsible Steps UI)", () => {
     assert.equal(agents?.length, 2, "explicitly distinct conversationId must keep its own seat");
     assert.equal(agents.find((a) => a.conversationId === convA)?.usage?.input, 8000);
     assert.equal(agents.find((a) => a.conversationId === convB)?.usage?.input, 1200);
+  });
+
+  it("detects third-party/ACP Claude models accurately for permanent No Claude banner without false positives", () => {
+    assert.equal(isClaudeModelSpec("acp:antigravity:claude-opus-4-6"), true);
+    assert.equal(isClaudeModelSpec("api:byok-or:anthropic/claude-sonnet-4.6"), true);
+    assert.equal(isClaudeModelSpec("Claude 4.5 Haiku"), true);
+    assert.equal(isClaudeModelSpec("gemini-4-carbon"), false);
+    assert.equal(isClaudeModelSpec("gpt-5.4"), false);
+    assert.equal(isClaudeModelSpec("claudette-coder-7b"), false);
+
+    const providers = [
+      {
+        id: "byok-or",
+        name: "OpenRouter",
+        kind: "byok",
+        apiProtocol: "openai-chat",
+        status: "connected",
+        detail: "ok",
+        modelsCount: 2,
+        enabled: true,
+        models: [
+          { id: "api:byok-or:my-alias", nativeId: "anthropic/claude-3.7-sonnet", label: "Custom Alias" },
+          { id: "api:byok-or:deepseek-r1", nativeId: "deepseek/deepseek-r1", label: "DeepSeek R1" },
+        ],
+      },
+    ];
+    // Custom alias wrapping an underlying Claude nativeId must still trigger the banner.
+    assert.equal(isClaudeModelActiveInSession("api:byok-or:my-alias", providers), true);
+    assert.equal(isClaudeModelActiveInSession("api:byok-or:deepseek-r1", providers), false);
+
+    // Fusion mode checks active seats and pinned role bindings.
+    assert.equal(
+      isClaudeModelActiveInSession("Fusion", providers, {
+        fusionMain: { model: "Gemini 4" },
+        fusionWorkers: [{ model: "GPT-5" }],
+        fusionLights: [{ model: "Gemini 4 Flash" }],
+        fusionRoleBindings: [{ mode: "pool", pinnedModel: "Claude 4.5" }],
+      }),
+      false,
+    );
+    assert.equal(
+      isClaudeModelActiveInSession("Fusion", providers, {
+        fusionMain: { model: "Gemini 4" },
+        fusionWorkers: [{ model: "acp:devin:claude-sonnet-4-5" }],
+        fusionLights: [{ model: "Gemini 4 Flash" }],
+      }),
+      true,
+    );
   });
 });

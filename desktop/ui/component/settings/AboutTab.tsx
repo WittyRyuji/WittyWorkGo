@@ -219,7 +219,7 @@ export function AboutTab({
               {lang === "zh-CN" ? "版权与开源许可" : "Copyright & License"}
             </dt>
             <dd style={{ color: "var(--text-secondary)" }}>
-              © 2026 WittyLoong · Ryuji (Apache-2.0)
+              © 2026 WittyLoong · Ryuji (Apache 2.0-NC)
             </dd>
           </div>
         </dl>

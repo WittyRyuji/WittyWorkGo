@@ -346,7 +346,7 @@ export interface ProviderSummary {
   id: string;
   name: string;
   kind: "byok" | "oauth" | "acp";
-  apiProtocol?: "openai-chat" | "openai-responses" | "anthropic" | "gemini";
+  apiProtocol?: "openai-chat" | "openai-responses" | "gemini";
   keyMode?: "env" | "protected" | "none";
   keyHint?: string;
   status: "connected" | "ready" | "missing" | "error";

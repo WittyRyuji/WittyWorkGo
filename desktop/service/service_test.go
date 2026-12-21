@@ -1186,10 +1186,27 @@ func TestProviderEditSealedKeyACPConfigAndHelpers(t *testing.T) {
 	if maskKeySuffix("sk-12345678") != "••••5678" || maskKeySuffix("ab") != "••••" {
 		t.Fatalf("maskKeySuffix unexpected output")
 	}
-	for _, proto := range []string{"openai-responses", "openai-chat", "anthropic", "bedrock-converse", "gemini"} {
+	for _, proto := range []string{"openai-responses", "openai-chat", "gemini"} {
 		if got := routeKindToProtocol(protocolToRouteKind(proto)); got != proto {
 			t.Fatalf("protocol roundtrip %q -> %q", proto, got)
 		}
+	}
+	if _, err := b.Provider.SaveByokProvider(context.Background(), SaveByokProviderReq{
+		Name:        "Anthropic Direct",
+		APIProtocol: "anthropic",
+		BaseURL:     "https://api.anthropic.com",
+		KeyMode:     "none",
+		Models:      []ProviderModelConfigDTO{{ID: "claude-sonnet-4-6", Label: "Claude"}},
+	}); err == nil {
+		t.Fatalf("expected direct Anthropic BYOK save to be rejected under Apache 2.0-NC")
+	}
+	resTest, err := b.Provider.TestProvider(context.Background(), TestProviderReq{
+		APIProtocol: "openai-chat",
+		BaseURL:     "https://api.anthropic.com/v1",
+		KeyMode:     "none",
+	})
+	if err != nil || resTest.OK {
+		t.Fatalf("expected api.anthropic.com TestProvider to return OK=false, got (%+v, %v)", resTest, err)
 	}
 }
 

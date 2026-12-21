@@ -43,4 +43,4 @@ Please read [docs/guideline.md](docs/guideline.md), [docs/go_style_guide.md](doc
    $env:CGO_ENABLED = "0"; $env:WITTYCODE_OFFLINE = "1"; go test -cover -count=1 ./...
    ```
 
-By submitting a contribution, you agree that your contribution is licensed under the [Apache License 2.0](LICENSE).
+By submitting a contribution, you agree that your contribution is licensed under the [Apache 2.0-NC License](LICENSE).

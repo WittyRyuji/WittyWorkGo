@@ -163,7 +163,7 @@ WittyWorkGo/
 │   ├── settings.go                     # [Phase 2/3 — DONE] Strongly-typed settings.json, Load/SaveSettingsSection, workspace.json & project meta.json IO
 │   ├── locale/                         # [Phase 1 — DONE] Layer 0 multi-surface localization router (locale.go, router.go, cli/*.md, desktop/*.md; default en-US)
 │   ├── provider/                       # [Phase 1/3.5 — DONE] Switcher, ModelData, SecretBox, Discovery, message.go, proxy_*.go (stdlib only; safety hooks injected at Layer 4)
-│   │   ├── wire/                       # 5 streaming codecs + shared SSE frame reader (responses, chat, anthropic, bedrock, gemini, sse)
+│   │   ├── wire/                       # 3 streaming codecs + shared SSE frame reader (responses, chat, gemini, sse)
 │   │   ├── api/                        # BYOK API backend & encrypted key store
 │   │   ├── gpt/                        # ChatGPT Plan OAuth PKCE multi-account backend
 │   │   ├── grok/                       # xAI Grok Build device-code OAuth backend

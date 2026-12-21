@@ -37,14 +37,12 @@ interface ExtensionCatalogItem {
 const ONLINE_SKILL_REPOS = [
   { id: "all", label: "All Curated Sources", zhLabel: "全部精选仓库" },
   { id: "WittyWorkGo", label: "WittyWorkGo Official", zhLabel: "WittyWorkGo 官方技能" },
-  { id: "anthropics/skills", label: "GitHub · anthropics/skills (Live)", zhLabel: "GitHub · anthropics/skills（在线全量）" },
   { id: "openai/skills", label: "GitHub · openai/skills (Live)", zhLabel: "GitHub · openai/skills（在线全量）" },
   { id: "VoltAgent/awesome-agent-skills", label: "GitHub · awesome-agent-skills (Live)", zhLabel: "GitHub · awesome-agent-skills（在线全量）" },
   { id: "custom", label: "Custom GitHub Repo...", zhLabel: "自定义 GitHub 仓库..." },
 ] as const;
 
 const CURATED_GITHUB_SKILL_REPOS = [
-  "anthropics/skills",
   "openai/skills",
   "VoltAgent/awesome-agent-skills",
 ] as const;
@@ -241,7 +239,7 @@ const SKILL_MARKET_CATALOG: SkillMarketCatalogItem[] = [
     name: "Test-Driven Development",
     zhName: "测试驱动开发 (TDD)",
     category: "engineering",
-    registry: "anthropics/skills",
+    registry: "openai/skills",
     official: false,
     description: "Writes failing unit tests first, implements minimal passing logic, and refactors safely.",
     zhDescription: "严格遵循先写失败单测、最小实现通过、再安全重构的红绿重构闭环。",
@@ -267,7 +265,7 @@ const SKILL_MARKET_CATALOG: SkillMarketCatalogItem[] = [
     name: "Frontend UI Craft & Motion",
     zhName: "前端视觉工艺与交互动效",
     category: "engineering",
-    registry: "anthropics/skills",
+    registry: "openai/skills",
     official: false,
     description: "Enforces high-craft typography, theme token hygiene, crisp alignment, and grounded motion.",
     zhDescription: "把控界面排版对齐、明暗主题令牌一致性、克制丝滑动效与无障碍焦点交互。",
@@ -319,7 +317,7 @@ const SKILL_MARKET_CATALOG: SkillMarketCatalogItem[] = [
     name: "Architecture Spec & ADR Writer",
     zhName: "架构规格与 ADR 决策文档",
     category: "docs",
-    registry: "anthropics/skills",
+    registry: "openai/skills",
     official: false,
     description: "Produces crisp design docs with explicit contracts, trade-off tables, and failure modes.",
     zhDescription: "输出包含边界契约、方案权衡矩阵与异常降级策略的高信噪比设计文档。",
@@ -925,7 +923,7 @@ export function ConnectionsTab({
                       void fetchOnlineSkillRepo(customSkillRepo.trim(), true);
                     }
                   }}
-                  placeholder="owner/repo (e.g. anthropics/skills or https://github.com/owner/repo)"
+                  placeholder="owner/repo (e.g. openai/skills or https://github.com/owner/repo)"
                   className="font-code h-[32px] min-w-0 flex-1 rounded-[7px] border px-2.5 text-[12px] outline-none"
                   style={{
                     background: "var(--bg-card)",

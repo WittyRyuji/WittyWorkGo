@@ -84,7 +84,7 @@ export function ProvidersTab({
   const [byokPreset, setByokPreset] = useState("openai");
   const [byokName, setByokName] = useState("OpenAI Compatible BYOK");
   const [byokProtocol, setByokProtocol] = useState<
-    "openai-responses" | "openai-chat" | "anthropic" | "gemini"
+    "openai-responses" | "openai-chat" | "gemini"
   >("openai-responses");
   const [byokUrl, setByokUrl] = useState("https://api.openai.com/v1");
   const [byokKeyMode, setByokKeyMode] = useState<"env" | "protected" | "none">("env");
@@ -132,9 +132,6 @@ export function ProvidersTab({
     // 3. Fallback for manually typed unknown custom models: protocol-faithful genuine defaults matching Go ResolveModelEfforts.
     if (byokProtocol === "gemini" || cleanId.startsWith("gemini-") || cleanId.startsWith("gemma-4")) {
       return ["low", "medium", "high"];
-    }
-    if (byokProtocol === "anthropic") {
-      return ["off", "low", "medium", "high", "max"];
     }
     if (byokProtocol === "openai-responses") {
       return ["low", "medium", "high", "xhigh"];
@@ -301,18 +298,18 @@ export function ProvidersTab({
                     env: "OPENAI_API_KEY",
                   },
                   {
-                    id: "anthropic",
-                    label: "Anthropic",
-                    proto: "anthropic" as const,
-                    url: "https://api.anthropic.com",
-                    env: "ANTHROPIC_API_KEY",
-                  },
-                  {
                     id: "gemini",
                     label: "Gemini",
                     proto: "gemini" as const,
                     url: "https://generativelanguage.googleapis.com/v1beta",
                     env: "GEMINI_API_KEY",
+                  },
+                  {
+                    id: "openrouter",
+                    label: "OpenRouter",
+                    proto: "openai-chat" as const,
+                    url: "https://openrouter.ai/api/v1",
+                    env: "OPENROUTER_API_KEY",
                   },
                   {
                     id: "deepseek",
@@ -380,7 +377,7 @@ export function ProvidersTab({
                 value={byokProtocol}
                 onChange={(next) => {
                   setByokProtocol(
-                    next as "openai-responses" | "openai-chat" | "anthropic" | "gemini",
+                    next as "openai-responses" | "openai-chat" | "gemini",
                   );
                   setByokDiscoveredModels([]);
                   setByokDiscoverFilter("");
@@ -389,7 +386,6 @@ export function ProvidersTab({
                 options={[
                   { value: "openai-responses", label: "OpenAI Responses" },
                   { value: "openai-chat", label: "OpenAI Chat Completions" },
-                  { value: "anthropic", label: "Anthropic Messages" },
                   { value: "gemini", label: "Google Gemini REST" },
                 ]}
                 className="h-[32px] w-full"
@@ -585,7 +581,6 @@ export function ProvidersTab({
                         supportsImages:
                           byokProtocol === "openai-responses" ||
                           byokProtocol === "openai-chat" ||
-                          byokProtocol === "anthropic" ||
                           byokProtocol === "gemini",
                       },
                     ])

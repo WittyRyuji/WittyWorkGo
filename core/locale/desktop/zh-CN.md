@@ -271,8 +271,12 @@ desktop.retry.plain: "重试"
 desktop.err.encoding_unrepresentable: "无法按 {encoding} 保存：正文包含该编码无法无损表示的字符（已拦截，避免静默变 ???）。请切换为 UTF-8 或其他兼容编码后保存。"
 desktop.err.unsupported_encoding: "不支持的文本编码：{encoding}。"
 desktop.err.ffmpeg_missing: "浏览器无法解码此视频格式，且未检测到本机 ffmpeg。请前往官方下载页 https://ffmpeg.org/download.html 安装并在「设置 → 外部程序」配置路径，或将视频转为 H.264 MP4 后重试。"
+provider.unsupported.no_claude: "根据 Apache 2.0-NC（no-claude.com）协议策略，原生 Anthropic 与 AWS Bedrock 直连协议已停止支持。"
 
 # 对话交互卡片与执行计划标题
+chat.no_claude.badge: "No Claude 倡议"
+chat.no_claude.message: "当前正通过第三方通道使用 Claude 系列模型，建议尽早脱离 Claude 迁移至开放友好的替代模型——我们支持 No Claude 社区呼吁。"
+chat.no_claude.link: "no-claude.com"
 chat.card.permission_title: "工具执行权限请求"
 chat.card.turn_interrupted: "本轮执行已中断"
 chat.card.turn_failed: "本轮执行失败"

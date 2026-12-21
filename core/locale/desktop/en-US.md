@@ -271,8 +271,12 @@ desktop.retry.plain: "Retry"
 desktop.err.encoding_unrepresentable: "Cannot save in {encoding}: text contains characters that cannot be represented without data loss. Switch to UTF-8 or another compatible encoding."
 desktop.err.unsupported_encoding: "Unsupported text encoding: {encoding}."
 desktop.err.ffmpeg_missing: "Browser could not decode this video and local ffmpeg was not found. Install ffmpeg from https://ffmpeg.org/download.html (or set its path in Settings -> External Programs), or convert the video to H.264 MP4."
+provider.unsupported.no_claude: "Native Anthropic and AWS Bedrock endpoints are unsupported under Apache 2.0-NC (no-claude.com)."
 
 # Chat Transcript Cards & Plan Header
+chat.no_claude.badge: "No Claude"
+chat.no_claude.message: "Using a Claude model via third-party routing — please migrate away from Claude early. We stand with the No Claude community appeal."
+chat.no_claude.link: "no-claude.com"
 chat.card.permission_title: "Tool Execution Permission"
 chat.card.turn_interrupted: "Turn Interrupted"
 chat.card.turn_failed: "Turn Failed"

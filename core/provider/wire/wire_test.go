@@ -1,26 +1,23 @@
 /*
     WITTYCODE APPLICATION
 
-	Consolidated unit tests for all five stateless HTTP wire codecs
+	Consolidated unit tests for all three stateless HTTP wire codecs
 
     File    : core/provider/wire/wire_test.go
 	Author	: Ryuji
 	GitHub	: ryuji@wittyloong.com
 	Version	: 0.0.1 alpha
-	Update	: 2026/12/11 - 15:12
-	Note	: Covers OpenAI Responses, Chat Completions, Anthropic Messages, AWS Bedrock SigV4/EventStream, and Google Gemini SSE.
+	Update	: 2026/12/21 - 21:00
+	Note	: Covers OpenAI Responses, Chat Completions, and Google Gemini SSE.
 */
 
 package wire
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -32,39 +29,6 @@ import (
 )
 
 // region Test Helpers ------------------------------------------------------
-
-// buildAWSFrame constructs one valid CRC32-signed AWS binary EventStream frame for testing.
-// buildAWSFrame 构造一帧带合法 prelude 与整帧 CRC32 校验的 AWS 二进制 EventStream 测试帧。
-func buildAWSFrame(messageType, eventOrExcType string, payload []byte) []byte {
-	var hdr bytes.Buffer
-	writeStrHeader := func(name, value string) {
-		hdr.WriteByte(byte(len(name)))
-		hdr.WriteString(name)
-		hdr.WriteByte(7) // UTF-8 string type
-		_ = binary.Write(&hdr, binary.BigEndian, uint16(len(value)))
-		hdr.WriteString(value)
-	}
-	writeStrHeader(":message-type", messageType)
-	if messageType == "exception" {
-		writeStrHeader(":exception-type", eventOrExcType)
-	} else {
-		writeStrHeader(":event-type", eventOrExcType)
-	}
-
-	hdrBytes := hdr.Bytes()
-	totalLen := uint32(12 + len(hdrBytes) + len(payload) + 4)
-
-	var frame bytes.Buffer
-	_ = binary.Write(&frame, binary.BigEndian, totalLen)
-	_ = binary.Write(&frame, binary.BigEndian, uint32(len(hdrBytes)))
-	preludeCRC := crc32.ChecksumIEEE(frame.Bytes())
-	_ = binary.Write(&frame, binary.BigEndian, preludeCRC)
-	frame.Write(hdrBytes)
-	frame.Write(payload)
-	msgCRC := crc32.ChecksumIEEE(frame.Bytes())
-	_ = binary.Write(&frame, binary.BigEndian, msgCRC)
-	return frame.Bytes()
-}
 
 // collectStream runs a streaming callback and returns all emitted ModelData items.
 // collectStream 执行流式解码并返回收集到的全部统一 ModelData 切片。
@@ -318,194 +282,6 @@ func TestChatStream(t *testing.T) {
 	}
 	if gotReason != "step 1" || gotText != "Answer" || gotTool != `tc_1:run_cmd:{"cmd":"go test"}` || gotStop != "tool_calls" {
 		t.Fatalf("unexpected chat output: reason=%q text=%q tool=%q stop=%q", gotReason, gotText, gotTool, gotStop)
-	}
-}
-
-//endregion -----------------------------------------------------------------
-// region Anthropic Messages Tests ------------------------------------------
-
-// TestAnthropicEncodeAndStream verifies prompt cache breakpoints, thinking signature replay, and SSE decoding.
-// TestAnthropicEncodeAndStream 验证 Anthropic 缓存断点、思考签名回放以及完整 SSE 流解析。
-func TestAnthropicEncodeAndStream(t *testing.T) {
-	var reqBody []byte
-	var gotVersion string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotVersion = r.Header.Get("anthropic-version")
-		reqBody, _ = io.ReadAll(r.Body)
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = fmt.Fprint(w, strings.Join([]string{
-			`event: message_start`,
-			`data: {"type":"message_start","message":{"id":"msg_a1","usage":{"input_tokens":10,"cache_creation_input_tokens":40,"cache_read_input_tokens":50,"output_tokens":1}}}`,
-			``,
-			`event: content_block_start`,
-			`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}`,
-			``,
-			`event: content_block_delta`,
-			`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}`,
-			``,
-			`event: content_block_delta`,
-			`data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_xyz"}}`,
-			``,
-			`event: content_block_stop`,
-			`data: {"type":"content_block_stop","index":0}`,
-			``,
-			`event: content_block_start`,
-			`data: {"type":"content_block_start","index":1,"content_block":{"type":"text"}}`,
-			``,
-			`event: content_block_delta`,
-			`data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Done"}}`,
-			``,
-			`event: content_block_stop`,
-			`data: {"type":"content_block_stop","index":1}`,
-			``,
-			`event: message_delta`,
-			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":25}}`,
-			``,
-			`event: message_stop`,
-			`data: {"type":"message_stop"}`,
-			``,
-		}, "\n"))
-	}))
-	defer srv.Close()
-
-	client := provider.NewHTTPClient(provider.HTTPConfig{IdleTimeout: 5 * time.Second})
-	events, err := collectStream(t, func(emit provider.EmitFunc) error {
-		return StreamAnthropic(context.Background(), client, Options{
-			ProviderName: "anthropic",
-			BaseURL:      srv.URL,
-			NativeModel:  "claude-sonnet-4-6",
-			Origin:       "api.anthropic.com",
-			PromptCache:  true,
-		}, provider.Request{
-			Instructions: "system rule",
-			Effort:       provider.EffortMedium,
-			Tools:        []provider.ToolDecl{{Name: "glob", Description: "find"}},
-			Messages: []provider.Message{
-				{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "hi"}}},
-				{Role: provider.RoleAssistant, Parts: []provider.Part{{
-					Kind: provider.PartReasoning,
-					Reasoning: &provider.ReasoningPart{
-						Text:   "prior",
-						Opaque: &provider.ReasoningOpaque{Origin: "api.anthropic.com", Signature: "sig_old"},
-					},
-				}}},
-				{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "next"}}},
-			},
-		}, emit)
-	})
-	if err != nil {
-		t.Fatalf("StreamAnthropic error = %v", err)
-	}
-	if gotVersion != DefaultAnthropicVersion {
-		t.Fatalf("anthropic-version = %q, want %q", gotVersion, DefaultAnthropicVersion)
-	}
-	bodyStr := string(reqBody)
-	if !strings.Contains(bodyStr, `"cache_control":{"type":"ephemeral"}`) || !strings.Contains(bodyStr, `"signature":"sig_old"`) {
-		t.Fatalf("expected prompt cache and thinking signature replay in %s", bodyStr)
-	}
-
-	var gotSig string
-	var gotUsage *provider.Usage
-	for _, ev := range events {
-		if ev.Kind == provider.DataReasonDone && ev.Reasoning != nil {
-			gotSig = ev.Reasoning.Signature
-		}
-		if ev.Kind == provider.DataUsage {
-			gotUsage = ev.Usage
-		}
-	}
-	if gotSig != "sig_xyz" {
-		t.Fatalf("signature = %q, want sig_xyz", gotSig)
-	}
-	if gotUsage == nil || gotUsage.InputTokens != 100 || gotUsage.CachedTokens != 50 || gotUsage.OutputTokens != 25 || gotUsage.CacheWriteTokens == nil || *gotUsage.CacheWriteTokens != 40 {
-		t.Fatalf("unexpected anthropic usage: %+v", gotUsage)
-	}
-}
-
-//endregion -----------------------------------------------------------------
-// region AWS Bedrock SigV4 & Binary EventStream Tests ----------------------
-
-// TestBedrockSigV4AndEventStream verifies pure-Go SigV4 signing, binary EventStream decoding, and CRC/exception checks.
-// TestBedrockSigV4AndEventStream 验证纯 Go SigV4 签名、二进制 EventStream 帧解码以及 CRC 篡改与异常分类。
-func TestBedrockSigV4AndEventStream(t *testing.T) {
-	fixedTime := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
-	var gotAuth, gotAmzDate, gotToken string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotAuth = r.Header.Get("Authorization")
-		gotAmzDate = r.Header.Get("X-Amz-Date")
-		gotToken = r.Header.Get("X-Amz-Security-Token")
-		w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
-
-		var stream bytes.Buffer
-		stream.Write(buildAWSFrame("event", "messageStart", []byte(`{"role":"assistant"}`)))
-		stream.Write(buildAWSFrame("event", "contentBlockDelta", []byte(`{"contentBlockIndex":0,"delta":{"reasoningContent":{"text":"hmm","signature":"bsig"}}}`)))
-		stream.Write(buildAWSFrame("event", "contentBlockStop", []byte(`{"contentBlockIndex":0}`)))
-		stream.Write(buildAWSFrame("event", "contentBlockDelta", []byte(`{"contentBlockIndex":1,"delta":{"text":"Hi Bedrock"}}`)))
-		stream.Write(buildAWSFrame("event", "contentBlockStop", []byte(`{"contentBlockIndex":1}`)))
-		stream.Write(buildAWSFrame("event", "contentBlockStart", []byte(`{"contentBlockIndex":2,"start":{"toolUse":{"toolUseId":"tu_1","name":"ls"}}}`)))
-		stream.Write(buildAWSFrame("event", "contentBlockDelta", []byte(`{"contentBlockIndex":2,"delta":{"toolUse":{"input":"{\"dir\":\".\"}"}}}`)))
-		stream.Write(buildAWSFrame("event", "contentBlockStop", []byte(`{"contentBlockIndex":2}`)))
-		stream.Write(buildAWSFrame("event", "messageStop", []byte(`{"stopReason":"tool_use"}`)))
-		stream.Write(buildAWSFrame("event", "metadata", []byte(`{"usage":{"inputTokens":30,"outputTokens":15,"cacheReadInputTokens":10,"cacheWriteInputTokens":5}}`)))
-		_, _ = w.Write(stream.Bytes())
-	}))
-	defer srv.Close()
-
-	client := provider.NewHTTPClient(provider.HTTPConfig{IdleTimeout: 5 * time.Second})
-	events, err := collectStream(t, func(emit provider.EmitFunc) error {
-		return StreamBedrock(context.Background(), client, BedrockOptions{
-			Region:       "us-east-1",
-			BaseURL:      srv.URL,
-			NativeModel:  "anthropic.claude-sonnet-4-6-v1:0",
-			AccessKey:    "AKIAIOSFODNN7EXAMPLE",
-			SecretKey:    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-			SessionToken: "sess_tok",
-			PromptCache:  true,
-			Now:          func() time.Time { return fixedTime },
-		}, provider.Request{
-			Instructions: "be crisp",
-			Messages:     []provider.Message{{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "ping"}}}},
-		}, emit)
-	})
-	if err != nil {
-		t.Fatalf("StreamBedrock error = %v", err)
-	}
-	if !strings.HasPrefix(gotAuth, "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261211/us-east-1/bedrock/aws4_request,") {
-		t.Fatalf("unexpected SigV4 Authorization header: %q", gotAuth)
-	}
-	if gotAmzDate != "20261211T150000Z" || gotToken != "sess_tok" {
-		t.Fatalf("unexpected amz headers: date=%q token=%q", gotAmzDate, gotToken)
-	}
-
-	var gotText, gotSig, gotTool string
-	for _, ev := range events {
-		switch ev.Kind {
-		case provider.DataReasonDone:
-			if ev.Reasoning != nil {
-				gotSig = ev.Reasoning.Signature
-			}
-		case provider.DataTextDone:
-			gotText = ev.Text
-		case provider.DataToolCallDone:
-			gotTool = ev.ToolCall.ID + ":" + ev.ToolCall.Name + ":" + ev.ToolCall.Arguments
-		}
-	}
-	if gotText != "Hi Bedrock" || gotSig != "bsig" || gotTool != `tu_1:ls:{"dir":"."}` {
-		t.Fatalf("unexpected bedrock decoded data: text=%q sig=%q tool=%q", gotText, gotSig, gotTool)
-	}
-
-	// Verify CRC32 tamper detection.
-	corrupt := buildAWSFrame("event", "messageStart", []byte(`{}`))
-	corrupt[len(corrupt)-1] ^= 0xFF
-	if _, err := ReadEventStreamFrame(bytes.NewReader(corrupt)); !errors.Is(err, ErrCorruptEventStream) {
-		t.Fatalf("expected ErrCorruptEventStream on tampered frame, got %v", err)
-	}
-
-	// Verify AWS throttlingException maps to ErrRateLimit.
-	excFrame := buildAWSFrame("exception", "throttlingException", []byte(`{"message":"slow down"}`))
-	err = DecodeBedrockStream(context.Background(), bytes.NewReader(excFrame), "bedrock", "bedrock.aws", func(provider.ModelData) error { return nil })
-	if !provider.IsKind(err, provider.ErrRateLimit) {
-		t.Fatalf("expected ErrRateLimit for throttlingException, got %v", err)
 	}
 }
 
@@ -912,12 +688,9 @@ func TestCrossProviderACPToolHistoryEncoding(t *testing.T) {
 		t.Fatalf("unexpected chat final assistant msg: %+v", chatParsed.Messages[3])
 	}
 
-	// 2. Responses, Anthropic, and Gemini encoders must all succeed with valid JSON payloads.
+	// 2. Responses and Gemini encoders must succeed with valid JSON payloads.
 	if _, err := EncodeResponsesRequest(Options{NativeModel: "gpt-5"}, req); err != nil {
 		t.Fatalf("EncodeResponsesRequest: %v", err)
-	}
-	if _, err := EncodeAnthropicRequest(Options{NativeModel: "claude-4-sonnet", MaxOutput: 1024}, req); err != nil {
-		t.Fatalf("EncodeAnthropicRequest: %v", err)
 	}
 	if _, err := EncodeGeminiRequest(Options{NativeModel: "gemini-3-pro", Origin: "gemini"}, req); err != nil {
 		t.Fatalf("EncodeGeminiRequest: %v", err)

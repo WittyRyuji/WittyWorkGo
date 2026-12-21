@@ -1,7 +1,7 @@
 WittyWorkGo
 Copyright 2026 NiuXiao@WittyLoong Studio
 
-This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+This product is licensed under the Apache 2.0-NC License (SPDX-License-Identifier: LicenseRef-Apache-2.0-NC; see LICENSE and https://no-claude.com/).
 
 WittyWorkGo is the pure-Go rebuild and evolution of WittyCode and WittyChat.
 Its agent loop and provider boundaries draw architectural inspiration from

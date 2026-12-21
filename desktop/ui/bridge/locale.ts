@@ -149,6 +149,10 @@ const CATALOGS: Record<LanguageCode, Record<string, string>> = {
     "chat.card.retry_with_attachments": "Retry (with attachments)",
     "chat.card.retry_text_only": "Retry text only (no attachments)",
     "chat.card.retry_plain": "Retry",
+    "chat.no_claude.badge": "No Claude",
+    "chat.no_claude.message": "Using a Claude model via third-party routing — please migrate away from Claude early. We stand with the No Claude community appeal.",
+    "chat.no_claude.link": "no-claude.com",
+    "provider.unsupported.no_claude": "Native Anthropic and AWS Bedrock endpoints are unsupported under Apache 2.0-NC (no-claude.com).",
   },
   "zh-CN": {
     "app.name": "WittyWorkGo",
@@ -297,6 +301,10 @@ const CATALOGS: Record<LanguageCode, Record<string, string>> = {
     "chat.card.retry_with_attachments": "重试（含附件）",
     "chat.card.retry_text_only": "仅重试文本（不带附件）",
     "chat.card.retry_plain": "重试",
+    "chat.no_claude.badge": "No Claude 倡议",
+    "chat.no_claude.message": "当前正通过第三方通道使用 Claude 系列模型，建议尽早脱离 Claude 迁移至开放友好的替代模型——我们支持 No Claude 社区呼吁。",
+    "chat.no_claude.link": "no-claude.com",
+    "provider.unsupported.no_claude": "根据 Apache 2.0-NC（no-claude.com）协议策略，原生 Anthropic 与 AWS Bedrock 直连协议已停止支持。",
   },
 };
 

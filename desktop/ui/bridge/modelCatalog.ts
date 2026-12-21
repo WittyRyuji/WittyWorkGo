@@ -650,3 +650,47 @@ export function resolvePreferredEffortForModel(
   return supported[0] || "medium";
 }
 
+const CLAUDE_FAMILY_TOKEN_RE = /(?:^|[:/_.\-\s])(?:claude|anthropic)(?:[:/_.\-\s\d]|$)/i;
+
+export function isClaudeModelSpec(raw?: string): boolean {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return false;
+  return CLAUDE_FAMILY_TOKEN_RE.test(trimmed);
+}
+
+export function isClaudeModelActiveInSession(
+  modelKey: string,
+  providers: ProviderSummary[] = [],
+  fusionConfig?: {
+    fusionMain?: { model?: string };
+    fusionWorkers?: Array<{ model?: string }>;
+    fusionLights?: Array<{ model?: string }>;
+    fusionRoleBindings?: Array<{ mode?: string; pinnedModel?: string }>;
+  },
+): boolean {
+  const matchesSingle = (key?: string): boolean => {
+    const k = (key ?? "").trim();
+    if (!k) return false;
+    if (isClaudeModelSpec(k)) return true;
+    const mc = findModelConfig(providers, k);
+    if (!mc) return false;
+    return isClaudeModelSpec(mc.id) || isClaudeModelSpec(mc.nativeId) || isClaudeModelSpec(mc.label);
+  };
+
+  if (classifySessionBackend(modelKey) === "WittyFusion") {
+    if (matchesSingle(fusionConfig?.fusionMain?.model)) return true;
+    if ((fusionConfig?.fusionWorkers ?? []).some((w) => matchesSingle(w.model))) return true;
+    if ((fusionConfig?.fusionLights ?? []).some((l) => matchesSingle(l.model))) return true;
+    if (
+      (fusionConfig?.fusionRoleBindings ?? []).some(
+        (r) => r.mode === "pinned" && matchesSingle(r.pinnedModel),
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  return matchesSingle(modelKey);
+}
+

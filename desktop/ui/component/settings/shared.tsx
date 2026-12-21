@@ -82,10 +82,9 @@ export interface SettingsModalProps {
 
 export const ALL_MODELS = [
   "Gemini 4",
-  "Claude 4.5",
   "GPT-5",
+  "Grok 4",
   "Gemini 4 Flash",
-  "Claude 4.5 Haiku",
   "GPT-5 Mini",
   "DeepSeek R1",
 ];

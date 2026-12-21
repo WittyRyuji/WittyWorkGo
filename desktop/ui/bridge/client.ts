@@ -142,7 +142,7 @@ export const DEFAULT_RUNTIME_PREFS: RuntimePreferences = {
   soundError: "./sound/error.wav",
   fusionMain: { model: "Gemini 4", effort: "High" },
   fusionWorkers: [
-    { model: "Claude 4.5", effort: "Medium" },
+    { model: "Grok 4", effort: "Medium" },
     { model: "GPT-5", effort: "Medium" },
   ],
   fusionLights: [{ model: "Gemini 4 Flash", effort: "Low" }],
@@ -162,7 +162,7 @@ export const DEFAULT_RUNTIME_PREFS: RuntimePreferences = {
       systemPrompt: "Implement focused, idiomatic changes adhering strictly to project engineering guidelines.",
       tier: "L2",
       mode: "pool",
-      pinnedModel: "Claude 4.5",
+      pinnedModel: "GPT-5",
       effort: "High",
       builtin: true,
     },

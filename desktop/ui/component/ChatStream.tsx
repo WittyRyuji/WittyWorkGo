@@ -18,6 +18,7 @@ import {
   getEffortsForModel,
   getModelAvailability,
   getModelDisplayLabel,
+  isClaudeModelActiveInSession,
   modelMatchesKey,
   normalizeEffortKey,
   parseGoalCommand,
@@ -107,8 +108,8 @@ const SLASH_COMMANDS = [
 
 const MODEL_CATALOG: Array<{ id: string; provider: string }> = [
   { id: "Gemini 4", provider: "Gemini Developer / Vertex" },
-  { id: "Claude 4.5", provider: "Anthropic / BYOK" },
   { id: "GPT-5", provider: "ChatGPT Plan (OAuth)" },
+  { id: "Grok 4", provider: "xAI Grok Build (OAuth)" },
   { id: "Gemini 4 Flash", provider: "Gemini Developer · Fast" },
   { id: "DeepSeek R1", provider: "OpenAI-Compatible BYOK" },
 ];
@@ -947,7 +948,11 @@ export function ChatStream({
   })();
 
   const hasStatusCap = Boolean(composerStatusCap);
-  const hasTopCap = hasStatusCap || hasGoalCap || hasQueueCap;
+  const hasNoClaudeCap = useMemo(
+    () => isClaudeModelActiveInSession(session.model, providers, fusionConfig),
+    [session.model, providers, fusionConfig],
+  );
+  const hasTopCap = hasStatusCap || hasNoClaudeCap || hasGoalCap || hasQueueCap;
 
   const buildPayloadText = () => {
     const clean = draft.trim();
@@ -1524,9 +1529,11 @@ export function ChatStream({
         insertAgentMention={insertAgentMention}
         composerStatusCap={composerStatusCap}
         hasStatusCap={hasStatusCap}
+        hasNoClaudeCap={hasNoClaudeCap}
         hasGoalCap={hasGoalCap}
         hasQueueCap={hasQueueCap}
         hasTopCap={hasTopCap}
+        onOpenInEmbeddedBrowser={onOpenInEmbeddedBrowser}
         queuedList={queuedList}
         blockedPulseTick={blockedPulseTick}
         retryingProviders={retryingProviders}

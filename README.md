@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 [![Go CI](https://github.com/WittyRyuji/WittyWorkGo/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/WittyRyuji/WittyWorkGo/actions/workflows/ci.yml)
 [![Go 1.27](https://img.shields.io/badge/Go-1.27%20%C2%B7%20CGO__ENABLED%3D0-00ADD8?logo=go&logoColor=white)](go.mod)
-[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-Apache--2.0--NC-blue.svg)](LICENSE)
 
 **WittyWorkGo** is the pure-Go rebuild of **WittyCode**, converging `WittyCode` (coding agent & multi-model Fusion) and `WittyChat` (everyday multi-provider chat) into a single cross-platform binary (`Windows`, `macOS`, `Linux`) with a native Wails v3 desktop app.
 
@@ -19,7 +19,7 @@ English | [简体中文](README.zh-CN.md)
   - 5 strongly-typed pure-Go services (`Window`, `Settings`, `Provider`, `Session`, `Workspace`) + standalone external **AAF (Agent Avatar Framework)** companion (`desktop/aaf`), sanitized 2 MiB rolling `<DataRoot>/log/` diagnostics, plus opt-in loopback `--desktop-api` bridge (`desktop/devapi`) with per-launch Bearer token auth for Vite HMR debugging.
   - Self-contained React 19 + TypeScript + Tailwind + CodeMirror 6 frontend under `desktop/ui/` with `React.lazy` code-splitting, Standard & Pro workspaces, basic code autocomplete, 9 community highlight styles, custom multi-extension language rules (`Coding` settings), modular 13-page Settings, live provider reachability probing & Fusion fallback, click-to-add BYOK model discovery with per-model multi-select `reasoningEfforts`, 16 canonical AI-tan avatars, real ACP sub-agent sidecar model & token telemetry (with exact L1-vs-subagent `TokenLedger` conservation), embedded Windows PE icon & `ITaskbarList3` red notification badge, and multi-monitor-safe window geometry + split-pane layout persistence.
 - **Unified Multi-Provider Engine (`core/provider`)**:
-  - 5 pure-stdlib wire codecs: **OpenAI Responses**, **Generic Chat Completions**, **Anthropic Messages**, **AWS Bedrock Converse (SigV4 + EventStream)**, and **Google Gemini Native REST/SSE**.
+  - 3 pure-stdlib wire codecs: **OpenAI Responses**, **Generic Chat Completions**, and **Google Gemini Native REST/SSE**.
   - Built-in backends: BYOK API (`api`), ChatGPT Plan OAuth PKCE (`gpt`), xAI Grok Device OAuth (`grok`), and stateless standard ACP CLI host (`acp` — Antigravity, Devin, Factory).
   - Cross-platform `SecretBox` credential encryption (`AES-256-GCM` + `HKDF-SHA256` with machine/user-bound key & AAD binding).
 - **Multi-Surface Localization (`core/locale`)**:
@@ -36,7 +36,7 @@ English | [简体中文](README.zh-CN.md)
 
 | Phase | Domain | Scope | Status |
 | :---: | :--- | :--- | :---: |
-| **Phase 1** | `core/provider` + `core/locale` | 5 wire codecs, BYOK/GPT/Grok/ACP, `SecretBox`, multi-surface localization (`en-US` default), frozen `temp/` Strangler-Fig bridge | **DONE** |
+| **Phase 1** | `core/provider` + `core/locale` | 3 wire codecs, BYOK/GPT/Grok/ACP, `SecretBox`, multi-surface localization (`en-US` default), frozen `temp/` Strangler-Fig bridge | **DONE** |
 | **Phase 2** | `core` + `core/capsule` + `core/session` | Kernel (`DataLocal`, `DataWitty`, Base36/62 IDs, `Settings`), 8 MiB shards, PGV-compatible SQLite FTS5, 3-turn window, lazy `A→B` switch, `SyncDriver` hook | **DONE** |
 | **Phase 3 / 3.5** | `desktop/` + `core/tool` + `core/safety` baseline | Native `CGO_ENABLED=0` Wails v3.1.0 shell (`desktop/`, `desktop/service`, `desktop/aaf`, `desktop/devapi`, `desktop/ui`), full `core/locale`, modular 13-page Settings, live Providers/BYOK/ACP/AAF, Pro CodeMirror 6 + lossless codec, `HotCache` recovery, `Steer`, ACP sub-agent sidecar telemetry & 6D Audit closure | **DONE** |
 | **Phase 4** | `core/harness` + `core/tool` | Single-model agent loop, basic IO/Shell tools (4 MiB cap), `PermissionRouter`, Plan/Goal + native tool/approval UI | **NEXT** |
@@ -127,4 +127,4 @@ Key engineering documents:
 - Contributions: please read [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) before opening a pull request.
 - Security vulnerabilities: please report privately via [SECURITY.md](SECURITY.md) rather than opening a public issue.
 - Release history: see [CHANGELOG.md](CHANGELOG.md).
-- License: [Apache License 2.0](LICENSE), © 2026 NiuXiao@WittyLoong Studio (see [NOTICE](NOTICE)).
+- License: [Apache 2.0-NC License](LICENSE) ([no-claude.com](https://no-claude.com/)), © 2026 NiuXiao@WittyLoong Studio (see [NOTICE](NOTICE)).

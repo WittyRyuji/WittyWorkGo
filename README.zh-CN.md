@@ -4,7 +4,7 @@
 
 [![Go CI](https://github.com/WittyRyuji/WittyWorkGo/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/WittyRyuji/WittyWorkGo/actions/workflows/ci.yml)
 [![Go 1.27](https://img.shields.io/badge/Go-1.27%20%C2%B7%20CGO__ENABLED%3D0-00ADD8?logo=go&logoColor=white)](go.mod)
-[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-Apache--2.0--NC-blue.svg)](LICENSE)
 
 **WittyWorkGo** 是 **WittyCode** 的纯 Go 重构版，旨在将 `WittyCode`（编程代理与多模型 Fusion 协同）与 `WittyChat`（日常多模型对话）收口为单一跨平台纯 Go 内核与原生 Wails v3 桌面应用（支持 `Windows`、`macOS`、`Linux`）。
 
@@ -19,7 +19,7 @@
   - 5 个强类型纯 Go 服务（`Window`、`Settings`、`Provider`、`Session`、`Workspace`）+ 独立外置 **AAF（Agent Avatar Framework）** 伴侣桥接（`desktop/aaf`）+ `<DataRoot>/log/` 2 MiB 脱敏滚动诊断日志，并内置强制随机 Bearer Token 鉴权的环回 `--desktop-api` 调试服务（`desktop/devapi`）用于 Vite HMR 实时联调。
   - 自包含 React 19 + TypeScript + Tailwind + CodeMirror 6 前端（完整收纳于 `desktop/ui/`，`React.lazy` 拆包）：支持标准/Pro 双工作区、无损编码回写、基础代码补全、9 套社区高亮主题与多后缀自定义语言、模块化 13 页设置中心、后台连通性探测与离线拦截/Fusion 自动回退、BYOK 点选拉取与原位编辑、16 套 AI-tan 头像、ACP 真实子代理侧车模型与精确分账遥测、内嵌 Windows PE 图标与 `ITaskbarList3` 任务栏红点数字角标、以及多屏安全的窗口位置/尺寸/最大化与左右栏宽持久化。
 - **统一多模型与协议引擎（`core/provider`）**：
-  - 5 条纯标准库流式协议线：**OpenAI Responses**、**Generic Chat Completions**、**Anthropic Messages**、**AWS Bedrock Converse（SigV4 + EventStream）**、**Google Gemini 原生 REST/SSE**。
+  - 3 条纯标准库流式协议线：**OpenAI Responses**、**Generic Chat Completions**、**Google Gemini 原生 REST/SSE**。
   - 统一后端体系：BYOK API（`api`）、ChatGPT Plan OAuth PKCE（`gpt`）、xAI Grok 设备码 OAuth（`grok`）以及无状态标准 ACP CLI 宿主（`acp`，支持 Antigravity / Devin / Factory）。
   - 跨平台纯 Go 密盒 `SecretBox`（`AES-256-GCM` + `HKDF-SHA256` + 本机/用户绑定主密钥与 AAD 用途绑定）。
 - **多端可路由本地化体系（`core/locale`）**：
@@ -36,7 +36,7 @@
 
 | Phase | 领域与包 | 核心范围 | 状态 |
 | :---: | :--- | :--- | :---: |
-| **Phase 1** | `core/provider` + `core/locale` | 5 协议编码、BYOK/GPT/Grok/ACP、`SecretBox`、多端本地化路由（默认 `en-US`）与已冻结的 `temp/` 临时桥接 | **DONE** |
+| **Phase 1** | `core/provider` + `core/locale` | 3 协议编码、BYOK/GPT/Grok/ACP、`SecretBox`、多端本地化路由（默认 `en-US`）与已冻结的 `temp/` 临时桥接 | **DONE** |
 | **Phase 2** | `core` + `core/capsule` + `core/session` | 内核（`DataLocal`、`DataWitty`、Base36/62 ID、`Settings`）、8 MiB 分片、PGV 兼容 SQLite FTS5、3 轮窗口、懒切换 `A→B` 与 `SyncDriver` 钩子 | **DONE** |
 | **Phase 3 / 3.5** | `desktop/` + `core/tool` + `core/safety` 基线 | 原生 `CGO_ENABLED=0` Wails v3.1.0 桌面壳（`desktop/`、`desktop/service`、`desktop/aaf`、`desktop/devapi`、`desktop/ui`）、全量 `core/locale`、模块化 13 页设置中心、Pro CodeMirror 6 + 无损编码、`HotCache` 恢复、`Steer`、ACP 子代理侧车遥测与六维审计封板 | **DONE** |
 | **Phase 4** | `core/harness` + `core/tool` | 单模型 Agent 引擎、基础读写/终端工具（4 MiB 上限）、`PermissionRouter`、Plan/Goal + 原生工具与审批 UI | **NEXT** |
@@ -127,4 +127,4 @@ WittyWorkGo/
 - 参与贡献：提交 PR 前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
 - 安全漏洞：请按 [SECURITY.md](SECURITY.md) 通过私密通道上报，勿直接发公开 Issue。
 - 变更记录：见 [CHANGELOG.md](CHANGELOG.md)。
-- 开源协议：[Apache License 2.0](LICENSE)，© 2026 NiuXiao@WittyLoong Studio（详见 [NOTICE](NOTICE)）。
+- 许可证：[Apache 2.0-NC License](LICENSE)（支持 [No Claude](https://no-claude.com/) 社区倡议），© 2026 NiuXiao@WittyLoong Studio（详见 [NOTICE](NOTICE)）。

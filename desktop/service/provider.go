@@ -487,6 +487,9 @@ func (p *Provider) SaveByokProvider(_ context.Context, req SaveByokProviderReq) 
 	}
 
 	kind := protocolToRouteKind(req.APIProtocol)
+	if api.IsUnsupportedDirectEndpoint(kind, baseURL) {
+		return ProviderSummaryDTO{}, formatBoundaryError(p.router, locale.NewError(locale.SurfaceDesktop, "provider.unsupported.no_claude"))
+	}
 	var apiKeyField string
 	var sealedKey string
 
@@ -699,11 +702,18 @@ func (p *Provider) TestProvider(ctx context.Context, req TestProviderReq) (Conne
 	if p.api == nil {
 		return ConnectionTestDTO{}, formatBoundaryError(p.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.backend_not_configured", locale.NewArg("backend", "api")))
 	}
-	resolvedKey, err := p.resolveDraftKeyForProvider(req.ProviderID, protocolToRouteKind(req.APIProtocol), req.BaseURL, req.KeyMode, req.EnvVar, req.PlaintextKey)
+	kind := protocolToRouteKind(req.APIProtocol)
+	if api.IsUnsupportedDirectEndpoint(kind, req.BaseURL) {
+		return ConnectionTestDTO{
+			OK:      false,
+			Message: p.router.Text(locale.SurfaceDesktop, "provider.unsupported.no_claude"),
+		}, nil
+	}
+	resolvedKey, err := p.resolveDraftKeyForProvider(req.ProviderID, kind, req.BaseURL, req.KeyMode, req.EnvVar, req.PlaintextKey)
 	if err != nil {
 		return ConnectionTestDTO{OK: false, Message: err.Error()}, nil
 	}
-	dur, testErr := p.api.TestConnection(ctx, protocolToRouteKind(req.APIProtocol), req.BaseURL, resolvedKey, nil)
+	dur, testErr := p.api.TestConnection(ctx, kind, req.BaseURL, resolvedKey, nil)
 	if testErr != nil {
 		return ConnectionTestDTO{OK: false, Message: testErr.Error()}, nil
 	}
@@ -718,11 +728,15 @@ func (p *Provider) DiscoverModels(ctx context.Context, req DiscoverModelsReq) ([
 	if p.api == nil {
 		return nil, formatBoundaryError(p.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.backend_not_configured", locale.NewArg("backend", "api")))
 	}
-	resolvedKey, err := p.resolveDraftKeyForProvider(req.ProviderID, protocolToRouteKind(req.APIProtocol), req.BaseURL, req.KeyMode, req.EnvVar, req.PlaintextKey)
+	kind := protocolToRouteKind(req.APIProtocol)
+	if api.IsUnsupportedDirectEndpoint(kind, req.BaseURL) {
+		return nil, formatBoundaryError(p.router, locale.NewError(locale.SurfaceDesktop, "provider.unsupported.no_claude"))
+	}
+	resolvedKey, err := p.resolveDraftKeyForProvider(req.ProviderID, kind, req.BaseURL, req.KeyMode, req.EnvVar, req.PlaintextKey)
 	if err != nil {
 		return nil, err
 	}
-	found, err := p.api.Discover(ctx, protocolToRouteKind(req.APIProtocol), req.BaseURL, resolvedKey, nil)
+	found, err := p.api.Discover(ctx, kind, req.BaseURL, resolvedKey, nil)
 	if err != nil {
 		return nil, err
 	}
