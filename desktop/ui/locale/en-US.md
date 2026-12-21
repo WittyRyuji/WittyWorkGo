@@ -1,98 +1,10 @@
-# Desktop catalog · en-US (base language)
+# Desktop UI & Service catalog · en-US (base language)
 # One entry per line: key: "JSON string"; {name} is a named placeholder. Keep keys and placeholders unchanged when translating.
 
 # Metadata
 meta.language_name: "English (en-US)"
 
-# Bridge & RPC
-bridge.too_many_calls: "Too many background requests."
-
-# Interface settings
-settings.interface.title: "Interface"
-settings.interface.language.label: "Language"
-settings.interface.language.hint: "Display language for menus, labels, and system messages."
-settings.interface.theme.label: "Color Scheme"
-settings.interface.theme.hint: "Choose Light, Dark, or follow your operating system."
-settings.interface.theme.system: "System"
-settings.interface.theme.light: "Light"
-settings.interface.theme.dark: "Dark"
-settings.interface.font_family.label: "Interface Font"
-settings.interface.font_family.hint: "Font family used for general UI text and conversation body."
-settings.interface.mono_font.label: "Code Font"
-settings.interface.mono_font.hint: "Monospace font family used for code blocks and terminal output."
-settings.interface.font_size.label: "Font Size"
-settings.interface.font_size.hint: "Base text size for messages and interface controls."
-settings.interface.zoom.label: "Zoom"
-settings.interface.zoom.hint: "Overall interface magnification scale."
-settings.interface.font_default: "Default (Inter / System)"
-settings.interface.font_system_ui: "System UI"
-settings.interface.font_yahei: "Microsoft YaHei UI"
-settings.interface.font_serif: "Serif"
-settings.interface.mono_default: "Default (JetBrains Mono)"
-settings.interface.mono_cascadia: "Cascadia Mono / Consolas"
-settings.interface.mono_system: "System Monospace"
-settings.interface.reset: "Reset to Defaults"
-settings.interface.reset_done: "Interface settings restored to defaults."
-settings.interface.saved: "Interface settings saved ({language})."
-settings.interface.save_failed: "Failed to save interface settings: {detail}"
-settings.interface.invalid_payload: "Invalid interface settings parameters."
-settings.interface.preview.label: "Localization Engine (core/locale)"
-settings.interface.preview.hint: "Active surface: Desktop (index 1) · Language: {language} · Keys loaded: {count}"
-settings.interface.preview.sample: "Live sample: {sample}"
-
-# Provider configuration & validation
-provider.chatgpt.missing_client_id: "Missing clientId."
-provider.config.invalid_format: "Invalid configuration format."
-provider.config.missing_id: "Missing Provider ID."
-provider.antigravity.invalid_config: "Invalid Antigravity configuration parameters."
-provider.model.invalid_efforts_query: "Invalid model reasoning effort query parameters."
-provider.test.bedrock_save_first: "Save your Bedrock configuration first, then send a message to test (AWS credentials and region will be verified automatically)."
-provider.test.connected: "Connected · {ms} ms"
-provider.save.missing_base_url: "Please enter a Base URL."
-provider.save.missing_models: "Please add at least one model."
-provider.save.seal_key_failed: "Failed to encrypt API Key: {detail}"
-provider.save.missing_api_key: "Please enter an API Key first."
-provider.save.invalid_extra_args: "extraArgs must be a valid JSON object."
-provider.save.invalid_reasoning_args: "reasoningArgs must be a valid JSON object."
-provider.env.missing_name: "Please enter an environment variable name (e.g., GEMINI_API_KEY)."
-provider.env.not_set: "Environment variable {name} is not set."
-
-# Grok subscription
-provider.grok.subscription_name: "Grok Plan"
-provider.grok.auth_denied: "Grok sign-in was not authorized."
-provider.grok.device_auth_failed: "Unable to complete Grok device authorization (HTTP {status})."
-
-# Antigravity CLI (ACP) card
-antigravity.card.title: "Antigravity CLI (ACP)"
-antigravity.status.checking: "Checking…"
-antigravity.status.found: "Detected agy · Connected via standard ACP (agy acp)"
-antigravity.status.invalid_path: "Saved path unavailable · Clear to restore auto-detection or fix the path"
-antigravity.status.missing: "agy CLI not found · Other models remain unaffected"
-antigravity.action.recheck: "Recheck"
-antigravity.note.intro_before_cmd: "Uses the local Antigravity CLI via standard ACP ("
-antigravity.note.intro_after_cmd: "), with Go "
-antigravity.note.intro_after_pkg: " translating stream events statelessly. If not signed in, run "
-antigravity.note.intro_after_login: " in a terminal first; WittyWorkGo never reads or copies its tokens."
-antigravity.toggle.label: "Enable Antigravity in model menu"
-antigravity.toggle.hint: "Disabling only hides it and will not interrupt open sessions."
-antigravity.toggle.aria_label: "Enable Antigravity CLI"
-antigravity.path.placeholder: "Auto-detect agy (leave blank to auto-find, or paste full executable path)"
-antigravity.action.save_path: "Save Path"
-antigravity.meta.models: " · {count} models: {names}"
-antigravity.meta.list_separator: ", "
-antigravity.note.footer: "Antigravity sessions run via the external ACP CLI. If the standalone CLI is not installed yet, install it and click \"Recheck\" or enter its path."
-antigravity.notice.found_refreshed: "Antigravity CLI detected and model list refreshed."
-antigravity.notice.not_found: "agy CLI not detected. Please confirm installation or specify a path manually."
-antigravity.notice.check_failed: "Detection failed: {detail}"
-antigravity.notice.disabled: "Antigravity models disabled; open sessions are not interrupted."
-antigravity.notice.enabled_refreshing: "Antigravity CLI enabled; refreshing model menu."
-antigravity.notice.enabled_missing: "Enabled, but agy CLI has not been detected yet."
-antigravity.notice.path_saved_found: "Path saved and Antigravity CLI detected."
-antigravity.notice.path_saved_missing: "Path saved, but no executable was found at that location."
-antigravity.notice.auto_detect_restored: "Auto-detection restored."
-antigravity.notice.save_failed: "Save failed: {detail}"
-
-# Phase 3 Native ADE Shell & Navigation
+# Native ADE Shell & Navigation
 app.name: "WittyWorkGo"
 mode.standard: "Standard"
 mode.pro: "PRO"
@@ -232,7 +144,19 @@ telemetry.unit_tokens_per_sec: "TPS"
 telemetry.unit_seconds: "s"
 telemetry.streaming: "Streaming"
 
-# Phase 3 Service & Security Errors
+# Provider Configuration & Validation
+provider.config.invalid_format: "Invalid configuration format."
+provider.config.missing_id: "Missing Provider ID."
+provider.test.connected: "Connected · {ms} ms"
+provider.save.missing_base_url: "Please enter a Base URL."
+provider.save.missing_models: "Please add at least one model."
+provider.save.seal_key_failed: "Failed to encrypt API Key: {detail}"
+provider.save.missing_api_key: "Please enter an API Key first."
+provider.env.missing_name: "Please enter an environment variable name (e.g., GEMINI_API_KEY)."
+provider.env.not_set: "Environment variable {name} is not set."
+provider.unsupported.no_claude: "Native Anthropic and AWS Bedrock endpoints are unsupported under Apache 2.0-NC (no-claude.com)."
+
+# Desktop Service & Security Errors
 desktop.err.invalid_url: "Only http:// and https:// URLs can be opened externally."
 desktop.err.path_outside_project: "Access denied: path escapes the mounted project directory."
 desktop.err.project_not_found: "Project {id} was not found in the active workspace."
@@ -271,7 +195,6 @@ desktop.retry.plain: "Retry"
 desktop.err.encoding_unrepresentable: "Cannot save in {encoding}: text contains characters that cannot be represented without data loss. Switch to UTF-8 or another compatible encoding."
 desktop.err.unsupported_encoding: "Unsupported text encoding: {encoding}."
 desktop.err.ffmpeg_missing: "Browser could not decode this video and local ffmpeg was not found. Install ffmpeg from https://ffmpeg.org/download.html (or set its path in Settings -> External Programs), or convert the video to H.264 MP4."
-provider.unsupported.no_claude: "Native Anthropic and AWS Bedrock endpoints are unsupported under Apache 2.0-NC (no-claude.com)."
 
 # Chat Transcript Cards & Plan Header
 chat.no_claude.badge: "No Claude"

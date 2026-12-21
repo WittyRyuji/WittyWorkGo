@@ -17,7 +17,6 @@ import {
   type UpdateStatusDTO,
   type WorkspaceDTO,
 } from "../bridge/client";
-import { hydrateLocaleCatalog } from "../bridge/locale";
 import {
   getFirstReachableModel,
   hydrateInterfaceFromGo,
@@ -283,11 +282,6 @@ export function App() {
           return merged;
         });
       }
-      if (boot?.locale?.entries?.length) {
-        const lang = boot.locale.language === "zh-CN" ? "zh-CN" : "en-US";
-        hydrateLocaleCatalog(lang, boot.locale.entries);
-        setLocaleTick((n) => n + 1);
-      }
       setSettingsAlert(null);
     } catch (err) {
       reportSettingsError(err);
@@ -316,7 +310,6 @@ export function App() {
     }
     return null;
   });
-  const [, setLocaleTick] = useState<number>(0);
   const liveSessionIdsRef = useRef<Set<string>>(new Set());
   const projectIdByNameRef = useRef<Map<string, string>>(new Map());
   const projectNameByIdRef = useRef<Map<string, string>>(new Map());
@@ -488,15 +481,6 @@ export function App() {
     setSettings(next);
     if (liveBackend) {
       void desktopApi.settings.updateInterface(patch).catch(reportSettingsError);
-      if (patch.language && patch.language !== prev.language) {
-        void desktopApi.settings
-          .localeBundle(patch.language)
-          .then((bundle) => {
-            hydrateLocaleCatalog(patch.language!, bundle.entries ?? []);
-            setLocaleTick((n) => n + 1);
-          })
-          .catch(() => {});
-      }
     }
   };
 
@@ -747,7 +731,6 @@ export function App() {
     sessionOpenSeqRef,
     projectNameByIdRef,
     draftManualOverrideRef,
-    setLocaleTick,
     setAppVersion,
     setDataLocalDir,
     setSettings,

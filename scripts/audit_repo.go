@@ -54,6 +54,9 @@ var retiredPaths = []string{
 	"core/capsule/compact.go",
 	"core/capsule/recall.go",
 	"core/session/sse.go",
+	"core/locale/desktop",
+	"core/provider/wire/anthropic.go",
+	"core/provider/wire/bedrock.go",
 }
 
 // forbiddenTokens lists legacy asset paths and backward-compatibility shims forbidden across desktop/.
@@ -153,9 +156,9 @@ var tsWittyKindRe = regexp.MustCompile(`^\s*([A-Z0-9_]+)\s*:\s*(\d+)\s*,?`)
 // goWittyKindRe 从 core/core.go 提取标准 WittyKind 数值常量。
 var goWittyKindRe = regexp.MustCompile(`^\s*Kind([A-Za-z0-9]+)\s+WittyKind\s*=\s*(\d+)`)
 
-// tsLocaleKeyRe extracts quoted locale keys from desktop/ui/bridge/locale.ts CATALOGS["en-US"].
-// tsLocaleKeyRe 从 desktop/ui/bridge/locale.ts 中提取英文基准字典的键名用于对齐校验。
-var tsLocaleKeyRe = regexp.MustCompile(`^\s*"([a-z0-9_.-]+)"\s*:`)
+// tsLocaleCallRe matches literal `t(<langExpr>, "dot.key"` calls across desktop/ui TypeScript/TSX sources.
+// tsLocaleCallRe 匹配前端 desktop/ui TS/TSX 源码中的 `t(<langExpr>, "dot.key"` 字面量取词调用，确保零漏键。
+var tsLocaleCallRe = regexp.MustCompile(`\bt\(\s*[^,)]+\s*,\s*"([a-z][a-z0-9_.-]*)"`)
 
 //endregion -----------------------------------------------------------------
 // region Main Entry --------------------------------------------------------
@@ -574,41 +577,70 @@ func auditForbiddenTokens() []string {
 //endregion -----------------------------------------------------------------
 // region Locale Catalog Parity Check ---------------------------------------
 
-// auditLocaleParity verifies 100% key symmetry across core/locale/desktop/{en-US,zh-CN}.md and desktop/ui/bridge/locale.ts.
-// auditLocaleParity 校验核心桌面语言包（en-US/zh-CN）键名 100% 对称，且完整覆盖前端 bridge/locale.ts 的全部键。
+// auditLocaleParity verifies 100% key symmetry across desktop/ui/locale/{en-US,zh-CN}.md, direct ?raw loading in bridge/locale.ts, and zero missing t(lang, "key") calls across TSX.
+// auditLocaleParity 校验前端词表真源 desktop/ui/locale/{en-US,zh-CN}.md 100% 键名对称、bridge/locale.ts 直接 ?raw 加载无双写，以及全量 TS/TSX 的 t() 调用零漏键。
 func auditLocaleParity() []string {
 	var issues []string
-	enKeys, err := parseMarkdownLocaleKeys("core/locale/desktop/en-US.md")
+	enKeys, err := parseMarkdownLocaleKeys("desktop/ui/locale/en-US.md")
 	if err != nil {
-		return []string{fmt.Sprintf("parse en-US.md: %v", err)}
+		return []string{fmt.Sprintf("parse desktop/ui/locale/en-US.md: %v", err)}
 	}
-	zhKeys, err := parseMarkdownLocaleKeys("core/locale/desktop/zh-CN.md")
+	zhKeys, err := parseMarkdownLocaleKeys("desktop/ui/locale/zh-CN.md")
 	if err != nil {
-		return []string{fmt.Sprintf("parse zh-CN.md: %v", err)}
-	}
-	tsKeys, err := parseTSLocaleKeys("desktop/ui/bridge/locale.ts")
-	if err != nil {
-		return []string{fmt.Sprintf("parse desktop/ui/bridge/locale.ts: %v", err)}
+		return []string{fmt.Sprintf("parse desktop/ui/locale/zh-CN.md: %v", err)}
 	}
 
 	for _, k := range sortedDiff(enKeys, zhKeys) {
-		issues = append(issues, fmt.Sprintf("locale key %q present in en-US.md but missing from zh-CN.md", k))
+		issues = append(issues, fmt.Sprintf("locale key %q present in desktop/ui/locale/en-US.md but missing from zh-CN.md", k))
 	}
 	for _, k := range sortedDiff(zhKeys, enKeys) {
-		issues = append(issues, fmt.Sprintf("locale key %q present in zh-CN.md but missing from en-US.md", k))
+		issues = append(issues, fmt.Sprintf("locale key %q present in desktop/ui/locale/zh-CN.md but missing from en-US.md", k))
 	}
-	for _, k := range sortedDiff(tsKeys, enKeys) {
-		issues = append(issues, fmt.Sprintf("frontend locale key %q missing from core/locale/desktop/en-US.md", k))
+
+	rawLoader, rErr := os.ReadFile("desktop/ui/bridge/locale.ts")
+	if rErr != nil {
+		return append(issues, fmt.Sprintf("read desktop/ui/bridge/locale.ts: %v", rErr))
 	}
+	loaderSrc := string(rawLoader)
+	if !strings.Contains(loaderSrc, `../locale/en-US.md?raw`) || !strings.Contains(loaderSrc, `../locale/zh-CN.md?raw`) {
+		issues = append(issues, "desktop/ui/bridge/locale.ts must import ../locale/{en-US,zh-CN}.md?raw directly without hardcoded catalog duplication")
+	}
+
+	_ = filepath.WalkDir("desktop/ui", func(path string, d os.DirEntry, wErr error) error {
+		if wErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			base := d.Name()
+			if base == "node_modules" || base == "dist" || base == "asset" || base == "locale" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		norm := filepath.ToSlash(path)
+		if !strings.HasSuffix(norm, ".ts") && !strings.HasSuffix(norm, ".tsx") {
+			return nil
+		}
+		raw, fErr := os.ReadFile(path)
+		if fErr != nil {
+			return nil
+		}
+		for _, m := range tsLocaleCallRe.FindAllStringSubmatch(string(raw), -1) {
+			if len(m) == 2 && !enKeys[m[1]] {
+				issues = append(issues, fmt.Sprintf("frontend t() key %q in %s missing from desktop/ui/locale/en-US.md", m[1], norm))
+			}
+		}
+		return nil
+	})
 	return issues
 }
 
 // auditLocaleNewErrors walks every production Go file's AST and verifies that every literal locale.NewError(surface, "key", ...) key exists in both en-US.md and zh-CN.md for that surface.
-// auditLocaleNewErrors 遍历全仓生产 Go 代码 AST，强校验每一处 locale.NewError(surface, "key", ...) 字面量键均存在于对应表面（cli/desktop）的 en-US.md 与 zh-CN.md 词表中。
+// auditLocaleNewErrors 遍历全仓生产 Go 代码 AST，强校验每一处 locale.NewError(surface, "key", ...) 字面量键均存在于对应输出端（core/locale/cli 或 desktop/ui/locale）的词表中。
 func auditLocaleNewErrors() []string {
 	surfaceDirs := map[string]string{
 		"SurfaceCLI":     "core/locale/cli",
-		"SurfaceDesktop": "core/locale/desktop",
+		"SurfaceDesktop": "desktop/ui/locale",
 	}
 	catalogs := make(map[string]struct {
 		en map[string]bool
@@ -715,36 +747,6 @@ func parseMarkdownLocaleKeys(path string) (map[string]bool, error) {
 		k, _, ok := strings.Cut(line, ":")
 		if ok && strings.TrimSpace(k) != "" {
 			keys[strings.TrimSpace(k)] = true
-		}
-	}
-	return keys, sc.Err()
-}
-
-// parseTSLocaleKeys extracts en-US key names from desktop/ui/bridge/locale.ts for parity verification.
-// parseTSLocaleKeys 从前端 desktop/ui/bridge/locale.ts 提取 en-US 块键名用于对齐比对。
-func parseTSLocaleKeys(path string) (map[string]bool, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-
-	keys := make(map[string]bool)
-	inEN := false
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := sc.Text()
-		if strings.Contains(line, `"en-US": {`) {
-			inEN = true
-			continue
-		}
-		if inEN && strings.Contains(line, `"zh-CN": {`) {
-			break
-		}
-		if inEN {
-			if m := tsLocaleKeyRe.FindStringSubmatch(line); len(m) == 2 {
-				keys[m[1]] = true
-			}
 		}
 	}
 	return keys, sc.Err()

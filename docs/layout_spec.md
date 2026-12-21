@@ -161,7 +161,7 @@ WittyWorkGo/
 │   ├── data_witty.go                   # [Phase 2 — DONE] DataWitty envelope, NewDataWitty, DataWittyValidate, DataSequence, NewDataSequence
 │   ├── id_codec.go                     # [Phase 2 — DONE] SessionID / ProjectID / WorkspaceID / MemoryID / UserID + New*ID / *IDParse / *IDValidate + Day*
 │   ├── settings.go                     # [Phase 2/3 — DONE] Strongly-typed settings.json, Load/SaveSettingsSection, workspace.json & project meta.json IO
-│   ├── locale/                         # [Phase 1 — DONE] Layer 0 multi-surface localization router (locale.go, router.go, cli/*.md, desktop/*.md; default en-US)
+│   ├── locale/                         # [Phase 1/3.5 — DONE] Layer 0 localization engine (locale.go, router.go w/ MountSurfaceFS, cli/*.md; zero desktop UI files in core/)
 │   ├── provider/                       # [Phase 1/3.5 — DONE] Switcher, ModelData, SecretBox, Discovery, message.go, proxy_*.go (stdlib only; safety hooks injected at Layer 4)
 │   │   ├── wire/                       # 3 streaming codecs + shared SSE frame reader (responses, chat, gemini, sse)
 │   │   ├── api/                        # BYOK API backend & encrypted key store
@@ -181,7 +181,7 @@ WittyWorkGo/
 │   └── cloud/                          # [Phase 8 — Planned] Layer 1 cloud client driven by session runtime SyncDriver (cloud.go, auth.go, drive.go, meta.go, pgv.go, qos.go)
 ├── desktop/                            # [Phase 3–8] Wails v3 desktop host + UX-Reborn (P3 native base -> P4–P8 vertical UI per domain)
 │   ├── desktop.go                      # Go desktop shell assembly, AssetHandler, lifecycle Close() (incl. SecretBox zeroing)
-│   ├── assets.go                       # Safe /wallpaper/*, /avatar/* & custom-aafPath /aaf-pack/*/avatar streaming + embedded SPA fallback
+│   ├── assets.go                       # Safe /wallpaper/*, /avatar/* & /aaf-pack/*/avatar streaming, //go:embed ui/locale/*.md NewLocaleRouter + embedded SPA fallback
 │   ├── logger.go                       # [Phase 3.5 — DONE] Sanitized 2 MiB rolling file logger under <DataRoot>/log/{info,error}.YYYYMMDD.XXXX.log
 │   ├── launch_windows.go               # Sole file importing Wails v3.1.0 & //go:embed all:ui/dist
 │   ├── win32_windows.go                # Pure-Go Win32 frameless resize, taskbar badge & window geometry helpers
@@ -193,8 +193,9 @@ WittyWorkGo/
 │   ├── service/                        # package service — 5 pure-Go strongly-typed desktop services
 │   └── ui/                             # Self-contained React 19 + TS + Vite frontend root
 │       ├── asset/{icon,image,sound}/   # Categorized static media (zero uncategorized files or dead media)
-│       ├── bridge/                     # Dual-transport Go <-> Frontend bridge & locale mirror
+│       ├── bridge/                     # Dual-transport Go <-> Frontend bridge & ?raw locale parser
 │       ├── component/                  # Locked ADE UI components, modular settings/* tabs (P3.5 DONE) & tokens.css
+│       ├── locale/                     # Canonical Desktop UI & service Markdown catalogs (en-US.md, zh-CN.md)
 │       └── src/                        # React application root (App.tsx, main.tsx)
 ├── scripts/                            # Automated verification & auto-clean build scripts (verify_gates.ps1, build_desktop.ps1, audit_repo.go)
 ├── temp/                               # [Phase 1–7 TEMPORARY, frozen after Phase 1] Electron/Python Strangler-Fig fallback (DELETE ENTIRELY at end of Phase 7)

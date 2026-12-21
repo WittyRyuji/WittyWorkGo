@@ -14,6 +14,8 @@
 package desktop
 
 import (
+	"embed"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"os"
@@ -22,8 +24,33 @@ import (
 	"strings"
 
 	"wittycode/core"
+	"wittycode/core/locale"
 	"wittycode/desktop/aaf"
 )
+
+// region Embedded Frontend Locale Catalogs ---------------------------------
+
+// embeddedLocaleFS embeds the canonical Desktop frontend Markdown catalogs from desktop/ui/locale/*.md.
+// embeddedLocaleFS 在编译期从前端目录 desktop/ui/locale/*.md 内嵌桌面端多语言词表唯一真源。
+//
+//go:embed ui/locale/*.md
+var embeddedLocaleFS embed.FS
+
+// NewLocaleRouter builds a locale.Router with SurfaceDesktop mounted directly from desktop/ui/locale/*.md.
+// NewLocaleRouter 构造本地化路由器，并将 SurfaceDesktop 直接挂载到前端目录 desktop/ui/locale/*.md 的词表真源。
+func NewLocaleRouter(defaultLang string) (*locale.Router, error) {
+	router, err := locale.NewRouter(defaultLang)
+	if err != nil {
+		return nil, err
+	}
+	if err := router.MountSurfaceFS(locale.SurfaceDesktop, embeddedLocaleFS, "ui/locale"); err != nil {
+		return nil, fmt.Errorf("mount desktop/ui/locale catalogs: %w", err)
+	}
+	router.SetLanguage(defaultLang)
+	return router, nil
+}
+
+//endregion -----------------------------------------------------------------
 
 // region Constants ---------------------------------------------------------
 

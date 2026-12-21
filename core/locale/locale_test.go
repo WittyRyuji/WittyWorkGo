@@ -305,4 +305,33 @@ func TestRouterFromFSParityAndExtensibility(t *testing.T) {
 	}
 }
 
+// TestMountSurfaceFS verifies replacing a surface slot dynamically from an external frontend catalog FS.
+// TestMountSurfaceFS 验证通过外部前端文件系统（如 desktop/ui/locale）动态挂载并覆盖指定输出端词表及错配拦截。
+func TestMountSurfaceFS(t *testing.T) {
+	r := MustNewRouter("zh-CN")
+
+	badFS := fstest.MapFS{
+		"ui/locale/en-US.md": {Data: []byte("app.name: \"WittyWorkGo\"\nchat.send: \"Send\"")},
+		"ui/locale/zh-CN.md": {Data: []byte("app.name: \"WittyWorkGo\"")},
+	}
+	if err := r.MountSurfaceFS(SurfaceDesktop, badFS, "ui/locale"); !errors.Is(err, ErrCatalogMismatch) {
+		t.Fatalf("MountSurfaceFS mismatch err = %v, want ErrCatalogMismatch", err)
+	}
+
+	goodFS := fstest.MapFS{
+		"ui/locale/en-US.md": {Data: []byte("app.name: \"WittyWorkGo\"\nchat.send: \"Send {n}\"")},
+		"ui/locale/zh-CN.md": {Data: []byte("app.name: \"WittyWorkGo\"\nchat.send: \"发送 {n}\"")},
+	}
+	if err := r.MountSurfaceFS(SurfaceDesktop, goodFS, "ui/locale"); err != nil {
+		t.Fatalf("MountSurfaceFS valid err: %v", err)
+	}
+	if got := r.Text(SurfaceDesktop, "chat.send", NewIntArg("n", 3)); got != "发送 3" {
+		t.Fatalf("mounted zh-CN lookup = %q, want 发送 3", got)
+	}
+	// Legacy temp fallback key must no longer be present once external desktop surface is mounted.
+	if got := r.Text(SurfaceDesktop, "antigravity.card.title"); got != "antigravity.card.title" {
+		t.Fatalf("expected legacy seed replaced after MountSurfaceFS, got %q", got)
+	}
+}
+
 //endregion -----------------------------------------------------------------

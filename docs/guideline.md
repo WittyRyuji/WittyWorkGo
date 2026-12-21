@@ -47,11 +47,11 @@ Full rules live in `docs/go_style_guide.md` and `docs/layout_spec.md`:
 
 ---
 
-## 5. Localization (`core/locale`)
+## 5. Localization (`core/locale` Engine + Surface-Owned Catalogs)
 
-- **No Hardcoded User-Facing Copy**: All user-facing UI labels, status messages, CLI output, and user-facing error texts must go through `core/locale` (`Router` + `Surface` index enum: `SurfaceCLI = 0`, `SurfaceDesktop = 1`, extensible for future frontends) using Markdown catalog keys (`core/locale/<surface>/<lang>.md`), never hardcoded natural-language literals.
+- **No Hardcoded User-Facing Copy**: All user-facing UI labels, status messages, CLI output, and user-facing error texts must go through `core/locale` (`Router` + `Surface` index enum: `SurfaceCLI = 0`, `SurfaceDesktop = 1`, extensible for future frontends) using Markdown catalog keys (`core/locale/cli/<lang>.md` for CLI; `desktop/ui/locale/<lang>.md` as the single source of truth for Desktop, bundled statically by Vite `?raw` in `desktop/ui/bridge/locale.ts` and mounted by Go `desktop.NewLocaleRouter` via `Router.MountSurfaceFS`), never hardcoded natural-language literals or duplicated frontend/backend tables.
 - **Language-Neutral Internals vs. Localized Boundaries**: Low-level packages (`core/provider`, storage/transport internals) remain language-neutral and return structured or sentinel errors for stable English diagnostics in logs; boundary layers return `*locale.Error` or format output via `Router.Text(surface, key, args...)` / `Router.FormatError(err)`.
-- **Catalog Parity & Literal Key AST Gate**: Within each surface directory, every `<lang>.md` catalog must match `en-US.md` in exact key set and `{arg}` placeholder set (`core/locale/locale_test.go`), and every literal `locale.NewError(surface, "key", ...)` call is verified by `scripts/audit_repo.go` against the surface catalogs.
+- **Catalog Parity & Literal Key AST Gate**: Within each surface directory (`core/locale/cli` and `desktop/ui/locale`), every `<lang>.md` catalog must match `en-US.md` in exact key set and `{arg}` placeholder set (`core/locale/locale_test.go`), and every literal `locale.NewError(surface, "key", ...)` call in Go plus every literal `t(lang, "key")` call in TSX is verified by `scripts/audit_repo.go`.
 
 ---
 
