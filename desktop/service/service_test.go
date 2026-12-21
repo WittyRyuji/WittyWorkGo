@@ -237,6 +237,20 @@ func (n *stubCompanionNotifier) EmitSessionState(_ context.Context, _, state, _,
 	n.mu.Unlock()
 }
 
+// newTestDesktopRouter builds a locale.Router mounted to desktop/ui/locale/*.md for desktop/service unit tests.
+// newTestDesktopRouter 构造挂载了前端 desktop/ui/locale/*.md 真源的本地化路由器供 desktop/service 单测使用。
+func newTestDesktopRouter(t *testing.T) *locale.Router {
+	t.Helper()
+	router, err := locale.NewRouter(locale.BaseLanguage)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	if err := router.MountSurfaceFS(locale.SurfaceDesktop, os.DirFS(".."), "ui/locale"); err != nil {
+		t.Fatalf("MountSurfaceFS(../ui/locale): %v", err)
+	}
+	return router
+}
+
 // newTestBundle builds an isolated service.Bundle rooted inside t.TempDir().
 // newTestBundle 在 t.TempDir() 中构造完全隔离的 5 服务测试组合。
 func newTestBundle(t *testing.T) (*Bundle, *core.DataLocal, *memEventSink, *stubWindowDelegate, *stubCompanionNotifier) {
@@ -248,10 +262,7 @@ func newTestBundle(t *testing.T) (*Bundle, *core.DataLocal, *memEventSink, *stub
 	if err := dl.EnsureBaseDirs(); err != nil {
 		t.Fatalf("EnsureBaseDirs: %v", err)
 	}
-	router, err := locale.NewRouter(locale.BaseLanguage)
-	if err != nil {
-		t.Fatalf("NewRouter: %v", err)
-	}
+	router := newTestDesktopRouter(t)
 	box, err := provider.NewSecretBox(dl.AuthDir())
 	if err != nil {
 		t.Fatalf("NewSecretBox: %v", err)
@@ -1596,10 +1607,7 @@ func TestProviderLiveProbeDegradesAndRecovers(t *testing.T) {
 	if err := dl.EnsureBaseDirs(); err != nil {
 		t.Fatalf("EnsureBaseDirs: %v", err)
 	}
-	router, err := locale.NewRouter(locale.BaseLanguage)
-	if err != nil {
-		t.Fatalf("NewRouter: %v", err)
-	}
+	router := newTestDesktopRouter(t)
 	sink := &memEventSink{}
 	httpCli := provider.NewHTTPClient(provider.HTTPConfig{IdleTimeout: 5 * time.Second})
 	box, err := provider.NewSecretBox(dl.AuthDir())

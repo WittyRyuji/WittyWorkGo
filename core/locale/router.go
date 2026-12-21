@@ -7,8 +7,8 @@
 	Author	: Ryuji
 	GitHub	: ryuji@wittyloong.com
 	Version	: 0.0.1 alpha
-	Update	: 2026/12/14 - 09:30
-	Note	: Embeds core/locale/<surface>/*.md catalogs, validates parity against en-US.md, and dispatches lookups by Surface index.
+	Update	: 2026/12/21 - 22:45
+	Note	: Embeds CLI catalogs (cli/*.md), supports external surface mounting (desktop/ui/locale/*.md via MountSurfaceFS), and dispatches lookups by Surface index.
 */
 
 package locale
@@ -29,10 +29,10 @@ import (
 
 // region Embedded Catalogs & Patterns --------------------------------------
 
-// embeddedCatalogs embeds all built-in Markdown catalogs for every registered surface.
-// embeddedCatalogs 在编译期通过标准库 embed 内嵌所有已注册输出端的 Markdown 词表文件。
+// embeddedCatalogs embeds the built-in CLI Markdown catalogs; Desktop catalogs live in desktop/ui/locale/*.md and mount via MountSurfaceFS.
+// embeddedCatalogs 在编译期仅内嵌 CLI 端 Markdown 词表；桌面端词表归属前端 desktop/ui/locale/*.md 并通过 MountSurfaceFS 挂载。
 //
-//go:embed cli/*.md desktop/*.md
+//go:embed cli/*.md
 var embeddedCatalogs embed.FS
 
 var (
@@ -66,10 +66,22 @@ type Router struct {
 //endregion -----------------------------------------------------------------
 // region Constructors ------------------------------------------------------
 
-// NewRouter loads and validates all embedded surface catalogs and initializes the active language.
-// NewRouter 加载并严格校验全部内嵌输出端词表，同时按回退规则初始化当前激活语言。
+// NewRouter loads embedded CLI catalogs (plus minimal frozen Phase 1 temp seed until MountSurfaceFS mounts desktop/ui/locale) and sets the active language.
+// NewRouter 加载内嵌 CLI 词表（以及供冻结 package temp 兜底的最小桩，桌面端通过 MountSurfaceFS 挂载前端词表覆盖）并初始化激活语言。
 func NewRouter(defaultLang string) (*Router, error) {
-	return NewRouterFromFS(embeddedCatalogs, defaultLang)
+	cliCat, err := loadSurfaceCatalogs(embeddedCatalogs, "cli")
+	if err != nil {
+		return nil, fmt.Errorf("surface cli: %w", err)
+	}
+	deskCat, err := loadLegacyTempDesktopCatalogs()
+	if err != nil {
+		return nil, fmt.Errorf("surface desktop seed: %w", err)
+	}
+	r := &Router{language: BaseLanguage}
+	r.surfaces[SurfaceCLI] = cliCat
+	r.surfaces[SurfaceDesktop] = deskCat
+	r.SetLanguage(defaultLang)
+	return r, nil
 }
 
 // NewRouterFromFS loads and validates surface catalogs from an arbitrary fs.FS for isolated testing or extensions.
@@ -233,6 +245,26 @@ func validateCatalogParity(lang string, base, table map[string]string) error {
 //endregion -----------------------------------------------------------------
 // region Routing & Lookup Methods ------------------------------------------
 
+// MountSurfaceFS loads, validates, and atomically mounts all <lang>.md catalogs from dir inside fsys onto surface.
+// MountSurfaceFS 从指定文件系统 fsys 的 dir 目录加载并校验全部 <lang>.md 词表，原子挂载覆盖指定输出端槽位（如桌面端挂载 desktop/ui/locale）。
+func (r *Router) MountSurfaceFS(surface Surface, fsys fs.FS, dir string) error {
+	if err := SurfaceValidate(surface); err != nil {
+		return err
+	}
+	if fsys == nil {
+		return fmt.Errorf("%w: catalog filesystem is nil", ErrInvalidCatalog)
+	}
+	sc, err := loadSurfaceCatalogs(fsys, dir)
+	if err != nil {
+		return fmt.Errorf("surface %s: %w", surface, err)
+	}
+	r.mu.Lock()
+	r.surfaces[surface] = sc
+	r.language = r.resolveAcrossSurfacesLocked(r.language)
+	r.mu.Unlock()
+	return nil
+}
+
 // Language returns the Router's active language tag.
 // Language 返回 Router 当前生效的语言标签。
 func (r *Router) Language() string {
@@ -245,8 +277,8 @@ func (r *Router) Language() string {
 // SetLanguage updates the Router's active language via exact, family, or base fallback resolution.
 // SetLanguage 按精确匹配、语系匹配与基表兜底规则更新 Router 当前激活语言并返回最终生效标签。
 func (r *Router) SetLanguage(wanted string) string {
-	resolved := r.resolveAcrossSurfaces(wanted)
 	r.mu.Lock()
+	resolved := r.resolveAcrossSurfacesLocked(wanted)
 	r.language = resolved
 	r.mu.Unlock()
 	return resolved
@@ -258,7 +290,10 @@ func (r *Router) ResolveLanguage(surface Surface, wanted string) string {
 	if err := SurfaceValidate(surface); err != nil {
 		return BaseLanguage
 	}
-	return resolveFromList(r.surfaces[surface].languages, wanted)
+	r.mu.RLock()
+	langs := r.surfaces[surface].languages
+	r.mu.RUnlock()
+	return resolveFromList(langs, wanted)
 }
 
 // Languages returns a sorted copy of available language tags for surface.
@@ -267,9 +302,11 @@ func (r *Router) Languages(surface Surface) []string {
 	if err := SurfaceValidate(surface); err != nil {
 		return nil
 	}
+	r.mu.RLock()
 	langs := r.surfaces[surface].languages
 	out := make([]string, len(langs))
 	copy(out, langs)
+	r.mu.RUnlock()
 	return out
 }
 
@@ -291,6 +328,7 @@ func (r *Router) TextIn(surface Surface, lang, key string, args ...Arg) string {
 	if err := SurfaceValidate(surface); err != nil {
 		return key
 	}
+	r.mu.RLock()
 	sc := r.surfaces[surface]
 	resolved := resolveFromList(sc.languages, lang)
 
@@ -298,6 +336,7 @@ func (r *Router) TextIn(surface Surface, lang, key string, args ...Arg) string {
 	if !ok {
 		template, ok = sc.tables[BaseLanguage][key]
 	}
+	r.mu.RUnlock()
 	if !ok {
 		return key
 	}
@@ -352,11 +391,13 @@ func (r *Router) Catalog(surface Surface, lang string) map[string]string {
 	if err := SurfaceValidate(surface); err != nil {
 		return map[string]string{}
 	}
+	r.mu.RLock()
 	sc := r.surfaces[surface]
 	resolved := resolveFromList(sc.languages, lang)
 	src := sc.tables[resolved]
 	out := make(map[string]string, len(src))
 	maps.Copy(out, src)
+	r.mu.RUnlock()
 	return out
 }
 
@@ -366,9 +407,9 @@ func (r *Router) CatalogJSON(surface Surface, lang string) ([]byte, error) {
 	return json.Marshal(r.Catalog(surface, lang))
 }
 
-// resolveAcrossSurfaces resolves a requested language tag against available catalogs (preferring Desktop, then CLI).
-// resolveAcrossSurfaces 在已加载词表中解析全局默认语言（优先桌面端语言集，再兜底 CLI 语言集）。
-func (r *Router) resolveAcrossSurfaces(wanted string) string {
+// resolveAcrossSurfacesLocked resolves a requested language tag against available catalogs (caller must hold r.mu).
+// resolveAcrossSurfacesLocked 在持锁状态下根据已加载词表解析全局默认语言（优先桌面端语言集，再兜底 CLI 语言集）。
+func (r *Router) resolveAcrossSurfacesLocked(wanted string) string {
 	if strings.TrimSpace(wanted) == "" {
 		return BaseLanguage
 	}

@@ -1,98 +1,10 @@
-# Desktop 词表 · zh-CN
+# Desktop UI & Service 词表 · zh-CN
 # 一行一条 key: "JSON 字符串"；{name} 是命名参数。翻译时保留键名与参数，只改文案。
 
 # 元信息
 meta.language_name: "简体中文 (zh-CN)"
 
-# 桥接与 RPC
-bridge.too_many_calls: "后台请求过多。"
-
-# 界面设置
-settings.interface.title: "界面"
-settings.interface.language.label: "语言"
-settings.interface.language.hint: "控制菜单、界面文案与系统提示的显示语言。"
-settings.interface.theme.label: "明暗配色"
-settings.interface.theme.hint: "选择浅色、深色或跟随操作系统自动切换。"
-settings.interface.theme.system: "跟随系统"
-settings.interface.theme.light: "浅色"
-settings.interface.theme.dark: "深色"
-settings.interface.font_family.label: "界面字体"
-settings.interface.font_family.hint: "用于常规界面文本与对话正文的字体族。"
-settings.interface.mono_font.label: "代码字体"
-settings.interface.mono_font.hint: "用于代码块与终端输出的等宽字体族。"
-settings.interface.font_size.label: "字号"
-settings.interface.font_size.hint: "调整对话正文与界面控件的基础字号。"
-settings.interface.zoom.label: "界面缩放"
-settings.interface.zoom.hint: "控制整体界面的放大与缩小比例。"
-settings.interface.font_default: "默认（Inter / 系统字体）"
-settings.interface.font_system_ui: "系统默认无衬线"
-settings.interface.font_yahei: "微软雅黑"
-settings.interface.font_serif: "衬线字体"
-settings.interface.mono_default: "默认（JetBrains Mono）"
-settings.interface.mono_cascadia: "Cascadia Mono / Consolas"
-settings.interface.mono_system: "系统等宽字体"
-settings.interface.reset: "恢复默认"
-settings.interface.reset_done: "已恢复默认界面设置。"
-settings.interface.saved: "界面设置已保存（{language}）。"
-settings.interface.save_failed: "保存界面设置失败：{detail}"
-settings.interface.invalid_payload: "界面设置参数格式无效。"
-settings.interface.preview.label: "多语言引擎实时验证（core/locale）"
-settings.interface.preview.hint: "当前输出端：Desktop（索引 1）· 激活语言：{language} · 已加载词条：{count} 条"
-settings.interface.preview.sample: "实时翻译示例：{sample}"
-
-# Provider 配置与校验
-provider.chatgpt.missing_client_id: "缺少 clientId。"
-provider.config.invalid_format: "配置格式不正确。"
-provider.config.missing_id: "缺少 Provider ID。"
-provider.antigravity.invalid_config: "Antigravity 配置参数格式无效。"
-provider.model.invalid_efforts_query: "模型思考档位查询参数无效。"
-provider.test.bedrock_save_first: "Bedrock 请先保存后直接发送一条消息测试（会自动验证 AWS 凭据与区域）。"
-provider.test.connected: "连接成功 · {ms} ms"
-provider.save.missing_base_url: "请填写 Base URL。"
-provider.save.missing_models: "至少添加一个模型。"
-provider.save.seal_key_failed: "加密 API Key 失败：{detail}"
-provider.save.missing_api_key: "请先输入 API Key。"
-provider.save.invalid_extra_args: "extraArgs 必须是合法 JSON 对象。"
-provider.save.invalid_reasoning_args: "reasoningArgs 必须是合法 JSON 对象。"
-provider.env.missing_name: "请填写环境变量名（如 GEMINI_API_KEY）。"
-provider.env.not_set: "环境变量 {name} 没有设置。"
-
-# Grok 订阅
-provider.grok.subscription_name: "Grok 订阅"
-provider.grok.auth_denied: "Grok 登录未授权。"
-provider.grok.device_auth_failed: "无法完成 Grok 设备授权（HTTP {status}）。"
-
-# Antigravity CLI（ACP）卡片
-antigravity.card.title: "Antigravity CLI（ACP）"
-antigravity.status.checking: "正在检测…"
-antigravity.status.found: "已检测到 agy · 通过标准 ACP（agy acp）连接"
-antigravity.status.invalid_path: "已保存的路径不可用 · 请清空恢复自动检测或修正路径"
-antigravity.status.missing: "没有找到 agy 命令行 · 不影响其他模型使用"
-antigravity.action.recheck: "重新检测"
-antigravity.note.intro_before_cmd: "使用本机 Antigravity CLI，通过标准 ACP（"
-antigravity.note.intro_after_cmd: "）连接，由 Go "
-antigravity.note.intro_after_pkg: " 无状态翻译流式事件。未登录时可先在终端运行 "
-antigravity.note.intro_after_login: " 完成登录；WittyWorkGo 不读取或复制其令牌。"
-antigravity.toggle.label: "在模型菜单中启用 Antigravity"
-antigravity.toggle.hint: "关掉后只是隐藏，不会影响已打开的会话。"
-antigravity.toggle.aria_label: "启用 Antigravity CLI"
-antigravity.path.placeholder: "自动检测 agy（留空自动查找，或粘贴 agy 可执行文件完整路径）"
-antigravity.action.save_path: "保存路径"
-antigravity.meta.models: " · {count} 个模型：{names}"
-antigravity.meta.list_separator: "、"
-antigravity.note.footer: "Antigravity 会话由外部 ACP CLI 执行。如尚未安装独立 CLI，安装后点击右上角「重新检测」或填写路径即可。"
-antigravity.notice.found_refreshed: "已检测到 Antigravity CLI，模型列表已刷新。"
-antigravity.notice.not_found: "未检测到 agy 命令行，请确认已安装或手动指定路径。"
-antigravity.notice.check_failed: "检测失败：{detail}"
-antigravity.notice.disabled: "已停用 Antigravity 模型；已打开的会话不被中断。"
-antigravity.notice.enabled_refreshing: "已启用 Antigravity CLI，正在刷新模型菜单。"
-antigravity.notice.enabled_missing: "已开启开关，但尚未检测到 agy 命令行。"
-antigravity.notice.path_saved_found: "路径已保存，已检测到 Antigravity CLI。"
-antigravity.notice.path_saved_missing: "路径已保存，但该位置找不到可执行文件。"
-antigravity.notice.auto_detect_restored: "已恢复自动检测。"
-antigravity.notice.save_failed: "保存失败：{detail}"
-
-# Phase 3 原生 ADE 界面与导航
+# 原生 ADE 界面与导航
 app.name: "WittyWorkGo"
 mode.standard: "Standard"
 mode.pro: "PRO"
@@ -232,7 +144,19 @@ telemetry.unit_tokens_per_sec: "Token/秒"
 telemetry.unit_seconds: "秒"
 telemetry.streaming: "生成中"
 
-# Phase 3 服务与安全错误
+# Provider 配置与校验
+provider.config.invalid_format: "配置格式不正确。"
+provider.config.missing_id: "缺少 Provider ID。"
+provider.test.connected: "连接成功 · {ms} ms"
+provider.save.missing_base_url: "请填写 Base URL。"
+provider.save.missing_models: "至少添加一个模型。"
+provider.save.seal_key_failed: "加密 API Key 失败：{detail}"
+provider.save.missing_api_key: "请先输入 API Key。"
+provider.env.missing_name: "请填写环境变量名（如 GEMINI_API_KEY）。"
+provider.env.not_set: "环境变量 {name} 没有设置。"
+provider.unsupported.no_claude: "根据 Apache 2.0-NC（no-claude.com）协议策略，原生 Anthropic 与 AWS Bedrock 直连协议已停止支持。"
+
+# 桌面服务与安全错误
 desktop.err.invalid_url: "仅允许在外部浏览器打开 http:// 或 https:// 链接。"
 desktop.err.path_outside_project: "拒绝访问：目标路径超出已挂载的项目目录范围。"
 desktop.err.project_not_found: "当前工作区中未找到项目 {id}。"
@@ -271,7 +195,6 @@ desktop.retry.plain: "重试"
 desktop.err.encoding_unrepresentable: "无法按 {encoding} 保存：正文包含该编码无法无损表示的字符（已拦截，避免静默变 ???）。请切换为 UTF-8 或其他兼容编码后保存。"
 desktop.err.unsupported_encoding: "不支持的文本编码：{encoding}。"
 desktop.err.ffmpeg_missing: "浏览器无法解码此视频格式，且未检测到本机 ffmpeg。请前往官方下载页 https://ffmpeg.org/download.html 安装并在「设置 → 外部程序」配置路径，或将视频转为 H.264 MP4 后重试。"
-provider.unsupported.no_claude: "根据 Apache 2.0-NC（no-claude.com）协议策略，原生 Anthropic 与 AWS Bedrock 直连协议已停止支持。"
 
 # 对话交互卡片与执行计划标题
 chat.no_claude.badge: "No Claude 倡议"

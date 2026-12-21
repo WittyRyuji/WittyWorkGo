@@ -22,8 +22,8 @@
 4. **Native External AAF Companion Decoupling**:
    - Global **Iris** desktop companion runs as an external native AAF process discovered automatically via **`%LOCALAPPDATA%\AAF\runtime.json`** (or user-configured custom path in `Settings -> External Programs`), verified against the live schema `{ protocolVersion, addr, token, pid, activePack }`.
    - Right Panel **`Team`** tab remains strictly **Session-Scoped** (`SessionAgentFlow` + collapsed L2D portrait & 3D starlight orbit + Sub-Agent inspector).
-5. **Single Source of Truth for Localization (`core/locale`)**:
-   - `core/locale/desktop/{en-US,zh-CN}.md` is the canonical desktop catalog; `Settings.LocaleBundle(lang)` delivers the active key/value map to React, replacing hardcoded frontend catalog duplication.
+5. **Single Source of Truth for Desktop Localization (`desktop/ui/locale/`)**:
+   - `desktop/ui/locale/{en-US,zh-CN}.md` is the canonical desktop catalog owned by the frontend; `desktop/ui/bridge/locale.ts` bundles it statically via Vite `?raw` (zero IPC latency, zero hardcoded TS catalog duplication), while Go `desktop.NewLocaleRouter` embeds the exact same `ui/locale/*.md` files via `Router.MountSurfaceFS` for Win32 native dialogs and service boundary errors (keeping `core/locale` free of Desktop UI strings).
 
 ---
 
@@ -34,8 +34,7 @@ WittyWorkGo/
 ├── main.go                           # Mode dispatch: default Wails desktop (-tags desktop) | --legacy (frozen temp/) | --service | --desktop-api (dev loopback)
 ├── core/
 │   ├── settings.go                   # [M3.1 DONE] Generic atomic LoadSettingsSection / SaveSettingsSection (zero desktop UI structs in core/)
-│   ├── data_local.go                 # [M3.1 DONE] CacheWallpaperDir() (<DataRoot>/cache/wallpaper)
-│   └── locale/desktop/{en-US,zh-CN}.md  # [M3.1 DONE] Complete SurfaceDesktop=1 key parity covering locked UI
+│   └── data_local.go                 # [M3.1 DONE] CacheWallpaperDir() (<DataRoot>/cache/wallpaper)
 └── desktop/                          # package desktop (minimal shell assembly + AssetHandler; bilingual comments on all declarations)
     ├── desktop.go                    # [DONE] .h-style header: Config, App, NewApp, AssetHandler, Close()
     ├── assets.go                     # [DONE] Safe /wallpaper/*, /avatar/* & /aaf-pack/<packId>/avatar (single-segment + nosniff) + embedded ui/dist SPA fallback
@@ -235,8 +234,8 @@ Instead of inventing a second event protocol, Phase 3 directly forwards Phase 2'
    - Adds generic atomic `LoadSettingsSection(path, key, dst)` and `SaveSettingsSection(path, key, value)` so `desktop/service/settings.go` stores all desktop-only appearance (`panelDensity ∈ [0.90, 1.00]`, `backgroundOpacity ∈ [0, 1.00]`, `backgroundBlur ∈ [0, 24]`, `rightWidth ∈ [340, 2400]`) and `DesktopPrefsDTO` cleanly inside `settings.json["desktop"]` without polluting `package core`.
 2. **`core/data_local.go`**:
    - Adds centralized local-only cache resolvers strictly beneath the locked `<DataRoot>/cache/` singular directory: `CacheWallpaperDir()`, `CacheAvatarDir()`, `CacheSkillDir()`, and `CacheProviderModelsFile()`.
-3. **`core/locale/desktop/{en-US,zh-CN}.md`**:
-   - Synchronizes 100% of desktop UI keys with `desktop/ui/bridge/locale.ts` (including AAF, Settings, Telemetry, and Phase 3/3.5 security error keys) validated by `go test ./core/locale/...` and `scripts/audit_repo.go`.
+3. **`desktop/ui/locale/{en-US,zh-CN}.md` (Zero Desktop UI Copy in `core/`)**:
+   - All Desktop UI & service catalogs live under `desktop/ui/locale/` (bundled directly into Vite via `?raw` and mounted into `core/locale.Router` via `desktop.NewLocaleRouter`), validated by `go test ./core/locale/... ./desktop/...`, `bridge.test.mjs`, and `scripts/audit_repo.go`.
 
 ---
 
@@ -244,7 +243,7 @@ Instead of inventing a second event protocol, Phase 3 directly forwards Phase 2'
 
 | Milestone | Deliverable | Verification Gate |
 | :--- | :--- | :--- |
-| **M3.1 · `core` Schema + Pure-Go Services** | Extend `core/settings.go` & `core/locale/desktop/*.md`; implement `desktop/desktop.go`, `assets.go`, modular `desktop/service/*`, `desktop/aaf/*`, and `desktop_test.go` (headless, zero Wails import) | `CGO_ENABLED=0 WITTYCODE_OFFLINE=1 go test -cover -count=1 ./...` 100% green, bilingual comment audit = 0, path-confinement & secret-redaction tests pass |
+| **M3.1 · `core` Schema + Pure-Go Services** | Extend `core/settings.go` & `desktop/ui/locale/*.md`; implement `desktop/desktop.go`, `assets.go`, modular `desktop/service/*`, `desktop/aaf/*`, and `desktop_test.go` (headless, zero Wails import) | `CGO_ENABLED=0 WITTYCODE_OFFLINE=1 go test -cover -count=1 ./...` 100% green, bilingual comment audit = 0, path-confinement & secret-redaction tests pass |
 | **M3.2 · Wails v3 Windows `CGO_ENABLED=0` Shell** | Add `github.com/wailsapp/wails/v3` to `go.mod`; implement `desktop/launch_windows.go` (`//go:build windows && desktop`), `desktop/launch_stub.go` (headless stub), `desktop/devapi/` (`--desktop-api` loopback server), and `main.go` mode dispatch | `CGO_ENABLED=0 go build -tags desktop` produces standalone Windows `.exe` launching native frameless WebView2 window; headless CI build (`without -tags desktop`) stays green |
 | **M3.3 · Frontend Bridge Cutover (`desktop/ui/bridge/`)** | Wire `desktop/ui/bridge/{client,events,streamReducer,windowHydrator,modelCatalog,personaCatalog}.ts` to live Wails v3 bindings (with graceful dev/mock fallback): real `Settings`, real project tree + PRO edit/save, real `DataWitty` streaming chat + lazy `A → B` model switching | End-to-end live native Windows smoke test: launch `.exe` → configure/verify provider → create session → stream real reply → switch model → edit & save file in PRO → verify real AAF `runtime.json` green service dot |
 | **M3.4 · Phase 3.5 Stabilization & 6D Audit Closure** | `HotCache`, `session.json` truth separation, Layer 1 `core/tool` & `core/safety`, ACP sidecar sub-agent model/token telemetry, `TokenLedger` `Sub*` conservation, modularization & `React.lazy`, full docs sync (`docs/HANDOFF.md`, `README*`, `docs/fusion_discussion.md`) | All 7 strict gates (`scripts/verify_gates.ps1`), `go vet -tags desktop ./desktop/...`, 32/32 frontend tests, 18/18 pure-Go packages, 6-OS cross-compile & trimmed Windows `.exe` green |

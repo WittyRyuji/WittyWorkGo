@@ -119,7 +119,7 @@ func NewApp(cfg Config) (*App, error) {
 	if err != nil {
 		coreSet = core.DefaultSettings()
 	}
-	router, err := locale.NewRouter(coreSet.Interface.Language)
+	router, err := NewLocaleRouter(coreSet.Interface.Language)
 	if err != nil {
 		return nil, fmt.Errorf("init locale router: %w", err)
 	}

@@ -56,10 +56,10 @@ All 9 Phase 1 Go packages (`main`, `core/locale`, `core/provider`, `wire`, `api`
 - **`core/session`** (`session.go`, `manager.go`, `turn.go`, `steer.go`, `ledger.go`, `index.go`, `stream.go`, `switch.go`, `sync.go`, `hot_cache.go`, `session_test.go`):
   - `Manager` + single-slot `Session` runtime state machine, cross-model cumulative `TokenLedger`, PGV-compatible global sidebar `session/index.db` + `RebuildCatalog`, single-stream `DataWitty` SSE (`StreamBridge` + `EncodeSSE` in `stream.go`), lazy same-session `A → B` switching (sanitized direct send or Model-B normal-quality compaction; never forces `EffortOff`, never calls dead A), and optional 5-hook `SyncDriver` (`OnHistoryMiss` / `NopSyncDriver` locally; Phase 8 `core/cloud` ready).
 
-### `core/locale` Multi-Surface Localization Router (`core/locale/`)
-- Standalone Layer 0 stdlib-only package (`locale.go`, `router.go`, `locale_test.go`, `cli/*.md`, `desktop/*.md`).
-- Routes lookups by `Surface` index enum (`SurfaceCLI = 0`, `SurfaceDesktop = 1`, extensible for future frontends) via O(1) embedded `//go:embed` Markdown catalogs (`key: "JSON string"`, `{name}` named placeholders).
-- Canonical schema & startup default language: **`en-US`** (`BaseLanguage`), with exact → primary language family → `en-US` fallback and strict CI parity validation across every shipped language file.
+### `core/locale` Multi-Surface Localization Engine (`core/locale/` + `desktop/ui/locale/`)
+- Layer 0 stdlib-only localization mechanism (`locale.go`, `router.go` with `MountSurfaceFS`, `locale_test.go`, `cli/*.md`; zero desktop UI `.md` files under `core/`).
+- Canonical Desktop catalogs live in **`desktop/ui/locale/{en-US,zh-CN}.md`**: statically imported by `desktop/ui/bridge/locale.ts` via Vite `?raw` (eliminating hardcoded TS dictionary duplication and cold-boot IPC latency) and embedded by Go `desktop.NewLocaleRouter` (`//go:embed ui/locale/*.md` -> `MountSurfaceFS`) for Win32 native confirmation dialogs and `desktop/service` boundary errors.
+- Canonical schema & startup default language: **`en-US`** (`BaseLanguage`), with exact → primary language family → `en-US` fallback and strict CI parity validation (`scripts/audit_repo.go` verifies EN/ZH key parity, Go `locale.NewError` AST keys, and frontend `t(lang, "key")` literal calls).
 - Structured `*locale.Error` preserves stable `en-US` diagnostic text in `Error()` for logs while `Router.FormatError(err)` renders user-facing output in the active language.
 
 ### `core/provider` Architecture (`docs/provider_design.md`)

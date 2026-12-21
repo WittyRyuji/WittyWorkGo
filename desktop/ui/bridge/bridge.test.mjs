@@ -25,6 +25,7 @@ import {
 import { WITTY_KIND } from "./events.ts";
 import { sanitizeMarkdownHtml } from "../component/sanitizeHtml.ts";
 import { DEFAULT_RUNTIME_PREFS } from "./client.ts";
+import { getLocaleCatalog, parseLocaleMarkdown, t } from "./locale.ts";
 
 describe("bridge/mappers", () => {
   it("normalizes defaultPermission cleanly across legacy and canonical ask/auto/full values", () => {
@@ -2482,5 +2483,31 @@ describe("bridge/activitySteps (grouped collapsible Steps UI)", () => {
       }),
       true,
     );
+  });
+
+  it("loads desktop/ui/locale/*.md directly via ?raw with 100% EN/ZH key and placeholder parity", () => {
+    const en = getLocaleCatalog("en-US");
+    const zh = getLocaleCatalog("zh-CN");
+    const enKeys = Object.keys(en).sort();
+    const zhKeys = Object.keys(zh).sort();
+    assert.ok(enKeys.length >= 190, `expected >= 190 desktop locale keys, got ${enKeys.length}`);
+    assert.deepEqual(enKeys, zhKeys, "en-US.md and zh-CN.md must have identical key sets");
+
+    const extractPlaceholders = (str) =>
+      Array.from(str.matchAll(/\{(\w+)\}/g), (m) => m[1]).sort();
+    for (const key of enKeys) {
+      assert.deepEqual(
+        extractPlaceholders(en[key]),
+        extractPlaceholders(zh[key]),
+        `placeholder mismatch for key ${key}`,
+      );
+    }
+
+    assert.equal(t("zh-CN", "pro.ask_iris", { start: 10, end: 20 }), "向 Iris 追问 L10–L20");
+    assert.equal(t("en-US", "pro.ask_iris", { start: 10 }), "Ask Iris about L10–L{end}");
+    assert.equal(t("zh-CN", "missing.nonexistent.key"), "missing.nonexistent.key");
+
+    const parsed = parseLocaleMarkdown('# comment\n\nsample.key: "Hello \\"Iris\\" {n}"\n');
+    assert.equal(parsed["sample.key"], 'Hello "Iris" {n}');
   });
 });

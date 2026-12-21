@@ -25,6 +25,7 @@ import (
 	"testing/fstest"
 
 	"wittycode/core"
+	"wittycode/core/locale"
 	"wittycode/desktop/service"
 )
 
@@ -417,6 +418,25 @@ func TestRollingFileLoggerAndCanonicalAuthGPTDir(t *testing.T) {
 
 	if got := resolveGPTStoreDir(local, local.AuthDir()); got != local.AuthGPTDir() {
 		t.Fatalf("resolveGPTStoreDir(auth) = %q, want canonical %q", got, local.AuthGPTDir())
+	}
+}
+
+// TestDesktopLocaleRouterSingleSource verifies NewLocaleRouter mounts desktop/ui/locale/*.md and drops legacy temp-only keys.
+// TestDesktopLocaleRouterSingleSource 验证 NewLocaleRouter 直接挂载前端 desktop/ui/locale/*.md 唯一真源且不残留旧版 temp 桩词条。
+func TestDesktopLocaleRouterSingleSource(t *testing.T) {
+	router, err := NewLocaleRouter("zh-CN")
+	if err != nil {
+		t.Fatalf("NewLocaleRouter: %v", err)
+	}
+	if got := router.Text(locale.SurfaceDesktop, "desktop.confirm.allow"); got != "允许" {
+		t.Fatalf("desktop.confirm.allow = %q, want 允许", got)
+	}
+	if got := router.Text(locale.SurfaceDesktop, "chat.no_claude.badge"); got != "No Claude 倡议" {
+		t.Fatalf("chat.no_claude.badge = %q, want No Claude 倡议", got)
+	}
+	// Phase 1 temp-only keys must not pollute the mounted Wails desktop catalog.
+	if got := router.Text(locale.SurfaceDesktop, "antigravity.card.title"); got != "antigravity.card.title" {
+		t.Fatalf("retired Phase 1 temp key leaked into desktop catalog: %q", got)
 	}
 }
 

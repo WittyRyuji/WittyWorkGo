@@ -15,7 +15,6 @@ import {
   type AafStatusDTO,
   type BrowserEventDTO,
 } from "../../bridge/client";
-import { hydrateLocaleCatalog } from "../../bridge/locale";
 import {
   applyDataWittyFrame,
   applyInteractionEvent,
@@ -58,7 +57,6 @@ export interface UseLiveBootstrapParams {
     permission: boolean;
     project: boolean;
   }>;
-  setLocaleTick: Dispatch<SetStateAction<number>>;
   setAppVersion: Dispatch<SetStateAction<string>>;
   setDataLocalDir: Dispatch<SetStateAction<string>>;
   setSettings: Dispatch<SetStateAction<InterfaceSettings>>;
@@ -91,7 +89,6 @@ export function useLiveBootstrap({
   sessionOpenSeqRef,
   projectNameByIdRef,
   draftManualOverrideRef,
-  setLocaleTick,
   setAppVersion,
   setDataLocalDir,
   setSettings,
@@ -177,9 +174,6 @@ export function useLiveBootstrap({
       let defDisabledEfforts = prefsRef.current.disabledModelEfforts;
 
       if (boot) {
-        const lang = (boot.interface.language === "zh-CN" ? "zh-CN" : "en-US") as InterfaceSettings["language"];
-        hydrateLocaleCatalog(lang, boot.locale?.entries ?? []);
-        setLocaleTick((n) => n + 1);
         setAppVersion(boot.version || "0.1.0-alpha");
         setDataLocalDir(boot.dataLocalDir || "");
         const hydrated = hydrateInterfaceFromGo(boot.interface);
