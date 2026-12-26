@@ -53,9 +53,9 @@
 | :--- | :--- |
 | `wire.go` | 公共编解码辅助、图片 DataURL 转换与安全字节上限 |
 | `sse.go` | 流式 SSE 帧解码器：`SSEReader`、`SSEFrame`、`NewSSEReader`、`Next(ctx)`（突破 64 KiB 行长上限与空闲超时守护） |
-| `responses.go` | OpenAI **Responses** 协议编解码（供 `api/openai`、BYOK xAI、`gpt`、`grok` 共用） |
-| `chat.go` | Generic **Chat Completions** 协议编解码（DeepSeek / Qwen / OpenRouter / Ollama） |
-| `gemini.go` | **Google Gemini 原生 REST/SSE**（`streamGenerateContent?alt=sse`、`thoughtSignature`、`thinkingConfig`、`usageMetadata`、`inlineData`） |
+| `responses.go` | OpenAI **Responses** 协议编解码（供 `api/openai`、BYOK xAI、`gpt`、`grok` 共用；仅 `response.completed`/`incomplete`/`failed`/`[DONE]` 视为终态，提前 EOF 报 `ErrUnexpectedEOF` 并归一化 `Incomplete`） |
+| `chat.go` | Generic **Chat Completions** 协议编解码（DeepSeek / Qwen / OpenRouter / Ollama；仅非空 `finish_reason` 或 `[DONE]` 视为终态，提前 EOF 报 `ErrUnexpectedEOF` 并归一化 `Incomplete`） |
+| `gemini.go` | **Google Gemini 原生 REST/SSE**（`streamGenerateContent?alt=sse`、`thoughtSignature`、`thinkingConfig`、`usageMetadata`、`inlineData`；仅 `finishReason`/`promptFeedback.blockReason`/`[DONE]` 视为终态，断流前先封存思考块再报 `ErrUnexpectedEOF`） |
 | `wire_test.go` | 3 条协议线离线假流表驱动单测 |
 
 ### 2.3 `core/provider/api/`（`package api` — BYOK 配置、密钥与分发）
@@ -76,9 +76,9 @@
 
 ### 2.6 `core/provider/acp/`（`package acp` — 标准 ACP 翻译器与只读侧车遥测）
 - `acp.go`：`Config`、`Host`、`Profile`、`New(cfg)`、`Models`、`RunAgent`、`Close`、预设（`PresetAntigravity` / `PresetDevin` / `PresetFactory` / `CustomProfile`）及 `cache/acp_sessions.json` v2 持久化（远端会话映射 + 有界 512 条侧车游标与子代理累计基线）
-- `protocol.go`：标准 ACP JSON-RPC 会话生命周期（`initialize` / `session/new` / `session/load` / `session/prompt` / Steer 与 Stop 提前刷盘、`request_permission / elicitation → onInteract`）
+- `protocol.go`：标准 ACP JSON-RPC 会话生命周期（`initialize` / `session/new` / `session/load` / `session/prompt` / Steer 与 Stop 提前刷盘、单回合 `toolCallId` 状态表合并回填、`request_permission / elicitation → onInteract`）
 - `probe.go`：模型目录探测、Devin CLI `configOptions` 思考档位探测与思考等级变体折叠
-- `stream_decode.go`：`session/update → ModelData` 流式解码、估算帧与精确 Wire 帧区分及 Devin `cognition.ai/subagent_context` 节流子代理记账
+- `stream_decode.go`：`session/update → ModelData` 流式解码、估算帧与精确 Wire 帧区分、Devin `cognition.ai/subagent_context` 节流子代理记账、权限请求真实 `Command`/`Paths`/`RawInput` 提取及普通允许禁静默选 `allow_always` 护栏
 - `subagent_log.go`：Antigravity 子代理与主会话 `transcript.jsonl` 白名单只读侧车游标（UNC/软链/TOCTOU 防逃逸、半行容错、截断自愈、跨轮 `send_message` 补登与 `Usage.SubModels` 增量汇总）
 - `locate_windows.go` / `locate_unix.go`：CLI 二进制路径探测与进程树护栏（Windows Win32 Job Object `KILL_ON_JOB_CLOSE`）
 - `acp_test.go`：唯一汇总单测

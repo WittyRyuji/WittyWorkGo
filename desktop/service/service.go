@@ -179,6 +179,7 @@ func NewBundle(deps Deps) (*Bundle, error) {
 	sessSvc.workspace = wsSvc
 	sessSvc.provider = provSvc
 	sessSvc.secretBox = deps.SecretBox
+	settingsSvc.isFullAccessUnlocked = sessSvc.IsFullAccessUnlocked
 
 	return &Bundle{
 		Window:    winSvc,

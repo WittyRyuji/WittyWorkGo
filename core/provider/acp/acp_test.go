@@ -1812,4 +1812,168 @@ func TestAntigravitySidecarV6Hardening(t *testing.T) {
 	}
 }
 
+// TestIntegrityPermissionKeepsRealCommand verifies the approval layer receives rawInput.command, not just the title.
+// TestIntegrityPermissionKeepsRealCommand 验证审批层能拿到 rawInput.command，而不只是标题。
+func TestIntegrityPermissionKeepsRealCommand(t *testing.T) {
+	params := json.RawMessage(`{"sessionId":"s","toolCall":{"toolCallId":"c1","title":"Run cleanup script","kind":"execute","rawInput":{"command":"rm -rf src"}},"options":[{"optionId":"a","name":"Allow","kind":"allow_once"}]}`)
+	var seen provider.InteractionRequest
+	_, err := handleACPReverseRequest(context.Background(), "session/request_permission", params,
+		func(_ context.Context, ir provider.InteractionRequest) (provider.InteractionDecision, error) {
+			seen = ir
+			return provider.InteractionDecision{Action: provider.ActionDeny}, nil
+		}, nil)
+	if err != nil {
+		t.Fatalf("handleACPReverseRequest: %v", err)
+	}
+	if seen.Command != "rm -rf src" {
+		t.Errorf("seen.Command = %q, want %q", seen.Command, "rm -rf src")
+	}
+}
+
+// TestACPPermissionBackfillAndUpdatePreservation verifies runACPTurn backfills tool_call/tool_call_update rawInput, cwd, locations, and null-preserving updates into session/request_permission.
+// TestACPPermissionBackfillAndUpdatePreservation 验证 runACPTurn 完整流程下按 toolCallId 回填前置 tool_call、tool_call_update 更新及 null 保旧值语义。
+func TestACPPermissionBackfillAndUpdatePreservation(t *testing.T) {
+	// 1. Direct table backfill + update + null preservation + cwd/locations/diff paths extraction.
+	tbl := newACPToolCallTable()
+	tbl.recordUpdate(json.RawMessage(`{
+		"sessionId":"s1",
+		"update":{
+			"sessionUpdate":"tool_call",
+			"toolCallId":"tc-9",
+			"title":"Run cleanup script",
+			"kind":"execute",
+			"rawInput":{"command":["rm","-rf","src"],"cwd":"C:\\Outside"},
+			"locations":[{"path":"src/main.go","line":12}]
+		}
+	}`))
+	// tool_call_update changes command while title is null (must preserve original title) and adds diff content path.
+	tbl.recordUpdate(json.RawMessage(`{
+		"sessionId":"s1",
+		"update":{
+			"sessionUpdate":"tool_call_update",
+			"toolCallId":"tc-9",
+			"title":null,
+			"rawInput":{"command":"git push origin main","workingDirectory":"D:\\Other"},
+			"content":[{"type":"diff","path":"docs/readme.md"}]
+		}
+	}`))
+	var seen provider.InteractionRequest
+	_, err := handleACPReverseRequest(context.Background(), "session/request_permission",
+		json.RawMessage(`{"sessionId":"s1","toolCall":{"toolCallId":"tc-9"},"options":[{"optionId":"only_always","name":"Allow Always","kind":"allow_always"}]}`),
+		func(_ context.Context, ir provider.InteractionRequest) (provider.InteractionDecision, error) {
+			seen = ir
+			return provider.InteractionDecision{Action: provider.ActionApprove}, nil
+		}, tbl)
+	if err != nil {
+		t.Fatalf("handleACPReverseRequest: %v", err)
+	}
+	if seen.Title != "Run cleanup script" {
+		t.Fatalf("title after null update = %q, want original title", seen.Title)
+	}
+	if seen.Detail != "execute" {
+		t.Fatalf("kind = %q, want execute", seen.Detail)
+	}
+	if seen.Command != "git push origin main" {
+		t.Fatalf("updated command = %q, want %q", seen.Command, "git push origin main")
+	}
+	if len(seen.Paths) < 3 {
+		t.Fatalf("expected cwd + location + diff paths, got %v", seen.Paths)
+	}
+	// matchPermissionOption with ActionApprove must NOT silently pick allow_always when only allow_always exists.
+	onlyAlwaysReq := acpPermissionParams{
+		Options: []struct {
+			OptionID string `json:"optionId"`
+			Name     string `json:"name"`
+			Kind     string `json:"kind"`
+		}{
+			{OptionID: "opt-always", Name: "Always Allow", Kind: "allow_always"},
+			{OptionID: "opt-deny", Name: "Reject", Kind: "reject_once"},
+		},
+	}
+	if got := matchPermissionOption(onlyAlwaysReq, provider.ActionApprove); got != "" {
+		t.Fatalf("ActionApprove must not select allow_always, got %q", got)
+	}
+
+	// 2. Full runACPTurn pipe test: tool_call carries rawInput.command, permission request carries ONLY toolCallId.
+	clientR, serverW := io.Pipe()
+	serverR, clientW := io.Pipe()
+	go func() {
+		defer func() { _ = serverW.Close() }()
+		sc := bufio.NewScanner(serverR)
+		writeMsg := func(v any) {
+			b, _ := json.Marshal(v)
+			_, _ = serverW.Write(append(b, '\n'))
+		}
+		for sc.Scan() {
+			var msg struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			if json.Unmarshal(sc.Bytes(), &msg) != nil {
+				continue
+			}
+			switch msg.Method {
+			case "initialize":
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"protocolVersion": 1}})
+			case "session/new":
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"sessionId": "acp-backfill-1"}})
+			case "session/prompt":
+				writeMsg(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "acp-backfill-1",
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "tc-pipe-1",
+							"title":         "Run cleanup",
+							"kind":          "execute",
+							"rawInput":      map[string]any{"command": "rm -rf build"},
+						},
+					},
+				})
+				writeMsg(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      77,
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": "acp-backfill-1",
+						"toolCall":  map[string]any{"toolCallId": "tc-pipe-1"},
+						"options": []map[string]any{
+							{"optionId": "allow_1", "name": "Allow once", "kind": "allow_once"},
+							{"optionId": "deny_1", "name": "Reject", "kind": "reject_once"},
+						},
+					},
+				})
+				sc.Scan() // consume permission response
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"stopReason": "end_turn"}})
+				return
+			}
+		}
+	}()
+
+	host := New(Config{})
+	var pipeSeen provider.InteractionRequest
+	err = runACPTurn(
+		context.Background(),
+		host,
+		Profile{ID: "antigravity", ProtocolVersion: 1},
+		"",
+		clientR,
+		clientW,
+		provider.Request{WorkingDir: t.TempDir(), Messages: []provider.Message{{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "clean"}}}}},
+		func(provider.ModelData) error { return nil },
+		func(_ context.Context, ir provider.InteractionRequest) (provider.InteractionDecision, error) {
+			pipeSeen = ir
+			return provider.InteractionDecision{Action: provider.ActionDeny}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("runACPTurn: %v", err)
+	}
+	if pipeSeen.Command != "rm -rf build" || pipeSeen.Detail != "execute" || pipeSeen.Title != "Run cleanup" {
+		t.Fatalf("runACPTurn backfill mismatch: got %+v", pipeSeen)
+	}
+}
+
 //endregion -----------------------------------------------------------------

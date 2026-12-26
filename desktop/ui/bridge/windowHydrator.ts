@@ -350,7 +350,8 @@ export function mapWindowTurnsToMessages(
     }
     const assistantText = flattenTextFromBlocks(msgBlocks);
     const flatSteps = flattenActivityStepsFromBlocks(msgBlocks);
-    if (assistantText || thoughtLines.length > 0 || flatSteps.length > 0) {
+    const incompleteReason = turn.incompleteReason?.trim() || undefined;
+    if (assistantText || thoughtLines.length > 0 || flatSteps.length > 0 || incompleteReason) {
       out.push({
         id: `${sid}-t${turn.turnSeq}-a`,
         turnSeq: turn.turnSeq,
@@ -365,6 +366,7 @@ export function mapWindowTurnsToMessages(
         activitySteps: flatSteps.length > 0 ? flatSteps : undefined,
         blocks: msgBlocks.length > 0 ? msgBlocks : undefined,
         content: assistantText,
+        incompleteReason,
         tokens: turn.usage?.OutputTokens ?? 0,
       });
     }

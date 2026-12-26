@@ -731,6 +731,16 @@ func (w *Workspace) projectRootLocked(projectID string) (string, error) {
 	if err != nil {
 		return "", formatBoundaryError(w.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.project_not_found", locale.NewArg("id", projectID)))
 	}
+	if pid == core.DefaultProjectID {
+		defDir := w.local.DefaultWorkspaceDir()
+		if mkErr := os.MkdirAll(defDir, 0o700); mkErr != nil {
+			return "", fmt.Errorf("create default workspace dir: %w", mkErr)
+		}
+		if realRoot, evalErr := filepath.EvalSymlinks(defDir); evalErr == nil {
+			return filepath.Clean(realRoot), nil
+		}
+		return filepath.Clean(defDir), nil
+	}
 	doc, err := core.LoadWorkspaces(w.local.WorkspaceFile())
 	if err != nil {
 		return "", err

@@ -32,6 +32,7 @@ import (
 	"wittycode/core"
 	"wittycode/core/locale"
 	"wittycode/core/provider"
+	"wittycode/core/safety"
 )
 
 // region Constants ---------------------------------------------------------
@@ -382,6 +383,7 @@ type BootstrapDTO struct {
 	AvailableLanguages []string            `json:"availableLanguages"`
 	DataLocalDir       string              `json:"dataLocalDir"`
 	Version            string              `json:"version"`
+	FullAccessUnlocked bool                `json:"fullAccessUnlocked"`
 	WindowMaximized    bool                `json:"windowMaximized,omitempty"`
 	SettingsCorrupt    bool                `json:"settingsCorrupt,omitempty"`
 	SettingsError      string              `json:"settingsError,omitempty"`
@@ -394,17 +396,18 @@ type BootstrapDTO struct {
 // Settings manages desktop appearance, runtime preferences, core/locale catalogs, wallpapers, and storage stats.
 // Settings 管理桌面外观、运行时偏好、core/locale 词表下发、壁纸导入与本地磁盘占用统计。
 type Settings struct {
-	local       *core.DataLocal
-	router      *locale.Router
-	version     string
-	onAAFConfig func(enabled bool, mode, customPath string)
-	homeDirFunc func() (string, error)
-	httpClient  *provider.HTTPClient
-	secretBox   *provider.SecretBox
-	delegate    WindowDelegate
-	onlineCache map[string][]OnlineSkillDTO
-	onlineAt    map[string]time.Time
-	pickedFiles map[string]bool
+	local                *core.DataLocal
+	router               *locale.Router
+	version              string
+	onAAFConfig          func(enabled bool, mode, customPath string)
+	homeDirFunc          func() (string, error)
+	httpClient           *provider.HTTPClient
+	secretBox            *provider.SecretBox
+	delegate             WindowDelegate
+	isFullAccessUnlocked func() bool
+	onlineCache          map[string][]OnlineSkillDTO
+	onlineAt             map[string]time.Time
+	pickedFiles          map[string]bool
 
 	mu sync.Mutex
 }
@@ -511,6 +514,19 @@ func (s *Settings) isPickedFile(absPath string) bool {
 	return ok
 }
 
+// checkFullAccessUnlocked reports whether Full permission mode has been unlocked in sealed auth/permissions.json.
+// checkFullAccessUnlocked 检查本机加密权限文件 auth/permissions.json 中是否已解锁完全放行（Full）档位。
+func (s *Settings) checkFullAccessUnlocked() bool {
+	if s.isFullAccessUnlocked != nil {
+		return s.isFullAccessUnlocked()
+	}
+	if s.local == nil || s.secretBox == nil {
+		return false
+	}
+	doc, err := loadSealedPermissionDoc(s.local.AuthPermissionsFile(), s.secretBox)
+	return err == nil && doc.FullAccessUnlocked
+}
+
 // Bootstrap loads normalized desktop settings, runtime preferences, and the active locale catalog in one call.
 // If settings.json is corrupt, it creates a SHA-256 deduplicated backup, falls back to safe defaults, and flags SettingsCorrupt so the UI can show recovery actions.
 // Bootstrap 一次性加载界面偏好、运行偏好与当前语言词表；若 settings.json 损坏则先去重备份并返回损坏告警标志与安全默认配置，引导前端提供恢复操作。
@@ -565,6 +581,7 @@ func (s *Settings) Bootstrap() (BootstrapDTO, error) {
 		AvailableLanguages: s.router.Languages(locale.SurfaceDesktop),
 		DataLocalDir:       s.local.Root(),
 		Version:            s.version,
+		FullAccessUnlocked: s.checkFullAccessUnlocked(),
 		WindowMaximized:    winBounds.Maximized,
 		SettingsCorrupt:    corrupt,
 		SettingsError:      corruptDetail,
@@ -757,6 +774,12 @@ func (s *Settings) UpdateRuntimePrefs(next DesktopPrefsDTO) (DesktopPrefsDTO, er
 	}
 	prev := normalizeDesktopPrefs(sec.Prefs)
 	norm := normalizeDesktopPrefs(next)
+	if normalizePermissionPolicy(norm.DefaultPermission) == safety.PolicyFull &&
+		normalizePermissionPolicy(prev.DefaultPermission) != safety.PolicyFull &&
+		!s.checkFullAccessUnlocked() {
+		s.mu.Unlock()
+		return DesktopPrefsDTO{}, fullAccessLockedError(s.router)
+	}
 	aafChanged := prev.AAFEnabled != norm.AAFEnabled || prev.AAFMode != norm.AAFMode || prev.AAFPath != norm.AAFPath
 	sec.Prefs = norm
 	if err := core.SaveSettingsSection(s.local.SettingsFile(), DesktopSettingsSectionKey, sec); err != nil {

@@ -1,32 +1,97 @@
 /*
     WITTYCODE APPLICATION
 
-	Session Steer safe-point handoff, Cancel, and active in-flight turn snapshots
+	Session FIFO Steer queue, race-safe Cancel with unsent ID reporting, and active in-flight turn snapshots
 
     File    : core/session/steer.go
 	Author	: Ryuji
 	GitHub	: ryuji@wittyloong.com
 	Version	: 0.0.1 alpha
-	Update	: 2026/12/20 - 03:35
+	Update	: 2026/12/23 - 11:20
 	Note	: Pure Go layer 2 session runtime; split cleanly from session.go per docs/go_style_guide.md.
 */
 
 package session
 
 import (
+	"context"
+	"strings"
 	"time"
 
+	"wittycode/core"
 	"wittycode/core/capsule"
 )
 
 // region Steer & Cancellation ----------------------------------------------
-// Cancel aborts any currently executing turn in this session immediately (hard stop, clearing any pending steer).
-// Cancel 立即强制中止当前会话正在执行中的模型推理回合，并清空挂起的顺势引导请求。
-func (s *Session) Cancel() {
+
+// isCancelledSteerLocked reports whether clientMsgID was already cancelled by Cancel; caller must hold s.mu.
+// isCancelledSteerLocked 检查指定前端消息 ID 是否已被 Cancel 标记为取消；调用方必须持有 s.mu。
+func (s *Session) isCancelledSteerLocked(clientMsgID string) bool {
+	id := strings.TrimSpace(clientMsgID)
+	if id == "" || len(s.cancelledSteerIDs) == 0 {
+		return false
+	}
+	_, ok := s.cancelledSteerIDs[id]
+	return ok
+}
+
+// IsCancelledSteer reports whether clientMsgID was recorded as cancelled by an earlier Cancel call.
+// IsCancelledSteer 判断延迟到达的引导消息 ID 是否已被先前的 Cancel 取消（防止误转为普通 Send）。
+func (s *Session) IsCancelledSteer(clientMsgID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.isCancelledSteerLocked(clientMsgID)
+}
+
+// Cancel aborts any currently executing turn in this session immediately, drains all unstarted steers
+// (including any handed-off steer not yet started and any pendingClientIDs still in transit), and returns
+// the ordered list of unsent ClientMessageIDs.
+// Cancel 立即中止当前执行中的回合，清空全部未开跑的引导队列（含已取出尚未启动与在途延迟到达的 ID），并按排队顺序返回未开跑的 ClientMessageID 列表。
+func (s *Session) Cancel(pendingClientIDs ...string) []string {
 	s.mu.Lock()
 	cancel := s.cancelTurn
-	s.pendingSteer = nil
-	s.pendingSteerTarget = nil
+	if s.cancelledSteerIDs == nil {
+		s.cancelledSteerIDs = make(map[string]struct{})
+	}
+	seen := make(map[string]struct{})
+	var unsent []string
+	recordUnsent := func(rawID string) {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		s.cancelledSteerIDs[id] = struct{}{}
+		unsent = append(unsent, id)
+	}
+	// 1. Capture any steer popped by TakePendingSteer that has not yet entered executeTurn.
+	if s.handedOffSteer != nil {
+		recordUnsent(s.handedOffSteer.req.ClientMessageID)
+		s.handedOffSteer = nil
+		s.handedOffAborted = true
+	}
+	// 2. Capture all queued steers in FIFO order.
+	for _, item := range s.pendingSteers {
+		recordUnsent(item.req.ClientMessageID)
+	}
+	s.pendingSteers = nil
+	// 3. Record any frontend-known steeringPending IDs still in transit (unless already started).
+	for _, rawID := range pendingClientIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if id == s.activeClientMsgID {
+			continue
+		}
+		if _, started := s.startedClientMsgIDs[id]; started {
+			continue
+		}
+		recordUnsent(id)
+	}
 	s.steerRequested = false
 	s.steeredThisTurn = false
 	if s.steerTimer != nil {
@@ -37,6 +102,29 @@ func (s *Session) Cancel() {
 	if cancel != nil {
 		cancel()
 	}
+	return unsent
+}
+
+// DiscardPendingSteers clears any queued or handed-off steers (used when shutting down or closing a session) and returns their IDs.
+// DiscardPendingSteers 在会话关闭等不可恢复路径上清空残留排队引导，确保外层循环退出时队列严格为空。
+func (s *Session) DiscardPendingSteers() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ids []string
+	if s.handedOffSteer != nil {
+		if id := strings.TrimSpace(s.handedOffSteer.req.ClientMessageID); id != "" {
+			ids = append(ids, id)
+		}
+		s.handedOffSteer = nil
+		s.handedOffAborted = true
+	}
+	for _, item := range s.pendingSteers {
+		if id := strings.TrimSpace(item.req.ClientMessageID); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	s.pendingSteers = nil
+	return ids
 }
 
 // steerSafePointTimeout caps how long Steer waits for an in-flight tool step to finish before politely yielding.
@@ -60,12 +148,21 @@ func (s *Session) triggerSteerSafePointLocked() {
 	}
 }
 
-// Steer queues a follow-up user instruction to take over cleanly at the next sub-step safe point without emitting an error card.
+// Steer appends a follow-up user instruction to the session's FIFO steer queue to run cleanly after the active turn.
 // Returns queued=false when the session is already idle so the caller can dispatch immediately via Send.
-// Steer 在子步安全边界排队接管下一轮用户引导指令：若当前有在途工具则等待其收口（上限 12s）后优雅结束旧回合，空闲时返回 queued=false 供调用方直发。
+// Subsequent steers never interrupt an already-running steer turn; they execute strictly in FIFO order.
+// Steer 将用户引导按先进先出追加入队列：普通回合在子步安全点让位，已在执行的引导回合不被后续引导打断；空闲时返回 queued=false 供调用方直发。
 func (s *Session) Steer(req SendRequest, target *SwitchTarget) (bool, error) {
+	if userParts := buildUserParts(req); len(userParts) > 0 {
+		if _, err := s.validateUserMessageSize(userParts); err != nil {
+			return false, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.isCancelledSteerLocked(req.ClientMessageID) {
+		return false, ErrSteerCancelled
+	}
 	if s.state == StateClosed {
 		return false, ErrSessionClosed
 	}
@@ -75,13 +172,15 @@ func (s *Session) Steer(req SendRequest, target *SwitchTarget) (bool, error) {
 	if s.state == StateCompacting || s.steerCancelFn == nil {
 		return false, ErrSessionBusy
 	}
-	reqCopy := req
-	s.pendingSteer = &reqCopy
+	var targetCopy *SwitchTarget
 	if target != nil {
 		tCopy := *target
-		s.pendingSteerTarget = &tCopy
-	} else {
-		s.pendingSteerTarget = nil
+		targetCopy = &tCopy
+	}
+	s.pendingSteers = append(s.pendingSteers, queuedSteer{req: req, target: targetCopy})
+	// Do not interrupt an already-running steer turn with a later steer: let each steer complete in order.
+	if s.runningSteerTurn {
+		return true, nil
 	}
 	s.steerRequested = true
 	if len(s.inFlightTools) == 0 {
@@ -98,19 +197,57 @@ func (s *Session) Steer(req SendRequest, target *SwitchTarget) (bool, error) {
 	return true, nil
 }
 
-// TakePendingSteer pops and returns any queued steer request and optional model switch target once the prior turn finishes.
-// TakePendingSteer 在上一回合干净收口后原子取出挂起的引导请求与目标模型，供同一调度协程无缝衔接下一轮。
+// TakePendingSteer pops and returns the oldest FIFO-queued steer request and optional model switch target.
+// Records the popped item as handed-off until SendPendingSteer starts or Cancel aborts it, eliminating stop-window leaks.
+// TakePendingSteer 按先进先出弹出队首引导请求与目标模型，并在其正式开跑前登记在途交接状态以封堵停止竞态窗口。
 func (s *Session) TakePendingSteer() (SendRequest, *SwitchTarget, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.pendingSteer == nil {
+	if len(s.pendingSteers) == 0 {
 		return SendRequest{}, nil, false
 	}
-	req := *s.pendingSteer
-	target := s.pendingSteerTarget
-	s.pendingSteer = nil
-	s.pendingSteerTarget = nil
-	return req, target, true
+	head := s.pendingSteers[0]
+	s.pendingSteers = s.pendingSteers[1:]
+	if len(s.pendingSteers) == 0 {
+		s.pendingSteers = nil
+	}
+	cp := head
+	s.handedOffSteer = &cp
+	s.handedOffAborted = false
+	return head.req, head.target, true
+}
+
+// PushFrontPendingSteer returns a popped steer to the front of the FIFO queue without triggering a safe-point interrupt
+// when a concurrent ErrSessionBusy occurred. Returns true if requeued behind an active turn, or false if the session is
+// already idle/closed/cancelled (caller should retry immediately if idle, or stop if cancelled/closed).
+// PushFrontPendingSteer 在撞上 ErrSessionBusy 时将已取出的引导无副作用地放回队首由在途回合接管，若此时会话已空闲或已取消则返回 false。
+func (s *Session) PushFrontPendingSteer(req SendRequest, target *SwitchTarget) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.handedOffAborted || s.isCancelledSteerLocked(req.ClientMessageID) || s.state == StateClosed {
+		s.handedOffSteer = nil
+		return false
+	}
+	s.handedOffSteer = nil
+	if s.state == StateIdle {
+		return false
+	}
+	var targetCopy *SwitchTarget
+	if target != nil {
+		tCopy := *target
+		targetCopy = &tCopy
+	}
+	s.pendingSteers = append([]queuedSteer{{req: req, target: targetCopy}}, s.pendingSteers...)
+	return true
+}
+
+// SendPendingSteer executes a steer popped via TakePendingSteer, atomically aborting if Cancel ran during the handoff window.
+// SendPendingSteer 执行经 TakePendingSteer 取出的引导回合；若在取出至开跑窗口内发生 Cancel 则原子放弃且绝不调用模型。
+func (s *Session) SendPendingSteer(ctx context.Context, req SendRequest, emitter core.DataEmitter) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.executeTurn(ctx, req, emitter, false, true)
 }
 
 // ActiveTurn returns a read-only WindowTurn snapshot of the currently running HotCache (user message & attachments) while a turn is actively executing.

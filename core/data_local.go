@@ -23,18 +23,19 @@ import (
 // region Constants & Structs -----------------------------------------------
 
 // Locked top-level filenames and singular directory names under DataRoot.
-// DataRoot 下锁定的 2 个顶层文件名与 6 个纯单数一级目录名。
+// DataRoot 下锁定的 2 个顶层文件名与 7 个纯单数一级目录名。
 const (
 	FileSettingsName  = "settings.json"
 	FileWorkspaceName = "workspace.json"
 
-	DirAuthName    = "auth"
-	DirCacheName   = "cache"
-	DirSessionName = "session"
-	DirProjectName = "project"
-	DirMemoryName  = "memory"
-	DirLogName     = "log"
-	DirAssetName   = "asset"
+	DirAuthName      = "auth"
+	DirCacheName     = "cache"
+	DirSessionName   = "session"
+	DirProjectName   = "project"
+	DirMemoryName    = "memory"
+	DirLogName       = "log"
+	DirWorkspaceName = "workspace"
+	DirAssetName     = "asset"
 )
 
 // DataLocal is the sole authoritative path resolver for WittyCode's local UserData tree.
@@ -82,8 +83,8 @@ func (d *DataLocal) Root() string {
 	return d.root
 }
 
-// EnsureBaseDirs creates DataRoot and all 6 locked top-level singular directories if absent.
-// EnsureBaseDirs 确保 DataRoot 及全部 6 个锁定一级单数目录存在。
+// EnsureBaseDirs creates DataRoot and all 7 locked top-level singular directories if absent.
+// EnsureBaseDirs 确保 DataRoot 及全部 7 个锁定一级单数目录存在。
 func (d *DataLocal) EnsureBaseDirs() error {
 	dirs := []struct {
 		path string
@@ -96,6 +97,7 @@ func (d *DataLocal) EnsureBaseDirs() error {
 		{path: d.ProjectRootDir(), perm: 0o700},
 		{path: d.MemoryRootDir(), perm: 0o700},
 		{path: d.LogDir(), perm: 0o700},
+		{path: d.WorkspaceRootDir(), perm: 0o700},
 	}
 	for _, entry := range dirs {
 		if err := os.MkdirAll(entry.path, entry.perm); err != nil {
@@ -302,6 +304,16 @@ func (d *DataLocal) SessionHotCache(sid SessionID) (string, error) {
 	return filepath.Join(dir, "hot_cache.json"), nil
 }
 
+// SessionHotCacheOversize returns <DataRoot>/session/<sid>/hot_cache_oversize.json (preserved legacy oversized turn backup).
+// SessionHotCacheOversize 返回因用户原文超限降级时保留原稿的本地备份路径 hot_cache_oversize.json（仅限本机）。
+func (d *DataLocal) SessionHotCacheOversize(sid SessionID) (string, error) {
+	dir, err := d.SessionDir(sid)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "hot_cache_oversize.json"), nil
+}
+
 // SessionContextShard returns <DataRoot>/session/<sid>/context.XXXX.jsonl (0-based shard index).
 // SessionContextShard 返回从 0 开始编号的上下文分片文件路径 context.XXXX.jsonl。
 func (d *DataLocal) SessionContextShard(sid SessionID, shard uint32) (string, error) {
@@ -316,6 +328,18 @@ func (d *DataLocal) SessionContextShard(sid SessionID, shard uint32) (string, er
 // ProjectRootDir 返回物理项目元数据总目录 <DataRoot>/project。
 func (d *DataLocal) ProjectRootDir() string {
 	return filepath.Join(d.root, DirProjectName)
+}
+
+// WorkspaceRootDir returns <DataRoot>/workspace (Never-Sync local workspace directory root).
+// WorkspaceRootDir 返回本机默认项目工作区总目录 <DataRoot>/workspace（永不同步）。
+func (d *DataLocal) WorkspaceRootDir() string {
+	return filepath.Join(d.root, DirWorkspaceName)
+}
+
+// DefaultWorkspaceDir returns <DataRoot>/workspace/default (shared default project directory for unbound sessions).
+// DefaultWorkspaceDir 返回未绑定项目会话共用的默认项目目录 <DataRoot>/workspace/default。
+func (d *DataLocal) DefaultWorkspaceDir() string {
+	return filepath.Join(d.WorkspaceRootDir(), "default")
 }
 
 // ProjectDir returns <DataRoot>/project/<pid> after validating pid.

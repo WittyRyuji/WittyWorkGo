@@ -177,6 +177,7 @@ type TurnRecord struct {
 	Effort              provider.Effort    `json:"effort,omitempty"`
 	Status              string             `json:"status,omitempty"`
 	ErrorText           string             `json:"errorText,omitempty"`
+	IncompleteReason    string             `json:"incompleteReason,omitempty"`
 	Messages            []provider.Message `json:"messages"`
 	ContextMessages     []provider.Message `json:"-"`
 	PreserveHeaderModel bool               `json:"-"`
@@ -256,15 +257,16 @@ type WindowBlock struct {
 // WindowTurn represents one structured turn cached in current_window.jsonl for instant 1-read UI hydration.
 // WindowTurn 表示 current_window.jsonl 中缓存的单轮结构化视图（支撑秒开渲染）。
 type WindowTurn struct {
-	TurnSeq         uint32          `json:"turnSeq"`
-	ModelID         string          `json:"modelId,omitempty"`
-	Effort          provider.Effort `json:"effort,omitempty"`
-	Status          string          `json:"status,omitempty"`
-	ErrorText       string          `json:"errorText,omitempty"`
-	UserBlocks      []WindowBlock   `json:"userBlocks,omitempty"`
-	AssistantBlocks []WindowBlock   `json:"assistantBlocks,omitempty"`
-	Usage           *provider.Usage `json:"usage,omitempty"`
-	CreatedAt       int64           `json:"createdAt"`
+	TurnSeq          uint32          `json:"turnSeq"`
+	ModelID          string          `json:"modelId,omitempty"`
+	Effort           provider.Effort `json:"effort,omitempty"`
+	Status           string          `json:"status,omitempty"`
+	ErrorText        string          `json:"errorText,omitempty"`
+	IncompleteReason string          `json:"incompleteReason,omitempty"`
+	UserBlocks       []WindowBlock   `json:"userBlocks,omitempty"`
+	AssistantBlocks  []WindowBlock   `json:"assistantBlocks,omitempty"`
+	Usage            *provider.Usage `json:"usage,omitempty"`
+	CreatedAt        int64           `json:"createdAt"`
 }
 
 // SessionHeader combines human-readable session metadata persisted in session.json with context shard cursors stored in session_self.db.
@@ -390,6 +392,15 @@ func (c *Capsule) Close() error {
 // SessionID 返回本 Capsule 绑定的会话 ID。
 func (c *Capsule) SessionID() core.SessionID {
 	return c.cfg.SessionID
+}
+
+// HardShardCapBytes returns the configured hard per-record / per-shard byte ceiling of this Capsule.
+// HardShardCapBytes 返回当前 Capsule 配置的单条记录/单分片硬字节上限。
+func (c *Capsule) HardShardCapBytes() int64 {
+	if c == nil || c.cfg.HardShardCapBytes <= 0 {
+		return HardShardCapBytes
+	}
+	return c.cfg.HardShardCapBytes
 }
 
 // Header returns the current session_header metadata snapshot from session_self.db.

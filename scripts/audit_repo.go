@@ -135,6 +135,7 @@ var allowedWailsMethods = map[string]map[string]bool{
 		"Rename": true, "SetPinned": true, "SetArchived": true, "SetProject": true,
 		"Fork": true, "Delete": true, "SelectModel": true, "Send": true, "Steer": true,
 		"Retry": true, "Compact": true, "Cancel": true, "ResolveInteraction": true,
+		"IsFullAccessUnlocked": true, "UnlockFullAccess": true,
 	},
 	"Workspace": {
 		"ListWorkspaces": true, "CreateWorkspace": true, "DeleteWorkspace": true,

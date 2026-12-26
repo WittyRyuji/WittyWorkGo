@@ -14,6 +14,7 @@ import {
   FilePlus2,
   FileText,
   Folder,
+  FolderOpen,
   FolderPlus,
   GitFork,
   Layers,
@@ -68,6 +69,7 @@ interface SidebarProps {
   onDeleteSession?: (sid: string) => void;
   onReorderSession?: (draggedId: string, targetId: string, after: boolean) => void;
   onOpenAddProjectModal: () => void;
+  onRevealDefaultProject?: () => void;
   onRemoveProject?: (projectId: string) => void;
   onCreateProjectEntry: (projectName: string, kind: "file" | "folder", entryName: string) => void;
   onOpenCommandPalette: () => void;
@@ -104,6 +106,7 @@ export function Sidebar({
   onDeleteSession,
   onReorderSession,
   onOpenAddProjectModal,
+  onRevealDefaultProject,
   onRemoveProject,
   onCreateProjectEntry,
   onOpenCommandPalette,
@@ -452,7 +455,7 @@ export function Sidebar({
               {backendLabel}
             </span>
             <span
-              title={projectLabel || (lang === "zh-CN" ? "未绑定项目" : "No Project")}
+              title={projectLabel || t(lang, "sidebar.default_project")}
               className="font-code max-w-[54%] shrink-0 truncate rounded border px-1.5 py-[0.5px] text-[9.5px]"
               style={{
                 background: projectLabel ? "var(--bg-card-soft)" : "transparent",
@@ -460,7 +463,7 @@ export function Sidebar({
                 color: projectLabel ? "var(--text-secondary)" : "var(--text-faint)",
               }}
             >
-              {projectLabel || (lang === "zh-CN" ? "未关联" : "No Project")}
+              {projectLabel || t(lang, "sidebar.default_project")}
             </span>
           </div>
         </button>
@@ -979,14 +982,29 @@ export function Sidebar({
               {Array.from(new Set(sortedSessions.map((s) => s.project))).map((projName) => (
                 <div key={projName} className="space-y-1">
                   <div
-                    className="flex items-center justify-between px-2 pt-0.5 text-[10.5px] font-semibold"
+                    className="flex items-center justify-between gap-1 px-2 pt-0.5 text-[10.5px] font-semibold"
                     style={{ color: "var(--text-faint)" }}
                   >
                     <span className="truncate">
-                      {projName || (lang === "zh-CN" ? "未关联项目" : "No Project")}
+                      {projName || t(lang, "sidebar.default_project")}
                     </span>
-                    <span className="font-code">
-                      {sortedSessions.filter((s) => s.project === projName).length}
+                    <span className="flex shrink-0 items-center gap-1">
+                      {!projName && onRevealDefaultProject && (
+                        <button
+                          type="button"
+                          data-reveal-default-project-btn="true"
+                          title={t(lang, "sidebar.reveal_default_project")}
+                          aria-label={t(lang, "sidebar.reveal_default_project")}
+                          onClick={onRevealDefaultProject}
+                          className="calm-ctl flex h-4 w-4 cursor-pointer items-center justify-center rounded"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          <FolderOpen className="h-3 w-3" />
+                        </button>
+                      )}
+                      <span className="font-code">
+                        {sortedSessions.filter((s) => s.project === projName).length}
+                      </span>
                     </span>
                   </div>
                   <div className="space-y-[3px]">
@@ -1297,6 +1315,22 @@ export function Sidebar({
               <Copy className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-secondary)" }} />
               <span className="whitespace-nowrap">{lang === "zh-CN" ? "复制会话 ID" : "Copy Session ID"}</span>
             </button>
+
+            {!sessCtxMenu.session.project && onRevealDefaultProject && (
+              <button
+                type="button"
+                data-ctx-reveal-default-project="true"
+                onClick={() => {
+                  onRevealDefaultProject();
+                  setSessCtxMenu(null);
+                }}
+                className="calm-ctl flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[12px]"
+                style={{ color: "var(--text-primary)" }}
+              >
+                <FolderOpen className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                <span>{t(lang, "sidebar.reveal_default_project")}</span>
+              </button>
+            )}
 
             {onAssignSessionProject && (
               <div>

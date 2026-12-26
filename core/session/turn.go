@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -144,7 +145,7 @@ func (s *Session) UnloadHotCacheAttachments() {
 // runs streaming inside the bounded HotCache slot, sinks into Capsule on completion, or persists hot_cache.json on cancel/error.
 // Send 执行一轮新对话：先将上一轮未下沉的失败/中断热回合下沉至 Capsule，流式期在有界 HotCache 槽位运行，完成即下沉、异常则落盘 hot_cache.json。
 func (s *Session) Send(ctx context.Context, req SendRequest, emitter core.DataEmitter) error {
-	return s.executeTurn(ctx, req, emitter, false)
+	return s.executeTurn(ctx, req, emitter, false, false)
 }
 
 // Retry re-executes the current pending failed/cancelled HotCache in place (optionally stripping attachments) without duplicating history.
@@ -185,13 +186,17 @@ func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.Dat
 	if opts.HasInstructions {
 		instructions = opts.Instructions
 	}
+	workDir := hot.WorkingDir
+	if strings.TrimSpace(opts.WorkingDir) != "" {
+		workDir = strings.TrimSpace(opts.WorkingDir)
+	}
 	req := SendRequest{
 		Text:                hot.Text,
 		Parts:               cloneParts(hot.UserParts),
 		HasAttachments:      hot.HasAttachments,
 		Instructions:        instructions,
 		Tools:               append([]provider.ToolDecl(nil), hot.Tools...),
-		WorkingDir:          hot.WorkingDir,
+		WorkingDir:          workDir,
 		ServiceTier:         hot.ServiceTier,
 		Shape:               hot.Shape,
 		AutoCompactDisabled: opts.AutoCompactDisabled,
@@ -211,7 +216,7 @@ func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.Dat
 		req.Parts = []provider.Part{{Kind: provider.PartText, Text: plain}}
 		req.HasAttachments = false
 	}
-	return s.executeTurn(ctx, req, emitter, true)
+	return s.executeTurn(ctx, req, emitter, true, false)
 }
 
 // loadFullPendingHotCache returns a deep copy of the session's current pending HotCache, reloading from disk when unloaded.
@@ -258,6 +263,236 @@ func extractPlainUserText(parts []provider.Part) string {
 	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
+// maxUserMessageBytes computes the maximum JSON-encoded user message size allowed for a single shard record.
+// maxUserMessageBytes 计算单条用户消息在扣除分片信封与最低输出预算后允许的最大 JSON 序列化字节上限。
+func (s *Session) maxUserMessageBytes() int64 {
+	capBytes := capsule.HardShardCapBytes
+	if s != nil && s.cap != nil {
+		capBytes = s.cap.HardShardCapBytes()
+	}
+	limit := capBytes - 64*1024 - int64(minHotOutputBudgetBytes)
+	if limit < 64*1024 {
+		limit = 64 * 1024
+	}
+	return limit
+}
+
+// validateUserMessageSize checks that encoding userParts as a RoleUser message fits within maxUserMessageBytes.
+// validateUserMessageSize 预检用户消息 JSON 编码长度不超过单记录上限，超限时在占用槽位或调用模型前直接返回 ErrMessageTooLarge。
+func (s *Session) validateUserMessageSize(userParts []provider.Part) (int, error) {
+	encoded, err := json.Marshal(provider.Message{
+		Role:  provider.RoleUser,
+		Parts: userParts,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("encode user message: %w", err)
+	}
+	limit := s.maxUserMessageBytes()
+	if int64(len(encoded)) > limit {
+		return len(encoded), fmt.Errorf("%w: %d bytes > %d", ErrMessageTooLarge, len(encoded), limit)
+	}
+	return len(encoded), nil
+}
+
+// appendTurnWithDegrade commits rec into Capsule and degrades oversized records step-by-step on ErrRecordTooLarge so sessions never deadlock.
+// appendTurnWithDegrade 将回合记录写入 Capsule；遇到 ErrRecordTooLarge 时按「省略图片→截短工具→截短助手→备份并截短超限旧用户原文」逐级降级重试并通知用户。
+func (s *Session) appendTurnWithDegrade(ctx context.Context, rec capsule.TurnRecord, bridge *StreamBridge, preserveHotCacheOnUserTrim bool) (capsule.ShardPointer, bool, error) {
+	ptr, rolled, err := s.cap.AppendTurn(ctx, rec)
+	if err == nil || !errors.Is(err, capsule.ErrRecordTooLarge) {
+		return ptr, rolled, err
+	}
+
+	var notes []string
+	recomputeAndTry := func() (capsule.ShardPointer, bool, error) {
+		rec.ContextMessages = capsule.BuildActiveContextMessages(rec.Messages)
+		return s.cap.AppendTurn(ctx, rec)
+	}
+
+	// Stage 1: replace inline images with informative placeholders preserving MIME type and byte footprint.
+	omittedImages := 0
+	for mi := range rec.Messages {
+		for pi := range rec.Messages[mi].Parts {
+			p := rec.Messages[mi].Parts[pi]
+			if p.Kind == provider.PartImage && p.Image != nil {
+				mime := strings.TrimSpace(p.Image.MimeType)
+				if mime == "" {
+					mime = "image/unknown"
+				}
+				sizeBytes := len(p.Image.Data)
+				if sizeBytes == 0 {
+					sizeBytes = len(p.Image.DataURL)
+				}
+				rec.Messages[mi].Parts[pi] = provider.Part{
+					Kind: provider.PartText,
+					Text: fmt.Sprintf("[Image omitted: %s, %d bytes, record size limit]", mime, sizeBytes),
+				}
+				omittedImages++
+			}
+		}
+	}
+	if omittedImages > 0 {
+		notes = append(notes, fmt.Sprintf("%d image(s) omitted", omittedImages))
+		if ptr, rolled, err = recomputeAndTry(); err == nil || !errors.Is(err, capsule.ErrRecordTooLarge) {
+			emitDegradeNotice(bridge, notes)
+			return ptr, rolled, err
+		}
+	}
+
+	// Stage 2: truncate oversized tool arguments and tool outputs.
+	const degradedToolFieldBytes = 4 * 1024
+	trimmedTools := 0
+	for mi := range rec.Messages {
+		for pi := range rec.Messages[mi].Parts {
+			p := &rec.Messages[mi].Parts[pi]
+			if p.Kind == provider.PartToolCall && p.ToolCall != nil && jsonEncodedLen(p.ToolCall.Arguments) > degradedToolFieldBytes {
+				cp := *p.ToolCall
+				cp.Arguments = truncateStringByJSONLen(cp.Arguments, degradedToolFieldBytes) + " ...[truncated]"
+				p.ToolCall = &cp
+				trimmedTools++
+			}
+			if p.Kind == provider.PartToolResult && p.ToolResult != nil && jsonEncodedLen(p.ToolResult.Output) > degradedToolFieldBytes {
+				cp := *p.ToolResult
+				cp.Output = truncateStringByJSONLen(cp.Output, degradedToolFieldBytes) + " ...[truncated]"
+				p.ToolResult = &cp
+				trimmedTools++
+			}
+		}
+	}
+	if trimmedTools > 0 {
+		notes = append(notes, fmt.Sprintf("%d tool payload(s) truncated", trimmedTools))
+		if ptr, rolled, err = recomputeAndTry(); err == nil || !errors.Is(err, capsule.ErrRecordTooLarge) {
+			emitDegradeNotice(bridge, notes)
+			return ptr, rolled, err
+		}
+	}
+
+	// Stage 3: truncate assistant text and reasoning on valid UTF-8 boundaries to fit within the hard shard cap.
+	hardCap := int(s.cap.HardShardCapBytes())
+	userOnlyBytes := 0
+	for _, m := range rec.Messages {
+		if m.Role == provider.RoleUser {
+			if raw, mErr := json.Marshal(m); mErr == nil {
+				userOnlyBytes += len(raw)
+			}
+		}
+	}
+	asstBudget := hardCap - userOnlyBytes - 128*1024
+	if asstBudget < 4096 {
+		asstBudget = 4096
+	}
+	trimmedAsst := false
+	usedAsst := 0
+	for mi := range rec.Messages {
+		if rec.Messages[mi].Role == provider.RoleUser {
+			continue
+		}
+		for pi := range rec.Messages[mi].Parts {
+			p := &rec.Messages[mi].Parts[pi]
+			if p.Kind == provider.PartText && p.Text != "" {
+				rem := asstBudget - usedAsst
+				if rem <= 0 {
+					p.Text = hotCacheTruncatedMarker
+					trimmedAsst = true
+					continue
+				}
+				enc := jsonEncodedLen(p.Text)
+				if enc > rem {
+					p.Text = truncateStringByJSONLen(p.Text, rem) + hotCacheTruncatedMarker
+					usedAsst = asstBudget
+					trimmedAsst = true
+				} else {
+					usedAsst += enc
+				}
+			} else if p.Kind == provider.PartReasoning && p.Reasoning != nil && p.Reasoning.Text != "" {
+				rem := asstBudget - usedAsst
+				if rem <= 0 {
+					cp := *p.Reasoning
+					cp.Text = ""
+					p.Reasoning = &cp
+					trimmedAsst = true
+					continue
+				}
+				enc := jsonEncodedLen(p.Reasoning.Text)
+				if enc > rem {
+					cp := *p.Reasoning
+					cp.Text = truncateStringByJSONLen(cp.Text, rem) + hotCacheTruncatedMarker
+					p.Reasoning = &cp
+					usedAsst = asstBudget
+					trimmedAsst = true
+				} else {
+					usedAsst += enc
+				}
+			}
+		}
+	}
+	if trimmedAsst {
+		notes = append(notes, "assistant output truncated")
+		if ptr, rolled, err = recomputeAndTry(); err == nil || !errors.Is(err, capsule.ErrRecordTooLarge) {
+			emitDegradeNotice(bridge, notes)
+			return ptr, rolled, err
+		}
+	}
+
+	// Stage 4: user text itself exceeds hard cap (legacy oversized hot_cache.json). Preserve original file as hot_cache_oversize.json before trimming.
+	if preserveHotCacheOnUserTrim && s.mgr != nil && s.mgr.cfg.Local != nil {
+		if srcPath, pErr := s.mgr.cfg.Local.SessionHotCache(s.sid); pErr == nil {
+			if dstPath, dErr := s.mgr.cfg.Local.SessionHotCacheOversize(s.sid); dErr == nil {
+				s.hotCacheWriteMu.Lock()
+				if _, statErr := os.Stat(srcPath); statErr == nil {
+					_ = os.Remove(dstPath)
+					_ = os.Rename(srcPath, dstPath)
+				}
+				s.hotCacheWriteMu.Unlock()
+			}
+		}
+	}
+	userBudget := hardCap - 256*1024
+	if userBudget < 64*1024 {
+		userBudget = 64 * 1024
+	}
+	usedUser := 0
+	for mi := range rec.Messages {
+		if rec.Messages[mi].Role != provider.RoleUser {
+			continue
+		}
+		for pi := range rec.Messages[mi].Parts {
+			p := &rec.Messages[mi].Parts[pi]
+			if p.Kind == provider.PartText && p.Text != "" {
+				rem := userBudget - usedUser
+				if rem <= 0 {
+					p.Text = hotCacheTruncatedMarker
+					continue
+				}
+				enc := jsonEncodedLen(p.Text)
+				if enc > rem {
+					p.Text = truncateStringByJSONLen(p.Text, rem) + hotCacheTruncatedMarker
+					usedUser = userBudget
+				} else {
+					usedUser += enc
+				}
+			}
+		}
+	}
+	notes = append(notes, "oversized user text truncated (original preserved in hot_cache_oversize.json)")
+	ptr, rolled, err = recomputeAndTry()
+	if err == nil {
+		emitDegradeNotice(bridge, notes)
+	}
+	return ptr, rolled, err
+}
+
+// emitDegradeNotice emits a non-fatal KindSystemNotice informing the user which parts were degraded to keep the session unblocked.
+// emitDegradeNotice 发射非阻塞 KindSystemNotice 提示用户因单记录超限被省略或截断的具体内容。
+func emitDegradeNotice(bridge *StreamBridge, notes []string) {
+	if bridge == nil || len(notes) == 0 {
+		return
+	}
+	_ = bridge.EmitEvent(core.KindSystemNotice, NoticePayload{
+		Code:    NoticeCodeRecordDegraded,
+		Message: "Previous turn exceeded record size limit and was saved with adjustments: " + strings.Join(notes, "; "),
+	})
+}
+
 // sinkPendingHotCache commits a previous uncommitted failed/cancelled HotCache into Capsule and deletes hot_cache.json.
 // sinkPendingHotCache 在用户发起新消息前将上一轮未下沉的失败/中断热回合正式下沉至 Capsule 并删除 hot_cache.json。
 func (s *Session) sinkPendingHotCache(ctx context.Context, bridge *StreamBridge) error {
@@ -296,7 +531,7 @@ func (s *Session) sinkPendingHotCache(ctx context.Context, bridge *StreamBridge)
 	rec := hotCacheToTurnRecord(pending, turnSeq)
 	rec.ContextMessages = capsule.BuildActiveContextMessages(rec.Messages)
 	commitCtx := context.WithoutCancel(ctx)
-	ptr, rolled, err := s.cap.AppendTurn(commitCtx, rec)
+	ptr, rolled, err := s.appendTurnWithDegrade(commitCtx, rec, bridge, true)
 	if err != nil {
 		return err
 	}
@@ -335,9 +570,9 @@ func (s *Session) sinkPendingHotCache(ctx context.Context, bridge *StreamBridge)
 	return s.clearHotCacheFile()
 }
 
-// executeTurn runs one single-slot streaming turn (either a fresh Send or an in-place Retry) with bounded HotCache buffering.
-// executeTurn 在单活槽位内执行一轮流式推理（支持新发送或原地重试）：流式期受有界内存保护，成功下沉 Capsule，异常原子写盘 hot_cache.json。
-func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core.DataEmitter, isRetry bool) error {
+// executeTurn runs one single-slot streaming turn (fresh Send, in-place Retry, or FIFO Steer) with bounded HotCache buffering.
+// executeTurn 在单活槽位内执行一轮流式推理（新发送、原地重试或排队引导）：流式期受有界内存保护，成功下沉 Capsule，异常原子写盘 hot_cache.json。
+func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core.DataEmitter, isRetry bool, isSteerTurn bool) error {
 	userParts := buildUserParts(req)
 	if len(userParts) == 0 {
 		return ErrEmptyInput
@@ -345,10 +580,27 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 	if s.mgr.cfg.Switcher == nil {
 		return fmt.Errorf("%w: provider Switcher is nil", ErrInvalidConfig)
 	}
+	userEncodedBytes, sizeErr := s.validateUserMessageSize(userParts)
+	if sizeErr != nil {
+		return sizeErr
+	}
 
 	rawTurnCtx, cancel := context.WithCancel(ctx)
 	turnCtx, markGracefulSteer := provider.WithGracefulSteerCancel(rawTurnCtx)
+	clientMsgID := strings.TrimSpace(req.ClientMessageID)
 	s.mu.Lock()
+	if isSteerTurn && (s.handedOffAborted || s.isCancelledSteerLocked(clientMsgID)) {
+		s.handedOffSteer = nil
+		s.handedOffAborted = false
+		s.mu.Unlock()
+		cancel()
+		return context.Canceled
+	}
+	if !isSteerTurn && s.isCancelledSteerLocked(clientMsgID) {
+		s.mu.Unlock()
+		cancel()
+		return ErrSteerCancelled
+	}
 	if s.state == StateClosed {
 		s.mu.Unlock()
 		cancel()
@@ -367,8 +619,18 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 	s.inFlightTools = make(map[string]struct{})
 	s.steerRequested = false
 	s.steeredThisTurn = false
-	s.pendingSteer = nil
-	s.pendingSteerTarget = nil
+	s.runningSteerTurn = isSteerTurn
+	if isSteerTurn {
+		s.handedOffSteer = nil
+		s.handedOffAborted = false
+	}
+	s.activeClientMsgID = clientMsgID
+	if clientMsgID != "" {
+		if s.startedClientMsgIDs == nil {
+			s.startedClientMsgIDs = make(map[string]struct{})
+		}
+		s.startedClientMsgIDs[clientMsgID] = struct{}{}
+	}
 	s.steerCancelFn = func() {
 		markGracefulSteer()
 		cancel()
@@ -393,12 +655,14 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		s.steerCancelFn = nil
 		s.steerRequested = false
 		s.steeredThisTurn = false
+		s.runningSteerTurn = false
+		s.activeClientMsgID = ""
 		s.inFlightTools = nil
 		if s.steerTimer != nil {
 			s.steerTimer.Stop()
 			s.steerTimer = nil
 		}
-		hasNextSteer := s.pendingSteer != nil
+		hasNextSteer := len(s.pendingSteers) > 0
 		if s.turnDone == turnDone {
 			s.turnDone = nil
 		}
@@ -510,10 +774,15 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		Shape:        req.Shape,
 	}
 
-	// 3. Stream from Switcher with strict bounded memory caps to prevent OOM on runaway bad output.
-	outputBudget := MaxHotCacheBytes - estimatePartsBytes(userParts) - 64*1024
+	// 3. Stream from Switcher with strict JSON-encoded byte budget to prevent OOM and ErrRecordTooLarge deadlocks.
+	hardCap := int(s.cap.HardShardCapBytes())
+	maxRemaining := hardCap - userEncodedBytes - 64*1024
+	outputBudget := MaxHotCacheBytes - userEncodedBytes - 64*1024
 	if outputBudget < minHotOutputBudgetBytes {
 		outputBudget = minHotOutputBudgetBytes
+	}
+	if maxRemaining > 0 && outputBudget > maxRemaining {
+		outputBudget = maxRemaining
 	}
 	const maxACPToolPersistBytes = 12 * 1024
 	type turnSegKind uint8
@@ -532,16 +801,17 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 	}
 
 	var (
-		textBuf        strings.Builder
-		reasonBuf      strings.Builder
-		toolCalls      []*provider.ToolCall
-		acpProgressMap = make(map[string]*provider.ToolProgress)
-		timeline       []*turnSegment
-		turnUsage      *provider.Usage
-		accumBytes     int
-		hitMemoryCap   bool
-		turnStarted    atomic.Bool
-		startTimedOut  atomic.Bool
+		textBuf          strings.Builder
+		reasonBuf        strings.Builder
+		toolCalls        []*provider.ToolCall
+		acpProgressMap   = make(map[string]*provider.ToolProgress)
+		timeline         []*turnSegment
+		turnUsage        *provider.Usage
+		incompleteReason string
+		accumBytes       int
+		hitMemoryCap     bool
+		turnStarted      atomic.Bool
+		startTimedOut    atomic.Bool
 	)
 	startTimeout := s.mgr.cfg.StartTimeout
 	if startTimeout <= 0 {
@@ -574,7 +844,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		}
 		switch d.Kind {
 		case provider.DataTextDelta:
-			chunk, written, capped := appendBoundedString(&textBuf, d.Text, outputBudget-accumBytes)
+			chunk, written, capped := appendBoundedJSONString(&textBuf, d.Text, outputBudget-accumBytes)
 			accumBytes += written
 			if chunk != "" {
 				appendTimelineText(segText, chunk)
@@ -586,7 +856,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 			}
 		case provider.DataTextDone:
 			if textBuf.Len() == 0 && d.Text != "" {
-				chunk, written, capped := appendBoundedString(&textBuf, d.Text, outputBudget-accumBytes)
+				chunk, written, capped := appendBoundedJSONString(&textBuf, d.Text, outputBudget-accumBytes)
 				accumBytes += written
 				if chunk != "" {
 					appendTimelineText(segText, chunk)
@@ -598,7 +868,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 				}
 			}
 		case provider.DataReasonDelta:
-			chunk, written, capped := appendBoundedString(&reasonBuf, d.Text, outputBudget-accumBytes)
+			chunk, written, capped := appendBoundedJSONString(&reasonBuf, d.Text, outputBudget-accumBytes)
 			accumBytes += written
 			if chunk != "" {
 				appendTimelineText(segReason, chunk)
@@ -610,7 +880,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 			}
 		case provider.DataReasonDone:
 			if reasonBuf.Len() == 0 && d.Text != "" {
-				chunk, written, capped := appendBoundedString(&reasonBuf, d.Text, outputBudget-accumBytes)
+				chunk, written, capped := appendBoundedJSONString(&reasonBuf, d.Text, outputBudget-accumBytes)
 				accumBytes += written
 				if chunk != "" {
 					appendTimelineText(segReason, chunk)
@@ -654,7 +924,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 						acpProgressMap[cid] = entry
 						timeline = append(timeline, &turnSegment{kind: segACPProgress, callID: cid})
 					}
-					prevSize := len(entry.Name) + len(entry.Title) + len(entry.Input) + len(entry.Output)
+					prevSize := jsonEncodedLen(entry.Name) + jsonEncodedLen(entry.Title) + jsonEncodedLen(string(entry.Input)) + jsonEncodedLen(entry.Output)
 					if name := strings.TrimSpace(d.ToolProgress.Name); name != "" {
 						entry.Name = name
 					}
@@ -673,8 +943,8 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 							rawIn, _ = capsule.TruncateToolOutput(rawIn, maxACPToolPersistBytes)
 						}
 						if avail := outputBudget - accumBytes; avail > 0 {
-							if len(rawIn) > avail {
-								rawIn, _ = capsule.TruncateToolOutput(rawIn, avail)
+							if jsonEncodedLen(rawIn) > avail {
+								rawIn = truncateStringByJSONLen(rawIn, avail)
 							}
 							entry.Input = append(entry.Input[:0], rawIn...)
 						}
@@ -685,13 +955,13 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 							rawOut, _ = capsule.TruncateToolOutput(rawOut, maxACPToolPersistBytes)
 						}
 						if avail := outputBudget - accumBytes; avail > 0 {
-							if len(rawOut) > avail {
-								rawOut, _ = capsule.TruncateToolOutput(rawOut, avail)
+							if jsonEncodedLen(rawOut) > avail {
+								rawOut = truncateStringByJSONLen(rawOut, avail)
 							}
 							entry.Output = rawOut
 						}
 					}
-					nextSize := len(entry.Name) + len(entry.Title) + len(entry.Input) + len(entry.Output)
+					nextSize := jsonEncodedLen(entry.Name) + jsonEncodedLen(entry.Title) + jsonEncodedLen(string(entry.Input)) + jsonEncodedLen(entry.Output)
 					if nextSize > prevSize {
 						accumBytes += nextSize - prevSize
 					}
@@ -728,7 +998,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 				if len(cp.Arguments) > MaxHotCacheToolOutputBytes {
 					cp.Arguments, _ = capsule.TruncateToolOutput(cp.Arguments, MaxHotCacheToolOutputBytes)
 				}
-				callBytes := len(cp.Name) + len(cp.Arguments)
+				callBytes := jsonEncodedLen(cp.Name) + jsonEncodedLen(cp.Arguments)
 				if accumBytes+callBytes > outputBudget {
 					hitMemoryCap = true
 					cancel()
@@ -742,6 +1012,12 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 			if d.Usage != nil {
 				cp := cloneUsage(*d.Usage)
 				turnUsage = &cp
+			}
+		case provider.DataFinished:
+			if d.Finish != nil {
+				if norm := provider.NormalizeIncompleteReason(d.Finish.StopReason, d.Finish.Incomplete); norm != "" {
+					incompleteReason = norm
+				}
 			}
 		}
 		return bridge.EmitModelData(d)
@@ -912,13 +1188,14 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		ModelID:             swOutcome.Target.ModelID,
 		Effort:              swOutcome.Target.Effort,
 		Status:              TurnStatusCompleted,
+		IncompleteReason:    incompleteReason,
 		Messages:            turnMsgs,
 		ContextMessages:     capsule.BuildActiveContextMessages(turnMsgs),
 		PreserveHeaderModel: strings.TrimSpace(swOutcome.Target.SessionModelID) != "" && !strings.EqualFold(strings.TrimSpace(swOutcome.Target.SessionModelID), strings.TrimSpace(swOutcome.Target.ModelID)),
 		Usage:               turnUsage,
 		CreatedAt:           nowUnix,
 	}
-	ptr, rolled, commitErr := s.cap.AppendTurn(commitCtx, turnRec)
+	ptr, rolled, commitErr := s.appendTurnWithDegrade(commitCtx, turnRec, bridge, false)
 	if commitErr != nil {
 		// Preserve the full completed output in hot_cache.json when Capsule append fails (e.g. disk full or ErrRecordTooLarge).
 		finalHot := cloneHotCache(activeHot)
@@ -1004,9 +1281,10 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 	s.mgr.sync.OnCatalogChanged(commitCtx, s.sid)
 
 	_ = bridge.EmitEvent(core.KindSessionTurnDone, TurnDonePayload{
-		TurnSeq: turnSeq,
-		Pointer: ptr,
-		Usage:   turnUsage,
+		TurnSeq:          turnSeq,
+		Pointer:          ptr,
+		Usage:            turnUsage,
+		IncompleteReason: incompleteReason,
 	})
 	return nil
 }

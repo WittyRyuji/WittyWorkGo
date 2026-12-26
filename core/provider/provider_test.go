@@ -989,4 +989,59 @@ func TestRPCClientReverseHandlerNullAndFalsyResults(t *testing.T) {
 	}
 }
 
+// TestImagePartMarshalJSONDedupAndIntegrity verifies redundant DataURL omission while preserving mismatched or DataURL-only images losslessly.
+// TestImagePartMarshalJSONDedupAndIntegrity 验证同内容图片落盘去重省去冗余 DataURL，同时在 DataURL 与 Data 不一致或仅含 DataURL 时零丢字段。
+func TestImagePartMarshalJSONDedupAndIntegrity(t *testing.T) {
+	rawA := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5}
+	rawB := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6, 5}
+	urlA := "data:image/png;base64,iVBORw0KGgoBAgMEBQ=="
+	urlB := "data:image/png;base64,iVBORw0KGgoJCAcGBQ=="
+
+	// 1. Exact duplicate Data + DataURL omits DataURL in JSON output.
+	same := ImagePart{MimeType: "image/png", Data: rawA, DataURL: urlA}
+	encSame, err := json.Marshal(same)
+	if err != nil {
+		t.Fatalf("marshal same: %v", err)
+	}
+	if strings.Contains(string(encSame), urlA) {
+		t.Fatalf("expected redundant DataURL omitted, got %s", string(encSame))
+	}
+	var decSame ImagePart
+	if err := json.Unmarshal(encSame, &decSame); err != nil {
+		t.Fatalf("unmarshal same: %v", err)
+	}
+	if decSame.MimeType != "image/png" || string(decSame.Data) != string(rawA) {
+		t.Fatalf("round-trip same mismatch: %+v", decSame)
+	}
+
+	// 2. Same-length mismatched Data vs DataURL MUST retain both fields losslessly.
+	mismatch := ImagePart{MimeType: "image/png", Data: rawA, DataURL: urlB}
+	encMis, err := json.Marshal(mismatch)
+	if err != nil {
+		t.Fatalf("marshal mismatch: %v", err)
+	}
+	var decMis ImagePart
+	if err := json.Unmarshal(encMis, &decMis); err != nil {
+		t.Fatalf("unmarshal mismatch: %v", err)
+	}
+	if decMis.DataURL != urlB || string(decMis.Data) != string(rawA) {
+		t.Fatalf("mismatched ImagePart lost field: got %+v", decMis)
+	}
+
+	// 3. DataURL-only ImagePart MUST retain DataURL losslessly.
+	urlOnly := ImagePart{MimeType: "image/png", DataURL: urlA}
+	encOnly, err := json.Marshal(urlOnly)
+	if err != nil {
+		t.Fatalf("marshal urlOnly: %v", err)
+	}
+	var decOnly ImagePart
+	if err := json.Unmarshal(encOnly, &decOnly); err != nil {
+		t.Fatalf("unmarshal urlOnly: %v", err)
+	}
+	if decOnly.DataURL != urlA || decOnly.MimeType != "image/png" {
+		t.Fatalf("url-only ImagePart lost field: got %+v", decOnly)
+	}
+	_ = rawB
+}
+
 //endregion -----------------------------------------------------------------

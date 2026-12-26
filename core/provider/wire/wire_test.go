@@ -768,4 +768,106 @@ func TestGeminiMultiThoughtSignatureAndSSECommentHeartbeat(t *testing.T) {
 	}
 }
 
+// TestIntegrityStreamTermination verifies only streams with an explicit terminal signal finish successfully.
+// TestIntegrityStreamTermination 验证只有带明确结束标志的流才算成功完成。
+func TestIntegrityStreamTermination(t *testing.T) {
+	type decoder func(context.Context, *SSEReader, string, string, provider.EmitFunc) error
+	cases := []struct {
+		name    string
+		decode  decoder
+		body    string
+		wantErr bool
+	}{
+		{"responses cut", DecodeResponsesSSE, "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m\",\"delta\":\"half\"}\n\n", true},
+		{"responses empty", DecodeResponsesSSE, "", true},
+		{"responses completed", DecodeResponsesSSE, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\"}}\n\n", false},
+		{"chat cut", DecodeChatSSE, "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n", true},
+		{"chat done only", DecodeChatSSE, "data: {\"choices\":[{\"delta\":{\"content\":\"full\"}}]}\n\ndata: [DONE]\n\n", false},
+		{"chat finish only", DecodeChatSSE, "data: {\"choices\":[{\"delta\":{\"content\":\"full\"},\"finish_reason\":\"stop\"}]}\n\n", false},
+		{"gemini cut", DecodeGeminiSSE, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"half\"}]}}]}\n\n", true},
+		{"gemini stop", DecodeGeminiSSE, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"full\"}]},\"finishReason\":\"STOP\"}]}\n\n", false},
+		{"gemini blocked", DecodeGeminiSSE, "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := NewSSEReader(strings.NewReader(tc.body), 0)
+			err := tc.decode(context.Background(), reader, "p", "o", func(provider.ModelData) error { return nil })
+			if (err != nil) != tc.wantErr {
+				t.Errorf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestWireIncompleteReasonNormalizationAndGeminiSeal verifies normalized incomplete reasons and sealing partial Gemini thoughts on EOF.
+// TestWireIncompleteReasonNormalizationAndGeminiSeal 验证三协议截断/过滤原因归一化，以及 Gemini 断流前先封存未闭合思考块避免丢内容。
+func TestWireIncompleteReasonNormalizationAndGeminiSeal(t *testing.T) {
+	type decoder func(context.Context, *SSEReader, string, string, provider.EmitFunc) error
+	cases := []struct {
+		name           string
+		decode         decoder
+		body           string
+		wantIncomplete string
+	}{
+		{
+			name:           "responses max_output_tokens",
+			decode:         DecodeResponsesSSE,
+			body:           "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m\",\"delta\":\"cut\"}\n\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r1\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n",
+			wantIncomplete: "max_output",
+		},
+		{
+			name:           "chat length",
+			decode:         DecodeChatSSE,
+			body:           "data: {\"choices\":[{\"delta\":{\"content\":\"cut\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+			wantIncomplete: "max_output",
+		},
+		{
+			name:           "gemini MAX_TOKENS",
+			decode:         DecodeGeminiSSE,
+			body:           "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"cut\"}]},\"finishReason\":\"MAX_TOKENS\"}]}\n\n",
+			wantIncomplete: "max_output",
+		},
+		{
+			name:           "gemini promptFeedback SAFETY",
+			decode:         DecodeGeminiSSE,
+			body:           "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n",
+			wantIncomplete: "content_filter",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotFinish *provider.FinishInfo
+			reader := NewSSEReader(strings.NewReader(tc.body), 0)
+			err := tc.decode(context.Background(), reader, "p", "o", func(d provider.ModelData) error {
+				if d.Kind == provider.DataFinished {
+					gotFinish = d.Finish
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if gotFinish == nil || gotFinish.Incomplete != tc.wantIncomplete {
+				t.Fatalf("Finish = %+v, want Incomplete=%q", gotFinish, tc.wantIncomplete)
+			}
+		})
+	}
+
+	// Gemini cut stream with open reasoning block must seal partial thought before returning ErrUnexpectedEOF.
+	var sawReasonDone bool
+	gemCut := "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"partial thought\"}]}}]}\n\n"
+	err := DecodeGeminiSSE(context.Background(), NewSSEReader(strings.NewReader(gemCut), 0), "gemini", "o", func(d provider.ModelData) error {
+		if d.Kind == provider.DataReasonDone {
+			sawReasonDone = true
+		}
+		return nil
+	})
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("gemini cut err = %v, want io.ErrUnexpectedEOF", err)
+	}
+	if !sawReasonDone {
+		t.Fatal("gemini cut stream must seal open reasoning block before returning EOF error")
+	}
+}
+
 //endregion -----------------------------------------------------------------

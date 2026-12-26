@@ -49,6 +49,14 @@ const (
 	// TurnStatusError indicates a turn failed with an upstream/runtime error and persisted its context.
 	// TurnStatusError 表示回合因上游或运行时错误终止，并已持久化用户提问及错误状态。
 	TurnStatusError = "error"
+
+	// ErrCodeMessageTooLarge identifies an oversized user message rejected before calling the model.
+	// ErrCodeMessageTooLarge 标识在调用模型前因超出单记录上限被拦截的超大用户消息错误码。
+	ErrCodeMessageTooLarge = "ERR_MESSAGE_TOO_LARGE"
+
+	// NoticeCodeRecordDegraded identifies a non-fatal notice emitted when sinking an oversized turn required degradation.
+	// NoticeCodeRecordDegraded 标识下沉超限回合触发降级（省略图片或截断文本）时的系统通知码。
+	NoticeCodeRecordDegraded = "NOTICE_RECORD_DEGRADED"
 )
 
 var (
@@ -72,6 +80,10 @@ var (
 	// ErrEmptyInput 表示调用 Send 时未传入任何文本或结构化内容块。
 	ErrEmptyInput = errors.New("empty turn input")
 
+	// ErrMessageTooLarge indicates a user message exceeds the maximum encoded size allowed for a single shard record.
+	// ErrMessageTooLarge 表示单条用户消息序列化后超过单分片记录允许的最大发送上限。
+	ErrMessageTooLarge = errors.New("message exceeds single-record storage size limit")
+
 	// ErrNoModelSelected indicates Send was invoked without an active or pending model ID.
 	// ErrNoModelSelected 表示发送消息时尚未选择有效模型 ID。
 	ErrNoModelSelected = errors.New("no model selected for session")
@@ -79,6 +91,10 @@ var (
 	// ErrTurnStartTimeout indicates the model backend did not acknowledge delivery before the Sending handshake deadline.
 	// ErrTurnStartTimeout 表示模型后端在发送建连超时上限内未返回启动确认（防止消息无限卡在 Sending 状态）。
 	ErrTurnStartTimeout = errors.New("model backend timed out before accepting turn")
+
+	// ErrSteerCancelled indicates a late-arriving steer was already cancelled by an earlier Cancel call.
+	// ErrSteerCancelled 表示一条在途中延迟到达的引导消息已被先前的 Cancel 取消，不得再次执行。
+	ErrSteerCancelled = errors.New("steer was cancelled before starting")
 )
 
 // defaultTurnStartTimeout caps how long a turn may remain in Sending state awaiting first acknowledgment from a backend.
@@ -191,6 +207,13 @@ const (
 	turnPhaseCommitting
 )
 
+// queuedSteer pairs one FIFO-queued follow-up steer request with its optional model switch target.
+// queuedSteer 将单条按先进先出排队的引导请求与其可选目标模型绑定在一起。
+type queuedSteer struct {
+	req    SendRequest
+	target *SwitchTarget
+}
+
 // Session manages one conversation's state machine, single execution slot, lazy model switch, and Capsule.
 // Session 管理单条会话的状态机、单活执行槽位、A->B 懒切换、Token 账本及 Capsule 持久化。
 type Session struct {
@@ -199,27 +222,32 @@ type Session struct {
 	cap *capsule.Capsule
 	seq *core.DataSequence
 
-	mu                 sync.Mutex
-	state              State
-	activeModel        SwitchTarget
-	pendingModel       *SwitchTarget
-	ledger             TokenLedger
-	cancelTurn         context.CancelFunc
-	turnDone           chan struct{}
-	turnPhase          turnCommitPhase
-	commitDone         chan struct{}
-	inFlightTools      map[string]struct{}
-	steerRequested     bool
-	steeredThisTurn    bool
-	steerCancelFn      func()
-	steerTimer         *time.Timer
-	pendingSteer       *SendRequest
-	pendingSteerTarget *SwitchTarget
-	hotCache           *HotCache
-	hotCachePersisted  bool
-	hotCacheUnloaded   bool
-	deleted            bool
-	hotCacheWriteMu    sync.Mutex
+	mu                  sync.Mutex
+	state               State
+	activeModel         SwitchTarget
+	pendingModel        *SwitchTarget
+	ledger              TokenLedger
+	cancelTurn          context.CancelFunc
+	turnDone            chan struct{}
+	turnPhase           turnCommitPhase
+	commitDone          chan struct{}
+	inFlightTools       map[string]struct{}
+	steerRequested      bool
+	steeredThisTurn     bool
+	runningSteerTurn    bool
+	steerCancelFn       func()
+	steerTimer          *time.Timer
+	pendingSteers       []queuedSteer
+	handedOffSteer      *queuedSteer
+	handedOffAborted    bool
+	activeClientMsgID   string
+	startedClientMsgIDs map[string]struct{}
+	cancelledSteerIDs   map[string]struct{}
+	hotCache            *HotCache
+	hotCachePersisted   bool
+	hotCacheUnloaded    bool
+	deleted             bool
+	hotCacheWriteMu     sync.Mutex
 }
 
 //endregion -----------------------------------------------------------------

@@ -72,7 +72,7 @@ func TestEvaluateShellPermissionMatrix(t *testing.T) {
 		{name: "auto blocks env expansion", policy: "auto", kind: "execute", command: `dir %APPDATA%`, explicit: false, wantApprove: false},
 		{name: "full approves high-risk non-catastrophic", policy: "full", kind: "execute", command: "git reset --hard", explicit: false, wantApprove: true},
 		{name: "full blocks catastrophic rm root", policy: "full", kind: "execute", command: "rm -rf /", explicit: true, wantApprove: false},
-		{name: "full blocks drop database", policy: "full", kind: "execute", command: "psql -c 'DROP DATABASE prod'", explicit: true, wantApprove: false},
+		{name: "full blocks catastrophic drop database", policy: "full", kind: "execute", command: "psql -c 'DROP DATABASE prod'", explicit: true, wantApprove: false},
 	}
 
 	for _, tc := range cases {
@@ -104,6 +104,17 @@ func TestEvaluateShellPermissionMatrix(t *testing.T) {
 		{name: "posix workspace rejects windows drive path", policy: "auto", workDir: "/home/dev/project", command: `type C:\Windows\System32\drivers\etc\hosts`, explicit: false, wantApprove: false},
 		{name: "windows drive root allows same drive", policy: "auto", workDir: `D:\`, command: `go test D:\repo\...`, explicit: false, wantApprove: true},
 		{name: "windows drive root rejects other drive", policy: "auto", workDir: `D:\`, command: `go test C:\repo\...`, explicit: false, wantApprove: false},
+		{name: "https url is not a windows drive letter", policy: "auto", workDir: `C:\Repo`, command: `git clone https://github.com/a/b`, explicit: false, wantApprove: true},
+		{name: "file url drive letter is still detected outside workspace", policy: "auto", workDir: `C:\Repo`, command: `curl file:///D:/x`, explicit: false, wantApprove: false},
+		{name: "auto blocks powershell encoded command", policy: "auto", workDir: workDir, command: `powershell -EncodedCommand AAAA`, explicit: false, wantApprove: false},
+		{name: "auto blocks pwsh short -enc flag", policy: "auto", workDir: workDir, command: `pwsh -enc AAAA`, explicit: false, wantApprove: false},
+		{name: "auto blocks find -delete", policy: "auto", workDir: workDir, command: `find . -delete`, explicit: false, wantApprove: false},
+		{name: "auto blocks Clear-Content", policy: "auto", workDir: workDir, command: `Clear-Content src\main.go`, explicit: false, wantApprove: false},
+		{name: "auto blocks git checkout --", policy: "auto", workDir: workDir, command: `git checkout -- .`, explicit: false, wantApprove: false},
+		{name: "auto blocks git restore", policy: "auto", workDir: workDir, command: `git restore src/main.go`, explicit: false, wantApprove: false},
+		{name: "auto blocks npm publish", policy: "auto", workDir: workDir, command: `npm publish`, explicit: false, wantApprove: false},
+		{name: "auto blocks git push", policy: "auto", workDir: workDir, command: `git push origin main`, explicit: false, wantApprove: false},
+		{name: "auto blocks python inline rmtree", policy: "auto", workDir: workDir, command: `python -c "import shutil; shutil.rmtree('src')"`, explicit: false, wantApprove: false},
 	}
 	for _, tc := range extraCases {
 		t.Run(tc.name, func(t *testing.T) {

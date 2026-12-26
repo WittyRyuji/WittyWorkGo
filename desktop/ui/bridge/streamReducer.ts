@@ -454,8 +454,16 @@ export function applyDataWittyFrame(
       const clientMessageId = String(payload.clientMessageId ?? payload.ClientMessageID ?? "").trim();
       const startTurnSeq = Number(payload.turnSeq ?? payload.TurnSeq ?? 0) || undefined;
       liveTurnTelemetryMap.set(sid, createEmptyTelemetry(nowMs, turnModelId, clientMessageId, startTurnSeq));
+      // A new turn starting sinks any earlier failed turn into Capsule, so earlier non-compact error cards are no longer retryable.
+      const settledErrors = s.messages.map((m) =>
+        m.specialCard?.kind === "error" &&
+        m.specialCard.code !== "ERR_COMPACT_FAILED" &&
+        m.specialCard.pendingTurn !== false
+          ? { ...m, specialCard: { ...m.specialCard, pendingTurn: false } }
+          : m,
+      );
       const msgs = markLatestSendingUserMessage(
-        s.messages,
+        settledErrors,
         { steeringPending: false },
         clientMessageId || undefined,
       );
@@ -1158,6 +1166,8 @@ export function applyDataWittyFrame(
       }
       const doneTurnSeq =
         Number(payload.turnSeq ?? payload.TurnSeq ?? 0) || tel?.turnSeq || undefined;
+      const incompleteReason =
+        String(payload.incompleteReason ?? payload.IncompleteReason ?? "").trim() || undefined;
       const deliveredClock = formatClock(env.ts);
       const stepTurnMs = tel ? Math.max(100, nowMs - tel.stepStartedAt) : undefined;
       // Only inspect trailing user bubbles after the last assistant message so stale failed historical bubbles never lock runState="working".
@@ -1170,6 +1180,53 @@ export function applyDataWittyFrame(
           break;
         }
       }
+      let attachedIncomplete = false;
+      const nextMessages = s.messages.map((m) => {
+        if (m.role === "user" && m.goalMode && m.goalState === "active") {
+          return { ...m, goalState: "completed" as const };
+        }
+        if (!m.streaming) return m;
+        attachedIncomplete = true;
+        const ownElapsedMs = m.thoughtStartedAt
+          ? Math.max(100, nowMs - m.thoughtStartedAt)
+          : stepTurnMs;
+        return {
+          ...m,
+          turnSeq: doneTurnSeq ?? m.turnSeq,
+          streaming: false,
+          deliveryState: "delivered" as const,
+          backendConfirmed: true,
+          timestamp: deliveredClock,
+          incompleteReason: incompleteReason ?? m.incompleteReason,
+          activitySteps: finalizeActivitySteps(m.activitySteps, nowMs, "done"),
+          blocks: finalizeMessageBlocks(m.blocks, nowMs, "done"),
+          thoughtDurationMs:
+            m.failed || m.specialCard?.kind === "error"
+              ? undefined
+              : m.thoughtDurationMs ??
+                finalStepReasonMs ??
+                (m.content.trim().length > 0 || Boolean(m.thoughtTrace?.length) || Boolean(m.activitySteps?.length)
+                  ? ownElapsedMs
+                  : undefined),
+          tokens: finalSpeed.outputTokens || m.tokens,
+          tps: finalSpeed.tokensPerSecond || m.tps,
+        };
+      });
+      if (incompleteReason && !attachedIncomplete) {
+        nextMessages.push({
+          id: `${sid}-t${doneTurnSeq ?? env.seq}-a`,
+          turnSeq: doneTurnSeq,
+          role: "assistant",
+          authorName: "Iris",
+          modelName: s.model,
+          avatarUrl,
+          timestamp: deliveredClock,
+          deliveryState: "delivered",
+          backendConfirmed: true,
+          content: "",
+          incompleteReason,
+        });
+      }
       return {
         ...s,
         turnCount:
@@ -1180,35 +1237,7 @@ export function applyDataWittyFrame(
         updatedAgo: "now",
         lastTps: finalSpeed.tokensPerSecond || s.lastTps,
         speed: finalSpeed,
-        messages: s.messages.map((m) => {
-          if (m.role === "user" && m.goalMode && m.goalState === "active") {
-            return { ...m, goalState: "completed" as const };
-          }
-          if (!m.streaming) return m;
-          const ownElapsedMs = m.thoughtStartedAt
-            ? Math.max(100, nowMs - m.thoughtStartedAt)
-            : stepTurnMs;
-          return {
-            ...m,
-            turnSeq: doneTurnSeq ?? m.turnSeq,
-            streaming: false,
-            deliveryState: "delivered",
-            backendConfirmed: true,
-            timestamp: deliveredClock,
-            activitySteps: finalizeActivitySteps(m.activitySteps, nowMs, "done"),
-            blocks: finalizeMessageBlocks(m.blocks, nowMs, "done"),
-            thoughtDurationMs:
-              m.failed || m.specialCard?.kind === "error"
-                ? undefined
-                : m.thoughtDurationMs ??
-                  finalStepReasonMs ??
-                  (m.content.trim().length > 0 || Boolean(m.thoughtTrace?.length) || Boolean(m.activitySteps?.length)
-                    ? ownElapsedMs
-                    : undefined),
-            tokens: finalSpeed.outputTokens || m.tokens,
-            tps: finalSpeed.tokensPerSecond || m.tps,
-          };
-        }),
+        messages: nextMessages,
       };
     }
 
@@ -1228,66 +1257,117 @@ export function applyDataWittyFrame(
       return s;
     }
 
-    if (env.kind === WITTY_KIND.SYSTEM_ERROR) {
-      userStoppedSessions.delete(sid);
-      liveTurnTelemetryMap.delete(sid);
-      const msgText = String(payload.message ?? payload.Message ?? "Provider error");
-      const lastUser = [...s.messages].reverse().find((m) => m.role === "user");
-      const hasAttachments = Boolean(lastUser?.attachments && lastUser.attachments.length > 0);
-      const canRetryText = Boolean((lastUser?.content || "").trim().length > 0);
-      const isCancelled =
-        /\b(context canceled|context cancelled|user cancel|cancelled by user|canceled by user|turn cancel|aborted by user)\b|^cancel(?:led|ed)?$/i.test(
-          msgText.trim(),
-        );
+    if (env.kind === WITTY_KIND.SYSTEM_NOTICE) {
+      const noticeText = String(payload.message ?? payload.Message ?? "").trim();
+      const noticeCode = String(payload.code ?? payload.Code ?? "NOTICE").trim();
+      if (!noticeText) return s;
+      const noticeId = `notice-${sid}-${env.seq}`;
+      if (s.messages.some((m) => m.id === noticeId)) return s;
       return {
         ...s,
-        runState: isCancelled ? "idle" : "error",
-        runtimeAgents: settleRuntimeAgents(s.runtimeAgents, isCancelled ? "idle" : "error"),
-        activeGoal: null,
-        subtitle: [formatTelemetryModelName(s.model) || s.model, msgText].filter(Boolean).join(" · "),
         messages: [
-          ...markLatestSendingUserMessage(
-            s.messages.map((m) => {
-              if (m.streaming) {
-                const term = isCancelled ? "cancelled" : "error";
-                return {
-                  ...m,
-                  streaming: false,
-                  failed: true,
-                  deliveryState: "failed" as const,
-                  thoughtDurationMs: undefined,
-                  activitySteps: finalizeActivitySteps(m.activitySteps, nowMs, term),
-                  blocks: finalizeMessageBlocks(m.blocks, nowMs, term),
-                };
-              }
-              if (m.role === "user" && m.goalMode && m.goalState === "active") {
-                return { ...m, goalState: "failed" as const };
-              }
-              return m;
-            }),
-            { deliveryState: "failed", steeringPending: false },
-          ),
+          ...s.messages,
           {
-            id: `err-${sid}-${env.seq}`,
+            id: noticeId,
             role: "assistant",
             authorName: "Iris",
             modelName: s.model,
             avatarUrl,
             timestamp: formatClock(env.ts),
-            deliveryState: "failed",
-            failed: true,
+            deliveryState: "delivered",
             content: "",
             specialCard: {
-              kind: "error",
-              code: isCancelled ? "ERR_TURN_CANCELLED" : "ERR_SESSION_RUNTIME",
-              title: isCancelled ? "Turn Interrupted" : "Runtime Error",
-              body: msgText,
-              hasAttachments,
-              canRetryText,
-              pendingTurn: true,
+              kind: "notice",
+              code: noticeCode,
+              title: "System Notice",
+              body: noticeText,
             },
           },
         ],
+      };
+    }
+
+    if (env.kind === WITTY_KIND.SYSTEM_ERROR) {
+      userStoppedSessions.delete(sid);
+      liveTurnTelemetryMap.delete(sid);
+      const msgText = String(payload.message ?? payload.Message ?? "Provider error");
+      const rawCode = String(payload.code ?? payload.Code ?? "").trim();
+      // Skip queued steeringPending bubbles so attachment & text flags always belong to the failed turn, not a pending steer.
+      const lastUser = [...s.messages]
+        .reverse()
+        .find((m) => m.role === "user" && !m.steeringPending);
+      const hasAttachments = Boolean(lastUser?.attachments && lastUser.attachments.length > 0);
+      const canRetryText = Boolean((lastUser?.content || "").trim().length > 0);
+      const isCancelled =
+        rawCode === "ERR_TURN_CANCELLED" ||
+        /\b(context canceled|context cancelled|user cancel|cancelled by user|canceled by user|turn cancel|aborted by user)\b|^cancel(?:led|ed)?$/i.test(
+          msgText.trim(),
+        );
+      const errCode = rawCode || (isCancelled ? "ERR_TURN_CANCELLED" : "ERR_SESSION_RUNTIME");
+      const allowPendingRetry = errCode !== "ERR_MESSAGE_TOO_LARGE";
+      const updatedMsgs = markLatestSendingUserMessage(
+        s.messages.map((m) => {
+          if (m.streaming) {
+            const term = isCancelled ? "cancelled" : "error";
+            return {
+              ...m,
+              streaming: false,
+              failed: true,
+              deliveryState: "failed" as const,
+              thoughtDurationMs: undefined,
+              activitySteps: finalizeActivitySteps(m.activitySteps, nowMs, term),
+              blocks: finalizeMessageBlocks(m.blocks, nowMs, term),
+            };
+          }
+          if (m.role === "user" && !m.steeringPending && m.goalMode && m.goalState === "active") {
+            return { ...m, goalState: "failed" as const };
+          }
+          return m;
+        }),
+        { deliveryState: "failed", steeringPending: false },
+      );
+      const errCardMsg: ChatMessage = {
+        id: `err-${sid}-${env.seq}`,
+        role: "assistant",
+        authorName: "Iris",
+        modelName: s.model,
+        avatarUrl,
+        timestamp: formatClock(env.ts),
+        deliveryState: "failed",
+        failed: true,
+        content: "",
+        specialCard: {
+          kind: "error",
+          code: errCode,
+          title: isCancelled ? "Turn Interrupted" : "Runtime Error",
+          body: msgText,
+          hasAttachments: allowPendingRetry ? hasAttachments : false,
+          canRetryText: allowPendingRetry ? canRetryText : false,
+          pendingTurn: allowPendingRetry,
+        },
+      };
+      // Insert the error card strictly BEFORE the first trailing steeringPending user bubble so queued steers stay below it.
+      const firstPendingSteerIdx = updatedMsgs.findIndex(
+        (m) => m.role === "user" && Boolean(m.steeringPending),
+      );
+      const nextMsgs =
+        firstPendingSteerIdx >= 0
+          ? [
+              ...updatedMsgs.slice(0, firstPendingSteerIdx),
+              errCardMsg,
+              ...updatedMsgs.slice(firstPendingSteerIdx),
+            ]
+          : [...updatedMsgs, errCardMsg];
+      return {
+        ...s,
+        runState: firstPendingSteerIdx >= 0 ? "working" : isCancelled ? "idle" : "error",
+        runtimeAgents: settleRuntimeAgents(
+          s.runtimeAgents,
+          isCancelled ? "idle" : "error",
+        ),
+        activeGoal: null,
+        subtitle: [formatTelemetryModelName(s.model) || s.model, msgText].filter(Boolean).join(" · "),
+        messages: nextMsgs,
       };
     }
 
@@ -1339,10 +1419,17 @@ export function applyInteractionEvent(
             callId: ev.callId,
             title: ev.title || "Action Confirmation",
             body: ev.detail || "",
+            command: ev.command || undefined,
+            paths: ev.paths && ev.paths.length > 0 ? ev.paths : undefined,
+            rawInput: ev.rawInput || undefined,
+            privateZoneWarning: Boolean(ev.privateZoneWarning),
+            disableRemember: Boolean(ev.disableRemember),
+            alwaysOnlyWarning: Boolean(ev.alwaysOnlyWarning),
             options: (ev.options ?? []).map((o) => ({
               id: o.id,
               label: o.label,
               hint: o.description,
+              kind: o.kind,
             })),
           },
         },

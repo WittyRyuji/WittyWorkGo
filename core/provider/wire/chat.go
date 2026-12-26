@@ -245,14 +245,22 @@ func DecodeChatSSE(
 	}
 	var responseID string
 	var stopReason string
+	terminal := false
 	toolItems := make(map[int]string)
 
 	for {
 		frame, err := reader.Next(ctx)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				if !terminal {
+					return provider.NetworkError(providerName, em.Started(), io.ErrUnexpectedEOF)
+				}
 				if !em.Finished() {
-					return em.Finish(provider.FinishInfo{ResponseID: responseID, StopReason: stopReason})
+					return em.Finish(provider.FinishInfo{
+						ResponseID: responseID,
+						StopReason: stopReason,
+						Incomplete: provider.NormalizeIncompleteReason(stopReason, ""),
+					})
 				}
 				return nil
 			}
@@ -260,7 +268,11 @@ func DecodeChatSSE(
 		}
 
 		dataText := strings.TrimSpace(string(frame.Data))
-		if dataText == "" || dataText == "[DONE]" {
+		if dataText == "" {
+			continue
+		}
+		if dataText == "[DONE]" {
+			terminal = true
 			continue
 		}
 
@@ -296,6 +308,7 @@ func DecodeChatSSE(
 		for _, choice := range chunk.Choices {
 			if choice.FinishReason != "" {
 				stopReason = choice.FinishReason
+				terminal = true
 			}
 			reasonDelta := choice.Delta.ReasoningContent
 			if reasonDelta == "" {

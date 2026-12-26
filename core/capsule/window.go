@@ -449,13 +449,14 @@ func (c *Capsule) writeWindowTurnsLocked(turns []WindowTurn) error {
 // turnToWindowTurn 将原始回合记录转换为面向桌面前端直接渲染的 WindowTurn 结构。
 func turnToWindowTurn(turn TurnRecord) WindowTurn {
 	wt := WindowTurn{
-		TurnSeq:   turn.TurnSeq,
-		ModelID:   turn.ModelID,
-		Effort:    turn.Effort,
-		Status:    turn.Status,
-		ErrorText: turn.ErrorText,
-		Usage:     turn.Usage,
-		CreatedAt: turn.CreatedAt,
+		TurnSeq:          turn.TurnSeq,
+		ModelID:          turn.ModelID,
+		Effort:           turn.Effort,
+		Status:           turn.Status,
+		ErrorText:        turn.ErrorText,
+		IncompleteReason: turn.IncompleteReason,
+		Usage:            turn.Usage,
+		CreatedAt:        turn.CreatedAt,
 	}
 	for _, msg := range turn.Messages {
 		for _, p := range msg.Parts {

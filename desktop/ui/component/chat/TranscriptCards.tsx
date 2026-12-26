@@ -84,7 +84,7 @@ export function TranscriptSpecialCard({
                       background:
                         sc.kind === "error"
                           ? "var(--status-err-bg)"
-                          : sc.kind === "approval"
+                          : sc.kind === "approval" || sc.kind === "notice"
                             ? "var(--accent-tint)"
                             : isPerm
                               ? resolvedTheme === "dark"
@@ -94,7 +94,7 @@ export function TranscriptSpecialCard({
                       borderColor:
                         sc.kind === "error"
                           ? "rgba(209, 59, 75, 0.36)"
-                          : sc.kind === "approval"
+                          : sc.kind === "approval" || sc.kind === "notice"
                             ? "var(--border-active)"
                             : isPerm
                               ? "rgba(217, 119, 6, 0.36)"
@@ -102,7 +102,7 @@ export function TranscriptSpecialCard({
                       boxShadow:
                         sc.kind === "error"
                           ? "inset 3px 0 0 var(--status-err), var(--shadow-card)"
-                          : sc.kind === "approval"
+                          : sc.kind === "approval" || sc.kind === "notice"
                             ? "inset 3px 0 0 var(--accent), var(--shadow-card)"
                             : "inset 3px 0 0 #D97706, var(--shadow-card)",
                     }}
@@ -161,16 +161,104 @@ export function TranscriptSpecialCard({
                     </div>
 
                     {isPerm ? (
-                      <pre
-                        className="font-code mb-2.5 max-h-40 overflow-auto rounded-[7px] border px-3 py-2 text-[12px] leading-relaxed whitespace-pre-wrap break-all select-text"
-                        style={{
-                          background: "var(--bg-card)",
-                          borderColor: "var(--border)",
-                          color: "var(--text-primary)",
-                        }}
-                      >
-                        {sc.title}
-                      </pre>
+                      <div className="mb-2.5 space-y-2">
+                        {sc.title && (
+                          <div className="space-y-0.5">
+                            <div
+                              className="text-[10.5px] font-semibold uppercase"
+                              style={{ color: "var(--text-faint)" }}
+                            >
+                              {t(lang, "chat.perm.agent_note")}
+                            </div>
+                            <div
+                              data-perm-agent-note="true"
+                              className="text-[12px] leading-relaxed break-words select-text"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {sc.title}
+                            </div>
+                          </div>
+                        )}
+                        {sc.command ? (
+                          <div className="space-y-0.5">
+                            <div
+                              className="text-[10.5px] font-semibold uppercase"
+                              style={{ color: "var(--text-faint)" }}
+                            >
+                              {t(lang, "chat.perm.command_label")}
+                            </div>
+                            <pre
+                              data-perm-command="true"
+                              className="font-code max-h-48 overflow-auto rounded-[7px] border px-3 py-2 text-[12px] leading-relaxed whitespace-pre-wrap break-all select-text"
+                              style={{
+                                background: "var(--bg-card)",
+                                borderColor: "var(--border)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              {sc.command}
+                            </pre>
+                          </div>
+                        ) : (
+                          <div className="space-y-1.5">
+                            <div
+                              data-perm-no-command="true"
+                              className="rounded-[7px] border px-2.5 py-1.5 text-[11.5px] font-medium"
+                              style={{
+                                background: "rgba(217, 119, 6, 0.1)",
+                                borderColor: "rgba(217, 119, 6, 0.34)",
+                                color: resolvedTheme === "dark" ? "#fbbf24" : "#b45309",
+                              }}
+                            >
+                              {t(lang, "chat.perm.no_command_warning")}
+                            </div>
+                            {sc.rawInput && (
+                              <div className="space-y-0.5">
+                                <div
+                                  className="text-[10.5px] font-semibold uppercase"
+                                  style={{ color: "var(--text-faint)" }}
+                                >
+                                  {t(lang, "chat.perm.raw_input_label")}
+                                </div>
+                                <pre
+                                  data-perm-raw-input="true"
+                                  className="font-code max-h-48 overflow-auto rounded-[7px] border px-3 py-2 text-[11.5px] leading-relaxed whitespace-pre-wrap break-all select-text"
+                                  style={{
+                                    background: "var(--bg-card)",
+                                    borderColor: "var(--border)",
+                                    color: "var(--text-secondary)",
+                                  }}
+                                >
+                                  {sc.rawInput}
+                                </pre>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                        {sc.paths && sc.paths.length > 0 && (
+                          <div className="space-y-0.5">
+                            <div
+                              className="text-[10.5px] font-semibold uppercase"
+                              style={{ color: "var(--text-faint)" }}
+                            >
+                              {t(lang, "chat.perm.paths_label")}
+                            </div>
+                            <div
+                              data-perm-paths="true"
+                              className="font-code max-h-36 space-y-1 overflow-auto rounded-[7px] border px-3 py-2 text-[11.5px] leading-snug break-all select-text"
+                              style={{
+                                background: "var(--bg-card)",
+                                borderColor: "var(--border)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              {sc.paths.map((p, idx) => (
+                                <div key={idx}>{p}</div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
                     ) : (
                       <div
                         className="mb-2.5 text-[12.5px] leading-relaxed whitespace-pre-line"
@@ -182,7 +270,7 @@ export function TranscriptSpecialCard({
 
                     {isPerm && (() => {
                       const resolved = sc.resolved;
-                      const cmdLabel = extractPermCommandLabel(sc.title);
+                      const cmdLabel = extractPermCommandLabel(sc.command || "");
                       const zh = lang === "zh-CN";
                       const pickedOpt = sc.options?.find((o) => o.id === sc.selectedOptionId);
                       const pickedText = pickedOpt
@@ -256,14 +344,18 @@ export function TranscriptSpecialCard({
                       const isDenySig = (sig: string) => /reject|deny|cancel/.test(sig);
                       const isAlwaysSig = (sig: string) => !isDenySig(sig) && /always/.test(sig);
                       const allowOnceOpt = rawOpts.find((o) => {
-                        const sig = `${o.hint || ""} ${o.id} ${o.label}`.toLowerCase();
+                        const sig = `${o.kind || ""} ${o.hint || ""} ${o.id} ${o.label}`.toLowerCase();
                         return !isDenySig(sig) && !isAlwaysSig(sig);
                       });
+                      const allowAlwaysOpt = rawOpts.find((o) => {
+                        const sig = `${o.kind || ""} ${o.hint || ""} ${o.id} ${o.label}`.toLowerCase();
+                        return !isDenySig(sig) && isAlwaysSig(sig);
+                      });
                       const denyOpt = rawOpts.find((o) => {
-                        const sig = `${o.hint || ""} ${o.id} ${o.label}`.toLowerCase();
+                        const sig = `${o.kind || ""} ${o.hint || ""} ${o.id} ${o.label}`.toLowerCase();
                         return isDenySig(sig);
                       });
-                      const allowOnceId = allowOnceOpt?.id ?? "__allow_once__";
+                      const allowOnceId = allowOnceOpt?.id ?? allowAlwaysOpt?.id ?? "__allow_once__";
                       const denyId = denyOpt?.id ?? "__deny__";
                       const sessionAllowLabel = zh
                         ? cmdLabel
@@ -279,60 +371,93 @@ export function TranscriptSpecialCard({
                         : cmdLabel
                           ? `Allow all ${cmdLabel} for all projects`
                           : "Allow all for all projects";
+                      const hideRemember = Boolean(sc.disableRemember || sc.privateZoneWarning || !sc.command);
                       return (
-                        <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                          <button
-                            type="button"
-                            data-perm-action="allow-once"
-                            onClick={() => onResolveSpecialCard?.(msgId, "approved", allowOnceId)}
-                            className="calm-ctl cursor-pointer rounded-[7px] border px-3 py-1.5 text-[12px] font-semibold"
-                            style={{
-                              background: "var(--accent)",
-                              borderColor: "var(--accent)",
-                              color: "#FFFFFF",
-                            }}
-                          >
-                            {t(lang, "chat.card.allow_once")}
-                          </button>
-                          <button
-                            type="button"
-                            data-perm-action="allow-session"
-                            onClick={() => onResolveSpecialCard?.(msgId, "approved", "__allow_session__")}
-                            className="calm-ctl cursor-pointer rounded-[7px] border px-3 py-1.5 text-[12px] font-medium"
-                            style={{
-                              background: "var(--bg-card)",
-                              borderColor: "var(--border-active)",
-                              color: "var(--accent-ink)",
-                            }}
-                          >
-                            {sessionAllowLabel}
-                          </button>
-                          <button
-                            type="button"
-                            data-perm-action="allow-all-projects"
-                            onClick={() => onResolveSpecialCard?.(msgId, "approved", "__allow_all_projects__")}
-                            className="calm-ctl cursor-pointer rounded-[7px] border px-3 py-1.5 text-[12px] font-medium"
-                            style={{
-                              background: "var(--bg-card)",
-                              borderColor: "var(--border-strong)",
-                              color: "var(--text-primary)",
-                            }}
-                          >
-                            {allProjectsAllowLabel}
-                          </button>
-                          <button
-                            type="button"
-                            data-perm-action="deny"
-                            onClick={() => onResolveSpecialCard?.(msgId, "denied", denyId)}
-                            className="calm-ctl cursor-pointer rounded-[7px] border px-3 py-1.5 text-[12px] font-medium"
-                            style={{
-                              background: "var(--bg-card)",
-                              borderColor: "rgba(209, 59, 75, 0.36)",
-                              color: "var(--status-err)",
-                            }}
-                          >
-                            {t(lang, "chat.card.deny")}
-                          </button>
+                        <div className="space-y-2 pt-0.5">
+                          {sc.privateZoneWarning && (
+                            <div
+                              data-private-zone-warning="true"
+                              className="rounded-[7px] border px-3 py-2 text-[11.5px] font-medium"
+                              style={{
+                                background: "rgba(209, 59, 75, 0.1)",
+                                borderColor: "rgba(209, 59, 75, 0.36)",
+                                color: "var(--status-err)",
+                              }}
+                            >
+                              {t(lang, "chat.perm.private_zone_warning")}
+                            </div>
+                          )}
+                          {sc.alwaysOnlyWarning && (
+                            <div
+                              data-always-only-warning="true"
+                              className="rounded-[7px] border px-3 py-2 text-[11.5px] font-medium"
+                              style={{
+                                background: "rgba(217, 119, 6, 0.1)",
+                                borderColor: "rgba(217, 119, 6, 0.36)",
+                                color: resolvedTheme === "dark" ? "#fbbf24" : "#b45309",
+                              }}
+                            >
+                              {t(lang, "chat.perm.always_only_warning")}
+                            </div>
+                          )}
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              data-perm-action="allow-once"
+                              onClick={() => onResolveSpecialCard?.(msgId, "approved", allowOnceId)}
+                              className="calm-ctl cursor-pointer rounded-[7px] border px-3 py-1.5 text-[12px] font-semibold"
+                              style={{
+                                background: "var(--accent)",
+                                borderColor: "var(--accent)",
+                                color: "#FFFFFF",
+                              }}
+                            >
+                              {t(lang, "chat.card.allow_once")}
+                            </button>
+                            {!hideRemember && (
+                              <>
+                                <button
+                                  type="button"
+                                  data-perm-action="allow-session"
+                                  onClick={() => onResolveSpecialCard?.(msgId, "approved", "__allow_session__")}
+                                  className="calm-ctl cursor-pointer rounded-[7px] border px-3 py-1.5 text-[12px] font-medium"
+                                  style={{
+                                    background: "var(--bg-card)",
+                                    borderColor: "var(--border-active)",
+                                    color: "var(--accent-ink)",
+                                  }}
+                                >
+                                  {sessionAllowLabel}
+                                </button>
+                                <button
+                                  type="button"
+                                  data-perm-action="allow-all-projects"
+                                  onClick={() => onResolveSpecialCard?.(msgId, "approved", "__allow_all_projects__")}
+                                  className="calm-ctl cursor-pointer rounded-[7px] border px-3 py-1.5 text-[12px] font-medium"
+                                  style={{
+                                    background: "var(--bg-card)",
+                                    borderColor: "var(--border-strong)",
+                                    color: "var(--text-primary)",
+                                  }}
+                                >
+                                  {allProjectsAllowLabel}
+                                </button>
+                              </>
+                            )}
+                            <button
+                              type="button"
+                              data-perm-action="deny"
+                              onClick={() => onResolveSpecialCard?.(msgId, "denied", denyId)}
+                              className="calm-ctl cursor-pointer rounded-[7px] border px-3 py-1.5 text-[12px] font-medium"
+                              style={{
+                                background: "var(--bg-card)",
+                                borderColor: "rgba(209, 59, 75, 0.36)",
+                                color: "var(--status-err)",
+                              }}
+                            >
+                              {t(lang, "chat.card.deny")}
+                            </button>
+                          </div>
                         </div>
                       );
                     })()}
@@ -493,7 +618,7 @@ export function TranscriptSpecialCard({
                       </div>
                     )}
 
-                    {sc.kind === "error" && (
+                    {sc.kind === "error" && (sc.pendingTurn !== false || sc.code === "ERR_COMPACT_FAILED") && sc.code !== "ERR_MESSAGE_TOO_LARGE" && (
                       <div className="flex flex-wrap items-center gap-2 pt-0.5">
                         <button
                           type="button"

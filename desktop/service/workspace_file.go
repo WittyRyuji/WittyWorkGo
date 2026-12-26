@@ -301,8 +301,9 @@ func isSensitiveLocalPath(local *core.DataLocal, resolved string) bool {
 		if denyUnder(local.AuthDir()) || denyUnder(local.LogDir()) || denyUnder(filepath.Join(local.Root(), "chatgpt")) {
 			return true
 		}
-		// Block direct chat-link reads of settings.json, legacy Phase 1 root credential files, and per-session hot_cache.json.
-		if denyUnder(local.Root()) {
+		// Block direct chat-link reads of settings.json, legacy Phase 1 root credential files, and per-session hot_cache.json
+		// outside <DataRoot>/workspace/ so user files like .vscode/settings.json inside the default project remain accessible.
+		if denyUnder(local.Root()) && !denyUnder(local.WorkspaceRootDir()) {
 			base := strings.ToLower(filepath.Base(resolved))
 			switch base {
 			case "settings.json", "master.key", "hot_cache.json", "providers.json", "models.json", "grok.json":
@@ -370,7 +371,7 @@ func (w *Workspace) isSafeLocalPreviewImage(clean string) bool {
 	inAllowedRoot := false
 	var candidateRoots []string
 	if w.local != nil {
-		candidateRoots = append(candidateRoots, w.local.CacheDir(), w.local.MemoryRootDir())
+		candidateRoots = append(candidateRoots, w.local.CacheDir(), w.local.MemoryRootDir(), w.local.DefaultWorkspaceDir())
 	}
 	if tmpDir := strings.TrimSpace(os.TempDir()); tmpDir != "" {
 		candidateRoots = append(candidateRoots, tmpDir)

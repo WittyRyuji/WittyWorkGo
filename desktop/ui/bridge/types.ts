@@ -79,12 +79,18 @@ export interface DiffAttachment {
 }
 
 export interface SpecialMessageCard {
-  kind: "asking" | "permission" | "approval" | "error";
+  kind: "asking" | "permission" | "approval" | "error" | "notice";
   callId?: string;
   title: string;
   body: string;
   code?: string;
-  options?: Array<{ id: string; label: string; hint?: string }>;
+  command?: string;
+  paths?: string[];
+  rawInput?: string;
+  privateZoneWarning?: boolean;
+  disableRemember?: boolean;
+  alwaysOnlyWarning?: boolean;
+  options?: Array<{ id: string; label: string; hint?: string; kind?: string }>;
   selectedOptionId?: string;
   resolved?: "approved" | "denied" | "revised" | "retried";
   hasAttachments?: boolean;
@@ -187,6 +193,7 @@ export interface ChatMessage {
   stepIndex?: number;
   stepToolCount?: number;
   content: string;
+  incompleteReason?: string;
   diff?: DiffAttachment;
   specialCard?: SpecialMessageCard;
   chips?: Array<{ label: string; path?: string; added?: number; removed?: number; kind?: "file" | "doc" | "pass" }>;

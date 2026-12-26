@@ -1,6 +1,6 @@
 # WittyWorkGo — Locked Directory, `package core` & Storage Specification
 
-> Status: **LOCKED** (Updated 2026-12-21)  
+> Status: **LOCKED** (Updated 2026-12-23)  
 > Scope: Complete **Local UserData (`core.DataLocal`)** on-disk layout, **`package core` API contract**, **Tier 0–2 Cloud Sync model**, and **Go Repository (`WittyWorkGo/`)** package layout across Phases 1–8.  
 > Hard Scope Rule: **Phases 1–8 contain ZERO experimental feature implementations.** Any experimental ideas (including PGV-dependent $Q/K/\text{Warm}$ dynamic scoring, Weekly Dreaming procedural skills, `HyperMemory`, and `WittyFabric`) are parked strictly in the Appendix outside the 8-phase roadmap.
 
@@ -13,9 +13,9 @@ Default `DataLocal` root paths (resolved exclusively by `core/data_local.go` →
 - **macOS**: `~/Library/Application Support/WittyCode`
 - **Linux**: `~/.config/WittyCode`
 
-Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `project`, `memory`, `log`, `asset`), uniform **`YYMMDD`** date buckets, and **zero cross-zone file references** between `session/`, `project/`, and `memory/`.
+Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `project`, `memory`, `log`, `workspace`, `asset`), uniform **`YYMMDD`** date buckets, and **zero cross-zone file references** between `session/`, `project/`, and `memory/`.
 
-### 1.1 Final Locked Tree (2 Root Files + 6 Top-Level Directories)
+### 1.1 Final Locked Tree (2 Root Files + 7 Top-Level Directories)
 
 ```text
 <DataRoot>/
@@ -29,7 +29,7 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 │   ├── grok.json                       # xAI Grok Build device-code OAuth sealed credential
 │   ├── acp.json                        # Local ACP CLI binary paths, (path, mtime, size) fingerprints (P4) & toggles (Antigravity / Devin / Factory)
 │   ├── mcp.json                        # [Phase 3.5/5] Custom MCP servers (SecretBox encrypted env/headers + Phase 5 SHA-256 pinned tool schemas)
-│   ├── permissions.json                # [Phase 3.5 baseline / Phase 5 Layer 1 migration] SecretBox AEAD-sealed persistent command & repo-config authorizations (anti-tamper)
+│   ├── permissions.json                # [Phase 3.5 baseline / Phase 5 Layer 1 migration] SecretBox AEAD-sealed persistent command allow rules, repo-config authorizations & local Full-mode first-use unlock flag (anti-tamper)
 │   └── account.json                    # [Phase 8] WittyCode cloud account token (UserID: 8-char case-sensitive Base62)
 ├── cache/                              # [LOCAL ONLY — NEVER SYNC] Local caches (NOTE: wallpaper/, avatar/, skill/ are PERMANENTLY EXEMPT from StorageAutoclean)
 │   ├── model_spec.json                 # 24h TTL public OpenRouter model specs cache (lazy-fetched on demand in Personal mode; disabled in Strict/Offline mode)
@@ -47,6 +47,7 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 │       ├── current_context.jsonl       # [Tier 1 SYNC] Fixed-name active/compacted LLM context snapshot (neutral provider.Message)
 │       ├── current_window.jsonl        # [Tier 1 SYNC] Structured UI render cache of latest 3 turns (instant open on new machine)
 │       ├── hot_cache.json              # [Phase 3.5 — LOCAL ONLY, NEVER SYNC] Single-slot failed/cancelled/exit turn recovery snapshot; deleted upon Capsule sink
+│       ├── hot_cache_oversize.json     # [Phase 3.5 — LOCAL ONLY, NEVER SYNC] Preserved raw backup created only when an oversized legacy hot_cache.json user text must be degraded to avoid deadlock
 │       └── context.0000.jsonl          # [Tier 2 LAZY SYNC] 0-based verbatim turns + >4K tool outputs (8MB/90% roll, 15.9MB cap, 16MB gate)
 ├── project/                            # [Phase 2 / 8] Physical per-project metadata (ProjectID: 8-char lowercase Base36 xxxx-xxxx)
 │   └── <pid>/
@@ -58,19 +59,22 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 │       ├── mem.ax82.md                 # L1 full Markdown memory + frontmatter + ./asset/... relative link (MemoryID: 4-char Base36)
 │       └── asset/                      # Independent copied media blobs owned by that day's memory
 │           └── <hash>.<ext>
-└── log/                                # [LOCAL ONLY — NEVER SYNC] Level-split 2MB rolling diagnostic logs (sanitized, zero secrets)
-    ├── error.YYYYMMDD.0000.log         # Error-level rolling log shards (2MB per shard, 0-based)
-    └── info.YYYYMMDD.0000.log          # Info-level rolling log shards (2MB per shard, 0-based)
+├── log/                                # [LOCAL ONLY — NEVER SYNC] Level-split 2MB rolling diagnostic logs (sanitized, zero secrets)
+│   ├── error.YYYYMMDD.0000.log         # Error-level rolling log shards (2MB per shard, 0-based)
+│   └── info.YYYYMMDD.0000.log          # Info-level rolling log shards (2MB per shard, 0-based)
+└── workspace/                          # [LOCAL ONLY — NEVER SYNC] Built-in local workspace root (exempt from app private-zone guard; never touched by auto-clean)
+    └── default/                        # Shared default project directory (reserved ProjectID: defa-ult0) used by all unbound sessions; never deleted when sessions are deleted
 ```
 
 ### 1.2 Local-Only vs Tiered Cloud-Sync Boundary (Phase 8)
 
 | Path | Sync Tier | Sync Mechanism & QoS Policy |
 | :--- | :---: | :--- |
-| `auth/` | **Never Sync** | Machine-bound `master.key`, sealed secrets, OS-specific CLI paths, local `permissions.json` & `mcp.json` |
+| `auth/` | **Never Sync** | Machine-bound `master.key`, sealed secrets, OS-specific CLI paths, local `permissions.json` (allow rules + Full unlock flag) & `mcp.json` |
 | `cache/` | **Never Sync** | Local caches (`wallpaper/`, `avatar/`, `skill/` protected from local auto-clean; `model_spec.json` & `sync_cursor.db` rebuildable) |
 | `log/` | **Never Sync** | Machine diagnostics only |
-| `session/<sid>/hot_cache.json` | **Never Sync** | Transient local interrupted/failed single-turn recovery state |
+| `workspace/` | **Never Sync** | Built-in default project (`workspace/default/`, reserved ID `defa-ult0`) for unbound sessions; user files stay local and are never auto-cleaned |
+| `session/<sid>/hot_cache.json`, `hot_cache_oversize.json` | **Never Sync** | Transient local interrupted/failed single-turn recovery state and oversized legacy backup |
 | `settings.json`, `workspace.json`, `project/<pid>/meta.json` | **Tier 0** | Lightweight config & `MetaId` / fingerprint (local disk paths stripped) |
 | `session/<sid>/session.json` + `session/index.db` *(logical catalog metadata)* | **Tier 0 (Highest)** | `session.json` is the human-readable single source of truth per session; `session/index.db` mirrors sidebar rows for `<1ms` startup and rebuilds from `session/*/session.json` (synced via Cloud PGV metadata table or append-only manifest — never raw SQLite WAL overwrite) |
 | `session/<sid>/current_context.jsonl` + `current_window.jsonl` | **Tier 1 (Instant Open)** | Tiny (`~10–40 KB` compressed/session); opening a session on a new machine pulls both in `3–5s` for immediate 3-turn UI rendering + instant continuation |
@@ -119,7 +123,7 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 
 ### 1.5 Windows / UNC `MAX_PATH` (260-Char) Budget
 
-- Longest relative path across the entire `DataRoot`: `session\a7k2-m9p4-x3q8\current_context.jsonl` (**44 chars**; `hot_cache.json` is **37 chars**).
+- Longest internal relative path across `DataRoot` (excluding arbitrary user files inside `workspace/default/`): `session\a7k2-m9p4-x3q8\hot_cache_oversize.json` (**46 chars**; steady-state `current_context.jsonl` is **44 chars**; `hot_cache.json` is **37 chars**).
 - Standard Windows AppData (`C:\Users\alice\AppData\Roaming\WittyCode`, 39 chars): worst-case **84 / 260 (32%)**.
 - Deep Enterprise UNC (`\\nas-01.example.local\homes\alice\AppData\Roaming\WittyCode`, 68 chars): worst-case **113 / 260 (43%)**.
 
@@ -214,8 +218,8 @@ Naming convention across `package core` (and future value-type helpers):
 | :--- | :--- | :--- | :--- |
 | **`core/core.go`** | `WittyDomain` (`0=System`, `1=Model`, `2=Session`, `3=Capsule`, `4=Harness`, `5=Tool`, `6=Memory`, `7=Fusion`, `8=Cloud`, `64=Plan`), `WittyKind`, `DataEmitter`, `DataEmitterFunc` | — | `WittyDomainValidate(d) error`<br>`WittyKindToDomain(k) WittyDomain`<br>`WittyKindValidate(k) error` |
 | **`core/data_witty.go`** | `DataWitty`, `DataSequence` | `NewDataWitty(kind, sid, seq, payload)`<br>`NewDataSequence()` | `DataWittyValidate(d) error`<br>`(*DataSequence).Next(kind, sid, payload)`<br>`(*DataSequence).NextSeq() uint32` |
-| **`core/data_local.go`** | `DataLocal` | `NewDataLocal(root)` | `DataLocalDefaultDir() (string, error)`<br>`(*DataLocal)` typed path & `EnsureBaseDirs()` methods (`AuthGPTDir`, `AuthMCPFile`, `AuthPermissionsFile`, `SessionIndexDB`, `SessionMetaFile`, `SessionSelfDB`, `SessionCurrentContext`, `SessionCurrentWindow`, `SessionHotCache` *[P3.5]*, `SessionContextShard`, `ProjectMetaFile`, `MemoryIndexDB`, `MemoryJournalFile`, `MemoryNoteFile`, `MemoryAssetDir`, `CacheWallpaperDir`, `CacheAvatarDir`, `CacheSkillDir`, `CacheProviderModelsFile`, `CacheACPSessionsFile`, `LogErrorFile`, `LogInfoFile`) |
-| **`core/id_codec.go`** | `SessionID` (`xxxx-xxxx-xxxx` Base36)<br>`ProjectID` (`xxxx-xxxx` Base36)<br>`WorkspaceID` (`xxxx-xxxx` Base36)<br>`MemoryID` (`xxxx` Base36)<br>`UserID` (`xxxxxxxx` Base62) | `NewSessionID()`<br>`NewProjectID()`<br>`NewWorkspaceID()`<br>`NewMemoryID()` | `SessionIDParse` / `SessionIDValidate`<br>`ProjectIDParse` / `ProjectIDValidate`<br>`WorkspaceIDParse` / `WorkspaceIDValidate`<br>`MemoryIDParse` / `MemoryIDValidate`<br>`UserIDParse` / `UserIDValidate`<br>`DayFormat(t)` / `DayValidate(day)` |
+| **`core/data_local.go`** | `DataLocal` | `NewDataLocal(root)` | `DataLocalDefaultDir() (string, error)`<br>`(*DataLocal)` typed path & `EnsureBaseDirs()` methods (`AuthGPTDir`, `AuthMCPFile`, `AuthPermissionsFile`, `WorkspaceRootDir`, `DefaultWorkspaceDir`, `SessionIndexDB`, `SessionMetaFile`, `SessionSelfDB`, `SessionCurrentContext`, `SessionCurrentWindow`, `SessionHotCache`, `SessionHotCacheOversize`, `SessionContextShard`, `ProjectMetaFile`, `MemoryIndexDB`, `MemoryJournalFile`, `MemoryNoteFile`, `MemoryAssetDir`, `CacheWallpaperDir`, `CacheAvatarDir`, `CacheSkillDir`, `CacheProviderModelsFile`, `CacheACPSessionsFile`, `LogErrorFile`, `LogInfoFile`) |
+| **`core/id_codec.go`** | `SessionID` (`xxxx-xxxx-xxxx` Base36)<br>`ProjectID` (`xxxx-xxxx` Base36; reserved `DefaultProjectID = "defa-ult0"`)<br>`WorkspaceID` (`xxxx-xxxx` Base36)<br>`MemoryID` (`xxxx` Base36)<br>`UserID` (`xxxxxxxx` Base62) | `NewSessionID()`<br>`NewProjectID()` *(skips `DefaultProjectID`)*<br>`NewWorkspaceID()`<br>`NewMemoryID()` | `SessionIDParse` / `SessionIDValidate`<br>`ProjectIDParse` / `ProjectIDValidate`<br>`WorkspaceIDParse` / `WorkspaceIDValidate`<br>`MemoryIDParse` / `MemoryIDValidate`<br>`UserIDParse` / `UserIDValidate`<br>`DayFormat(t)` / `DayValidate(day)` |
 | **`core/core_test.go`** | — | — | Consolidated white-box unit tests |
 
 ### 2.3 Strict Unidirectional Dependency DAG & Dual-Branch Entry Dispatch (Zero Import Cycles)

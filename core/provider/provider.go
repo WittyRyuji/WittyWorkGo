@@ -15,6 +15,7 @@ package provider
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -264,6 +265,61 @@ type ImagePart struct {
 	Data     []byte
 }
 
+// MarshalJSON omits redundant DataURL when Data is non-empty and DataURL is a matching base64 data URI for the same MimeType.
+// MarshalJSON 在 Data 非空且 DataURL 为同 MimeType 且字节内容完全一致的 base64 data URI 时省略冗余 DataURL，防止图片落盘双倍膨胀。
+func (p ImagePart) MarshalJSON() ([]byte, error) {
+	type rawImagePart ImagePart
+	out := rawImagePart(p)
+	if len(out.Data) > 0 && out.DataURL != "" {
+		mime := strings.TrimSpace(out.MimeType)
+		prefix := "data:" + mime + ";base64,"
+		if mime != "" && len(out.DataURL) > len(prefix) && strings.EqualFold(out.DataURL[:len(prefix)], prefix) {
+			b64 := out.DataURL[len(prefix):]
+			if len(b64) == base64.StdEncoding.EncodedLen(len(out.Data)) && base64MatchesBytes(b64, out.Data) {
+				out.DataURL = ""
+			}
+		}
+	}
+	return json.Marshal(out)
+}
+
+// base64MatchesBytes checks without heap allocations whether standard base64 text b64 encodes data byte-for-byte.
+// base64MatchesBytes 零分配校验标准 Base64 文本 b64 是否与原始字节切片 data 逐字节一致。
+func base64MatchesBytes(b64 string, data []byte) bool {
+	const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	n := len(data)
+	if len(b64) != base64.StdEncoding.EncodedLen(n) {
+		return false
+	}
+	si, di := 0, 0
+	full := (n / 3) * 3
+	for si < full {
+		v := uint(data[si])<<16 | uint(data[si+1])<<8 | uint(data[si+2])
+		if b64[di] != alpha[(v>>18)&0x3f] ||
+			b64[di+1] != alpha[(v>>12)&0x3f] ||
+			b64[di+2] != alpha[(v>>6)&0x3f] ||
+			b64[di+3] != alpha[v&0x3f] {
+			return false
+		}
+		si += 3
+		di += 4
+	}
+	switch n - full {
+	case 1:
+		v := uint(data[si]) << 16
+		return b64[di] == alpha[(v>>18)&0x3f] &&
+			b64[di+1] == alpha[(v>>12)&0x3f] &&
+			b64[di+2] == '=' && b64[di+3] == '='
+	case 2:
+		v := uint(data[si])<<16 | uint(data[si+1])<<8
+		return b64[di] == alpha[(v>>18)&0x3f] &&
+			b64[di+1] == alpha[(v>>12)&0x3f] &&
+			b64[di+2] == alpha[(v>>6)&0x3f] &&
+			b64[di+3] == '='
+	}
+	return true
+}
+
 // ReasoningPart holds visible reasoning summary text plus optional provider-native replay metadata.
 // ReasoningPart 保存可见思考摘要文本以及可选的原厂回放元数据。
 type ReasoningPart struct {
@@ -363,6 +419,48 @@ type FinishInfo struct {
 	Incomplete string
 }
 
+// NormalizeIncompleteReason canonicalizes provider-specific stop/incomplete reasons into "", "max_output", "content_filter", "refusal", or "other".
+// Normal completion signals ("", "stop", "end_turn", "tool_calls", "tool_use", "function_call", "completed") return "".
+// NormalizeIncompleteReason 将各厂商的结束/截断原因归一为 ""、"max_output"、"content_filter"、"refusal" 或 "other"；正常完成返回空串。
+func NormalizeIncompleteReason(stopReason, incomplete string) string {
+	classify := func(raw string, explicitIncomplete bool) string {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "" {
+			return ""
+		}
+		switch s {
+		case "stop", "end_turn", "tool_calls", "tool_use", "function_call", "completed", "done":
+			return ""
+		case "max_output", "max_output_tokens", "length", "max_tokens", "max_tokens_reached":
+			return "max_output"
+		case "content_filter", "safety", "blocklist", "prohibited_content", "spii", "recitation", "image_safety", "other_safety", "malformed_function_call":
+			return "content_filter"
+		case "refusal":
+			return "refusal"
+		case "other":
+			return "other"
+		default:
+			if strings.Contains(s, "max_output") || strings.Contains(s, "max_token") || s == "length" {
+				return "max_output"
+			}
+			if strings.Contains(s, "safety") || strings.Contains(s, "filter") || strings.Contains(s, "block") || strings.Contains(s, "prohibited") {
+				return "content_filter"
+			}
+			if strings.Contains(s, "refus") {
+				return "refusal"
+			}
+			if explicitIncomplete {
+				return "other"
+			}
+			return ""
+		}
+	}
+	if r := classify(incomplete, true); r != "" {
+		return r
+	}
+	return classify(stopReason, false)
+}
+
 // Capabilities describes static or discovered capabilities of a model.
 // Capabilities 描述单个模型的静态或远端发现能力集合。
 type Capabilities struct {
@@ -413,16 +511,20 @@ type InteractionOption struct {
 	ID          string
 	Label       string
 	Description string
+	Kind        string
 }
 
 // InteractionRequest represents an external CLI agent prompt forwarded up to core/session.
 // InteractionRequest 表示由外部 CLI 代理发起并上抛给 core/session 的审批或提问请求。
 type InteractionRequest struct {
-	Kind    InteractionKind
-	CallID  string
-	Title   string
-	Detail  string
-	Options []InteractionOption
+	Kind     InteractionKind
+	CallID   string
+	Title    string
+	Detail   string
+	Command  string
+	Paths    []string
+	RawInput string
+	Options  []InteractionOption
 }
 
 // InteractionDecision carries core/session's resolution back to an external CLI agent.

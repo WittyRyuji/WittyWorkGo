@@ -248,7 +248,7 @@ func TestDataLocalLayoutAndBudget(t *testing.T) {
 		t.Fatalf("EnsureBaseDirs: %v", err)
 	}
 
-	for _, dir := range []string{dl.AuthDir(), dl.CacheDir(), dl.SessionRootDir(), dl.ProjectRootDir(), dl.MemoryRootDir(), dl.LogDir()} {
+	for _, dir := range []string{dl.AuthDir(), dl.CacheDir(), dl.SessionRootDir(), dl.ProjectRootDir(), dl.MemoryRootDir(), dl.LogDir(), dl.WorkspaceRootDir()} {
 		info, statErr := os.Stat(dir)
 		if statErr != nil || !info.IsDir() {
 			t.Fatalf("expected base dir %s to exist", dir)
@@ -269,6 +269,19 @@ func TestDataLocalLayoutAndBudget(t *testing.T) {
 	}
 	if len(rel) > 44 {
 		t.Fatalf("relative path %q length = %d, exceeds locked 44-char budget", rel, len(rel))
+	}
+
+	if defRel, err := filepath.Rel(dl.Root(), dl.DefaultWorkspaceDir()); err != nil || filepath.ToSlash(defRel) != "workspace/default" {
+		t.Fatalf("DefaultWorkspaceDir rel = (%q, %v), want workspace/default", defRel, err)
+	}
+	if err := ProjectIDValidate(DefaultProjectID); err != nil {
+		t.Fatalf("DefaultProjectID %q must pass ProjectIDValidate: %v", DefaultProjectID, err)
+	}
+	if overPath, err := dl.SessionHotCacheOversize(sid); err != nil || filepath.Base(overPath) != "hot_cache_oversize.json" {
+		t.Fatalf("SessionHotCacheOversize = (%q, %v)", overPath, err)
+	}
+	if _, err := dl.SessionHotCacheOversize(SessionID("../escape")); !errors.Is(err, ErrInvalidID) {
+		t.Fatalf("SessionHotCacheOversize traversal err = %v, want ErrInvalidID", err)
 	}
 
 	shardPath, err := dl.SessionContextShard(sid, 7)

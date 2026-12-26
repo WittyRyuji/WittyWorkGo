@@ -28,6 +28,7 @@ export * from "./activityExtractor";
 export * from "./personaCatalog";
 export * from "./windowHydrator";
 export * from "./streamReducer";
+export * from "./composerDraftStore";
 
 function normalizeFileLang(raw?: string, fileName = ""): WorkspaceFile["lang"] {
   const s = (raw || "").toLowerCase().trim();

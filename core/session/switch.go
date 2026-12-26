@@ -108,8 +108,6 @@ func (s *Session) CompactNow(ctx context.Context, opts CompactOptions, emitter c
 	s.cancelTurn = compactCancel
 	s.turnDone = compactDone
 	s.steerCancelFn = nil
-	s.pendingSteer = nil
-	s.pendingSteerTarget = nil
 	s.mu.Unlock()
 
 	bridge := NewStreamBridge(s.sid, s.seq, emitter)
@@ -612,6 +610,7 @@ func newTargetModelSummarizer(
 		defer compactCancel()
 
 		var out strings.Builder
+		var finishIncomplete string
 		emit := func(d provider.ModelData) error {
 			switch d.Kind {
 			case provider.DataTextDelta:
@@ -619,6 +618,12 @@ func newTargetModelSummarizer(
 			case provider.DataTextDone:
 				if out.Len() == 0 && d.Text != "" {
 					out.WriteString(d.Text)
+				}
+			case provider.DataFinished:
+				if d.Finish != nil {
+					if norm := provider.NormalizeIncompleteReason(d.Finish.StopReason, d.Finish.Incomplete); norm != "" {
+						finishIncomplete = norm
+					}
 				}
 			}
 			return nil
@@ -630,6 +635,9 @@ func newTargetModelSummarizer(
 			err = switcher.RunAgent(compactCtx, provReq, emit, nil)
 		} else {
 			err = switcher.Stream(compactCtx, provReq, emit)
+		}
+		if err == nil && finishIncomplete != "" {
+			return "", fmt.Errorf("compact summary incomplete (%s): existing context preserved", finishIncomplete)
 		}
 		if trimmed := strings.TrimSpace(out.String()); err == nil && trimmed != "" {
 			return trimmed, nil

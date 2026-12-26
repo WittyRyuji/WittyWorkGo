@@ -256,42 +256,194 @@ type acpCancelParams struct {
 	SessionID string `json:"sessionId"`
 }
 
+// acpToolLocation represents one file location entry carried by ACP tool_call/tool_call_update or permission requests.
+// acpToolLocation 表示 ACP 工具调用更新或权限请求中的单个目标文件位置条目。
+type acpToolLocation struct {
+	Path string `json:"path"`
+	Line int    `json:"line,omitempty"`
+}
+
 // acpSessionUpdateParams decodes streaming session/update notifications from an ACP agent.
 // Content uses json.RawMessage because message/thought chunks encode an object while tool_call/tool_call_update encode an array.
 // acpSessionUpdateParams 解码外部 ACP 代理推送的 session/update 流式更新通知（Content 使用 json.RawMessage 以同时兼容文本块对象与工具输出数组）。
 type acpSessionUpdateParams struct {
 	SessionID string `json:"sessionId"`
 	Update    *struct {
-		SessionUpdate string          `json:"sessionUpdate"`
-		Content       json.RawMessage `json:"content,omitempty"`
-		Entries       json.RawMessage `json:"entries,omitempty"`
-		ToolCallID    string          `json:"toolCallId"`
-		Title         string          `json:"title"`
-		Kind          string          `json:"kind"`
-		Status        string          `json:"status"`
-		RawInput      json.RawMessage `json:"rawInput"`
-		RawOutput     json.RawMessage `json:"rawOutput"`
-		Used          int             `json:"used"`
-		Size          int             `json:"size"`
-		Usage         *acpUsageFields `json:"usage,omitempty"`
-		Meta          json.RawMessage `json:"_meta,omitempty"`
+		SessionUpdate string            `json:"sessionUpdate"`
+		Content       json.RawMessage   `json:"content,omitempty"`
+		Entries       json.RawMessage   `json:"entries,omitempty"`
+		Locations     []acpToolLocation `json:"locations,omitempty"`
+		ToolCallID    string            `json:"toolCallId"`
+		Name          string            `json:"name,omitempty"`
+		Title         string            `json:"title"`
+		Kind          string            `json:"kind"`
+		Status        string            `json:"status"`
+		RawInput      json.RawMessage   `json:"rawInput"`
+		RawOutput     json.RawMessage   `json:"rawOutput"`
+		Used          int               `json:"used"`
+		Size          int               `json:"size"`
+		Usage         *acpUsageFields   `json:"usage,omitempty"`
+		Meta          json.RawMessage   `json:"_meta,omitempty"`
 	} `json:"update"`
+}
+
+// acpPermissionToolCall decodes the optional toolCall fields inside session/request_permission.
+// Pointer/RawMessage fields distinguish omitted or null values (preserve prior state) from explicit overrides.
+// acpPermissionToolCall 解码 session/request_permission 中的可选 toolCall 字段，区分缺省/null（保留旧值）与显式覆盖。
+type acpPermissionToolCall struct {
+	ToolCallID string          `json:"toolCallId"`
+	Name       *string         `json:"name,omitempty"`
+	Title      *string         `json:"title,omitempty"`
+	Kind       *string         `json:"kind,omitempty"`
+	RawInput   json.RawMessage `json:"rawInput,omitempty"`
+	Locations  json.RawMessage `json:"locations,omitempty"`
+	Content    json.RawMessage `json:"content,omitempty"`
 }
 
 // acpPermissionParams decodes an incoming session/request_permission reverse RPC request.
 // acpPermissionParams 解码代理反向发起的 session/request_permission 审批请求。
 type acpPermissionParams struct {
-	SessionID string `json:"sessionId"`
-	ToolCall  *struct {
-		ToolCallID string `json:"toolCallId"`
-		Title      string `json:"title"`
-		Kind       string `json:"kind"`
-	} `json:"toolCall"`
-	Options []struct {
+	SessionID string                 `json:"sessionId"`
+	ToolCall  *acpPermissionToolCall `json:"toolCall"`
+	Options   []struct {
 		OptionID string `json:"optionId"`
 		Name     string `json:"name"`
 		Kind     string `json:"kind"`
 	} `json:"options"`
+}
+
+// acpToolCallState stores the merged latest known metadata for one toolCallId within a turn.
+// acpToolCallState 保存单个回合内按 toolCallId 累积合并后的最新工具调用元数据（供权限审批按 ID 回填真实命令与路径）。
+type acpToolCallState struct {
+	ToolCallID string
+	Name       string
+	Title      string
+	Kind       string
+	RawInput   json.RawMessage
+	Locations  []acpToolLocation
+	Content    json.RawMessage
+}
+
+// acpToolCallTable is a mutex-protected per-turn index of tool calls updated from session/update notifications.
+// acpToolCallTable 是带锁的单回合工具调用表，供 session/request_permission 按 toolCallId 回填前置 tool_call/tool_call_update 字段。
+type acpToolCallTable struct {
+	mu    sync.Mutex
+	calls map[string]*acpToolCallState
+}
+
+// newACPToolCallTable creates an empty per-turn tool call state index.
+// newACPToolCallTable 构造空的单回合工具调用状态表。
+func newACPToolCallTable() *acpToolCallTable {
+	return &acpToolCallTable{calls: make(map[string]*acpToolCallState)}
+}
+
+// isNonNullJSON reports whether raw contains a JSON value other than empty bytes or literal null.
+// isNonNullJSON 判断原始 JSON 片段是否为非空且非 null 的有效值。
+func isNonNullJSON(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed != "" && trimmed != "null"
+}
+
+// recordUpdate merges non-null tool_call / tool_call_update fields from a session/update notification into the table.
+// recordUpdate 将 session/update 通知中的 tool_call 或 tool_call_update 非空字段合并进工具调用表，缺省或 null 字段保持旧值。
+func (t *acpToolCallTable) recordUpdate(params json.RawMessage) {
+	if t == nil {
+		return
+	}
+	var env struct {
+		Update *struct {
+			SessionUpdate string          `json:"sessionUpdate"`
+			ToolCallID    string          `json:"toolCallId"`
+			Name          *string         `json:"name,omitempty"`
+			Title         *string         `json:"title,omitempty"`
+			Kind          *string         `json:"kind,omitempty"`
+			RawInput      json.RawMessage `json:"rawInput,omitempty"`
+			Locations     json.RawMessage `json:"locations,omitempty"`
+			Content       json.RawMessage `json:"content,omitempty"`
+		} `json:"update"`
+	}
+	if json.Unmarshal(params, &env) != nil || env.Update == nil {
+		return
+	}
+	u := env.Update
+	if u.SessionUpdate != "tool_call" && u.SessionUpdate != "tool_call_update" {
+		return
+	}
+	id := strings.TrimSpace(u.ToolCallID)
+	if id == "" {
+		return
+	}
+	t.mergeLocked(id, u.Name, u.Title, u.Kind, u.RawInput, u.Locations, u.Content)
+}
+
+// mergePermission overlays non-null fields from an incoming permission toolCall onto any recorded state and returns a snapshot copy.
+// mergePermission 用权限请求中显式给出的非 null 字段覆盖工具调用表中的既有状态，并返回合并后的完整快照副本。
+func (t *acpToolCallTable) mergePermission(tc *acpPermissionToolCall) acpToolCallState {
+	if tc == nil {
+		return acpToolCallState{}
+	}
+	id := strings.TrimSpace(tc.ToolCallID)
+	if t == nil {
+		tmp := newACPToolCallTable()
+		return tmp.mergeLocked(id, tc.Name, tc.Title, tc.Kind, tc.RawInput, tc.Locations, tc.Content)
+	}
+	return t.mergeLocked(id, tc.Name, tc.Title, tc.Kind, tc.RawInput, tc.Locations, tc.Content)
+}
+
+// mergeLocked applies non-null field overrides onto id (or returns an ephemeral merged state when id is empty).
+// mergeLocked 在持锁状态下将非 null 字段合并到指定 toolCallId，并返回深拷贝快照。
+func (t *acpToolCallTable) mergeLocked(
+	id string,
+	name, title, kind *string,
+	rawInput, rawLocations, content json.RawMessage,
+) acpToolCallState {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.calls == nil {
+		t.calls = make(map[string]*acpToolCallState)
+	}
+	var st *acpToolCallState
+	if id != "" {
+		st = t.calls[id]
+		if st == nil {
+			st = &acpToolCallState{ToolCallID: id}
+			t.calls[id] = st
+		}
+	} else {
+		st = &acpToolCallState{}
+	}
+	if name != nil {
+		st.Name = *name
+	}
+	if title != nil {
+		st.Title = *title
+	}
+	if kind != nil {
+		st.Kind = *kind
+	}
+	if isNonNullJSON(rawInput) {
+		st.RawInput = append(json.RawMessage(nil), rawInput...)
+	}
+	if isNonNullJSON(rawLocations) {
+		var locs []acpToolLocation
+		if json.Unmarshal(rawLocations, &locs) == nil {
+			st.Locations = locs
+		}
+	}
+	if isNonNullJSON(content) {
+		st.Content = append(json.RawMessage(nil), content...)
+	}
+	cp := *st
+	if len(st.RawInput) > 0 {
+		cp.RawInput = append(json.RawMessage(nil), st.RawInput...)
+	}
+	if len(st.Locations) > 0 {
+		cp.Locations = append([]acpToolLocation(nil), st.Locations...)
+	}
+	if len(st.Content) > 0 {
+		cp.Content = append(json.RawMessage(nil), st.Content...)
+	}
+	return cp
 }
 
 // acpPermissionReply encodes the standard ACP outcome sent back for session/request_permission.
@@ -339,6 +491,7 @@ func runACPTurn(
 	var emitErr error
 	var metrics acpTurnMetrics
 	var acceptUpdates atomic.Bool
+	toolCalls := newACPToolCallTable()
 	recordEmitErr := func(err error) {
 		if err != nil && emitErr == nil {
 			emitErr = err
@@ -349,6 +502,8 @@ func runACPTurn(
 		if method != "session/update" || !acceptUpdates.Load() {
 			return
 		}
+		// Always record tool_call / tool_call_update state BEFORE any emitErr early return so permission backfill never drops real commands.
+		toolCalls.recordUpdate(params)
 		var upd acpSessionUpdateParams
 		if json.Unmarshal(params, &upd) != nil || upd.Update == nil {
 			return
@@ -362,7 +517,7 @@ func runACPTurn(
 	}
 
 	onReverseReq := func(rCtx context.Context, method string, params json.RawMessage) (any, error) {
-		return handleACPReverseRequest(rCtx, method, params, onInteract)
+		return handleACPReverseRequest(rCtx, method, params, onInteract, toolCalls)
 	}
 
 	rpc := provider.NewRPCClient(stdout, stdin, onReverseReq, onNotify)

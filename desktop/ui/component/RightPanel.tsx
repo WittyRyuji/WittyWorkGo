@@ -79,6 +79,9 @@ interface RightPanelProps {
   providers: ProviderSummary[];
   liveBackend?: boolean;
   isNativeWails?: boolean;
+  fullAccessUnlocked?: boolean;
+  clearComposerTick?: number;
+  draftSyncTick?: number;
   composerSeed?: string;
   onClearComposerSeed?: () => void;
   pendingContextChips?: ComposerContextChip[];
@@ -173,6 +176,9 @@ export function RightPanel({
   providers,
   liveBackend = false,
   isNativeWails = false,
+  fullAccessUnlocked = true,
+  clearComposerTick = 0,
+  draftSyncTick = 0,
   composerSeed,
   onClearComposerSeed,
   pendingContextChips = [],
@@ -1150,6 +1156,9 @@ export function RightPanel({
               maxAttachmentMB={maxAttachmentMB}
               compact
               liveBackend={liveBackend}
+              fullAccessUnlocked={fullAccessUnlocked}
+              clearComposerTick={clearComposerTick}
+              draftSyncTick={draftSyncTick}
               composerSeed={composerSeed}
               onClearComposerSeed={onClearComposerSeed}
               pendingContextChips={pendingContextChips}

@@ -59,6 +59,7 @@ export interface UseLiveBootstrapParams {
   }>;
   setAppVersion: Dispatch<SetStateAction<string>>;
   setDataLocalDir: Dispatch<SetStateAction<string>>;
+  setFullAccessUnlocked: Dispatch<SetStateAction<boolean>>;
   setSettings: Dispatch<SetStateAction<InterfaceSettings>>;
   setWindowMaximized: Dispatch<SetStateAction<boolean>>;
   setSettingsAlert: Dispatch<SetStateAction<{ message: string; corrupt?: boolean; backupPath?: string } | null>>;
@@ -91,6 +92,7 @@ export function useLiveBootstrap({
   draftManualOverrideRef,
   setAppVersion,
   setDataLocalDir,
+  setFullAccessUnlocked,
   setSettings,
   setWindowMaximized,
   setSettingsAlert,
@@ -176,6 +178,7 @@ export function useLiveBootstrap({
       if (boot) {
         setAppVersion(boot.version || "0.1.0-alpha");
         setDataLocalDir(boot.dataLocalDir || "");
+        setFullAccessUnlocked(Boolean(boot.fullAccessUnlocked));
         const hydrated = hydrateInterfaceFromGo(boot.interface);
         settingsRef.current = hydrated;
         setSettings(hydrated);

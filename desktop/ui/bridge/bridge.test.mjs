@@ -2,8 +2,14 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  applyCancelUnsentSteers,
   applyDataWittyFrame,
   applyInteractionEvent,
+  clearSessionDraftEntry,
+  getSessionDraftEntry,
+  mergeReturnedSteersIntoDraft,
+  returnSteersToSessionDraftCache,
+  setSessionDraftEntry,
   buildUnifiedModelOptions,
   classifyToolActivity,
   detectPreviewFileKind,
@@ -382,6 +388,67 @@ describe("bridge/mappers", () => {
     assert.equal(sessions[0].messages[3].streaming, false);
     assert.equal(sessions[0].messages[3].content, "All clear.");
     assert.equal(sessions[0].messages[3].stepIndex, 2);
+  });
+
+  it("keeps a queued Steer after the error card and restores the failed turn's attachment flag", () => {
+    const sid = "sess-steer-error";
+    let sessions = [
+      {
+        id: sid,
+        title: "Steer Error",
+        projectId: "",
+        projectName: "",
+        model: "gpt:gpt-5",
+        mode: "standard",
+        runState: "working",
+        updatedAgo: "now",
+        contextPercent: 0,
+        contextUsedTokens: 0,
+        contextWindowTokens: 128000,
+        contextTokensLabel: "0%",
+        lastTps: 0,
+        speed: { tokensPerSecond: 0, outputTokens: 0, modelSeconds: 0, firstTokenSeconds: null, generationTokensPerSecond: null },
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: null, byModel: {}, modelDetails: {} },
+        messages: [
+          { id: "u1", role: "user", timestamp: "01:40", content: "Run checks", deliveryState: "delivered", attachments: [{ name: "a.png" }] },
+        ],
+        changes: [],
+        plan: [],
+        todos: [],
+        openTabs: [],
+      },
+    ];
+    const apply = (kind, seq, payload) => {
+      sessions = applyDataWittyFrame(sessions, { sid, seq, kind, ts: "2026-12-20T01:40:01Z", payload }, "./image/iris_closeup.png");
+    };
+    apply(WITTY_KIND.SESSION_TURN_START, 1, { modelId: "gpt:gpt-5", clientMessageId: "u1" });
+    apply(WITTY_KIND.MODEL_STARTED, 2, {});
+    apply(WITTY_KIND.MODEL_TEXT_DELTA, 3, { Text: "partial" });
+    sessions = [
+      {
+        ...sessions[0],
+        messages: [
+          ...sessions[0].messages,
+          { id: "u2", role: "user", timestamp: "01:41", content: "steer", deliveryState: "sending", steeringPending: true },
+        ],
+      },
+    ];
+
+    apply(WITTY_KIND.SYSTEM_ERROR, 4, { message: "connection reset" });
+    const afterError = sessions[0].messages;
+    assert.equal(afterError.length, 4);
+    assert.equal(afterError[2].specialCard?.kind, "error", "error card must sit above the queued steer");
+    assert.equal(afterError[2].specialCard?.hasAttachments, true, "attachments belong to the failed turn, not the steer");
+    assert.equal(afterError[3].id, "u2");
+    assert.equal(afterError[3].steeringPending, true);
+
+    apply(WITTY_KIND.SESSION_TURN_START, 5, { modelId: "gpt:gpt-5", clientMessageId: "u2" });
+    apply(WITTY_KIND.MODEL_STARTED, 6, {});
+    apply(WITTY_KIND.MODEL_TEXT_DELTA, 7, { Text: "second" });
+    const afterSteer = sessions[0].messages;
+    assert.equal(afterSteer[2].specialCard?.pendingTurn, false, "a committed failed turn is no longer retryable");
+    assert.equal(afterSteer[3].deliveryState, "delivered");
+    assert.equal(afterSteer[4].content, "second");
   });
 });
 
@@ -2509,5 +2576,241 @@ describe("bridge/activitySteps (grouped collapsible Steps UI)", () => {
 
     const parsed = parseLocaleMarkdown('# comment\n\nsample.key: "Hello \\"Iris\\" {n}"\n');
     assert.equal(parsed["sample.key"], 'Hello "Iris" {n}');
+  });
+
+  it("maps structured ACP permission command, paths, rawInput, privateZoneWarning, and alwaysOnlyWarning onto SpecialMessageCard", () => {
+    const sid = "sess-perm-card";
+    const baseSessions = [
+      {
+        id: sid,
+        title: "Perm Mapping",
+        projectId: "",
+        projectName: "",
+        model: "acp:antigravity:gemini-4",
+        mode: "standard",
+        runState: "working",
+        updatedAgo: "now",
+        contextPercent: 0,
+        contextUsedTokens: 0,
+        contextWindowTokens: 128000,
+        contextTokensLabel: "0%",
+        lastTps: 0,
+        speed: { tokensPerSecond: 0, outputTokens: 0, modelSeconds: 0, firstTokenSeconds: 0, generationTokensPerSecond: 0 },
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: null, byModel: {}, modelDetails: {} },
+        messages: [],
+        changes: [],
+        plan: [],
+        todos: [],
+        openTabs: [],
+      },
+    ];
+    const next = applyInteractionEvent(
+      baseSessions,
+      {
+        sid,
+        callId: "call-perm-acp",
+        kind: "permission",
+        title: "Run cleanup script",
+        detail: "execute",
+        command: "rm -rf src && echo done",
+        paths: ["C:\\Outside\\secret.txt", "src/main.go"],
+        rawInput: '{"command":"rm -rf src && echo done","cwd":"C:\\\\Outside"}',
+        privateZoneWarning: true,
+        disableRemember: true,
+        alwaysOnlyWarning: true,
+        options: [
+          { id: "opt_always", label: "Allow always", description: "allow_always", kind: "allow_always" },
+          { id: "opt_deny", label: "Reject", description: "reject_once", kind: "reject_once" },
+        ],
+      },
+      "./image/iris_closeup.png",
+    );
+    const card = next[0].messages[0].specialCard;
+    assert.equal(card.kind, "permission");
+    assert.equal(card.title, "Run cleanup script");
+    assert.equal(card.command, "rm -rf src && echo done");
+    assert.deepEqual(card.paths, ["C:\\Outside\\secret.txt", "src/main.go"]);
+    assert.equal(card.rawInput, '{"command":"rm -rf src && echo done","cwd":"C:\\\\Outside"}');
+    assert.equal(card.privateZoneWarning, true);
+    assert.equal(card.disableRemember, true);
+    assert.equal(card.alwaysOnlyWarning, true);
+    assert.equal(card.options[0].kind, "allow_always");
+  });
+
+  it("propagates incompleteReason on SESSION_TURN_DONE and preserves it when hydrating persisted WindowTurns", () => {
+    const sid = "sess-trunc";
+    let sessions = [
+      {
+        id: sid,
+        title: "Trunc",
+        projectId: "",
+        projectName: "",
+        model: "gpt:gpt-5",
+        mode: "standard",
+        runState: "working",
+        updatedAgo: "now",
+        contextPercent: 0,
+        contextUsedTokens: 0,
+        contextWindowTokens: 128000,
+        contextTokensLabel: "0%",
+        lastTps: 0,
+        speed: { tokensPerSecond: 0, outputTokens: 0, modelSeconds: 0, firstTokenSeconds: 0, generationTokensPerSecond: 0 },
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: null, byModel: {}, modelDetails: {} },
+        messages: [{ id: "u1", role: "user", timestamp: "01:40", content: "write essay", deliveryState: "delivered" }],
+        changes: [],
+        plan: [],
+        todos: [],
+        openTabs: [],
+      },
+    ];
+    sessions = applyDataWittyFrame(
+      sessions,
+      { sid, seq: 1, kind: WITTY_KIND.SESSION_TURN_START, ts: "2026-12-23T01:40:00Z", payload: { modelId: "gpt:gpt-5", clientMessageId: "u1" } },
+      "./image/iris_closeup.png",
+    );
+    sessions = applyDataWittyFrame(
+      sessions,
+      { sid, seq: 2, kind: WITTY_KIND.MODEL_TEXT_DELTA, ts: "2026-12-23T01:40:01Z", payload: { Text: "partial essay" } },
+      "./image/iris_closeup.png",
+    );
+    sessions = applyDataWittyFrame(
+      sessions,
+      { sid, seq: 3, kind: WITTY_KIND.SESSION_TURN_DONE, ts: "2026-12-23T01:40:02Z", payload: { turnSeq: 1, incompleteReason: "max_output" } },
+      "./image/iris_closeup.png",
+    );
+    assert.equal(sessions[0].messages[1].incompleteReason, "max_output");
+
+    const hydrated = mapGoSessionDetail(
+      {
+        catalog: { id: sid, title: "Trunc", modelId: "gpt:gpt-5", turnCount: 1, runState: "done", updatedAt: 1 },
+        window: {
+          turns: [
+            {
+              turnSeq: 1,
+              modelId: "gpt:gpt-5",
+              status: "completed",
+              incompleteReason: "max_output",
+              userBlocks: [{ kind: "text", text: "write essay" }],
+              assistantBlocks: [{ kind: "text", text: "partial essay" }],
+              createdAt: 1,
+            },
+          ],
+          hasMore: false,
+          oldestTurnSeq: 1,
+        },
+        usage: { totalInput: 10, totalOutput: 20, totalCached: 0, totalCacheWrite: 0 },
+      },
+      new Map(),
+      "./image/iris_closeup.png",
+    );
+    assert.equal(hydrated.messages[1].incompleteReason, "max_output");
+  });
+
+  it("returns unsent steers on Stop ahead of existing draft, strips blob URLs, keeps started steers, and isolates cross-session switches", () => {
+    const sidA = "sess-stop-a";
+    const sidB = "sess-stop-b";
+    clearSessionDraftEntry(sidA);
+    clearSessionDraftEntry(sidB);
+
+    const existingChip = {
+      id: "chip-existing",
+      kind: "quote",
+      filePath: "a.go",
+      fileName: "a.go",
+      lang: "go",
+      startLine: 1,
+      endLine: 3,
+      snippet: "existing",
+    };
+    const steerChip = {
+      id: "chip-steer",
+      kind: "ask",
+      filePath: "b.go",
+      fileName: "b.go",
+      lang: "go",
+      startLine: 10,
+      endLine: 12,
+      snippet: "steer snippet",
+    };
+    setSessionDraftEntry(sidA, {
+      draft: "existing draft",
+      attachments: [{ name: "draft.txt", sizeLabel: "1 KB", textContent: "keep" }],
+      contextChips: [existingChip],
+    });
+    setSessionDraftEntry(sidB, {
+      draft: "session B untouched",
+      attachments: [],
+      contextChips: [],
+    });
+
+    const msgs = [
+      { id: "u1", role: "user", authorName: "You", timestamp: "01:00", content: "turn 1", deliveryState: "delivered" },
+      { id: "u-started", role: "user", authorName: "You", timestamp: "01:01", content: "already started steer", deliveryState: "delivered" },
+      {
+        id: "u-s1",
+        role: "user",
+        authorName: "You",
+        timestamp: "01:02",
+        content: "first unsent steer",
+        deliveryState: "sending",
+        steeringPending: true,
+        attachments: [
+          {
+            name: "shot.png",
+            sizeLabel: "20 KB",
+            mimeType: "image/png",
+            previewUrl: "blob:http://localhost/revoked-uuid",
+            dataUrl: "data:image/png;base64,AAAA",
+          },
+        ],
+        contextChips: [steerChip],
+      },
+      {
+        id: "u-s2",
+        role: "user",
+        authorName: "You",
+        timestamp: "01:03",
+        content: "ship release cleanly",
+        goalMode: true,
+        goalState: "active",
+        deliveryState: "sending",
+        steeringPending: true,
+      },
+    ];
+
+    // Backend reports only u-s1 and u-s2 were unsent; u-started already started so it stays in transcript!
+    const { nextMessages, returned } = applyCancelUnsentSteers(msgs, ["u-s1", "u-s2"]);
+    assert.deepEqual(
+      nextMessages.map((m) => m.id),
+      ["u1", "u-started"],
+      "started steer must remain in conversation while unsent steers are removed",
+    );
+    assert.deepEqual(
+      returned.map((m) => m.id),
+      ["u-s1", "u-s2"],
+    );
+
+    // Even if user already switched to sidB before Cancel resolved, returning steers writes strictly to sidA's cache.
+    const mergedA = returnSteersToSessionDraftCache(sidA, returned);
+    assert.equal(mergedA.draft, "first unsent steer\n\n/goal ship release cleanly\n\nexisting draft");
+    assert.equal(mergedA.attachments.length, 2);
+    assert.equal(mergedA.attachments[0].name, "shot.png");
+    assert.equal(mergedA.attachments[0].previewUrl, undefined, "revoked blob: previewUrl must be stripped");
+    assert.equal(mergedA.attachments[0].dataUrl, "data:image/png;base64,AAAA");
+    assert.equal(mergedA.attachments[1].name, "draft.txt");
+    assert.deepEqual(
+      mergedA.contextChips.map((c) => c.id),
+      ["chip-steer", "chip-existing"],
+    );
+
+    // Session B's composer draft must be 100% untouched.
+    assert.equal(getSessionDraftEntry(sidB).draft, "session B untouched");
+
+    // Empty unsent list leaves existing draft and messages untouched.
+    const noOp = mergeReturnedSteersIntoDraft([], getSessionDraftEntry(sidB));
+    assert.equal(noOp.draft, "session B untouched");
+
+    clearSessionDraftEntry(sidA);
+    clearSessionDraftEntry(sidB);
   });
 });

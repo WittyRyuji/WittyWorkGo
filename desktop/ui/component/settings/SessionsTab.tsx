@@ -346,8 +346,8 @@ export function SessionsTab({
         label={lang === "zh-CN" ? "默认权限策略" : "Default Permission Mode"}
         hint={
           lang === "zh-CN"
-            ? "完全访问模式不启用操作系统沙箱隔离。"
-            : "Full access bypasses OS sandbox restrictions."
+            ? "Ask/Auto 按命令与路径审批；Full 档不询问（首次启用需风险确认解锁）。"
+            : "Ask/Auto prompt on risky or out-of-project actions; Full runs without asking (requires one-time risk unlock)."
         }
       >
         <SegControl

@@ -16,6 +16,9 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +27,7 @@ import (
 	"wittycode/core/capsule"
 	"wittycode/core/locale"
 	"wittycode/core/provider"
+	"wittycode/core/safety"
 	"wittycode/core/session"
 )
 
@@ -173,10 +177,18 @@ type SendTurnReq struct {
 }
 
 // SendAckDTO confirms that a streaming turn has been accepted onto the session's single execution slot.
-// SendAckDTO 确认本次发送请求已被会话单活执行槽位接收并开始异步推流。
+// SendAckDTO 确认本次发送请求已被会话单活执行槽位接收并开始异步推流（或因先前 Cancel 取消而安全拒绝）。
 type SendAckDTO struct {
 	SessionID string `json:"sid"`
 	Accepted  bool   `json:"accepted"`
+	Cancelled bool   `json:"cancelled,omitempty"`
+}
+
+// CancelResultDTO returns the ordered list of queued steer ClientMessageIDs that had not started before Cancel.
+// CancelResultDTO 返回执行 Cancel 时按排队顺序尚未开跑的引导消息 ID 列表，供前端将其退回输入框。
+type CancelResultDTO struct {
+	SessionID      string   `json:"sid"`
+	UnsentSteerIDs []string `json:"unsentSteerIds"`
 }
 
 // CompactSessionReq triggers an explicit /compact operation on an idle session using the target model.
@@ -203,17 +215,24 @@ type InteractionOptionDTO struct {
 	ID          string `json:"id"`
 	Label       string `json:"label"`
 	Description string `json:"description,omitempty"`
+	Kind        string `json:"kind,omitempty"`
 }
 
 // InteractionEventDTO is emitted on EventInteract when an external ACP agent asks for user confirmation.
 // InteractionEventDTO 在外部 ACP 代理发起权限审批或提问时通过 EventInteract 推送给前端。
 type InteractionEventDTO struct {
-	SessionID string                 `json:"sid"`
-	CallID    string                 `json:"callId"`
-	Kind      string                 `json:"kind"`
-	Title     string                 `json:"title"`
-	Detail    string                 `json:"detail,omitempty"`
-	Options   []InteractionOptionDTO `json:"options,omitempty"`
+	SessionID          string                 `json:"sid"`
+	CallID             string                 `json:"callId"`
+	Kind               string                 `json:"kind"`
+	Title              string                 `json:"title"`
+	Detail             string                 `json:"detail,omitempty"`
+	Command            string                 `json:"command,omitempty"`
+	Paths              []string               `json:"paths,omitempty"`
+	RawInput           string                 `json:"rawInput,omitempty"`
+	Options            []InteractionOptionDTO `json:"options,omitempty"`
+	PrivateZoneWarning bool                   `json:"privateZoneWarning,omitempty"`
+	DisableRemember    bool                   `json:"disableRemember,omitempty"`
+	AlwaysOnlyWarning  bool                   `json:"alwaysOnlyWarning,omitempty"`
 }
 
 // ResolveInteractionReq delivers the user's decision back to a blocked provider.InteractFunc call.
@@ -250,10 +269,11 @@ type Session struct {
 	selectedModels     map[core.SessionID]session.SwitchTarget
 	sessionPermissions map[core.SessionID]string
 	pending            map[string]chan provider.InteractionDecision
-	pendingMeta        map[string]provider.InteractionRequest
+	pendingMeta        map[string]pendingInteractionMeta
 	sessionAllowRules  map[core.SessionID]map[string]bool
 	globalAllowRules   map[string]bool
 	globalRulesLoaded  bool
+	fullAccessUnlocked bool
 	ownsSecretBox      bool
 }
 
@@ -279,7 +299,7 @@ func NewSession(
 		selectedModels:     make(map[core.SessionID]session.SwitchTarget),
 		sessionPermissions: make(map[core.SessionID]string),
 		pending:            make(map[string]chan provider.InteractionDecision),
-		pendingMeta:        make(map[string]provider.InteractionRequest),
+		pendingMeta:        make(map[string]pendingInteractionMeta),
 		sessionAllowRules:  make(map[core.SessionID]map[string]bool),
 		globalAllowRules:   make(map[string]bool),
 	}
@@ -336,6 +356,9 @@ func (s *Session) Create(ctx context.Context, req CreateSessionReq) (SessionDeta
 	permMode := ""
 	if strings.TrimSpace(req.PermissionMode) != "" {
 		permMode = normalizePermissionPolicy(req.PermissionMode)
+		if permMode == safety.PolicyFull && !s.IsFullAccessUnlocked() {
+			return SessionDetailDTO{}, fullAccessLockedError(s.router)
+		}
 	}
 	opts := session.CreateOptions{
 		Title:          title,
@@ -498,7 +521,8 @@ func (s *Session) Fork(ctx context.Context, req ForkSessionReq) (SessionDetailDT
 }
 
 // Delete soft-deletes a session with a PGV-compatible tombstone and removes its cached runtime state.
-// Delete 软删除指定会话并清理内存中的运行状态缓存。
+// Files inside the shared default project (<DataRoot>/workspace/default) are never deleted when removing a session.
+// Delete 软删除指定会话并清理内存运行态；共享默认项目目录（<DataRoot>/workspace/default）中的用户文件绝不随会话删除。
 func (s *Session) Delete(ctx context.Context, sidStr string) error {
 	sid, err := s.parseSID(sidStr)
 	if err != nil {
@@ -516,6 +540,38 @@ func (s *Session) Delete(ctx context.Context, sidStr string) error {
 	return nil
 }
 
+// resolveWorkingDir derives the authoritative execution working directory for a session turn without ever falling back to DataRoot.
+// Bound sessions require an existing valid project directory; unbound sessions share the built-in default project <DataRoot>/workspace/default.
+// resolveWorkingDir 统一解析会话执行工作目录：已绑定项目路径失效时直接报错绝不回落 DataRoot，未绑定项目使用内置默认项目 <DataRoot>/workspace/default。
+func (s *Session) resolveWorkingDir(hdr capsule.SessionHeader) (string, error) {
+	if pid := strings.TrimSpace(string(hdr.ProjectID)); pid != "" {
+		if s.workspace == nil {
+			return "", formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.project_not_found", locale.NewArg("id", pid)))
+		}
+		p, err := s.workspace.projectPath(pid)
+		if err != nil {
+			return "", err
+		}
+		clean := filepath.Clean(strings.TrimSpace(p))
+		info, statErr := os.Stat(clean)
+		if statErr != nil || !info.IsDir() {
+			return "", formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.project_dir_unavailable", locale.NewArg("path", clean)))
+		}
+		return clean, nil
+	}
+	if s.local == nil {
+		return "", nil
+	}
+	defDir := s.local.DefaultWorkspaceDir()
+	if err := os.MkdirAll(defDir, 0o700); err != nil {
+		return "", fmt.Errorf("create default workspace dir: %w", err)
+	}
+	if realDir, evalErr := filepath.EvalSymlinks(defDir); evalErr == nil {
+		return filepath.Clean(realDir), nil
+	}
+	return filepath.Clean(defDir), nil
+}
+
 // SelectModel queues a lazy A->B model switch target on the open session, persists header selection (including "Fusion"), and optionally updates the execution permission policy.
 // SelectModel 在目标会话上懒注册切换模型、立即持久化会话头选型（含 "Fusion" 防重启回退）并同步执行权限策略（Ask/Auto/Full）。
 func (s *Session) SelectModel(ctx context.Context, req SelectModelReq) error {
@@ -525,6 +581,9 @@ func (s *Session) SelectModel(ctx context.Context, req SelectModelReq) error {
 	}
 	if perm := strings.TrimSpace(req.PermissionMode); perm != "" {
 		norm := normalizePermissionPolicy(perm)
+		if norm == safety.PolicyFull && !s.IsFullAccessUnlocked() {
+			return fullAccessLockedError(s.router)
+		}
 		s.mu.Lock()
 		if s.sessionPermissions == nil {
 			s.sessionPermissions = make(map[core.SessionID]string)
@@ -564,6 +623,15 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 	sid := sess.ID()
 	hdr, _ := sess.Header()
 
+	if perm := strings.TrimSpace(req.PermissionMode); perm != "" && normalizePermissionPolicy(perm) == safety.PolicyFull && !s.IsFullAccessUnlocked() {
+		return SendAckDTO{}, fullAccessLockedError(s.router)
+	}
+
+	derivedWorkDir, wdErr := s.resolveWorkingDir(hdr)
+	if wdErr != nil {
+		return SendAckDTO{}, wdErr
+	}
+
 	// Atomically check-and-reserve the single turn slot under s.mu to prevent TOCTOU double-Send races.
 	s.mu.Lock()
 	curState := s.runStates[sid]
@@ -602,27 +670,13 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 		go s.companion.EmitSessionState(turnCtx, string(sid), "working", hdr.Title, "Streaming response")
 	}
 
-	// M16: Derive WorkingDir strictly from the session's bound ProjectID on the Go backend (ignore untrusted client WorkingDir).
-	// For unbound sessions, anchor WorkingDir to DataLocal.Root() so ACP resume CWD never drifts across launch directories.
-	derivedWorkDir := ""
-	if s.workspace != nil && strings.TrimSpace(string(hdr.ProjectID)) != "" {
-		if p, pErr := s.workspace.projectPath(string(hdr.ProjectID)); pErr == nil {
-			derivedWorkDir = p
-		}
-	}
-	if derivedWorkDir == "" && s.local != nil {
-		derivedWorkDir = s.local.Root()
-	}
-
 	coalescer := newDeltaCoalescer(s.coalesceWindow, func(env core.DataWitty) {
 		emitEvent(s.events, EventDataWitty, env)
 	})
 
 	go func() {
-		defer coalescer.Flush()
-
 		autoCompactDisabled := req.CompactAuto != nil && !*req.CompactAuto
-		curSendReq := session.SendRequest{
+		initialReq := session.SendRequest{
 			Text:                req.Text,
 			Parts:               buildSendTurnPartsWithConfig(turnCtx, req.Text, req.Attachments, req.MaxImageSide, s.loadConfiguredFFmpegPath(), s.router),
 			HasAttachments:      len(req.Attachments) > 0,
@@ -641,65 +695,129 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 				return s.awaitInteraction(iCtx, sid, hdr.Title, derivedWorkDir, ir)
 			},
 		}
+		s.runTurnLoop(turnCtx, sess, sid, hdr.Title, prevRunState, coalescer, func() error {
+			return sess.Send(turnCtx, initialReq, coalescer)
+		})
+	}()
 
-		for {
-			sendErr := sess.Send(turnCtx, curSendReq, coalescer)
-			coalescer.Flush()
-			curTitle := hdr.Title
-			if freshHdr, hErr := sess.Header(); hErr == nil && strings.TrimSpace(freshHdr.Title) != "" {
-				curTitle = freshHdr.Title
-			}
+	return SendAckDTO{SessionID: string(sid), Accepted: true}, nil
+}
 
-			if sendErr != nil {
-				if errors.Is(sendErr, session.ErrSessionBusy) {
-					if sess.State() == session.StateIdle {
-						fallback := prevRunState
-						if fallback == "" || fallback == "working" {
-							fallback = "idle"
-						}
-						s.setRunState(context.Background(), sid, fallback, curTitle, "")
-					}
-					return
+// runTurnLoop drives one initial Send or Retry turn and then drains any FIFO-queued steers sequentially in the same goroutine.
+// Queued steers survive non-fatal turn errors (the next steer sinks the failed turn first), handle ErrSessionBusy by requeuing
+// to the front, and exit cleanly with an empty queue on ErrSessionClosed or hard Cancel.
+// runTurnLoop 统一驱动 Send 与 Retry 的外层回合循环：在完成、优雅让位或本轮失败后均按先进先出续跑剩余引导，撞上 ErrSessionBusy 时放回队首且保证退出时队列清空。
+func (s *Session) runTurnLoop(
+	turnCtx context.Context,
+	sess *session.Session,
+	sid core.SessionID,
+	fallbackTitle string,
+	prevRunState string,
+	coalescer *deltaCoalescer,
+	runInitial func() error,
+) {
+	defer coalescer.Flush()
+
+	turnErr := runInitial()
+	coalescer.Flush()
+
+	runningSteer := false
+	var curSteerReq session.SendRequest
+	var curSteerTarget *session.SwitchTarget
+	busyRetries := 0
+
+	for {
+		curTitle := fallbackTitle
+		if freshHdr, hErr := sess.Header(); hErr == nil && strings.TrimSpace(freshHdr.Title) != "" {
+			curTitle = freshHdr.Title
+		}
+
+		if turnErr != nil {
+			if errors.Is(turnErr, session.ErrSessionClosed) {
+				_ = sess.DiscardPendingSteers()
+				if env, envErr := core.NewDataWitty(core.KindSystemError, sid, 0, session.ErrorPayload{Message: turnErr.Error()}); envErr == nil {
+					emitEvent(s.events, EventDataWitty, env)
 				}
-				// Drain any queued steer so an aborted/errored turn never leaks a stale pendingSteer into a later unrelated turn.
-				nextReq, nextTarget, hasPendingSteer := sess.TakePendingSteer()
-				if errors.Is(sendErr, context.Canceled) {
-					if hasPendingSteer {
-						if nextTarget != nil {
-							sess.SelectModel(*nextTarget)
+				s.setRunState(context.Background(), sid, "error", curTitle, turnErr.Error())
+				return
+			}
+			if errors.Is(turnErr, session.ErrSessionBusy) {
+				if runningSteer {
+					if sess.PushFrontPendingSteer(curSteerReq, curSteerTarget) {
+						return
+					}
+					if sess.State() == session.StateIdle && !sess.IsCancelledSteer(curSteerReq.ClientMessageID) && busyRetries < 8 {
+						busyRetries++
+						if curSteerTarget != nil {
+							sess.SelectModel(*curSteerTarget)
 						}
-						curSendReq = nextReq
+						turnErr = sess.SendPendingSteer(turnCtx, curSteerReq, coalescer)
+						coalescer.Flush()
 						continue
 					}
-					s.setRunState(context.Background(), sid, "idle", curTitle, "Cancelled")
 					return
 				}
-				if errors.Is(sendErr, session.ErrEmptyInput) ||
-					errors.Is(sendErr, session.ErrInvalidConfig) ||
-					errors.Is(sendErr, session.ErrSessionClosed) {
-					if env, envErr := core.NewDataWitty(core.KindSystemError, sid, 0, session.ErrorPayload{Message: sendErr.Error()}); envErr == nil {
-						emitEvent(s.events, EventDataWitty, env)
+				if sess.State() == session.StateIdle {
+					fallback := prevRunState
+					if fallback == "" || fallback == "working" {
+						fallback = "idle"
 					}
+					s.setRunState(context.Background(), sid, fallback, curTitle, "")
 				}
-				s.setRunState(context.Background(), sid, "error", curTitle, sendErr.Error())
 				return
 			}
 
-			// Seamlessly continue with any queued sub-step Steer instruction in the same worker goroutine (zero gap / zero busy race).
+			if errors.Is(turnErr, session.ErrMessageTooLarge) {
+				msg := formatLocalizedString(s.router, "desktop.err.message_too_large")
+				if env, envErr := core.NewDataWitty(core.KindSystemError, sid, 0, session.ErrorPayload{
+					Code:    session.ErrCodeMessageTooLarge,
+					Message: msg,
+				}); envErr == nil {
+					emitEvent(s.events, EventDataWitty, env)
+				}
+			} else if errors.Is(turnErr, session.ErrEmptyInput) || errors.Is(turnErr, session.ErrInvalidConfig) {
+				if env, envErr := core.NewDataWitty(core.KindSystemError, sid, 0, session.ErrorPayload{Message: turnErr.Error()}); envErr == nil {
+					emitEvent(s.events, EventDataWitty, env)
+				}
+			}
+
 			if nextReq, nextTarget, ok := sess.TakePendingSteer(); ok {
 				if nextTarget != nil {
 					sess.SelectModel(*nextTarget)
 				}
-				curSendReq = nextReq
+				runningSteer = true
+				curSteerReq = nextReq
+				curSteerTarget = nextTarget
+				busyRetries = 0
+				turnErr = sess.SendPendingSteer(turnCtx, nextReq, coalescer)
+				coalescer.Flush()
 				continue
 			}
 
-			s.setRunState(context.Background(), sid, "done", curTitle, "Turn completed")
+			if errors.Is(turnErr, context.Canceled) {
+				s.setRunState(context.Background(), sid, "idle", curTitle, "Cancelled")
+				return
+			}
+			s.setRunState(context.Background(), sid, "error", curTitle, turnErr.Error())
 			return
 		}
-	}()
 
-	return SendAckDTO{SessionID: string(sid), Accepted: true}, nil
+		if nextReq, nextTarget, ok := sess.TakePendingSteer(); ok {
+			if nextTarget != nil {
+				sess.SelectModel(*nextTarget)
+			}
+			runningSteer = true
+			curSteerReq = nextReq
+			curSteerTarget = nextTarget
+			busyRetries = 0
+			turnErr = sess.SendPendingSteer(turnCtx, nextReq, coalescer)
+			coalescer.Flush()
+			continue
+		}
+
+		s.setRunState(context.Background(), sid, "done", curTitle, "Turn completed")
+		return
+	}
 }
 
 // Steer queues a follow-up user instruction to take over cleanly at the active turn's next sub-step safe point without emitting an error card.
@@ -712,6 +830,20 @@ func (s *Session) Steer(ctx context.Context, req SendTurnReq) (SendAckDTO, error
 	}
 	sid := sess.ID()
 	hdr, _ := sess.Header()
+
+	// Reject late-arriving steers that were already cancelled by an earlier Stop/Cancel BEFORE converting idle steers to Send.
+	if sess.IsCancelledSteer(req.ClientMessageID) {
+		return SendAckDTO{SessionID: string(sid), Accepted: false, Cancelled: true}, nil
+	}
+
+	if perm := strings.TrimSpace(req.PermissionMode); perm != "" && normalizePermissionPolicy(perm) == safety.PolicyFull && !s.IsFullAccessUnlocked() {
+		return SendAckDTO{}, fullAccessLockedError(s.router)
+	}
+
+	derivedWorkDir, wdErr := s.resolveWorkingDir(hdr)
+	if wdErr != nil {
+		return SendAckDTO{}, wdErr
+	}
 
 	s.mu.Lock()
 	curState := s.runStates[sid]
@@ -754,15 +886,6 @@ func (s *Session) Steer(ctx context.Context, req SendTurnReq) (SendAckDTO, error
 		}
 	}
 
-	derivedWorkDir := ""
-	if s.workspace != nil && strings.TrimSpace(string(hdr.ProjectID)) != "" {
-		if p, pErr := s.workspace.projectPath(string(hdr.ProjectID)); pErr == nil {
-			derivedWorkDir = p
-		}
-	}
-	if derivedWorkDir == "" && s.local != nil {
-		derivedWorkDir = s.local.Root()
-	}
 	var targetPtr *session.SwitchTarget
 	if strings.TrimSpace(req.ModelID) != "" {
 		sessionMode := strings.TrimSpace(req.SessionModelID)
@@ -801,9 +924,15 @@ func (s *Session) Steer(ctx context.Context, req SendTurnReq) (SendAckDTO, error
 
 	queued, steerErr := sess.Steer(steerReq, targetPtr)
 	if steerErr != nil {
+		if errors.Is(steerErr, session.ErrSteerCancelled) {
+			return SendAckDTO{SessionID: string(sid), Accepted: false, Cancelled: true}, nil
+		}
 		return SendAckDTO{}, steerErr
 	}
 	if !queued {
+		if sess.IsCancelledSteer(req.ClientMessageID) {
+			return SendAckDTO{SessionID: string(sid), Accepted: false, Cancelled: true}, nil
+		}
 		// Reconcile the microsecond handoff window where executeTurn returned StateIdle before the outer goroutine wrote runStates="done".
 		s.mu.Lock()
 		if s.runStates[sid] == "working" || s.runStates[sid] == "asking" {
@@ -817,6 +946,8 @@ func (s *Session) Steer(ctx context.Context, req SendTurnReq) (SendAckDTO, error
 			// Another concurrent Send/Steer won the microsecond idle slot; retry queueing as a Steer instead of dropping.
 			if retryQueued, retryErr := sess.Steer(steerReq, targetPtr); retryErr == nil && retryQueued {
 				return SendAckDTO{SessionID: string(sid), Accepted: true}, nil
+			} else if errors.Is(retryErr, session.ErrSteerCancelled) {
+				return SendAckDTO{SessionID: string(sid), Accepted: false, Cancelled: true}, nil
 			}
 		}
 		return ack, sendErr
@@ -833,6 +964,15 @@ func (s *Session) Retry(ctx context.Context, req RetryTurnReq) (SendAckDTO, erro
 	}
 	sid := sess.ID()
 	hdr, _ := sess.Header()
+
+	if perm := strings.TrimSpace(req.PermissionMode); perm != "" && normalizePermissionPolicy(perm) == safety.PolicyFull && !s.IsFullAccessUnlocked() {
+		return SendAckDTO{}, fullAccessLockedError(s.router)
+	}
+
+	derivedWorkDir, wdErr := s.resolveWorkingDir(hdr)
+	if wdErr != nil {
+		return SendAckDTO{}, wdErr
+	}
 
 	s.mu.Lock()
 	curState := s.runStates[sid]
@@ -866,16 +1006,6 @@ func (s *Session) Retry(ctx context.Context, req RetryTurnReq) (SendAckDTO, erro
 		_ = sess.SetPermissionMode(ctx, permToPersist)
 	}
 
-	derivedWorkDir := ""
-	if s.workspace != nil && strings.TrimSpace(string(hdr.ProjectID)) != "" {
-		if p, pErr := s.workspace.projectPath(string(hdr.ProjectID)); pErr == nil {
-			derivedWorkDir = p
-		}
-	}
-	if derivedWorkDir == "" && s.local != nil {
-		derivedWorkDir = s.local.Root()
-	}
-
 	turnCtx := context.WithoutCancel(ctx)
 	if s.companion != nil {
 		go s.companion.EmitSessionState(turnCtx, string(sid), "working", hdr.Title, "Retrying response")
@@ -886,8 +1016,6 @@ func (s *Session) Retry(ctx context.Context, req RetryTurnReq) (SendAckDTO, erro
 	})
 
 	go func() {
-		defer coalescer.Flush()
-
 		autoCompactDisabled := req.CompactAuto != nil && !*req.CompactAuto
 		retryOpts := session.RetryOptions{
 			StripAttachments:    req.StripAttachments,
@@ -896,58 +1024,16 @@ func (s *Session) Retry(ctx context.Context, req RetryTurnReq) (SendAckDTO, erro
 			Effort:              provider.NormalizeEffort(req.Effort),
 			Instructions:        req.Instructions,
 			HasInstructions:     strings.TrimSpace(req.Instructions) != "",
+			WorkingDir:          derivedWorkDir,
 			AutoCompactDisabled: autoCompactDisabled,
 			AutoCompactPercent:  req.CompactAt,
 			OnInteract: func(iCtx context.Context, ir provider.InteractionRequest) (provider.InteractionDecision, error) {
 				return s.awaitInteraction(iCtx, sid, hdr.Title, derivedWorkDir, ir)
 			},
 		}
-
-		turnErr := sess.Retry(turnCtx, retryOpts, coalescer)
-		coalescer.Flush()
-		for {
-			curTitle := hdr.Title
-			if freshHdr, hErr := sess.Header(); hErr == nil && strings.TrimSpace(freshHdr.Title) != "" {
-				curTitle = freshHdr.Title
-			}
-			if turnErr != nil {
-				if errors.Is(turnErr, session.ErrSessionBusy) {
-					if sess.State() == session.StateIdle {
-						fallback := prevRunState
-						if fallback == "" || fallback == "working" {
-							fallback = "idle"
-						}
-						s.setRunState(context.Background(), sid, fallback, curTitle, "")
-					}
-					return
-				}
-				nextReq, nextTarget, hasPendingSteer := sess.TakePendingSteer()
-				if errors.Is(turnErr, context.Canceled) {
-					if hasPendingSteer {
-						if nextTarget != nil {
-							sess.SelectModel(*nextTarget)
-						}
-						turnErr = sess.Send(turnCtx, nextReq, coalescer)
-						coalescer.Flush()
-						continue
-					}
-					s.setRunState(context.Background(), sid, "idle", curTitle, "Cancelled")
-					return
-				}
-				s.setRunState(context.Background(), sid, "error", curTitle, turnErr.Error())
-				return
-			}
-			if nextReq, nextTarget, ok := sess.TakePendingSteer(); ok {
-				if nextTarget != nil {
-					sess.SelectModel(*nextTarget)
-				}
-				turnErr = sess.Send(turnCtx, nextReq, coalescer)
-				coalescer.Flush()
-				continue
-			}
-			s.setRunState(context.Background(), sid, "done", curTitle, "Turn completed")
-			return
-		}
+		s.runTurnLoop(turnCtx, sess, sid, hdr.Title, prevRunState, coalescer, func() error {
+			return sess.Retry(turnCtx, retryOpts, coalescer)
+		})
 	}()
 
 	return SendAckDTO{SessionID: string(sid), Accepted: true}, nil
@@ -971,7 +1057,6 @@ func (s *Session) Compact(ctx context.Context, req CompactSessionReq) (CompactRe
 	}
 	s.runStates[sid] = "working"
 	s.mu.Unlock()
-	defer s.setRunState(context.Background(), sid, "idle", hdr.Title, "Idle")
 
 	modelID := strings.TrimSpace(req.ModelID)
 	effort := provider.NormalizeEffort(req.Effort)
@@ -991,6 +1076,23 @@ func (s *Session) Compact(ctx context.Context, req CompactSessionReq) (CompactRe
 		Effort:  effort,
 	}, coalescer)
 	coalescer.Flush()
+	if nextReq, nextTarget, ok := sess.TakePendingSteer(); ok {
+		turnCtx := context.WithoutCancel(ctx)
+		if nextTarget != nil {
+			sess.SelectModel(*nextTarget)
+		}
+		nextCoalescer := newDeltaCoalescer(s.coalesceWindow, func(env core.DataWitty) {
+			emitEvent(s.events, EventDataWitty, env)
+		})
+		s.mu.Lock()
+		s.runStates[sid] = "working"
+		s.mu.Unlock()
+		go s.runTurnLoop(turnCtx, sess, sid, hdr.Title, "idle", nextCoalescer, func() error {
+			return sess.SendPendingSteer(turnCtx, nextReq, nextCoalescer)
+		})
+	} else {
+		s.setRunState(context.Background(), sid, "idle", hdr.Title, "Idle")
+	}
 	if cErr != nil {
 		return CompactResultDTO{}, cErr
 	}
@@ -1007,15 +1109,22 @@ func (s *Session) Compact(ctx context.Context, req CompactSessionReq) (CompactRe
 	}, nil
 }
 
-// Cancel aborts an in-progress turn on sidStr immediately.
-// Cancel 立即中止指定会话当前正在执行中的推理回合。
-func (s *Session) Cancel(ctx context.Context, sidStr string) error {
+// Cancel aborts an in-progress turn on sidStr immediately, cancels any unstarted queued or in-transit steers,
+// and returns the ordered list of unsent steer ClientMessageIDs so the UI can return them to the composer draft.
+// Cancel 立即中止指定会话正在执行的回合，清空未开跑与在途延迟引导，并按原排队顺序返回未开跑引导的 ClientMessageID 列表。
+func (s *Session) Cancel(ctx context.Context, sidStr string, pendingClientIDs []string) (CancelResultDTO, error) {
 	sess, err := s.openValidated(ctx, sidStr)
 	if err != nil {
-		return err
+		return CancelResultDTO{}, err
 	}
-	sess.Cancel()
-	return nil
+	unsent := sess.Cancel(pendingClientIDs...)
+	if unsent == nil {
+		unsent = []string{}
+	}
+	return CancelResultDTO{
+		SessionID:      string(sess.ID()),
+		UnsentSteerIDs: unsent,
+	}, nil
 }
 
 // buildSwitchTarget assembles a session.SwitchTarget enriched with cached/configured model capabilities (SupportsImages, ContextWindow, Efforts).

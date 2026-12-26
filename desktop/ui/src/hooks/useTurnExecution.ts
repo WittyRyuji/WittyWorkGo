@@ -8,6 +8,7 @@ import {
 } from "react";
 import { desktopApi } from "../../bridge/client";
 import {
+  applyCancelUnsentSteers,
   canonicalizeModelId,
   clearLiveTurnTelemetry,
   clearSessionUserStopped,
@@ -50,6 +51,7 @@ export interface UseTurnExecutionParams {
   setSessionRightModules: Dispatch<SetStateAction<Record<string, import("../../bridge/types").RightPaneModule[]>>>;
   setSessionRightActiveTab: Dispatch<SetStateAction<Record<string, string>>>;
   rememberLastSession: (sid: string) => void;
+  onReturnSteersToDraft?: (sid: string, returned: ChatMessage[]) => void;
 }
 
 export function useTurnExecution({
@@ -73,6 +75,7 @@ export function useTurnExecution({
   setSessionRightModules,
   setSessionRightActiveTab,
   rememberLastSession,
+  onReturnSteersToDraft,
 }: UseTurnExecutionParams) {
   // P1-2: Serialize auto-drain of queued follow-up turns per session and cancel pending dispatch timers on Stop/unmount.
   const drainingQueueSidRef = useRef<Set<string>>(new Set());
@@ -137,7 +140,7 @@ export function useTurnExecution({
       const stripAttachments = optionId === "__retry_text_only__";
       const lastUserIdx = (() => {
         for (let i = sess.messages.length - 1; i >= 0; i--) {
-          if (sess.messages[i].role === "user") return i;
+          if (sess.messages[i].role === "user" && !sess.messages[i].steeringPending) return i;
         }
         return -1;
       })();
@@ -388,9 +391,14 @@ export function useTurnExecution({
     clearLiveTurnTelemetry(sid, markUserStopped);
     clearQueueTimer(sid);
     clearPreviewTimer(sid);
-    if (liveBackend && liveSessionIdsRef.current.has(sid)) {
-      void desktopApi.session.cancel(sid).catch(() => {});
-    }
+
+    const targetSess = sessionsRef.current.find((s) => s.id === sid);
+    const pendingSteerIds = (targetSess?.messages ?? [])
+      .filter((m) => m.role === "user" && Boolean(m.steeringPending))
+      .map((m) => m.id);
+
+    // Settle currently streaming bubbles and non-steeringPending sending bubbles;
+    // keep steeringPending bubbles intact until backend Cancel reports exactly which IDs had not started.
     setSessions((prev) =>
       prev.map((s) =>
         s.id === sid
@@ -402,14 +410,14 @@ export function useTurnExecution({
                 if (m.streaming) {
                   return { ...m, streaming: false, deliveryState: "delivered" as const };
                 }
-                if (m.role === "user" && m.deliveryState === "sending") {
+                if (m.role === "user" && m.deliveryState === "sending" && !m.steeringPending) {
                   return {
                     ...m,
                     deliveryState: "failed" as const,
                     goalState: m.goalMode ? ("failed" as const) : m.goalState,
                   };
                 }
-                if (m.role === "user" && m.goalMode && m.goalState === "active") {
+                if (m.role === "user" && !m.steeringPending && m.goalMode && m.goalState === "active") {
                   return { ...m, goalState: "failed" as const };
                 }
                 return m;
@@ -418,6 +426,56 @@ export function useTurnExecution({
           : s,
       ),
     );
+
+    const applyReturnedIds = (unsentIds: string[]) => {
+      if (unsentIds.length === 0) return;
+      const curSess = sessionsRef.current.find((s) => s.id === sid);
+      if (!curSess) return;
+      const { returned } = applyCancelUnsentSteers(curSess.messages, unsentIds);
+      if (returned.length === 0) return;
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== sid) return s;
+          const res = applyCancelUnsentSteers(s.messages, unsentIds);
+          return { ...s, messages: res.nextMessages };
+        }),
+      );
+      onReturnSteersToDraft?.(sid, returned);
+    };
+
+    if (liveBackend && liveSessionIdsRef.current.has(sid)) {
+      void desktopApi.session
+        .cancel(sid, pendingSteerIds)
+        .then((res) => {
+          applyReturnedIds(Array.isArray(res?.unsentSteerIds) ? res.unsentSteerIds : []);
+        })
+        .catch(() => {
+          // If Cancel RPC fails, never drop pending steer bubbles silently: keep them visible and mark failed.
+          if (pendingSteerIds.length === 0) return;
+          const idSet = new Set(pendingSteerIds);
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === sid
+                ? {
+                    ...s,
+                    messages: s.messages.map((m) =>
+                      m.role === "user" && idSet.has(m.id)
+                        ? {
+                            ...m,
+                            deliveryState: "failed" as const,
+                            steeringPending: false,
+                            goalState: m.goalMode ? ("failed" as const) : m.goalState,
+                          }
+                        : m,
+                    ),
+                  }
+                : s,
+            ),
+          );
+        });
+    } else if (pendingSteerIds.length > 0) {
+      applyReturnedIds(pendingSteerIds);
+    }
   };
 
   const handleQueueMessage = (
@@ -621,6 +679,9 @@ export function useTurnExecution({
         compactAt: prefsRef.current.compactAt,
       })
       .then((ack) => {
+        if (ack?.cancelled) {
+          return;
+        }
         if (!ack?.accepted) {
           throw new Error("Backend did not confirm steer delivery.");
         }
