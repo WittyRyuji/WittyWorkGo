@@ -1,7 +1,7 @@
 # WittyWorkGo Phase 3 & 3.5 — Wails v3 Windows Native Shell & Interface Contract (`desktop/`)
 
-> Status: **IMPLEMENTED & VERIFIED (Phase 3 + Phase 3.5 DONE — Wails v3.1.0 Windows `CGO_ENABLED=0` + Live Go Bridge + Full-Repo 6D Audit Closure)**  
-> Date: 2026-12-21  
+> Status: **IMPLEMENTED & VERIFIED (Phase 3 + Phase 3.5 DONE — Wails v3.1.0 Windows `CGO_ENABLED=0` + Live Go Bridge + Full-Repo 6D Audit & 5-Item P0 Integrity Closure)**  
+> Date: 2026-12-25  
 > Target Platform: **Windows x64 Native (`CGO_ENABLED=0`, Go `1.27.5`, Wails v3 + WebView2 COM)** — macOS/Linux desktop webviews deferred until Windows stabilizes.  
 > Frozen Boundary: `package temp` stays **strictly frozen** (kept only as `--legacy` fallback until deleted cleanly at the end of Phase 7).
 
@@ -49,7 +49,7 @@ WittyWorkGo/
     │   ├── aaf.go                    # aaf.Bridge (Wails service): Probe, SetEnabled, SetConfig, EmitSessionState, 10s heartbeat
     │   ├── discovery.go              # %LOCALAPPDATA%\AAF\runtime.json reader, 127.0.0.1 SSRF guard, short-timeout HTTP transport
     │   └── aaf_test.go               # Loopback SSRF, Bearer redaction, probe, event emission & heartbeat tests
-    ├── devapi/                       # [DONE] package devapi — opt-in loopback --desktop-api dev HTTP JSON-RPC (85 routes) + SSE bridge
+    ├── devapi/                       # [DONE] package devapi — opt-in loopback --desktop-api dev HTTP JSON-RPC (87 routes) + SSE bridge
     │   ├── devapi.go                 # Serve, NewHandler, SSEEventHub, strict url.Parse loopback CORS
     │   └── devapi_test.go            # CORS bypass regression, 85-RPC route matrix, SSE & Serve lifecycle tests
     ├── service/                      # [DONE] package service — 5 pure-Go core UI services (zero Wails import, zero service_ stutter)
@@ -71,8 +71,8 @@ WittyWorkGo/
     │   └── service_test.go           # Consolidated white-box tests covering all 5 services (CGO_ENABLED=0 WITTYCODE_OFFLINE=1)
     └── ui/                           # [DONE] Self-contained React 19 + TS + Vite frontend root (zero Node/Vite files at desktop/ root)
         ├── asset/{icon,image,sound}/ # Categorized static media (incl. 16 canonical AI-tan close-ups) served via Vite publicDir: "asset"
-        ├── bridge/                   # Modular bridge: client, events, locale, mappers barrel + {modelCatalog,fusionReadiness,activityExtractor,personaCatalog,windowHydrator,streamReducer}
-        ├── component/                # ADE UI components: chat/*, rightpanel/*, settings/*, AppSettingsHost, NewProjectModal, GlobalEditContextMenu, tokens.css
+        ├── bridge/                   # Modular bridge: client, events, locale, composerDraftStore, mappers barrel + {modelCatalog,fusionReadiness,activityExtractor,personaCatalog,windowHydrator,streamReducer}
+        ├── component/                # ADE UI components: chat/*, rightpanel/*, settings/*, AppSettingsHost, NewProjectModal, FullAccessUnlockModal, GlobalEditContextMenu, tokens.css
         ├── src/                      # React 19 application entry (App.tsx, main.tsx) + hooks/{bootCache,useFusionRoster,useRightPaneModules,useProviderCatalog,useWorkspaceExplorer,useSessionCrud,useTurnExecution,useLiveBootstrap}
         ├── index.html                # HTML shell referencing ./icon/favicon.ico
         ├── package.json              # Frontend package manifest + node_modules/ (gitignored)
@@ -170,8 +170,9 @@ Thin facade over Phase 2 `core/session.Manager` & `core/capsule`.
 | `SelectModel(req SelectModelReq)` | `{ sid, modelId, origin?, effort?, contextWindow? }` | `void` | Registers **lazy** `A → B` switch target + UI authority overlay (zero compaction until Send) |
 | `Send(req SendTurnReq)` / `Steer(req SendTurnReq)` / `Retry(req RetryTurnReq)` | `{ sid, text, clientMessageId?, attachments?, workingDir?, modelId?, effort? }` | `SendAckDTO { sid, accepted: true }` | Atomically reserves single slot, supports sub-step safe-point `Steer` handoff & `HotCache` in-place retry, streams 24ms coalesced `DataWitty` frames, mirrors to `CompanionNotifier` |
 | `Compact(req CompactSessionReq)` | `{ sid, modelId?, effort? }` | `CompactResultDTO` | Folds bulky tool outputs, runs target-model summary compaction into `[compacted_context]`, and resets stale remote ACP bindings |
-| `Cancel(sid string)` | `sid` | `void` | Calls `Session.Cancel()` immediately |
+| `Cancel(sid string, pendingClientIDs []string)` | `sid`, `pendingClientIDs?` | `[]string` | Calls `Session.Cancel(pendingClientIDs...)` and returns ordered unsent steer `ClientMessageID`s so the UI restores them into the original session's composer draft |
 | `ResolveInteraction(req ResolveInteractionReq)` | `{ sid, callId, action, optionId?, scope?, answers? }` | `void` | Wakes blocked ACP `provider.InteractFunc` channel and seals cross-project allow rules into `<DataRoot>/auth/permissions.json` |
+| `IsFullAccessUnlocked()` / `UnlockFullAccess()` | — | `bool` / `void` | Queries or persists the one-time SecretBox-sealed `fullAccessUnlocked` authorization flag in `<DataRoot>/auth/permissions.json` required across all 6 Full-mode entry gates |
 
 ### 3.5 `service.Workspace` (`desktop/service/workspace.go`)
 
@@ -246,7 +247,7 @@ Instead of inventing a second event protocol, Phase 3 directly forwards Phase 2'
 | **M3.1 · `core` Schema + Pure-Go Services** | Extend `core/settings.go` & `desktop/ui/locale/*.md`; implement `desktop/desktop.go`, `assets.go`, modular `desktop/service/*`, `desktop/aaf/*`, and `desktop_test.go` (headless, zero Wails import) | `CGO_ENABLED=0 WITTYCODE_OFFLINE=1 go test -cover -count=1 ./...` 100% green, bilingual comment audit = 0, path-confinement & secret-redaction tests pass |
 | **M3.2 · Wails v3 Windows `CGO_ENABLED=0` Shell** | Add `github.com/wailsapp/wails/v3` to `go.mod`; implement `desktop/launch_windows.go` (`//go:build windows && desktop`), `desktop/launch_stub.go` (headless stub), `desktop/devapi/` (`--desktop-api` loopback server), and `main.go` mode dispatch | `CGO_ENABLED=0 go build -tags desktop` produces standalone Windows `.exe` launching native frameless WebView2 window; headless CI build (`without -tags desktop`) stays green |
 | **M3.3 · Frontend Bridge Cutover (`desktop/ui/bridge/`)** | Wire `desktop/ui/bridge/{client,events,streamReducer,windowHydrator,modelCatalog,personaCatalog}.ts` to live Wails v3 bindings (with graceful dev/mock fallback): real `Settings`, real project tree + PRO edit/save, real `DataWitty` streaming chat + lazy `A → B` model switching | End-to-end live native Windows smoke test: launch `.exe` → configure/verify provider → create session → stream real reply → switch model → edit & save file in PRO → verify real AAF `runtime.json` green service dot |
-| **M3.4 · Phase 3.5 Stabilization & 6D Audit Closure** | `HotCache`, `session.json` truth separation, Layer 1 `core/tool` & `core/safety`, ACP sidecar sub-agent model/token telemetry, `TokenLedger` `Sub*` conservation, modularization & `React.lazy`, full docs sync (`docs/HANDOFF.md`, `README*`, `docs/fusion_discussion.md`) | All 7 strict gates (`scripts/verify_gates.ps1`), `go vet -tags desktop ./desktop/...`, 32/32 frontend tests, 18/18 pure-Go packages, 6-OS cross-compile & trimmed Windows `.exe` green |
+| **M3.4 · Phase 3.5 Stabilization, 6D Audit & P0 Integrity Closure** | `HotCache`, `session.json` truth separation, Layer 1 `core/tool` & `core/safety`, ACP sidecar sub-agent model/token telemetry, `TokenLedger` `Sub*` conservation, modularization & `React.lazy`, 5-item P0 integrity/security remediation (`docs/p35_integrity_fix.md`: 4-stage oversize degrade, FIFO steer + Stop draft return, `workspace/default/` default project & `FullAccessUnlockModal`, ACP real command approval, strict SSE EOF + incomplete badges), full docs sync | All 7 strict gates (`scripts/verify_gates.ps1`), `go vet -tags desktop ./desktop/...`, 38/38 frontend tests, 18/18 pure-Go packages, 6-OS cross-compile & trimmed Windows `.exe` green |
 
 ---
 
