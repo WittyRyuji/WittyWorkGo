@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -297,7 +298,10 @@ func normalizeACPCWD(raw string) string {
 
 // lookupRemoteSession returns a reusable remote ACP session and its delivered bodies only when profileID, cwd, and prior message count match exactly.
 // lookupRemoteSession 仅当远端 ACP 档案、工作目录与前置消息条数完全一致时才返回可复用的远端会话及已接收正文摘要，跨模型切换或插轮自动失效。
-func (h *Host) lookupRemoteSession(localSID, profileID, cwd string, priorMsgCount int) (acpRemoteSessionState, bool) {
+func (h *Host) lookupRemoteSession(
+	localSID, profileID, cwd string,
+	priorMsgCount int,
+) (acpRemoteSessionState, bool) {
 	sid := strings.TrimSpace(localSID)
 	if sid == "" {
 		return acpRemoteSessionState{}, false
@@ -315,12 +319,19 @@ func (h *Host) lookupRemoteSession(localSID, profileID, cwd string, priorMsgCoun
 	if st.KnownMsgCount != priorMsgCount {
 		return acpRemoteSessionState{}, false
 	}
+	// Published digest sets are immutable. Hand the caller a detached working copy.
+	// 已发布的正文摘要集合只读，调用方只获得独立副本。
+	st.VisibleBodies = maps.Clone(st.VisibleBodies)
 	return st, true
 }
 
 // saveRemoteSession binds localSID to the active remote ACP session UUID and updated synced message count, persisting to RemoteSessionFile when configured.
 // saveRemoteSession 将本地会话 ID 绑定到远端 ACP 会话 UUID 及最新同步消息数，并原子落盘以支持重启后续接同一远端会话。
-func (h *Host) saveRemoteSession(localSID, profileID, cwd, remoteID string, knownMsgCount int, visibleBodies map[string]bool) {
+func (h *Host) saveRemoteSession(
+	localSID, profileID, cwd, remoteID string,
+	knownMsgCount int,
+	visibleBodies map[string]bool,
+) {
 	sid := strings.TrimSpace(localSID)
 	rid := strings.TrimSpace(remoteID)
 	if sid == "" || rid == "" {
@@ -338,7 +349,7 @@ func (h *Host) saveRemoteSession(localSID, profileID, cwd, remoteID string, know
 		RemoteID:      rid,
 		CWD:           normCWD,
 		KnownMsgCount: knownMsgCount,
-		VisibleBodies: visibleBodies,
+		VisibleBodies: maps.Clone(visibleBodies),
 	}
 	snap := h.snapshotSessionCacheLocked()
 	path := h.remoteSessionFile
@@ -369,14 +380,15 @@ func (h *Host) clearRemoteSession(localSID string) {
 	}
 }
 
-// snapshotSessionCacheLocked returns a bounded deep copy of remoteSessions, transcriptOffsets, and subagentTotals while holding h.mu.
-// snapshotSessionCacheLocked 在持锁状态下生成远端 ACP 会话、侧车偏移与子代理累计基线的有界副本供锁外原子写盘。
+// snapshotSessionCacheLocked copies each session's digests and sidecar state before releasing h.mu.
+// snapshotSessionCacheLocked 在释放 h.mu 前复制每个会话的正文摘要及侧车状态，供锁外原子写盘。
 func (h *Host) snapshotSessionCacheLocked() acpSessionCacheDoc {
 	doc := acpSessionCacheDoc{
 		Version:  2,
 		Sessions: make(map[string]acpRemoteSessionState, len(h.remoteSessions)),
 	}
 	for k, v := range h.remoteSessions {
+		v.VisibleBodies = maps.Clone(v.VisibleBodies)
 		doc.Sessions[k] = v
 	}
 	if len(h.transcriptOffsets) > 0 {
@@ -996,21 +1008,28 @@ func (h *Host) RunAgentWithOptions(
 // EstimateAgentPayload computes side-effect-free new-turn byte counts and assembled turn parts across reachable
 // session/resume and session/new branches using the exact same assembly logic as runACPTurn (P1-2/P1-3).
 // EstimateAgentPayload 复用与执行阶段完全一致的组装逻辑，无副作用地估算可达恢复/新建分支的本轮新增字节与内容块。
-func (h *Host) EstimateAgentPayload(req provider.Request, opts provider.AgentTurnOptions) provider.AgentPayloadEstimate {
+func (h *Host) EstimateAgentPayload(
+	req provider.Request,
+	opts provider.AgentTurnOptions,
+) provider.AgentPayloadEstimate {
 	profileID, _ := parseACPModelID(req.ModelID)
 	var remote acpRemoteSessionState
 	var canResume bool
 	if profile, ok := h.lookupProfile(profileID); ok {
-		remote, canResume = h.lookupRemoteSession(req.SessionID, profile.ID, req.WorkingDir, countPriorACPMessages(req.Messages))
+		remote, canResume = h.lookupRemoteSession(
+			req.SessionID, profile.ID, req.WorkingDir, countPriorACPMessages(req.Messages),
+		)
 	}
 	fresh := assembleACPPromptBlocks(req, &opts, true, nil)
 	est := provider.AgentPayloadEstimate{
 		CanResume:      canResume,
+		FreshError:     fresh.err,
 		FreshNewBytes:  countACPBlocksUTF8Bytes(fresh.turn),
 		FreshTurnParts: acpBlocksToProviderParts(fresh.turn),
 	}
 	if canResume {
 		resumed := assembleACPPromptBlocks(req, &opts, false, remote.VisibleBodies)
+		est.ResumeError = resumed.err
 		est.ResumeNewBytes = countACPBlocksUTF8Bytes(resumed.turn)
 		est.ResumeTurnParts = acpBlocksToProviderParts(resumed.turn)
 	}

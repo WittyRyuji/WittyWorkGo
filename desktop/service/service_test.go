@@ -38,6 +38,7 @@ import (
 	"unicode/utf8"
 
 	"wittycode/core"
+	"wittycode/core/harness"
 	"wittycode/core/locale"
 	"wittycode/core/provider"
 	"wittycode/core/provider/acp"
@@ -3994,7 +3995,10 @@ func TestInitialOversizeErrorKeepsClientID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b.Session.runTurnLoop(ctx, sess, sess.ID(), "Budget", "idle", newDeltaCoalescer(time.Millisecond, func(core.DataWitty) {}), "draft-1", func() error { return session.ErrTurnOversize })
+	b.Session.runTurnLoop(
+		ctx, sess, sess.ID(), "Budget", "idle", newDeltaCoalescer(time.Millisecond, func(core.DataWitty) {}),
+		"draft-1", false, func() error { return session.ErrTurnOversize },
+	)
 	count := 0
 	for _, event := range sink.snapshot() {
 		env, ok := event.payload.(core.DataWitty)
@@ -4006,13 +4010,64 @@ func TestInitialOversizeErrorKeepsClientID(t *testing.T) {
 		if err := json.Unmarshal(raw, &p); err != nil {
 			t.Fatal(err)
 		}
-		if p.Code != session.ErrCodeTurnOversize || p.ClientMessageID != "draft-1" {
+		if p.Code != session.ErrCodeTurnOversize || p.ClientMessageID != "draft-1" || p.PendingRetry {
 			t.Fatalf("unexpected error event: %s", raw)
 		}
 		count++
 	}
 	if count != 1 {
 		t.Fatalf("oversize events = %d", count)
+	}
+}
+
+// TestOversizeDuringRetry emits one actionable error even if the limit changes after preflight.
+// TestOversizeDuringRetry 验证预检通过后执行期才超限时，只发出一次可重试的错误。
+func TestOversizeDuringRetry(t *testing.T) {
+	b, _, sink, _, _ := newTestBundle(t)
+	ctx := context.Background()
+	fb := &failOnceRetryBackend{}
+	b.Session.switcher.RegisterStream("retrytest", fb)
+	dto, err := b.Session.Create(ctx, CreateSessionReq{Title: "Retry", ModelID: "retrytest:m1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := b.Session.openValidated(ctx, dto.Catalog.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Send(ctx, session.SendRequest{Text: "keep me"}, nil); err == nil {
+		t.Fatal("expected initial failure")
+	}
+	opts := session.RetryOptions{Target: &session.SwitchTarget{ModelID: "retrytest:m1", ContextWindow: 32000}}
+	p, err := sess.PreviewRetry(ctx, opts)
+	if err != nil || p.Reason != "" {
+		t.Fatal(p, err)
+	}
+	opts.ExpectedVersion = p.Version
+	opts.HasInstructions = true
+	opts.Instructions = strings.Repeat("测", 20000)
+	coalescer := newDeltaCoalescer(time.Millisecond, func(env core.DataWitty) {
+		emitEvent(b.Session.events, EventDataWitty, env)
+	})
+	b.Session.runTurnLoop(ctx, sess, sess.ID(), "Retry", "error", coalescer, "", true, func() error {
+		return sess.Retry(ctx, opts, coalescer)
+	})
+	count := 0
+	for _, ev := range sink.snapshot() {
+		env, ok := ev.payload.(core.DataWitty)
+		if !ok || env.Kind != core.KindSystemError {
+			continue
+		}
+		raw, _ := json.Marshal(env.Payload)
+		var payload session.ErrorPayload
+		if err := json.Unmarshal(raw, &payload); err != nil || !payload.PendingRetry ||
+			payload.Code != session.ErrCodeTurnOversize {
+			t.Fatalf("unexpected retry event %s", raw)
+		}
+		count++
+	}
+	if count != 1 || fb.calls != 1 || sess.PendingTurn() == nil {
+		t.Fatal("late oversize lost pending turn or duplicated event", count, fb.calls)
 	}
 }
 
@@ -4074,7 +4129,7 @@ func TestIntegritySteerBusyAndHandoffCancelRaces50x(t *testing.T) {
 		done1 := make(chan struct{})
 		go func() {
 			defer close(done1)
-			b.Session.runTurnLoop(ctx, sess, sess.ID(), "BusyRace", "idle", newDeltaCoalescer(time.Millisecond, func(core.DataWitty) {}), "", func() error {
+			b.Session.runTurnLoop(ctx, sess, sess.ID(), "BusyRace", "idle", newDeltaCoalescer(time.Millisecond, func(core.DataWitty) {}), "", false, func() error {
 				return sess.Send(ctx, session.SendRequest{Text: "first", ClientMessageID: "u1"}, nil)
 			})
 		}()
@@ -4204,6 +4259,153 @@ func (m *p41MockStreamBackend) Stream(_ context.Context, req provider.Request, e
 		}
 	}
 	return err
+}
+
+// TestEffortOnlySelection exercises the projection, durable header and actual implicit request together.
+// TestEffortOnlySelection 联合检查单改思考档位后的目录、持久会话头及省略模型时的实际请求。
+func TestEffortOnlySelection(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		model  string
+		seed   bool
+		window int
+	}{
+		{"no cached selection", "mock:m1", false, 32000},
+		{"completed turn", "mock:m1", true, 32000},
+		{"pending switch", "mock:m2", true, 64000},
+		{"Fusion display", "Fusion", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, dl, _, _, _ := newTestBundle(t)
+			fb := &p41MockStreamBackend{}
+			b.Session.switcher.RegisterStream("mock", fb)
+			d, err := b.Session.Create(ctx, CreateSessionReq{
+				Title: "Effort", ModelID: "mock:m1", Effort: "low", ContextWindow: 32000,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sid := d.Catalog.SessionID
+			sess, err := b.Session.openValidated(ctx, sid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			send := func(req SendTurnReq) provider.Request {
+				t.Helper()
+				req.SessionID = sid
+				ack, err := b.Session.Send(ctx, req)
+				if err != nil || !ack.Accepted {
+					t.Fatal(ack, err)
+				}
+				for until := time.Now().Add(5 * time.Second); ; {
+					now, err := b.Session.Open(ctx, sid)
+					if err != nil || now.Catalog.RunState == "error" || time.Now().After(until) {
+						t.Fatal(now.Catalog, err)
+					}
+					if now.Catalog.RunState == "done" {
+						break
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+				fb.mu.Lock()
+				defer fb.mu.Unlock()
+				return fb.requests[len(fb.requests)-1]
+			}
+			if tc.seed {
+				send(SendTurnReq{Text: "seed", ModelID: "mock:m1", Effort: "low"})
+			}
+			if tc.model != "mock:m1" {
+				err = b.Session.SelectModel(ctx, SelectModelReq{
+					SessionID: sid, ModelID: tc.model, ContextWindow: tc.window, Effort: "low",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := b.Session.SelectModel(ctx, SelectModelReq{SessionID: sid, Effort: "high"}); err != nil {
+				t.Fatal(err)
+			}
+			check := func() {
+				t.Helper()
+				now, err := b.Session.Open(ctx, sid)
+				if err != nil || now.Catalog.ModelID != tc.model || now.Catalog.Effort != "high" {
+					t.Errorf("selection in catalog = %+v, %v", now.Catalog, err)
+				}
+				path, err := dl.SessionMetaFile(sess.ID())
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var meta struct {
+					ModelID       string
+					Effort        string
+					ContextWindow int
+				}
+				if err := json.Unmarshal(raw, &meta); err != nil {
+					t.Fatal(err)
+				}
+				if meta.ModelID != tc.model || meta.Effort != "high" || meta.ContextWindow != tc.window {
+					t.Errorf("selection on disk = %+v", meta)
+				}
+			}
+			check()
+			want := tc.model
+			if want == "Fusion" {
+				want = "mock:m1"
+			}
+			if target := sess.EffectiveTargetRaw(); target.ModelID != want || target.Effort != provider.EffortHigh {
+				t.Errorf("next target = %s/%s", target.ModelID, target.Effort)
+			}
+			got := send(SendTurnReq{Text: "implicit"})
+			if got.ModelID != want || got.Effort != provider.EffortHigh {
+				t.Errorf("wire = %s/%s", got.ModelID, got.Effort)
+			}
+			check()
+		})
+	}
+}
+
+// TestPDFTextBeforeRegistration rejects invalid direct client input before caching or sending.
+// TestPDFTextBeforeRegistration 验证直调客户端的非法 PDF 文本不会写缓存或发往上游。
+func TestPDFTextBeforeRegistration(t *testing.T) {
+	ctx := context.Background()
+	b, dl, _, _, _ := newTestBundle(t)
+	d, err := b.Session.Create(ctx, CreateSessionReq{Title: "PDF", ModelID: "mock:m1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := d.Catalog.SessionID
+	for _, body := range []string{"\x00", "left\x00right", "a\x7fb", "\u0085", "\r\n\t "} {
+		ack, err := b.Session.Send(ctx, SendTurnReq{
+			SessionID:   sid,
+			Text:        "question",
+			ForceSend:   true,
+			Attachments: []AttachmentDTO{{Name: "bad.PDF", TextContent: body}},
+		})
+		if !errors.Is(err, harness.ErrBinaryAttachment) || ack.Accepted {
+			t.Fatalf("unsafe PDF %q accepted: %+v, %v", body, ack, err)
+		}
+	}
+	if files, err := os.ReadDir(dl.CacheAttachmentDir()); len(files) > 0 || (err != nil && !os.IsNotExist(err)) {
+		t.Fatal("invalid PDF touched the attachment cache", files, err)
+	}
+	for _, partial := range []bool{false, true} {
+		att := AttachmentDTO{Name: "valid.pdf", TextContent: "中文\tA\r\nB", Partial: partial}
+		got, err := buildSendTurnPartsForHarness(
+			ctx, dl, "question", []AttachmentDTO{att}, nil, 2048, "", b.Session.router, nil,
+			harness.AttachmentReuseContext{},
+		)
+		if err != nil || len(got.parts) < 1 || !strings.Contains(got.parts[0].Text, "中文\tA\nB") {
+			t.Fatal("lost readable PDF text", err)
+		}
+		if partial == (len(got.attachmentState.SeenAttachments) > 0) {
+			t.Fatalf("invalid reuse eligibility for partial=%t", partial)
+		}
+	}
 }
 
 // TestP41PersonaClearGlobalRulesAndOversizePrecheck verifies:

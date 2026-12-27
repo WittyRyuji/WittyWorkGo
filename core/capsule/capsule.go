@@ -567,7 +567,7 @@ func (c *Capsule) AppendTurn(ctx context.Context, turn TurnRecord) (ShardPointer
 	if turn.ModelID != "" && !turn.PreserveHeaderModel {
 		hdr.ModelID = turn.ModelID
 	}
-	if turn.Effort != "" {
+	if turn.Effort != "" && !turn.PreserveHeaderModel {
 		hdr.Effort = turn.Effort
 	}
 	hdr.Revision++
@@ -732,7 +732,9 @@ func (c *Capsule) AppendSwitch(ctx context.Context, sw SwitchRecord) (ShardPoint
 	if sw.ToModel != "" && !sw.PreserveHeaderModel {
 		hdr.ModelID = sw.ToModel
 	}
-	hdr.Effort = sw.ToEffort
+	if !sw.PreserveHeaderModel {
+		hdr.Effort = sw.ToEffort
+	}
 	hdr.Revision++
 	hdr.UpdatedAt = sw.CreatedAt
 	if err := c.idx.saveHeader(hdr); err != nil {

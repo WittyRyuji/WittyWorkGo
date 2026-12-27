@@ -461,7 +461,7 @@ async function extractDocxText(bytes: Uint8Array): Promise<string> {
 interface ExtractedDocResult {
   text: string;
   partial: boolean;
-  partialKind?: "pdf" | "pptx";
+  partialKind?: "pdf" | "unreadable_pdf" | "pptx";
   processed?: number;
   total?: number;
 }
@@ -587,8 +587,22 @@ async function inflateBytesDetailed(data: Uint8Array): Promise<InflateResult> {
   return sawExceeded ? { status: "exceeded" } : { status: "failed" };
 }
 
-// Bare high bytes and control codes may be font-specific glyph IDs. Do not
-// invent Unicode text for these without a mapping.
+// Both literal and hex operands carry bytes. Only a BOM gives us a reliable
+// Unicode encoding here. Never register binary glyph IDs as extracted text.
+function decodePdfTextBytes(raw: string): string | null {
+  if (!/[^\t\n\r\x20-\x7e]/.test(raw)) return raw;
+  const utf16 = detectUTF16BOM(Uint8Array.of(raw.charCodeAt(0), raw.charCodeAt(1)));
+  if (!utf16) return null;
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  try {
+    const text = new TextDecoder(utf16, { fatal: true }).decode(bytes);
+    return /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(text) ? null : text;
+  } catch {
+    return null;
+  }
+}
+
 function decodePdfHexString(source: string): string | null {
   const hex = source.replace(/[\x00\t\n\f\r ]/g, "");
   if (/[^0-9a-f]/i.test(hex)) return null;
@@ -596,46 +610,118 @@ function decodePdfHexString(source: string): string | null {
   for (let i = 0; i < hex.length; i += 2) {
     bytes[i / 2] = Number.parseInt(hex.slice(i, i + 2).padEnd(2, "0"), 16);
   }
-  const utf16 = detectUTF16BOM(bytes);
-  if (utf16) {
-    try {
-      return new TextDecoder(utf16, { fatal: true }).decode(bytes);
-    } catch {
-      return null;
-    }
-  }
-  if (bytes.some((b) => (b < 32 && b !== 9 && b !== 10 && b !== 13) || b > 126)) return null;
-  return bytesToRawISO88591(bytes);
+  return decodePdfTextBytes(bytesToRawISO88591(bytes));
 }
 
+// Read PDF strings before looking for operators. A literal may contain balanced
+// parentheses, array delimiters and even the text "] TJ".
 function decodePdfTextOperators(content: string): { lines: string[]; partial: boolean } {
   const lines: string[] = [];
   let partial = false;
-  // Tj takes one string. TJ can mix literal strings, hex strings and spacing values.
-  const op = /\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj\b|<([^<>]*)>\s*Tj\b|\[([\s\S]*?)\]\s*TJ\b/g;
-  const decode = (literal: string | undefined, hex: string) => {
-    if (literal !== undefined) {
-      return literal.replace(/\\([nrt()\\])/g, (_, escaped: string) =>
-        escaped === "n" ? "\n" : escaped === "r" ? "\r" : escaped === "t" ? "\t" : escaped,
-      );
-    }
-    const decoded = decodePdfHexString(hex);
-    if (decoded === null) partial = true;
-    return decoded ?? "";
+  let i = 0;
+  const escapes: Record<string, string> = {
+    n: "\n", r: "\r", t: "\t", b: "\b", f: "\f",
   };
-  let match: RegExpExecArray | null;
-  while ((match = op.exec(content)) !== null) {
+  function readLiteral(): string {
+    let depth = 1;
     let text = "";
-    if (match[3] === undefined) {
-      text = decode(match[1], match[2]);
-    } else {
-      const item = /\(([^()\\]*(?:\\.[^()\\]*)*)\)|<([^<>]*)>/g;
-      let part: RegExpExecArray | null;
-      while ((part = item.exec(match[3])) !== null) text += decode(part[1], part[2]);
+    let start = i;
+    while (i < content.length) {
+      const c = content[i++];
+      if (c === "(") depth++;
+      if (c === ")" && --depth === 0) return text + content.slice(start, i - 1);
+      if (c !== "\\" && c !== "\r") continue;
+      text += content.slice(start, i - 1);
+      if (c === "\r") {
+        if (content[i] === "\n") i++;
+        text += "\n";
+      } else if (i < content.length) {
+        const e = content[i++];
+        if (e === "\r" || e === "\n") {
+          if (e === "\r" && content[i] === "\n") i++;
+        } else if (e >= "0" && e <= "7") {
+          const octalStart = i - 1;
+          while (i - octalStart < 3 && content[i] >= "0" && content[i] <= "7") i++;
+          text += String.fromCharCode(Number.parseInt(content.slice(octalStart, i), 8) & 0xff);
+        } else {
+          text += escapes[e] ?? e;
+        }
+      }
+      start = i;
     }
-    if (text.trim()) lines.push(text.trim());
+    partial = true;
+    return "";
   }
-  return { lines, partial };
+
+  const whitespace = /[\x00\t\n\f\r ]/;
+  const delimiter = /[\x00\t\n\f\r ()<>\[\]{}/%]/;
+  const spacing = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
+  let stringOperand: string | undefined;
+  let arrayOperand: string | undefined;
+  let depth = 0;
+  let validArray = true;
+  while (i < content.length) {
+    const c = content[i++];
+    if (whitespace.test(c)) continue;
+    if (c === "%") {
+      while (i < content.length && content[i] !== "\r" && content[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "[") {
+      if (depth++ === 0) {
+        stringOperand = undefined;
+        arrayOperand = "";
+        validArray = true;
+      } else {
+        validArray = false;
+      }
+      continue;
+    }
+    if (c === "]" && depth > 0) {
+      depth--;
+      continue;
+    }
+    if (c === "(" || (c === "<" && content[i] !== "<")) {
+      let value: string | null;
+      if (c === "(") {
+        value = decodePdfTextBytes(readLiteral());
+      } else {
+        const end = content.indexOf(">", i);
+        if (end < 0) {
+          partial = true;
+          break;
+        }
+        value = decodePdfHexString(content.slice(i, end));
+        i = end + 1;
+      }
+      if (depth > 0) {
+        if (value === null) validArray = false;
+        arrayOperand += value ?? "";
+      } else {
+        stringOperand = value ?? undefined;
+        arrayOperand = undefined;
+      }
+      continue;
+    }
+    const start = i - 1;
+    if (c === "<" && content[i] === "<") i++;
+    else if (c === "/" || !delimiter.test(c)) {
+      while (i < content.length && !delimiter.test(content[i])) i++;
+    }
+    const word = content.slice(start, i);
+    if (depth > 0) {
+      if (!spacing.test(word)) validArray = false;
+      continue;
+    }
+    if (word === "Tj" || word === "TJ") {
+      const value = word === "TJ" ? arrayOperand : stringOperand;
+      if (value === undefined || (word === "TJ" && !validArray)) partial = true;
+      if (value?.trim()) lines.push(value.trim());
+    }
+    stringOperand = undefined;
+    arrayOperand = undefined;
+  }
+  return { lines, partial: partial || depth !== 0 };
 }
 
 const MAX_PDF_STREAMS = 160;
@@ -748,7 +834,11 @@ async function extractPdfText(bytes: Uint8Array): Promise<ExtractedDocResult> {
     }
     if (dataEnd < 0) {
       const endIdx = findAsciiBytes(bytes, PDF_KW_ENDSTREAM, dataStart);
-      if (endIdx < 0) break;
+      if (endIdx < 0) {
+        totalStreams++;
+        failedStreams++;
+        break;
+      }
       dataEnd = endIdx;
       if (dataEnd >= dataStart + 2 && bytes[dataEnd - 2] === 0x0d && bytes[dataEnd - 1] === 0x0a) {
         dataEnd -= 2;
@@ -825,7 +915,7 @@ async function extractPdfText(bytes: Uint8Array): Promise<ExtractedDocResult> {
   return {
     text: extracted.join("\n").trim(),
     partial,
-    partialKind: partial ? "pdf" : undefined,
+    partialKind: failedStreams || unsupportedStreams ? "unreadable_pdf" : partial ? "pdf" : undefined,
     processed: processedOK,
     total: totalStreams,
   };
@@ -1128,7 +1218,9 @@ export async function prepareComposerAttachments(
         const sentK = Math.max(1, Math.round((bounded.truncated ? MAX_TEXT_CHARS : bounded.totalChars) / 1000));
         let partialReason: string | undefined;
         if (docRes.partial) {
-          const key = docRes.partialKind === "pptx" ? "chat.attach.partial_pptx" : "chat.attach.partial_pdf";
+          const key = docRes.partialKind === "pptx" ? "chat.attach.partial_pptx"
+            : docRes.partialKind === "unreadable_pdf" ? "chat.attach.unreadable_pdf"
+            : "chat.attach.partial_pdf";
           partialReason = t(lang, key, {
             processed: docRes.processed ?? 0,
             total: docRes.total ?? 0,

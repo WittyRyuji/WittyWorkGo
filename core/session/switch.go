@@ -241,17 +241,33 @@ type SwitchOutcome struct {
 //endregion -----------------------------------------------------------------
 // region Lazy Switch Execution ---------------------------------------------
 
-// SelectModel queues target for lazy evaluation on the next Send (zero network or disk I/O on dropdown selection).
-// SelectModel 仅记录待切换的目标模型（下拉框选中时零网络、零磁盘开销，真正发送时懒执行）。
+// SelectModel queues a concrete model or updates the next effort without changing the model.
+// SelectModel 登记待选模型，单改档位时保留模型、窗口和展示模式。
 func (s *Session) SelectModel(target SwitchTarget) {
 	target.ModelID = strings.TrimSpace(target.ModelID)
 	target.SessionModelID = strings.TrimSpace(target.SessionModelID)
 	target.Origin = strings.TrimSpace(target.Origin)
+	if target.ModelID == "" && target.Effort == "" {
+		return
+	}
 	s.mu.Lock()
-	cp := target
-	s.pendingModel = &cp
+	defer s.mu.Unlock()
 	s.pendingModelSeq++
-	s.mu.Unlock()
+	s.effortOnlySelection = target.ModelID == ""
+	switch {
+	case s.effortOnlySelection && s.pendingModel != nil:
+		// In-flight preparation may still hold the previous snapshot outside the lock.
+		// 执行中的请求可能在锁外使用旧快照，更新档位时发布副本。
+		next := *s.pendingModel
+		next.Effort = target.Effort
+		s.pendingModel = &next
+	case s.effortOnlySelection:
+		s.activeModel.Effort = target.Effort
+	case strings.EqualFold(target.ModelID, "Fusion"):
+		s.pendingModel = nil
+	default:
+		s.pendingModel = &target
+	}
 }
 
 // BindRequestTarget records which dropdown selection an explicit request can supersede.
@@ -264,15 +280,68 @@ func (s *Session) BindRequestTarget(target SwitchTarget) SwitchTarget {
 	return target
 }
 
-// pendingSelection returns a copy of a newer selection that should survive the running turn.
-// pendingSelection 复制执行期间仍未消费的模型选择，防止回合落盘时将它覆盖。
-func (s *Session) pendingSelection() (SwitchTarget, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.pendingModel == nil || s.pendingModel.ModelID == "" {
-		return SwitchTarget{}, false
+// SelectAndPersistModel orders a dropdown choice against validated request commits.
+// SelectAndPersistModel 让下拉选择和已校验的请求按顺序更新展示模型。
+func (s *Session) SelectAndPersistModel(ctx context.Context, target SwitchTarget) error {
+	s.modelMu.Lock()
+	defer s.modelMu.Unlock()
+	if target.ModelID == "" || strings.EqualFold(target.ModelID, "Fusion") {
+		target.ContextWindow = 0
 	}
-	return *s.pendingModel, true
+	if err := s.SetHeaderModelWithWindow(ctx, target.ModelID, target.Effort, target.ContextWindow); err != nil {
+		return err
+	}
+	s.SelectModel(target)
+	return nil
+}
+
+// publishCatalogHeader prevents a stale header snapshot from overwriting a concurrent dropdown selection.
+// publishCatalogHeader 防止旧会话头快照在并发选型之后覆盖目录。
+func (s *Session) publishCatalogHeader() (capsule.SessionHeader, error) {
+	s.modelMu.Lock()
+	defer s.modelMu.Unlock()
+	hdr, err := s.cap.Header()
+	if err != nil {
+		return hdr, err
+	}
+	return hdr, s.mgr.catalog.upsert(catalogEntryFromHeader(hdr))
+}
+
+// commitRequestTarget never lets a running request overwrite a later display choice.
+// commitRequestTarget 仅在用户没有更新选择时提交本轮展示值，执行模型始终用具体型号。
+func (s *Session) commitRequestTarget(target SwitchTarget, seq uint64) error {
+	s.modelMu.Lock()
+	defer s.modelMu.Unlock()
+	s.mu.Lock()
+	current := s.pendingModelSeq == seq
+	s.mu.Unlock()
+	if current {
+		model := strings.TrimSpace(target.SessionModelID)
+		if model == "" {
+			model = target.ModelID
+		}
+		if err := s.cap.UpdateHeader(func(h *capsule.SessionHeader) {
+			h.ModelID = model
+			h.Effort = target.Effort
+			h.ContextWindow = target.ContextWindow
+			if strings.EqualFold(model, "Fusion") {
+				h.ContextWindow = 0
+			}
+		}); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	if s.pendingModelSeq == seq {
+		s.pendingModel = nil
+	} else if s.effortOnlySelection && s.pendingModel == nil {
+		// This request keeps its captured effort. Only the next implicit turn uses the newer one.
+		// 本次仍用原档位，保留新档位供下次省略模型的请求使用。
+		target.Effort = s.activeModel.Effort
+	}
+	s.activeModel = target
+	s.mu.Unlock()
+	return nil
 }
 
 // EffectiveTargetRaw returns the un-defaulted candidate SwitchTarget (pending model if queued, else active model,
@@ -338,7 +407,12 @@ func (s *Session) SetHeaderModel(ctx context.Context, modelID string, effort pro
 // SetHeaderModelWithWindow persists model selection, effort, and effective context window atomically to session.json and session/index.db.
 // Changing to a different model clears any stale prior window unless a positive contextWindow is provided; changing effort alone preserves the current model's window.
 // SetHeaderModelWithWindow 原子持久化会话模型、思考档位与有效上下文窗口；换模型时绝不继承旧模型窗口，仅改 Effort 时保留当前模型窗口。
-func (s *Session) SetHeaderModelWithWindow(ctx context.Context, modelID string, effort provider.Effort, contextWindow int) error {
+func (s *Session) SetHeaderModelWithWindow(
+	ctx context.Context,
+	modelID string,
+	effort provider.Effort,
+	contextWindow int,
+) error {
 	cleanModel := strings.TrimSpace(modelID)
 	if cleanModel == "" && effort == "" && contextWindow <= 0 {
 		return nil
@@ -347,7 +421,9 @@ func (s *Session) SetHeaderModelWithWindow(ctx context.Context, modelID string, 
 		if cleanModel != "" {
 			modelChanged := !strings.EqualFold(strings.TrimSpace(h.ModelID), cleanModel)
 			h.ModelID = cleanModel
-			if contextWindow > 0 {
+			if strings.EqualFold(cleanModel, "Fusion") {
+				h.ContextWindow = 0
+			} else if contextWindow > 0 {
 				h.ContextWindow = contextWindow
 			} else if modelChanged {
 				h.ContextWindow = 0
@@ -412,7 +488,11 @@ func agentAttachmentRefs(refs []PendingAttachmentRef) []provider.AgentAttachment
 	out := make([]provider.AgentAttachmentPartRef, 0, len(refs))
 	for _, r := range refs {
 		out = append(out, provider.AgentAttachmentPartRef{
-			PartIndex: r.PartIndex, ID: r.ID, Name: r.Name, SHA256: r.SHA256, Partial: r.Partial,
+			PartIndex: r.PartIndex,
+			ID:        r.ID,
+			Name:      r.Name,
+			SHA256:    r.SHA256,
+			Partial:   r.Partial,
 		})
 	}
 	return out
@@ -420,28 +500,41 @@ func agentAttachmentRefs(refs []PendingAttachmentRef) []provider.AgentAttachment
 
 // EstimateAgentTurn measures the largest reachable payload for both synchronous preflight and queued execution.
 // EstimateAgentTurn 统一计算同步预检与出队执行时可达的最大本轮载荷。
-func EstimateAgentTurn(sw *provider.Switcher, sid string, target SwitchTarget, workDir string, history []provider.Message, prompt PromptResolution) (int, int) {
+func EstimateAgentTurn(
+	sw *provider.Switcher,
+	sid string,
+	target SwitchTarget,
+	workDir string,
+	history []provider.Message,
+	prompt PromptResolution,
+) (int, int, error) {
 	messages := make([]provider.Message, 0, len(history)+2)
 	messages = append(messages, history...)
 	if strings.TrimSpace(prompt.DeveloperUpdate) != "" {
-		messages = append(messages, provider.Message{Role: provider.RoleDeveloper, Parts: []provider.Part{{Kind: provider.PartText, Text: prompt.DeveloperUpdate}}})
+		messages = append(messages, provider.Message{
+			Role:  provider.RoleDeveloper,
+			Parts: []provider.Part{{Kind: provider.PartText, Text: prompt.DeveloperUpdate}},
+		})
 	}
 	user := provider.Message{Role: provider.RoleUser, Parts: prompt.UserParts}
 	messages = append(messages, user)
 	if sw != nil {
-		req := provider.Request{SessionID: sid, ModelID: target.ModelID, Effort: target.Effort, WorkingDir: workDir, Instructions: prompt.Instructions, Messages: messages}
+		req := provider.Request{
+			SessionID:    sid,
+			ModelID:      target.ModelID,
+			Effort:       target.Effort,
+			WorkingDir:   workDir,
+			Instructions: prompt.Instructions,
+			Messages:     messages,
+		}
 		opts := provider.AgentTurnOptions{
-			FreshInstructions: prompt.FreshInstructions, FreshUserParts: prompt.FreshUserParts,
-			AbsorbedHistoryCount: len(history), AttachmentRefs: agentAttachmentRefs(prompt.AttachmentRefs),
+			FreshInstructions:    prompt.FreshInstructions,
+			FreshUserParts:       prompt.FreshUserParts,
+			AbsorbedHistoryCount: len(history),
+			AttachmentRefs:       agentAttachmentRefs(prompt.AttachmentRefs),
 		}
 		if est, ok := sw.EstimateAgentPayload(req, opts); ok {
-			tokens := capsule.EstimateMessageTokens(provider.Message{Role: provider.RoleUser, Parts: est.FreshTurnParts})
-			bytes := est.FreshNewBytes
-			if est.CanResume {
-				tokens = max(tokens, capsule.EstimateMessageTokens(provider.Message{Role: provider.RoleUser, Parts: est.ResumeTurnParts}))
-				bytes = max(bytes, est.ResumeNewBytes)
-			}
-			return tokens, bytes
+			return measureAgentBranches(est)
 		}
 	}
 	bytes := len(prompt.DeveloperUpdate)
@@ -450,7 +543,72 @@ func EstimateAgentTurn(sw *provider.Switcher, sid string, target SwitchTarget, w
 			bytes += len(p.Text)
 		}
 	}
-	return capsule.EstimateMessageTokens(user), bytes
+	return capsule.EstimateMessageTokens(user), bytes, nil
+}
+
+// measureAgentBranches excludes failed candidates without hiding a failure of every reachable branch.
+// measureAgentBranches 仅计量可投递分支；所有可达分支均失败时保留具体原因。
+func measureAgentBranches(est provider.AgentPayloadEstimate) (int, int, error) {
+	tokens := 0
+	newBytes := 0
+	if est.FreshError == nil {
+		tokens = capsule.EstimateMessageTokens(provider.Message{
+			Role:  provider.RoleUser,
+			Parts: est.FreshTurnParts,
+		})
+		newBytes = est.FreshNewBytes
+	}
+	if est.CanResume && est.ResumeError == nil {
+		resumeTokens := capsule.EstimateMessageTokens(provider.Message{
+			Role:  provider.RoleUser,
+			Parts: est.ResumeTurnParts,
+		})
+		return max(tokens, resumeTokens), max(newBytes, est.ResumeNewBytes), nil
+	}
+	if est.FreshError != nil {
+		return 0, 0, errors.Join(est.FreshError, est.ResumeError)
+	}
+	return tokens, newBytes, nil
+}
+
+// RetryPreview describes the actual pending input before admission, without committing a turn.
+// RetryPreview 表示占槽前按实际待重试内容计算的预算，不提交回合状态。
+type RetryPreview struct {
+	Version           string
+	Reason            string
+	Tokens            int
+	LimitTokens       int
+	Bytes             int
+	LimitBytes        int
+	LargestAttachment string
+	LargestTokens     int
+}
+
+// record stores the confirmation details only for the candidate that crossed a limit.
+// record 仅保存触发确认的候选载荷及其最大附件。
+func (p *RetryPreview) record(
+	reason string,
+	tokens, limitTokens, newBytes, limitBytes int,
+	refs []PendingAttachmentRef,
+	parts []provider.Part,
+) {
+	if p == nil {
+		return
+	}
+	p.Reason = reason
+	p.Tokens = tokens
+	p.LimitTokens = limitTokens
+	p.Bytes = newBytes
+	p.LimitBytes = limitBytes
+	for _, ref := range refs {
+		if ref.PartIndex < 0 || ref.PartIndex >= len(parts) {
+			continue
+		}
+		if size := capsule.EstimateTokens(parts[ref.PartIndex].Text); size > p.LargestTokens {
+			p.LargestAttachment = ref.Name
+			p.LargestTokens = size
+		}
+	}
 }
 
 // prepareModelBeforeSend resolves pending model switches lazily on Send:
@@ -459,28 +617,31 @@ func EstimateAgentTurn(sw *provider.Switcher, sid string, target SwitchTarget, w
 // prepareModelBeforeSend 在发送前懒执行 A->B 切换：读中性快照并清洗、基于最新可见历史解析开场块/更新块/附件；装得下或强制跳过压缩则直发，否则用 B 正常压缩并重组。
 func (s *Session) prepareModelBeforeSend(
 	ctx context.Context,
-	customSum capsule.Summarizer,
+	req SendRequest,
 	bridge *StreamBridge,
-	reqTarget *SwitchTarget,
-	lookupModelCaps func(modelID string) (provider.Capabilities, bool),
-	instructions string,
-	developerUpdate string,
-	tools []provider.ToolDecl,
-	resolvePrompt PromptResolver,
-	priorPrompt *capsule.PromptState,
-	compactionUpTo uint32,
-	workingDir string,
+	header capsule.SessionHeader,
 	incomingUserParts []provider.Part,
-	autoCompactDisabled bool,
-	skipCompaction bool,
-	rejectOversizeUnconfirmed bool,
-	autoCompactPercent int,
 	isRetry bool,
-	hasAttachments bool,
 	stripAttachments bool,
-	pendingAttachments map[string]capsule.SeenAttachment,
-	pendingAttachmentRefs []PendingAttachmentRef,
+	preview *RetryPreview,
 ) (SwitchOutcome, error) {
+	reqTarget := req.Target
+	lookupModelCaps := req.LookupModelCaps
+	resolvePrompt := req.ResolvePrompt
+	instructions := req.Instructions
+	developerUpdate := req.DeveloperUpdate
+	tools := req.Tools
+	priorPrompt := header.PromptState
+	compactionUpTo := header.CompactionUpTo
+	workingDir := req.WorkingDir
+	autoCompactDisabled := req.AutoCompactDisabled
+	skipCompaction := req.SkipCompaction
+	rejectOversizeUnconfirmed := req.RejectOversizeUnconfirmed
+	autoCompactPercent := req.AutoCompactPercent
+	hasAttachments := req.HasAttachments
+	pendingAttachments := req.AddedAttachments
+	pendingAttachmentRefs := req.AttachmentRefs
+	customSum := req.Summarizer
 	s.mu.Lock()
 	active := s.activeModel
 	sharedPending := s.pendingModel
@@ -512,7 +673,7 @@ func (s *Session) prepareModelBeforeSend(
 		}
 	}
 
-	if target.ModelID == "" {
+	if target.ModelID == "" || strings.EqualFold(target.ModelID, "Fusion") {
 		return SwitchOutcome{}, nil
 	}
 	if target.ContextWindow <= 0 {
@@ -627,35 +788,48 @@ func (s *Session) prepareModelBeforeSend(
 	estimated := estimatePromptBudget(sanitized, instructions, developerUpdate, nextPromptState)
 	compacted := false
 
-	checkAgentBudget := func() error {
-		turnTok, newBytes := EstimateAgentTurn(s.mgr.cfg.Switcher, string(s.sid), target, workingDir, sanitized, PromptResolution{
-			Instructions: instructions, FreshInstructions: resolvedFreshInstructions, DeveloperUpdate: developerUpdate,
-			UserParts: incomingUserParts, FreshUserParts: resolvedFreshUserParts, AttachmentRefs: resolvedAttachmentRefs,
-		})
-		if turnTok > usableBudget {
-			return fmt.Errorf("%w: %d tokens > %d", ErrTurnOversize, turnTok, usableBudget)
+	currentAgentPrompt := func() PromptResolution {
+		return PromptResolution{
+			Instructions:      instructions,
+			FreshInstructions: resolvedFreshInstructions,
+			DeveloperUpdate:   developerUpdate,
+			UserParts:         incomingUserParts,
+			FreshUserParts:    resolvedFreshUserParts,
+			AttachmentRefs:    resolvedAttachmentRefs,
+		}
+	}
+	checkAgentBudget := func(sid string, hist []provider.Message, prompt PromptResolution) error {
+		turnTok, newBytes, err := EstimateAgentTurn(
+			s.mgr.cfg.Switcher, sid, target, workingDir, hist, prompt,
+		)
+		if err != nil {
+			return err
 		}
 		const acpSafeBytes = 160 * 1024
-		if newBytes > acpSafeBytes {
-			return fmt.Errorf("%w: %d UTF-8 bytes > %d", ErrTurnOversize, newBytes, acpSafeBytes)
+		if turnTok <= usableBudget && newBytes <= acpSafeBytes {
+			return nil
 		}
-		return nil
+		reason := "bytes"
+		if turnTok > usableBudget {
+			reason = "tokens"
+		}
+		preview.record(reason, turnTok, usableBudget, newBytes, acpSafeBytes, prompt.AttachmentRefs, prompt.UserParts)
+		preview.record(reason, turnTok, usableBudget, newBytes, acpSafeBytes, prompt.AttachmentRefs, prompt.FreshUserParts)
+		return fmt.Errorf("%w: %d tokens (limit %d), %d UTF-8 bytes (limit %d)",
+			ErrTurnOversize, turnTok, usableBudget, newBytes, acpSafeBytes)
 	}
 	if rejectOversizeUnconfirmed && !skipCompaction && usableBudget > 0 {
 		if isACP {
-			if err := checkAgentBudget(); err != nil {
+			if err := checkAgentBudget(string(s.sid), sanitized, currentAgentPrompt()); err != nil {
 				return SwitchOutcome{}, err
 			}
 		} else {
-			if fixedTurnTok := estimateFixedAndTurn(instructions, developerUpdate, incomingUserParts); fixedTurnTok > usableBudget {
+			fixedTurnTok := estimateFixedAndTurn(instructions, developerUpdate, incomingUserParts)
+			if fixedTurnTok > usableBudget {
+				preview.record("tokens", fixedTurnTok, usableBudget, 0, 0, resolvedAttachmentRefs, incomingUserParts)
 				return SwitchOutcome{}, fmt.Errorf("%w: %d tokens > %d", ErrTurnOversize, fixedTurnTok, usableBudget)
 			}
 		}
-	}
-
-	if switching {
-		s.setState(StateSwitching)
-		_ = bridge.EmitEvent(core.KindSessionState, StatePayload{State: StateSwitching})
 	}
 
 	// Native ACP remote-session resume bypass: when staying on an ACP backend that already holds the exact
@@ -669,7 +843,7 @@ func (s *Session) prepareModelBeforeSend(
 	// P1-1: Run pre-compaction oversize protection BEFORE any history-mutating operation (Fold/Mask/Compact/Switch),
 	// using the exact shared RoleUser split boundary and propagating any preview resolution error honestly.
 	checkPostCompactionBudget := func(hist []provider.Message) error {
-		if !rejectOversizeUnconfirmed || skipCompaction || canResumeRemote || isACP || resolvePrompt == nil || usableBudget <= 0 {
+		if !rejectOversizeUnconfirmed || skipCompaction || canResumeRemote || (isACP && !isRetry) || resolvePrompt == nil || usableBudget <= 0 {
 			return nil
 		}
 		if !(!autoCompactDisabled || switching) || len(hist) <= 1 {
@@ -684,7 +858,7 @@ func (s *Session) prepareModelBeforeSend(
 		projRes := resolvePrompt(PromptResolveContext{
 			TargetModelID:         target.ModelID,
 			ContextWindow:         target.ContextWindow,
-			IsACP:                 false,
+			IsACP:                 isACP,
 			Switched:              switching,
 			Compacted:             true,
 			CompactionUpTo:        compactionUpTo + 1,
@@ -706,7 +880,17 @@ func (s *Session) prepareModelBeforeSend(
 		if len(projRes.UserParts) > 0 {
 			projParts = projRes.UserParts
 		}
+		if _, err := s.validateUserMessageSize(projParts); err != nil {
+			return err
+		}
+		if isACP {
+			// Compaction clears the remote binding, so only a new session can receive this tail.
+			// 压缩后清除远端绑定，只估算用保留历史新建会话的路径。
+			projRes.UserParts = projParts
+			return checkAgentBudget("", projectedTail, projRes)
+		}
 		if postTok := estimateFixedAndTurn(projRes.Instructions, projRes.DeveloperUpdate, projParts); postTok > usableBudget {
+			preview.record("tokens", postTok, usableBudget, 0, 0, projRes.AttachmentRefs, projParts)
 			return fmt.Errorf("%w: post-compaction %d tokens > %d", ErrTurnOversize, postTok, usableBudget)
 		}
 		return nil
@@ -716,6 +900,17 @@ func (s *Session) prepareModelBeforeSend(
 		if err := checkPostCompactionBudget(sanitized); err != nil {
 			return SwitchOutcome{}, err
 		}
+	}
+	// Preflight ends before switching, masking, compacting or publishing any model state.
+	// 预检在切换、遮蔽、压缩及发布模型状态之前结束。
+	if preview != nil {
+		return SwitchOutcome{Target: target}, nil
+	}
+	if switching {
+		s.setState(StateSwitching)
+		_ = bridge.EmitEvent(core.KindSessionState, StatePayload{State: StateSwitching})
+	}
+	if !canResumeRemote && !skipCompaction && usableBudget > 0 && estimated > usableBudget && len(sanitized) > 1 {
 		// Step 1a: Fold completed ACP tool loops and >4K-token tool outputs in milliseconds (heals legacy bloated sessions with zero LLM calls).
 		foldedAny := false
 		if foldRes, fErr := s.cap.FoldCompletedToolOutputs(); fErr == nil && foldRes.MaskedCount > 0 {
@@ -806,6 +1001,7 @@ func (s *Session) prepareModelBeforeSend(
 					ActiveMessages:        sanitized,
 					HasTools:              len(tools) > 0,
 					IsRetry:               isRetry,
+					HasAttachments:        hasAttachments,
 					StripAttachments:      stripAttachments,
 					PendingUserParts:      cloneParts(incomingUserParts),
 					PendingAttachments:    cloneSeenAttachments(pendingAttachments),
@@ -823,9 +1019,7 @@ func (s *Session) prepareModelBeforeSend(
 					resolvedUserParts = cloneParts(resolvedAfter.UserParts)
 					incomingUserParts = resolvedUserParts
 				}
-				if len(resolvedAfter.FreshUserParts) > 0 {
-					resolvedFreshUserParts = cloneParts(resolvedAfter.FreshUserParts)
-				}
+				resolvedFreshUserParts = cloneParts(resolvedAfter.FreshUserParts)
 				resolvedAddedAttachments = cloneSeenAttachments(resolvedAfter.AddedAttachments)
 				resolvedAttachmentRefs = append([]PendingAttachmentRef(nil), resolvedAfter.AttachmentRefs...)
 			}
@@ -838,7 +1032,7 @@ func (s *Session) prepareModelBeforeSend(
 		}
 	}
 	if compacted && isACP && rejectOversizeUnconfirmed && !skipCompaction && usableBudget > 0 {
-		if err := checkAgentBudget(); err != nil {
+		if err := checkAgentBudget(string(s.sid), sanitized, currentAgentPrompt()); err != nil {
 			return SwitchOutcome{}, err
 		}
 	}
@@ -851,17 +1045,13 @@ func (s *Session) prepareModelBeforeSend(
 	// Only a validated request can retire an older selection. Never consume a later dropdown change.
 	// 仅在通过校验后消费早于本请求的模型选择，保留排队或执行期间的新选择。
 	if hasCandidateSwitch {
-		headerModel := target.ModelID
-		if strings.TrimSpace(target.SessionModelID) != "" {
-			headerModel = strings.TrimSpace(target.SessionModelID)
-		}
 		if switching {
 			if _, _, err := s.cap.AppendSwitch(ctx, capsule.SwitchRecord{
 				FromModel:           fromModel,
 				ToModel:             target.ModelID,
 				ToEffort:            target.Effort,
 				Compacted:           compacted,
-				PreserveHeaderModel: !strings.EqualFold(headerModel, target.ModelID),
+				PreserveHeaderModel: true,
 			}); err != nil {
 				return SwitchOutcome{}, err
 			}
@@ -872,31 +1062,9 @@ func (s *Session) prepareModelBeforeSend(
 				Compacted: compacted,
 			})
 		}
-		s.mu.Lock()
-		s.activeModel = target
-		if s.pendingModelSeq == capturedPendingSeq {
-			s.pendingModel = nil
+		if err := s.commitRequestTarget(target, capturedPendingSeq); err != nil {
+			return SwitchOutcome{}, err
 		}
-		s.mu.Unlock()
-		display := target
-		// Preserve the selection's display values independently from the running target.
-		// 保留新选择的显示参数，当前回合仍按原目标执行。
-		if newer, ok := s.pendingSelection(); ok {
-			display = newer
-			headerModel = newer.ModelID
-		}
-		_ = s.cap.UpdateHeader(func(h *capsule.SessionHeader) {
-			modelChanged := !strings.EqualFold(strings.TrimSpace(h.ModelID), headerModel)
-			h.ModelID = headerModel
-			h.Effort = display.Effort
-			if strings.EqualFold(headerModel, "Fusion") {
-				h.ContextWindow = 0
-			} else if display.ContextWindow > 0 {
-				h.ContextWindow = display.ContextWindow
-			} else if modelChanged {
-				h.ContextWindow = 0
-			}
-		})
 	}
 
 	return SwitchOutcome{

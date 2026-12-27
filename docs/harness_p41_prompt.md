@@ -21,7 +21,7 @@
 |---|---|---|
 | 固定部分的上限 | 24k token，其中规则 8k（64k 窗 16k/4k，32k 窗 12k/2k） | 4.1、4.2、4.4 |
 | 规则文件名 | 只认 `AGENTS.md`（未绑定项目的 `workspace/default/` `defa-ult0` 不自动读） | 5.2 |
-| 一条消息大到压缩全部历史也放不下 | 占槽与压缩前同步询问，保留草稿供选「返回修改 / 仍然发送」 | 3.6、5.4 |
+| 一条消息大到压缩全部历史也放不下 | 占槽与压缩前同步询问。发送和引导保留草稿，重试保留原错误卡及附件 | 3.6、5.4 |
 | 会话中途改了规则文件或人设 | **已拍板**：下一条消息前追加 `<prompt_update>` 更新块（中立存为前导 `RoleDeveloper`，各线路在 `core/provider` 兼容层保前缀缓存编码）；累计超过 4k token 时重组开场块 | 3.1、3.5 |
 | 三份规则的优先级 | 仓库 > 项目 > 全局；检测到冲突时指出并询问用户，不悄悄选边 | 3.2 |
 | 人设的来源 | 设置里新增独立一栏，上限 1k token，不占规则的 8k，清空不回填 | 3.3 |
@@ -237,7 +237,7 @@ and the user's current message overrides all of them.</base>
 | 引用片段 | 围栏包住，随材料进消息 |
 | 点名的 skill、斜杠命令 | 展开进对话（P4.8）；压缩后靠重建提示提醒 |
 | 回合中途的引导（Steer） | 按顺序追加为用户消息 |
-| 重试 | 复用已拼好的内容，不重拼 |
+| 重试 | 读取完整待重试热回合的副本，沿用原文、附件编号和引用。按当前规则、目标模型、有效历史和本次去附件选项重建，补发正文前验真 |
 
 **顺序**：更新块（3.5，中立存为紧邻本轮 `RoleUser` 之前的 `RoleDeveloper` 消息），随后在 `RoleUser` 内依次为：附件、引用片段、用户的话。材料在前、问题在后：Anthropic 明确建议长材料放顶部、问题放最后；Gemini 建议资料在前、指令和问题放最末。
 
@@ -429,9 +429,13 @@ and the user's current message overrides all of them.</base>
 
 ### 5.4 一条消息太大时（同步预检询问）
 
-- **触发条件**：`Send` / `Steer` 占槽与压缩之前，估算原生模型的 `固定部分 + 本轮消息 > L`（`CompactAt% × 窗口`，默认 85%），或 ACP 的 `本轮消息 > L` / UTF-8 字节 `> 160 KiB`；且未传 `forceSend: true`。
-- **处理**：不占执行槽、不触发历史压缩、不写 `PromptState`，同步返回 `SendAckDTO{Accepted: false, NeedsOversizeConfirm: true, EstimatedTokens, LimitTokens, LargestAttachment, LargestTokens}`；前端撤回乐观气泡并将草稿、附件与引用原样退回输入框，弹出确认框供选「返回修改」或「仍然发送」（带 `forceSend: true` 且跳过无意义的历史压缩）。
-- **物理硬顶独立生效**：~14.8 MiB JSON 序列化单记录上限（`validateUserMessageSize` / `ErrMessageTooLarge`）独立把关。
+- **计量范围**覆盖 `Send`、`Steer`、`Retry`。原生模型按固定部分加本轮输入计量，并预估压缩移出正文后需要补发的内容。水位 $L$ 为窗口乘以 `CompactAt`，默认 85%，有效范围 50%–95%。等于水位可发送。
+- **ACP** 对可用的恢复和新建分支分别组装，独立取本轮 token 数和 UTF-8 字节数的最大值。超过 $L$ 或 160 KiB 就询问。新建时前言已包含的规则不重复计入本轮。无可用分支时返回具体错误，实际回退缺少可信正文时在 `session/prompt` 前停止。
+- **超限预检**在占槽和压缩前返回 `accepted=false`、`needsOversizeConfirm=true`、触发原因、估算量、上限和适用时的最大附件。不改写选型、`PromptState` 或原热回合。
+- **发送和引导**撤回乐观气泡，草稿、附件与引用退回输入框，用户可选「返回修改」。
+- **重试**保留原错误卡。点击「返回」、关闭弹窗或按 Esc 只取消本次尝试。即使选择了「仅重试文本」，原文、全部附件、引用、重试入口及输入框已有草稿均保持原样。
+- **仍然发送**按原选项携带 `forceSend=true` 重新提交一次。重试同时带回预检的 `retryVersion`，待重试回合被替换后旧确认失效。仍超限时跳过无意义的历史压缩，强制标记不持久化。未确认的重试若到执行期才超限，只提示一次并保留可重试记录。
+- **独立校验**始终执行权限检查、附件验真和物理大小校验。单条记录 JSON 序列化上限约 14.8 MiB（`validateUserMessageSize` / `ErrMessageTooLarge`）。
 
 ## 6. 用户看得到什么（原则）
 
@@ -457,6 +461,7 @@ and the user's current message overrides all of them.</base>
 6. 正文含 `</repository_rules>` 或 `</file>` 经转义不逃逸分段；含三重反引号的引用片段自动升至四重围栏。
 7. L2 假上游字节审计：中途改规则后，Responses 顶层 `instructions` 为空且前序 `input` 逐字节一致；Grok 带恒定 `x-grok-conv-id`；Gemini `systemInstruction` 与 Chat `messages[0] (system)` 一字未改；ACP 不断 `session/resume` 且仅在下一轮补发一次。
 8. UTF-16 / GB18030 / Shift-JIS / Big5 附件预览与发送均无乱码解码；300 KB 日志与 21 页 PDF 保留末行/末页；同 `sha256` 仅在正文仍可见或模型具备已验真读回权限时发自闭合标签并保留 `path + brief`（P4.1 无工具会话在压缩移出后按原 ID 重发正文）；超 $L$（含预判自动压缩触发附件正文回弹）及 ACP 160 KiB（含本轮规则更新）弹窗时历史零压缩且草稿完好。
+9. 重试切小窗口、附件补发或 ACP 规则变大时，确认前摘要和上游请求增量均为 0。取消后重启仍可带附件重试，确认只发一次，失败后的下次重试重新判断水位。
 
 ## 8. 依据和未验证的部分
 

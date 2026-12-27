@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"wittycode/core"
 	"wittycode/core/capsule"
@@ -147,6 +148,16 @@ func buildSendTurnPartsForHarness(
 		cleanName := strings.TrimSpace(att.Name)
 		if cleanName == "" {
 			cleanName = "attachment"
+		}
+		// PDF text may also come from a client that did not run the desktop extractor.
+		// 直调服务的客户端可能未经过桌面提取器，须在摘要登记前拒绝无效 PDF 正文。
+		if strings.EqualFold(filepath.Ext(cleanName), ".pdf") && att.TextContent != "" {
+			control := strings.IndexFunc(att.TextContent, func(r rune) bool {
+				return r != '\t' && r != '\r' && r != '\n' && unicode.IsControl(r)
+			})
+			if control >= 0 || strings.TrimSpace(att.TextContent) == "" {
+				return preparedTurnUserParts{}, fmt.Errorf("%w: %s", harness.ErrBinaryAttachment, cleanName)
+			}
 		}
 		if len(att.Frames) > 0 {
 			validCount := 0

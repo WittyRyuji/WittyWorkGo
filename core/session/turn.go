@@ -148,9 +148,56 @@ func (s *Session) Send(ctx context.Context, req SendRequest, emitter core.DataEm
 // Retry re-executes the current pending failed/cancelled HotCache in place (optionally stripping attachments) without duplicating history.
 // Retry 原地重跑当前未下沉的失败/中断热回合（支持去附件纯文本重试），替换同一槽位且绝不在 Capsule 中留下重复记录。
 func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.DataEmitter) error {
-	hot, err := s.loadFullPendingHotCache()
+	req, _, err := s.retryRequest(opts)
 	if err != nil {
 		return err
+	}
+	return s.executeTurn(ctx, req, emitter, true, false, opts.StripAttachments)
+}
+
+// PreviewRetry uses the same reconstruction and compaction projection as Retry without occupying the turn slot.
+// PreviewRetry 复用重试的内容重建与压缩预估，不占用执行槽。
+func (s *Session) PreviewRetry(
+	ctx context.Context,
+	opts RetryOptions,
+) (RetryPreview, error) {
+	opts.SkipCompaction = false
+	req, version, err := s.retryRequest(opts)
+	if err != nil {
+		return RetryPreview{}, err
+	}
+	hdr, err := s.cap.Header()
+	if err != nil {
+		return RetryPreview{}, err
+	}
+	parts := buildUserParts(req)
+	if _, err := s.validateUserMessageSize(parts); err != nil {
+		return RetryPreview{}, err
+	}
+	preview := RetryPreview{Version: version}
+	out, err := s.prepareModelBeforeSend(ctx, req, nil, hdr, parts, true, opts.StripAttachments, &preview)
+	if errors.Is(err, ErrTurnOversize) && preview.Reason != "" {
+		return preview, nil
+	}
+	if err != nil {
+		return RetryPreview{}, err
+	}
+	if out.Target.ModelID == "" {
+		return RetryPreview{}, ErrNoModelSelected
+	}
+	return preview, nil
+}
+
+// retryRequest builds a detached input, bound to this particular pending attempt.
+// retryRequest 为当前待重试回合构造独立输入，拒绝使用已失效的确认。
+func (s *Session) retryRequest(opts RetryOptions) (SendRequest, string, error) {
+	hot, epoch, err := s.loadFullPendingHotCache()
+	if err != nil {
+		return SendRequest{}, "", err
+	}
+	version := fmt.Sprintf("%s/%d/%d", s.sid, hot.TurnSeq, epoch)
+	if opts.ExpectedVersion != "" && opts.ExpectedVersion != version {
+		return SendRequest{}, "", ErrNoPendingTurn
 	}
 	var retryTarget *SwitchTarget
 	if opts.Target != nil && strings.TrimSpace(opts.Target.ModelID) != "" {
@@ -218,26 +265,28 @@ func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.Dat
 		}
 	}
 	req := SendRequest{
-		Text:                hot.Text,
-		Parts:               cloneParts(hot.UserParts),
-		HasAttachments:      hot.HasAttachments,
-		Target:              retryTarget,
-		LookupModelCaps:     opts.LookupModelCaps,
-		Instructions:        instructions,
-		DeveloperUpdate:     devUpdate,
-		NextPromptState:     nextPromptState,
-		AddedAttachments:    pendingAtts,
-		AttachmentRefs:      append([]PendingAttachmentRef(nil), hot.AttachmentRefs...),
-		ResolvePrompt:       opts.ResolvePrompt,
-		Tools:               append([]provider.ToolDecl(nil), hot.Tools...),
-		WorkingDir:          workDir,
-		ServiceTier:         hot.ServiceTier,
-		Shape:               hot.Shape,
-		AutoCompactDisabled: opts.AutoCompactDisabled,
-		SkipCompaction:      opts.SkipCompaction,
-		AutoCompactPercent:  opts.AutoCompactPercent,
-		OnInteract:          opts.OnInteract,
-		Summarizer:          opts.Summarizer,
+		Text:                      hot.Text,
+		Parts:                     cloneParts(hot.UserParts),
+		HasAttachments:            hot.HasAttachments,
+		Target:                    retryTarget,
+		LookupModelCaps:           opts.LookupModelCaps,
+		Instructions:              instructions,
+		DeveloperUpdate:           devUpdate,
+		NextPromptState:           nextPromptState,
+		AddedAttachments:          pendingAtts,
+		AttachmentRefs:            append([]PendingAttachmentRef(nil), hot.AttachmentRefs...),
+		ResolvePrompt:             opts.ResolvePrompt,
+		Tools:                     append([]provider.ToolDecl(nil), hot.Tools...),
+		WorkingDir:                workDir,
+		ServiceTier:               hot.ServiceTier,
+		Shape:                     hot.Shape,
+		AutoCompactDisabled:       opts.AutoCompactDisabled,
+		SkipCompaction:            opts.SkipCompaction,
+		RejectOversizeUnconfirmed: !opts.SkipCompaction,
+		retryEpoch:                epoch,
+		AutoCompactPercent:        opts.AutoCompactPercent,
+		OnInteract:                opts.OnInteract,
+		Summarizer:                opts.Summarizer,
 	}
 	if opts.StripAttachments {
 		plain := strings.TrimSpace(hot.Text)
@@ -245,7 +294,7 @@ func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.Dat
 			plain = extractPlainUserText(hot.UserParts)
 		}
 		if plain == "" {
-			return ErrEmptyInput
+			return SendRequest{}, "", ErrEmptyInput
 		}
 		req.Text = plain
 		req.Parts = []provider.Part{{Kind: provider.PartText, Text: plain}}
@@ -253,34 +302,37 @@ func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.Dat
 		req.AddedAttachments = nil
 		req.AttachmentRefs = nil
 	}
-	return s.executeTurn(ctx, req, emitter, true, false, opts.StripAttachments)
+	return req, version, nil
 }
 
 // loadFullPendingHotCache returns a deep copy of the session's current pending HotCache, reloading from disk when unloaded.
 // loadFullPendingHotCache 获取当前待重试热回合的完整深拷贝（大附件已卸载时从 hot_cache.json 重新加载）。
-func (s *Session) loadFullPendingHotCache() (*HotCache, error) {
+func (s *Session) loadFullPendingHotCache() (*HotCache, uint64, error) {
 	s.mu.Lock()
 	if s.state == StateClosed {
 		s.mu.Unlock()
-		return nil, ErrSessionClosed
+		return nil, 0, ErrSessionClosed
 	}
 	if s.state != StateIdle {
 		s.mu.Unlock()
-		return nil, ErrSessionBusy
+		return nil, 0, ErrSessionBusy
 	}
+	epoch := s.retryEpoch
 	cur := cloneHotCache(s.hotCache)
 	unloaded := s.hotCacheUnloaded
 	s.mu.Unlock()
 
 	if cur == nil || unloaded {
-		if diskHot, err := loadHotCacheFromDisk(s.mgr.cfg.Local, s.sid); err == nil && diskHot != nil {
-			cur = diskHot
+		diskHot, err := loadHotCacheFromDisk(s.mgr.cfg.Local, s.sid)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, 0, err
 		}
+		cur = diskHot
 	}
-	if cur == nil {
-		return nil, ErrNoPendingTurn
+	if cur == nil || cur.Status == "running" {
+		return nil, 0, ErrNoPendingTurn
 	}
-	return cur, nil
+	return cur, epoch, nil
 }
 
 // extractPlainUserText extracts non-attachment user text from parts as fallback when HotCache.Text was empty.
@@ -572,6 +624,7 @@ func (s *Session) sinkPendingHotCache(ctx context.Context, bridge *StreamBridge)
 
 	turnSeq := hdr.LastTurnSeq + 1
 	rec := hotCacheToTurnRecord(pending, turnSeq)
+	rec.PreserveHeaderModel = true
 	rec.ContextMessages = capsule.BuildActiveContextMessages(rec.Messages)
 	commitCtx := context.WithoutCancel(ctx)
 	ptr, rolled, err := s.appendTurnWithDegrade(commitCtx, rec, bridge, true)
@@ -628,8 +681,7 @@ func (s *Session) sinkPendingHotCache(ctx context.Context, bridge *StreamBridge)
 			}
 		}
 	})
-	if updatedHdr, hErr := s.cap.Header(); hErr == nil {
-		_ = s.mgr.catalog.upsert(catalogEntryFromHeader(updatedHdr))
+	if updatedHdr, hErr := s.publishCatalogHeader(); hErr == nil {
 		s.mgr.sync.OnTurnCommitted(commitCtx, s.sid, updatedHdr.ActiveShard)
 		s.mgr.sync.OnCatalogChanged(commitCtx, s.sid)
 	}
@@ -638,7 +690,12 @@ func (s *Session) sinkPendingHotCache(ctx context.Context, bridge *StreamBridge)
 
 // executeTurn runs one single-slot streaming turn (fresh Send, in-place Retry, or FIFO Steer) with bounded HotCache buffering.
 // executeTurn 在单活槽位内执行一轮流式推理（新发送、原地重试或排队引导）：流式期受有界内存保护，成功下沉 Capsule，异常原子写盘 hot_cache.json。
-func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core.DataEmitter, isRetry bool, isSteerTurn bool, stripAttachments bool) error {
+func (s *Session) executeTurn(
+	ctx context.Context,
+	req SendRequest,
+	emitter core.DataEmitter,
+	isRetry, isSteerTurn, stripAttachments bool,
+) error {
 	userParts := buildUserParts(req)
 	if len(userParts) == 0 && !(req.HasAttachments && req.ResolvePrompt != nil) {
 		return ErrEmptyInput
@@ -681,6 +738,12 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		cancel()
 		return ErrSessionBusy
 	}
+	if isRetry && req.retryEpoch != s.retryEpoch {
+		s.mu.Unlock()
+		cancel()
+		return ErrNoPendingTurn
+	}
+	s.retryEpoch++
 	turnDone := make(chan struct{})
 	s.state = StateRunning
 	s.turnPhase = turnPhaseStreaming
@@ -752,34 +815,20 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 	}
 
 	// 1. Resolve lazy A->B model switch (sanitize history + resolve prompt/attachments + normal-quality compaction with B if exceeding B's window).
-	hdrBefore, _ := s.cap.Header()
+	hdrBefore, err := s.cap.Header()
+	if err != nil {
+		return err
+	}
 	swOutcome, err := s.prepareModelBeforeSend(
-		turnCtx,
-		req.Summarizer,
-		bridge,
-		req.Target,
-		req.LookupModelCaps,
-		req.Instructions,
-		req.DeveloperUpdate,
-		req.Tools,
-		req.ResolvePrompt,
-		hdrBefore.PromptState,
-		hdrBefore.CompactionUpTo,
-		req.WorkingDir,
-		userParts,
-		req.AutoCompactDisabled,
-		req.SkipCompaction,
-		req.RejectOversizeUnconfirmed,
-		req.AutoCompactPercent,
-		isRetry,
-		req.HasAttachments,
-		stripAttachments,
-		req.AddedAttachments,
-		req.AttachmentRefs,
+		turnCtx, req, bridge, hdrBefore, userParts, isRetry, stripAttachments, nil,
 	)
 	if err != nil {
 		if !errors.Is(err, ErrMessageTooLarge) && !errors.Is(err, ErrTurnOversize) && !errors.Is(err, ErrEmptyInput) && !errors.Is(err, ErrInvalidConfig) {
-			_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: err.Error(), ClientMessageID: clientMsgID})
+			_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{
+				Message:         err.Error(),
+				ClientMessageID: clientMsgID,
+				PendingRetry:    isRetry,
+			})
 		}
 		return err
 	}
@@ -858,6 +907,9 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		UpdatedAt:        nowUnix,
 	}
 	s.mu.Lock()
+	previousHot := s.hotCache
+	previousPersisted := s.hotCachePersisted
+	previousUnloaded := s.hotCacheUnloaded
 	s.hotCache = activeHot
 	s.hotCachePersisted = false
 	s.hotCacheUnloaded = false
@@ -865,10 +917,12 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 
 	_ = bridge.EmitEvent(core.KindSessionState, StatePayload{State: StateRunning})
 	_ = bridge.EmitEvent(core.KindSessionTurnStart, TurnStartPayload{
-		TurnSeq:         turnSeq,
-		ModelID:         swOutcome.Target.ModelID,
-		Effort:          swOutcome.Target.Effort,
-		ClientMessageID: strings.TrimSpace(req.ClientMessageID),
+		TurnSeq:          turnSeq,
+		ModelID:          swOutcome.Target.ModelID,
+		Effort:           swOutcome.Target.Effort,
+		ClientMessageID:  strings.TrimSpace(req.ClientMessageID),
+		Retry:            isRetry,
+		StripAttachments: stripAttachments,
 	})
 
 	// Auto-title immediately on Turn 1 (or when still holding a placeholder title) so UI tabs/sidebar update without waiting for streaming to finish.
@@ -879,8 +933,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 					h.Title = immediateTitle
 				}
 			}); uErr == nil {
-				if curHdr, hErr := s.cap.Header(); hErr == nil {
-					_ = s.mgr.catalog.upsert(catalogEntryFromHeader(curHdr))
+				if curHdr, hErr := s.publishCatalogHeader(); hErr == nil {
 					_ = bridge.EmitEvent(core.KindSessionTitled, TitlePayload{Title: curHdr.Title})
 				}
 			}
@@ -1209,9 +1262,13 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 			streamErr = s.mgr.cfg.Switcher.RunAgent(turnCtx, provReq, emitCB, req.OnInteract)
 		}
 		if errors.Is(streamErr, provider.ErrAgentTurnOversize) {
+			startTimer.Stop()
 			s.mu.Lock()
-			s.hotCache = nil
-			s.hotCachePersisted = false
+			if !s.deleted && s.hotCache == activeHot {
+				s.hotCache = previousHot
+				s.hotCachePersisted = previousPersisted
+				s.hotCacheUnloaded = previousUnloaded
+			}
 			s.mu.Unlock()
 			return fmt.Errorf("%w: %v", ErrTurnOversize, streamErr)
 		}
@@ -1370,14 +1427,16 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 
 	commitCtx := context.WithoutCancel(ctx)
 	turnRec := capsule.TurnRecord{
-		TurnSeq:             turnSeq,
-		ModelID:             swOutcome.Target.ModelID,
-		Effort:              swOutcome.Target.Effort,
-		Status:              TurnStatusCompleted,
-		IncompleteReason:    incompleteReason,
-		Messages:            turnMsgs,
-		ContextMessages:     capsule.BuildActiveContextMessages(turnMsgs),
-		PreserveHeaderModel: strings.TrimSpace(swOutcome.Target.SessionModelID) != "" && !strings.EqualFold(strings.TrimSpace(swOutcome.Target.SessionModelID), strings.TrimSpace(swOutcome.Target.ModelID)),
+		TurnSeq:          turnSeq,
+		ModelID:          swOutcome.Target.ModelID,
+		Effort:           swOutcome.Target.Effort,
+		Status:           TurnStatusCompleted,
+		IncompleteReason: incompleteReason,
+		Messages:         turnMsgs,
+		ContextMessages:  capsule.BuildActiveContextMessages(turnMsgs),
+		// Only an explicit selection or a validated target change owns the display fields.
+		// 仅允许显式选择或已通过校验的目标切换写入展示字段。
+		PreserveHeaderModel: true,
 		Usage:               turnUsage,
 		CreatedAt:           nowUnix,
 	}
@@ -1436,15 +1495,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 	_ = s.clearHotCacheFile()
 
 	autoTitle := ""
-	newer, keepSelection := s.pendingSelection()
 	if uErr := s.cap.UpdateHeader(func(h *capsule.SessionHeader) {
-		if keepSelection {
-			h.ModelID, h.Effort, h.ContextWindow = newer.ModelID, newer.Effort, newer.ContextWindow
-		} else if strings.TrimSpace(swOutcome.Target.SessionModelID) != "" {
-			h.ModelID = strings.TrimSpace(swOutcome.Target.SessionModelID)
-		} else if swOutcome.Target.ModelID != "" {
-			h.ModelID = swOutcome.Target.ModelID
-		}
 		if ledgerJSON != "" {
 			h.UsageLedgerJSON = ledgerJSON
 		}
@@ -1459,12 +1510,9 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		return uErr
 	}
 
-	updatedHdr, hErr := s.cap.Header()
+	updatedHdr, hErr := s.publishCatalogHeader()
 	if hErr != nil {
 		return hErr
-	}
-	if cErr := s.mgr.catalog.upsert(catalogEntryFromHeader(updatedHdr)); cErr != nil {
-		return cErr
 	}
 	if autoTitle != "" {
 		_ = bridge.EmitEvent(core.KindSessionTitled, TitlePayload{Title: autoTitle})

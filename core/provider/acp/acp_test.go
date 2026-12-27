@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 
@@ -1033,6 +1034,56 @@ func TestDevinCLIMetadataAndVersionHelpers(t *testing.T) {
 	}, true)
 	if len(blocks) != 2 || blocks[1].Type != "image" || blocks[1].MimeType != "image/png" || blocks[1].Data != "iVBORw0KGgo=" {
 		t.Fatalf("buildACPPromptBlocks image = %+v, want raw base64 iVBORw0KGgo=", blocks)
+	}
+}
+
+// TestRemoteBodySnapshots verifies isolation at publication, lookup, persistence and restart.
+// TestRemoteBodySnapshots 检查正文摘要在发布、查询、并发落盘与重启后的隔离。
+func TestRemoteBodySnapshots(t *testing.T) {
+	cfg := Config{RemoteSessionFile: filepath.Join(t.TempDir(), "sessions.json")}
+	h := New(cfg)
+	digest := strings.Repeat("a", 64)
+	unseen := strings.Repeat("b", 64)
+	input := map[string]bool{digest: true}
+	h.saveRemoteSession("sid", "agent", "/repo", "remote", 2, input)
+	delete(input, digest)
+	input[unseen] = true
+	check := func(host *Host) {
+		t.Helper()
+		st, ok := host.lookupRemoteSession("sid", "agent", "/repo", 2)
+		if !ok || !st.VisibleBodies[digest] || st.VisibleBodies[unseen] {
+			t.Errorf("published state changed: %+v", st)
+			return
+		}
+		delete(st.VisibleBodies, digest)
+	}
+	check(h)
+	check(h)
+	h.mu.RLock()
+	snap := h.snapshotSessionCacheLocked()
+	h.mu.RUnlock()
+	snap.Sessions["sid"].VisibleBodies[unseen] = true
+	check(h)
+	var wg sync.WaitGroup
+	for i := range 3 {
+		wg.Go(func() {
+			for range 4 {
+				switch i {
+				case 0:
+					check(h)
+				case 1:
+					h.saveRemoteSession("other", "agent", "/repo", "other-remote", 2, nil)
+				case 2:
+					h.persistSessionCache()
+				}
+			}
+		})
+	}
+	wg.Wait()
+	restarted := New(cfg)
+	check(restarted)
+	if st, ok := restarted.lookupRemoteSession("other", "agent", "/repo", 2); !ok || len(st.VisibleBodies) != 0 {
+		t.Fatal("legacy binding lost or received another session's evidence")
 	}
 }
 

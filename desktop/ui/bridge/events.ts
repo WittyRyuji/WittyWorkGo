@@ -503,6 +503,7 @@ export interface SendAttachmentDTO {
 export interface SendAckDTO {
   sid: string;
   accepted: boolean;
+  retryVersion?: string;
   cancelled?: boolean;
   needsOversizeConfirm?: boolean;
   oversizeReason?: "tokens" | "bytes";
@@ -1228,6 +1229,8 @@ export const desktopApi = {
     retry: (req: {
       sid: string;
       stripAttachments?: boolean;
+      forceSend?: boolean;
+      retryVersion?: string;
       modelId?: string;
       sessionModelId?: string;
       effort?: string;

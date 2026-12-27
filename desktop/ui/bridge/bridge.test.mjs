@@ -5,6 +5,7 @@ import {
   applyCancelUnsentSteers,
   applyDataWittyFrame,
   applyInteractionEvent,
+  canRetryErrorCard,
   clearSessionDraftEntry,
   getSessionDraftEntry,
   mergeReturnedSteersIntoDraft,
@@ -2881,6 +2882,48 @@ describe("bridge/activitySteps (grouped collapsible Steps UI)", () => {
     assert.equal(back.globalAgentsMdCleared, true);
   });
 
+  it("applies the same PDF byte checks to literal, octal and hex strings before hashing", async () => {
+    const { deflateSync } = await import("node:zlib");
+    const pdf = (body, compressed = false) => {
+      const raw = Buffer.from(body, "latin1");
+      const data = compressed ? deflateSync(raw) : raw;
+      const filter = compressed ? "/Filter /FlateDecode " : "";
+      return new File([
+        "%PDF-1.4\n1 0 obj\n<< " + filter + "/Length " + data.length + " >>\nstream\n",
+        data, "\nendstream\nendobj\n%%EOF",
+      ], "sample.pdf", { type: "application/pdf" });
+    };
+    for (const compressed of [false, true]) {
+      const parse = (s) => prepareComposerAttachments([pdf(s, compressed)], "en-US", 0, 2048, 20);
+      for (const bad of ["(A\\000B)", "(A\x00B)", "<410042>", "(A\\377B)", "(A\xffB)", "<41ff42>",
+                         "(\\b)", "(\\f)", "(\\177)", "<FEFF0000>", "(\\376\\377\\000)"]) {
+        const { accepted } = await parse("(before) Tj " + bad + " Tj (after) Tj");
+        assert.equal(accepted.length, 1, bad);
+        assert.equal(accepted[0].partial, true, bad);
+        assert.equal(accepted[0].textContent, "before after", bad);
+        const array = await parse("[(left) " + bad + " 10 (right)] TJ");
+        assert.equal(array.accepted[0].partial, true, bad);
+        assert.equal(array.accepted[0].textContent, "leftright", bad);
+      }
+      for (const empty of ["(\\000) Tj", "(\x00) Tj", "<00> Tj", "[(\\377)] TJ"]) {
+        const result = await parse(empty);
+        assert.equal(result.accepted.length, 0, empty);
+        assert.equal(result.rejected.length, 1, empty);
+      }
+      for (const [literal, hex, expected] of [
+        ["(a\\tb\\nc\\rd)", "<6109620a630d64>", "a\tb\nc\rd"],
+        ["(\\376\\377\\116\\055\\145\\207)", "<FEFF4E2D6587>", "中文"],
+        ["(\\377\\376\\055\\116\\207\\145)", "<FFFE2D4E8765>", "中文"],
+      ]) {
+        const a = (await parse(literal + " Tj")).accepted[0];
+        const b = (await parse(hex + " Tj")).accepted[0];
+        assert.equal(a.textContent, expected);
+        assert.equal(a.sha256, b.sha256);
+        assert.ok(!a.partial && !b.partial);
+      }
+    }
+  });
+
   it("decodes GB18030 preview cleanly, distinguishes 8.4MB logs differing by 1 middle byte, handles UTF-16/emoji/scanned PDF, and formats ACP byte oversize copy (C1/C3/E3)", async () => {
     // C3: GB18030 sample "中文报告\npanic: tail_err" must preview cleanly without replacement characters.
     const gbBytes = new Uint8Array([0xd6, 0xd0, 0xce, 0xc4, 0xb1, 0xa8, 0xb8, 0xe6, 0x0a, 0x70, 0x61, 0x6e, 0x69, 0x63]);
@@ -3035,6 +3078,59 @@ describe("bridge/activitySteps (grouped collapsible Steps UI)", () => {
     assert.equal(r3After.messages.some((m) => m.id === "u-steer-big"), false, "rejected queued steer bubble must be removed");
     const r3ErrCard = r3After.messages.find((m) => m.specialCard?.kind === "error");
     assert.equal(r3ErrCard?.specialCard?.pendingTurn, false);
+    assert.equal(canRetryErrorCard(r3ErrCard.specialCard), false);
+    assert.equal(canRetryErrorCard({ kind: "error", code: "ERR_TURN_OVERSIZE" }), false);
+    assert.equal(canRetryErrorCard({ kind: "error", code: "ERR_COMPACT_FAILED", pendingTurn: false }), true);
+    assert.equal(canRetryErrorCard({ kind: "error", code: "ERR_MESSAGE_TOO_LARGE", pendingTurn: true }), true);
+    // Retry leaves the old turn untouched until turn_start. Even a late ACP rejection restores the full input.
+    const pending = {
+      ...r3Sess,
+      runState: "error",
+      speed: { tokensPerSecond: 0 },
+      messages: [
+        { ...r3Sess.messages[0], attachments: [{ name: "a.txt" }], contextChips: [{ path: "refs" }] },
+        { id: "err-1", role: "assistant", failed: true, specialCard: { kind: "error", pendingTurn: true } },
+        r3Sess.messages[1],
+      ],
+    };
+    const frame = (s, kind, payload) => applyDataWittyFrame(
+      [s], { kind, sid: s.id, seq: 100, ts: Date.now(), payload }, "./avatar.png",
+    )[0];
+    const limit = { code: "ERR_TURN_OVERSIZE", message: "current branch too large", pendingRetry: true };
+    for (const afterStart of [false, true]) {
+      let view = pending;
+      if (afterStart) {
+        view = frame(view, WITTY_KIND.SESSION_TURN_START, { retry: true, stripAttachments: true });
+        assert.deepEqual(view.messages.map((m) => m.id), ["u1", "u-steer-big"]);
+        assert.equal(view.messages[0].attachments, undefined);
+        view = frame(view, WITTY_KIND.MODEL_STARTED, {});
+      }
+      view = frame(view, WITTY_KIND.SYSTEM_ERROR, limit);
+      assert.equal(view.messages.length, 3);
+      assert.deepEqual(view.messages[0], pending.messages[0]);
+      assert.equal(view.messages[1].specialCard.pendingTurn, true);
+      assert.equal(canRetryErrorCard(view.messages[1].specialCard), true);
+      assert.equal(view.messages[1].specialCard.hasAttachments, true);
+      assert.equal(view.messages[2].steeringPending, true);
+      view = frame(view, WITTY_KIND.SESSION_TURN_START, { retry: true });
+      assert.deepEqual(view.messages[0].attachments, pending.messages[0].attachments);
+      assert.equal(view.messages[0].deliveryState, "sending");
+      frame(view, WITTY_KIND.SESSION_TURN_DONE, {});
+    const hydrated = {
+      ...pending,
+      messages: [
+        { id: "label", role: "user", content: "[Attached file: keep.txt]" },
+        { id: "retry", role: "assistant", specialCard: {
+          kind: "error", pendingTurn: true, hasAttachments: true, canRetryText: false,
+        } },
+      ],
+    };
+    const reloaded = frame(hydrated, WITTY_KIND.SESSION_TURN_START, { retry: true });
+    const retained = frame(reloaded, WITTY_KIND.SYSTEM_ERROR, limit).messages[1].specialCard;
+    assert.equal(retained.hasAttachments, true);
+    assert.equal(retained.canRetryText, false);
+    assert.equal(canRetryErrorCard(retained), true);
+    }
 
     // P1-6: Compressed /FlateDecode (zlib level 6 with 0x78 0x9C header) 2-page PDFs differing only on page 2 must preserve trailing page & distinct SHA-256;
     // corrupt or unsupported compressed streams must report partial=true (never falsely complete).
@@ -3100,7 +3196,39 @@ describe("bridge/activitySteps (grouped collapsible Steps UI)", () => {
       assert.match(unicode.textContent, /中文/);
       assert.equal(unknown.partial, true);
       assert.ok(unknown.partialReason);
+
+      const variants = await prepareComposerAttachments([
+        pdf("(Hello (world)) Tj", "balanced-a.pdf"),
+        pdf("(Hello (there)) Tj", "balanced-b.pdf"),
+        pdf("(Hello \\(world\\)) Tj", "escaped.pdf"),
+        pdf("(Hello \\050world\\051) Tj", "octal.pdf"),
+        pdf("[(a]b)] TJ", "bracket.pdf"),
+        pdf("[(a] TJ b) 10 <21>] TJ", "embedded.pdf"),
+        pdf("(ok) Tj (unclosed Tj", "broken.pdf"),
+        pdf("[(first) /Unexpected (last)] TJ", "bad-array.pdf"),
+      ], "en-US", 0, 2048, 20);
+      assert.equal(variants.accepted.length, 8);
+      const [left, right, escaped, octal, bracket, embedded, broken, badArray] = variants.accepted;
+      assert.match(left.textContent, /Hello \(world\)/);
+      assert.match(right.textContent, /Hello \(there\)/);
+      assert.notEqual(left.sha256, right.sha256);
+      assert.equal(escaped.textContent, left.textContent);
+      assert.equal(octal.textContent, left.textContent);
+      assert.match(bracket.textContent, /a\]b/);
+      assert.match(embedded.textContent, /a\] TJ b!/);
+      for (const f of variants.accepted.slice(0, 6)) assert.ok(!f.partial);
+      assert.match(broken.textContent, /ok/);
+      assert.ok(broken.partial && broken.partialReason);
+      assert.ok(badArray.partial && badArray.partialReason);
+      assert.match(broken.partialReason, /text may be missing/);
+      assert.doesNotMatch(badArray.partialReason, /limit reached/);
     }
+    const truncatedStream = new File([
+      "%PDF-1.4\nstream\n(ok) Tj\nendstream\nstream\n(lost) Tj",
+    ], "incomplete.pdf", { type: "application/pdf" });
+    const damaged = await prepareComposerAttachments([truncatedStream], "zh-CN", 0, 2048, 20);
+    assert.match(damaged.accepted[0].partialReason, /可能缺少文字/);
+    assert.match(damaged.accepted[0].partialReason, /1\/2/);
 
     // Corrupt /FlateDecode stream on page 2 (while page 1 is plaintext) must report partial=true.
     const corruptFlate = new Uint8Array([0x78, 0x9c, 0xff, 0xff, 0x00, 0xde, 0xad, 0xbe, 0xef]);

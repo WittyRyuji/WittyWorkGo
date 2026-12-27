@@ -34,7 +34,7 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 ├── cache/                              # [LOCAL ONLY — NEVER SYNC] Local caches (NOTE: wallpaper/, avatar/, skill/ are PERMANENTLY EXEMPT from StorageAutoclean)
 │   ├── model_spec.json                 # 24h TTL public OpenRouter model specs cache (lazy-fetched on demand in Personal mode; disabled in Strict/Offline mode)
 │   ├── provider_models.json            # <1ms cold-start discovered provider/ACP model catalog snapshot
-│   ├── acp_sessions.json               # Local-only v2 ACP cache: remote sessionId mapping + bounded (512) sidecar transcript offsets & cumulative subagent seat baselines (rebuildable)
+│   ├── acp_sessions.json               # Local-only v2 ACP cache: remote sessionId mapping + optional per-session visibleBodies (SHA-256 digests of delivered bodies). Legacy entries without evidence resend verified content. Sidecar transcript offsets and cumulative subagent seat baselines retain their 512-entry bounds.
 │   ├── attachment/                     # [Phase 4.1] Content-addressed (<sha256[:16]>.txt, 37-char relative path) decoded text attachment cache for post-compaction read-back (reclaimable by CleanTempCache)
 │   ├── wallpaper/                      # User-imported custom desktop wallpapers (protected from auto-clean)
 │   ├── avatar/                         # User-imported custom agent avatars (protected from auto-clean)

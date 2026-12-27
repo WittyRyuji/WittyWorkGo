@@ -227,6 +227,7 @@ type SendRequest struct {
 	AutoCompactDisabled       bool
 	SkipCompaction            bool
 	RejectOversizeUnconfirmed bool
+	retryEpoch                uint64
 	AutoCompactPercent        int
 	OnInteract                provider.InteractFunc
 	Summarizer                capsule.Summarizer
@@ -282,9 +283,11 @@ type Session struct {
 
 	mu                  sync.Mutex
 	state               State
+	modelMu             sync.Mutex // serialize persisted dropdown choices and request model commits
 	activeModel         SwitchTarget
 	pendingModel        *SwitchTarget
 	pendingModelSeq     uint64
+	effortOnlySelection bool // latest selection changed effort without naming a new model
 	ledger              TokenLedger
 	cancelTurn          context.CancelFunc
 	turnDone            chan struct{}
@@ -304,6 +307,7 @@ type Session struct {
 	cancelledSteerIDs   map[string]struct{}
 	hotCache            *HotCache
 	hotCachePersisted   bool
+	retryEpoch          uint64 // invalidate outstanding retry confirmations on every admitted turn
 	hotCacheUnloaded    bool
 	deleted             bool
 	hotCacheWriteMu     sync.Mutex

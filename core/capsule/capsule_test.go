@@ -535,10 +535,21 @@ func TestSessionJSONSplitAndLosslessIndexRebuild(t *testing.T) {
 	if err := cap.TouchOpened(); err != nil {
 		t.Fatalf("TouchOpened: %v", err)
 	}
+	if _, _, err := cap.AppendSwitch(ctx, SwitchRecord{
+		FromModel:           "api:m1",
+		ToModel:             "acp:antigravity:gemini-4-carbon",
+		ToEffort:            provider.EffortMedium,
+		PreserveHeaderModel: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := cap.Header(); err != nil || h.ModelID != "Fusion" || h.Effort != provider.EffortHigh {
+		t.Fatal("switch replaced the display selection", h, err)
+	}
 	if _, _, err := cap.AppendTurn(ctx, TurnRecord{
 		ModelID:             "acp:antigravity:gemini-4-carbon",
 		PreserveHeaderModel: true,
-		Effort:              provider.EffortHigh,
+		Effort:              provider.EffortLow,
 		Messages: []provider.Message{
 			{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "needle-rebuild-query"}}},
 			{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "answer-preserved"}}},
@@ -563,7 +574,8 @@ func TestSessionJSONSplitAndLosslessIndexRebuild(t *testing.T) {
 	if err := json.Unmarshal(rawMeta, &parsed); err != nil {
 		t.Fatalf("unmarshal session.json: %v", err)
 	}
-	if parsed["modelId"] != "Fusion" || parsed["permissionMode"] != "full" || parsed["title"] != "Split Architecture Check" {
+	if parsed["modelId"] != "Fusion" || parsed["effort"] != "high" ||
+		parsed["permissionMode"] != "full" || parsed["title"] != "Split Architecture Check" {
 		t.Fatalf("unexpected session.json basic fields: %v", parsed)
 	}
 	if _, leaked := parsed["activeShard"]; leaked {

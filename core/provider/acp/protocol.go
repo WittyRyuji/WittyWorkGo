@@ -846,14 +846,20 @@ func buildACPPromptBlocks(req provider.Request, includeHistory bool) []acpConten
 // acpPrompt describes one candidate delivery. Only a successful prompt publishes its visible bodies.
 // acpPrompt 描述一个候选投递结果，仅在提问成功后提交正文可见性。
 type acpPrompt struct {
-	turn, all []acpContentBlock
-	visible   map[string]bool
-	err       error
+	turn    []acpContentBlock
+	all     []acpContentBlock
+	visible map[string]bool
+	err     error
 }
 
 // assembleACPPromptBlocks projects the same remote state for preflight and delivery without mutating it.
 // assembleACPPromptBlocks 让预检和实际发送使用同一份远端状态，组装时不修改该状态。
-func assembleACPPromptBlocks(req provider.Request, opts *provider.AgentTurnOptions, includeHistory bool, known map[string]bool) acpPrompt {
+func assembleACPPromptBlocks(
+	req provider.Request,
+	opts *provider.AgentTurnOptions,
+	includeHistory bool,
+	known map[string]bool,
+) acpPrompt {
 	turnStartIdx, lastUserIdx := resolveACPTurnStart(req.Messages)
 	if lastUserIdx < 0 {
 		return acpPrompt{}
@@ -1027,7 +1033,12 @@ func isCompleteInlineFileTag(text string) bool {
 
 // recordRetainedBodies counts only complete, registered user parts in the actual retained transcript.
 // recordRetainedBodies 仅登记实际保留的历史中完整且能匹配已知摘要的用户附件块。
-func recordRetainedBodies(parts []provider.Part, retained string, digests map[int]string, visible map[string]bool) {
+func recordRetainedBodies(
+	parts []provider.Part,
+	retained string,
+	digests map[int]string,
+	visible map[string]bool,
+) {
 	if len(digests) == 0 {
 		return
 	}
@@ -1189,7 +1200,12 @@ func extractRecentACPHistoryImageBlocks(history []provider.Message) []acpContent
 // formatACPHistoryPreamble renders session instructions and prior same-session messages into a UTF-8 byte-bounded neutral transcript for a fresh ACP session.
 // Deducts instructions length from maxACPHistoryTotalBytes and keeps newest messages (and tail prose on single-message overflow) so current user prompts are never truncated.
 // formatACPHistoryPreamble 按 UTF-8 字节上限（扣除指令长度）渲染历史转录文本，优先保留最新轮次及单轮尾部正文结论，杜绝突破 ACP 180 KB 截断线。
-func formatACPHistoryPreamble(instructions string, history []provider.Message, digests map[int]string, visible map[string]bool) string {
+func formatACPHistoryPreamble(
+	instructions string,
+	history []provider.Message,
+	digests map[int]string,
+	visible map[string]bool,
+) string {
 	inst := strings.TrimSpace(instructions)
 	histBudget := maxACPHistoryTotalBytes - len(inst) - 256
 	if histBudget < 8*1024 {

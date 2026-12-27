@@ -32,6 +32,7 @@ import type {
 export interface OversizeTurnPrompt {
   sid: string;
   isSteer: boolean;
+  isRetry?: boolean;
   oversizeReason?: "tokens" | "bytes";
   estimatedTokens: number;
   limitTokens: number;
@@ -100,6 +101,12 @@ export function useTurnExecution({
   // P2-6b: Prevent rapid double-Enter on a blank draft from firing duplicate Session.Create RPCs.
   const creatingDraftRef = useRef<boolean>(false);
   const [oversizePrompt, setOversizePrompt] = useState<OversizeTurnPrompt | null>(null);
+  const retrying = useRef(new Set<string>());
+  const activeSid = useRef(activeSession.id);
+  activeSid.current = activeSession.id;
+  useEffect(() => {
+    setOversizePrompt((p) => (p?.isRetry && p.sid !== activeSession.id ? null : p));
+  }, [activeSession.id]);
 
   const clearQueueTimer = (sid: string) => {
     const tid = queueTimersRef.current.get(sid);
@@ -165,34 +172,6 @@ export function useTurnExecution({
       const lastUser = lastUserIdx >= 0 ? sess.messages[lastUserIdx] : undefined;
 
       if (liveBackend && liveSessionIdsRef.current.has(sess.id)) {
-        userStoppedRef.current.delete(sess.id);
-        sessionOpenSeqRef.current.set(sess.id, (sessionOpenSeqRef.current.get(sess.id) ?? 0) + 1);
-        setSessions((prev) =>
-          prev.map((s) => {
-            if (s.id !== sess.id) return s;
-            const trimmedMsgs: ChatMessage[] = [];
-            for (let i = 0; i < s.messages.length; i++) {
-              const m = s.messages[i];
-              if (i === lastUserIdx && m.role === "user") {
-                trimmedMsgs.push({
-                  ...m,
-                  deliveryState: "sending",
-                  attachments: stripAttachments ? undefined : m.attachments,
-                });
-                continue;
-              }
-              if (i > lastUserIdx && (m.failed || m.specialCard?.kind === "error" || m.id === msgId)) {
-                continue;
-              }
-              trimmedMsgs.push(m);
-            }
-            return {
-              ...s,
-              runState: "working",
-              messages: trimmedMsgs,
-            };
-          }),
-        );
         let retryModelId = sess.model;
         let retryEffort = sess.effort;
         if (sess.model === "Fusion") {
@@ -211,55 +190,75 @@ export function useTurnExecution({
         } else {
           retryModelId = canonicalizeModelId(providersRef.current, retryModelId);
         }
-        clearSessionUserStopped(sess.id);
-        void desktopApi.session
-          .retry({
-            sid: sess.id,
-            stripAttachments,
-            modelId: retryModelId || undefined,
-            sessionModelId: sess.model === "Fusion" ? "Fusion" : undefined,
-            effort: retryEffort,
-            permissionMode: sess.permissionMode,
-            compactAuto: prefsRef.current.compactAuto,
-            compactAt: prefsRef.current.compactAt,
-            maxImageSide: prefsRef.current.maxImageSide ?? 2048,
-          })
-          .catch((err) => {
-            const errMsg = err instanceof Error ? err.message : String(err);
-            setSessions((prev) =>
-              prev.map((s) =>
-                s.id === sess.id
-                  ? {
-                      ...s,
-                      runState: "error",
-                      messages: [
-                        ...s.messages,
-                        {
-                          id: `retry-err-${Date.now()}`,
-                          role: "assistant",
-                          authorName: agents[0]?.name || "Iris",
-                          modelName: s.model,
-                          avatarUrl: agents[0].pack.avatarUrl,
-                          timestamp: new Date().toTimeString().slice(0, 5),
-                          deliveryState: "failed",
-                          failed: true,
-                          content: "",
-                          specialCard: {
-                            kind: "error",
-                            code: "ERR_RETRY_FAILED",
-                            title: "Retry Failed",
-                            body: errMsg,
-                            hasAttachments: card.hasAttachments,
-                            canRetryText: card.canRetryText,
-                            pendingTurn: true,
-                          },
-                        },
-                      ],
-                    }
-                  : s,
+        // Keep the failed turn intact until SESSION_TURN_START, even if events beat the RPC reply.
+        const options = {
+          sid: sess.id,
+          stripAttachments,
+          modelId: retryModelId || undefined,
+          sessionModelId: sess.model === "Fusion" ? "Fusion" : undefined,
+          effort: retryEffort,
+          permissionMode: sess.permissionMode,
+          compactAuto: prefsRef.current.compactAuto,
+          compactAt: prefsRef.current.compactAt,
+          maxImageSide: prefsRef.current.maxImageSide ?? 2048,
+        };
+        const isPending = () => {
+          const current = sessionsRef.current.find((s) => s.id === sess.id);
+          return current?.messages.some(
+            (m) => m.id === msgId && m.specialCard?.kind === "error" && m.specialCard.pendingTurn !== false,
+          );
+        };
+        const submitRetry = async (retryVersion?: string) => {
+          if (retrying.current.has(sess.id) || !isPending()) return;
+          retrying.current.add(sess.id);
+          try {
+            const ack = await desktopApi.session.retry({
+              ...options,
+              forceSend: Boolean(retryVersion),
+              retryVersion,
+            });
+            if (ack?.needsOversizeConfirm && ack.retryVersion && activeSid.current === sess.id && isPending()) {
+              let closed = false;
+              const close = (send: boolean) => {
+                if (closed) return;
+                closed = true;
+                setOversizePrompt(null);
+                if (send && activeSid.current === sess.id) void submitRetry(ack.retryVersion);
+              };
+              setOversizePrompt({
+                sid: sess.id,
+                isSteer: false,
+                isRetry: true,
+                oversizeReason: ack.oversizeReason,
+                estimatedTokens: ack.estimatedTokens ?? 0,
+                limitTokens: ack.limitTokens ?? 0,
+                estimatedBytes: ack.estimatedBytes,
+                limitBytes: ack.limitBytes,
+                largestAttachment: ack.largestAttachment,
+                largestTokens: ack.largestTokens,
+                onEdit: () => close(false),
+                onSendAnyway: () => close(true),
+              });
+            } else if (ack?.accepted) {
+              userStoppedRef.current.delete(sess.id);
+              clearSessionUserStopped(sess.id);
+              sessionOpenSeqRef.current.set(sess.id, (sessionOpenSeqRef.current.get(sess.id) ?? 0) + 1);
+            }
+          } catch (err) {
+            const body = err instanceof Error ? err.message : String(err);
+            setSessions((prev) => prev.map((s) => s.id !== sess.id ? s : {
+              ...s,
+              messages: s.messages.map((m) =>
+                m.id === msgId && m.specialCard?.kind === "error" && m.specialCard.pendingTurn !== false
+                  ? { ...m, specialCard: { ...m.specialCard, code: "ERR_RETRY_FAILED", body } }
+                  : m,
               ),
-            );
-          });
+            }));
+          } finally {
+            retrying.current.delete(sess.id);
+          }
+        };
+        void submitRetry();
         return;
       }
 

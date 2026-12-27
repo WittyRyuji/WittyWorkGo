@@ -413,7 +413,7 @@ export function useLiveBootstrap({
           const p = (env.payload ?? {}) as Record<string, unknown>;
           const code = String(p.code ?? p.Code ?? "").trim();
           const clientMsgId = String(p.clientMessageId ?? p.ClientMessageID ?? "").trim();
-          if ((code === "ERR_MESSAGE_TOO_LARGE" || code === "ERR_TURN_OVERSIZE") && clientMsgId) {
+          if (!(p.pendingRetry ?? p.PendingRetry) && clientMsgId && (code === "ERR_MESSAGE_TOO_LARGE" || code === "ERR_TURN_OVERSIZE")) {
             const targetSess = sessionsRef.current.find((s) => s.id === errSid);
             const failedMsg = targetSess?.messages.find((m) => m.id === clientMsgId);
             if (failedMsg) {

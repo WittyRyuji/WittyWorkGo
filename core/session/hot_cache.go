@@ -101,6 +101,7 @@ type PendingTurnView struct {
 // RetryOptions configures an in-place Retry of the session's current pending HotCache.
 // RetryOptions 配置原地重试当前未下沉失败/中断回合的参数（含去附件纯文本重试、模型覆盖与最新指令/压缩设置）。
 type RetryOptions struct {
+	ExpectedVersion     string // only the pending turn seen at preflight may run
 	StripAttachments    bool
 	Target              *SwitchTarget
 	LookupModelCaps     func(modelID string) (provider.Capabilities, bool)

@@ -1,6 +1,6 @@
 # WittyWorkGo — Cross-Machine Handoff & Status
 
-Last Updated: 2026-12-27  
+Last Updated: 2026-12-27<br>
 Active Branch: `dev` (`git@github.com:WittyRyuji/WittyWorkGo.git`)  
 Go Version: `1.27.5` (`CGO_ENABLED=0`; active pure-Go deps: `modernc.org/sqlite`, `github.com/wailsapp/wails/v3 v3.1.0`, `golang.org/x/text`; planned in P5: `golang.org/x/crypto`)
 

@@ -31,6 +31,7 @@ import { formatClock, normalizeRunState } from "./windowHydrator";
 interface LiveTurnTelemetry {
   startedAt: number;
   turnSeq?: number;
+  retry?: { user: ChatMessage; card?: ChatMessage["specialCard"]; strip: boolean };
   modelId?: string;
   clientMessageId?: string;
   firstTextAt?: number;
@@ -62,6 +63,14 @@ interface LiveTurnTelemetry {
     string,
     { input: number; output: number; cacheRead: number; cacheWrite: number }
   >;
+}
+
+// The same size error can return a new draft or leave a retryable HotCache.
+// Older error cards without an explicit pending flag still use the machine code.
+export function canRetryErrorCard(card: ChatMessage["specialCard"]): boolean {
+  if (card?.kind !== "error") return false;
+  if (card.code === "ERR_COMPACT_FAILED") return true;
+  return card.pendingTurn ?? (card.code !== "ERR_MESSAGE_TOO_LARGE" && card.code !== "ERR_TURN_OVERSIZE");
 }
 
 const liveTurnTelemetryMap = new Map<string, LiveTurnTelemetry>();
@@ -453,7 +462,24 @@ export function applyDataWittyFrame(
       const turnModelId = String(payload.modelId ?? payload.ModelID ?? "").trim();
       const clientMessageId = String(payload.clientMessageId ?? payload.ClientMessageID ?? "").trim();
       const startTurnSeq = Number(payload.turnSeq ?? payload.TurnSeq ?? 0) || undefined;
-      liveTurnTelemetryMap.set(sid, createEmptyTelemetry(nowMs, turnModelId, clientMessageId, startTurnSeq));
+      const telemetry = createEmptyTelemetry(nowMs, turnModelId, clientMessageId, startTurnSeq);
+      liveTurnTelemetryMap.set(sid, telemetry);
+      if (payload.retry ?? payload.Retry) {
+        const user = [...s.messages].reverse().find((m) => m.role === "user" && !m.steeringPending);
+        if (user) {
+          const idx = s.messages.indexOf(user);
+          const strip = Boolean(payload.stripAttachments ?? payload.StripAttachments);
+          const card = s.messages.find((m, i) =>
+            i > idx && m.specialCard?.kind === "error" && m.specialCard.pendingTurn,
+          )?.specialCard;
+          telemetry.retry = { user, card, strip };
+          const messages = s.messages.filter((m, i) =>
+            i <= idx || m.steeringPending || (!m.failed && m.specialCard?.kind !== "error"),
+          );
+          messages[idx] = { ...user, deliveryState: "sending", attachments: strip ? undefined : user.attachments };
+          return { ...s, runState: "working", updatedAgo: "now", messages };
+        }
+      }
       // A new turn starting sinks any earlier failed turn into Capsule, so earlier non-compact error cards are no longer retryable.
       const settledErrors = s.messages.map((m) =>
         m.specialCard?.kind === "error" &&
@@ -492,7 +518,10 @@ export function applyDataWittyFrame(
       const clientMessageId = prevTel?.clientMessageId;
       liveTurnTelemetryMap.set(
         sid,
-        createEmptyTelemetry(nowMs, startedModelId, clientMessageId, prevTel?.turnSeq),
+        {
+          ...createEmptyTelemetry(nowMs, startedModelId, clientMessageId, prevTel?.turnSeq),
+          retry: prevTel?.retry,
+        },
       );
       const deliveredClock = formatClock(env.ts);
       const frozen = freezeStreamingAssistantMessages(s.messages, nowMs, deliveredClock);
@@ -1289,29 +1318,41 @@ export function applyDataWittyFrame(
 
     if (env.kind === WITTY_KIND.SYSTEM_ERROR) {
       userStoppedSessions.delete(sid);
+      // ACP can reject the actual branch after initialization. Restore the pending input in that case.
+      const pendingRetry = Boolean(payload.pendingRetry ?? payload.PendingRetry);
+      const retry = liveTurnTelemetryMap.get(sid)?.retry;
+      const retryUser = pendingRetry && retry?.user;
       liveTurnTelemetryMap.delete(sid);
+      const messages = retryUser ? s.messages.map((m) => m.id === retryUser.id ? retryUser : m) : s.messages;
       const msgText = String(payload.message ?? payload.Message ?? "Provider error");
       const rawCode = String(payload.code ?? payload.Code ?? "").trim();
       const errClientMsgId = String(payload.clientMessageId ?? payload.ClientMessageID ?? "").trim();
       // Skip queued steeringPending bubbles so attachment & text flags always belong to the failed turn, not a pending steer.
-      const lastUser = [...s.messages]
+      const lastUser = [...messages]
         .reverse()
         .find((m) => m.role === "user" && !m.steeringPending);
-      const hasAttachments = Boolean(lastUser?.attachments && lastUser.attachments.length > 0);
-      const canRetryText = Boolean((lastUser?.content || "").trim().length > 0);
+      // After hydration a text file is a compact label in content. The card still has the original retry flags.
+      const priorCard = pendingRetry
+        ? retry?.card ?? messages.find((m) => m.specialCard?.kind === "error" && m.specialCard.pendingTurn)?.specialCard
+        : retry?.strip ? undefined : retry?.card;
+      const hasAttachments = priorCard?.hasAttachments ?? Boolean(lastUser?.attachments?.length);
+      const canRetryText = priorCard?.canRetryText ?? Boolean(lastUser?.content.trim());
       const isCancelled =
         rawCode === "ERR_TURN_CANCELLED" ||
         /\b(context canceled|context cancelled|user cancel|cancelled by user|canceled by user|turn cancel|aborted by user)\b|^cancel(?:led|ed)?$/i.test(
           msgText.trim(),
         );
       const errCode = rawCode || (isCancelled ? "ERR_TURN_CANCELLED" : "ERR_SESSION_RUNTIME");
-      const isUnexecutableTurnErr =
-        errCode === "ERR_MESSAGE_TOO_LARGE" || errCode === "ERR_TURN_OVERSIZE";
+      const isUnexecutableTurnErr = !pendingRetry &&
+        (errCode === "ERR_MESSAGE_TOO_LARGE" || errCode === "ERR_TURN_OVERSIZE");
       const allowPendingRetry = !isUnexecutableTurnErr;
-      const baseMsgs =
-        isUnexecutableTurnErr && errClientMsgId
-          ? s.messages.filter((m) => m.id !== errClientMsgId)
-          : s.messages;
+      const baseMsgs = messages.filter((m) => {
+        if (isUnexecutableTurnErr && errClientMsgId && m.id === errClientMsgId) return false;
+        if (pendingRetry && m.specialCard?.kind === "error" && m.specialCard.code !== "ERR_COMPACT_FAILED") {
+          return m.specialCard.pendingTurn === false;
+        }
+        return true;
+      });
       const updatedMsgs = markLatestSendingUserMessage(
         baseMsgs.map((m) => {
           if (m.streaming) {

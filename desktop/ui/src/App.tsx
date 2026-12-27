@@ -1888,6 +1888,7 @@ export function App() {
       />
       <OversizeMessageModal
         open={Boolean(oversizePrompt)}
+        isRetry={oversizePrompt?.isRetry}
         lang={settings.language}
         oversizeReason={oversizePrompt?.oversizeReason}
         estimatedTokens={oversizePrompt?.estimatedTokens ?? 0}

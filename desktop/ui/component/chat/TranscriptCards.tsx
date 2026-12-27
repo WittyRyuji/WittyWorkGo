@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { t } from "../../bridge/locale";
 import type { ChatMessage, LanguageCode } from "../../bridge/types";
+import { canRetryErrorCard } from "../../bridge/streamReducer";
 import { extractPermCommandLabel } from "./ActivityTimeline";
 
 export interface TranscriptSpecialCardProps {
@@ -618,7 +619,7 @@ export function TranscriptSpecialCard({
                       </div>
                     )}
 
-                    {sc.kind === "error" && (sc.pendingTurn !== false || sc.code === "ERR_COMPACT_FAILED") && sc.code !== "ERR_MESSAGE_TOO_LARGE" && sc.code !== "ERR_TURN_OVERSIZE" && (
+                    {canRetryErrorCard(sc) && (
                       <div className="flex flex-wrap items-center gap-2 pt-0.5">
                         <button
                           type="button"

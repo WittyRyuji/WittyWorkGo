@@ -215,6 +215,8 @@ type AgentTurnOptions struct {
 // AgentPayloadEstimate 返回无副作用的可达远端分支（恢复/新建）本轮新增字节与内容块，供预检与执行共用同一组装逻辑。
 type AgentPayloadEstimate struct {
 	CanResume       bool
+	FreshError      error
+	ResumeError     error
 	ResumeNewBytes  int
 	FreshNewBytes   int
 	ResumeTurnParts []Part

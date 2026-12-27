@@ -1,4 +1,4 @@
-// Oversized single-turn confirmation modal (Return & Edit focused by default, Esc returns to draft, Send Anyway bypasses pre-check).
+// Escape, backdrop, close and the default button cancel the same attempt.
 import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, X } from "lucide-react";
@@ -7,6 +7,7 @@ import type { LanguageCode } from "../bridge/types";
 
 export interface OversizeMessageModalProps {
   open: boolean;
+  isRetry?: boolean;
   lang: LanguageCode;
   oversizeReason?: "tokens" | "bytes";
   estimatedTokens: number;
@@ -21,6 +22,7 @@ export interface OversizeMessageModalProps {
 
 export function OversizeMessageModal({
   open,
+  isRetry,
   lang,
   oversizeReason = "tokens",
   estimatedTokens,
@@ -32,6 +34,7 @@ export function OversizeMessageModal({
   onEdit,
   onSendAnyway,
 }: OversizeMessageModalProps) {
+  const backLabel = t(lang, isRetry ? "chat.oversize.retry_back_btn" : "chat.oversize.edit_btn");
   const editBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
@@ -100,7 +103,7 @@ export function OversizeMessageModal({
             onClick={onEdit}
             className="calm-ctl cursor-pointer rounded-[6px] p-1"
             style={{ color: "var(--text-muted)" }}
-            aria-label={t(lang, "chat.oversize.edit_btn")}
+            aria-label={backLabel}
           >
             <X size={15} />
           </button>
@@ -150,7 +153,7 @@ export function OversizeMessageModal({
               color: "var(--accent-text)",
             }}
           >
-            {t(lang, "chat.oversize.edit_btn")}
+            {backLabel}
           </button>
           <button
             type="button"

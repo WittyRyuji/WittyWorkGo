@@ -35,10 +35,12 @@ type StatePayload struct {
 // TurnStartPayload marks the start of one turn on KindSessionTurnStart, carrying optional clientMessageId for exact frontend ack matching.
 // TurnStartPayload 在 KindSessionTurnStart 事件上携带回合序号、目标模型、推理档位与前端消息匹配 ID。
 type TurnStartPayload struct {
-	TurnSeq         uint32          `json:"turnSeq"`
-	ModelID         string          `json:"modelId"`
-	Effort          provider.Effort `json:"effort,omitempty"`
-	ClientMessageID string          `json:"clientMessageId,omitempty"`
+	TurnSeq          uint32          `json:"turnSeq"`
+	ModelID          string          `json:"modelId"`
+	Effort           provider.Effort `json:"effort,omitempty"`
+	ClientMessageID  string          `json:"clientMessageId,omitempty"`
+	Retry            bool            `json:"retry,omitempty"`
+	StripAttachments bool            `json:"stripAttachments,omitempty"`
 }
 
 // TurnDonePayload marks durable turn commit on KindSessionTurnDone.
@@ -86,6 +88,7 @@ type ErrorPayload struct {
 	Code            string `json:"code,omitempty"`
 	Message         string `json:"message"`
 	ClientMessageID string `json:"clientMessageId,omitempty"`
+	PendingRetry    bool   `json:"pendingRetry,omitempty"`
 }
 
 // NoticePayload carries a non-fatal informational notice on KindSystemNotice without altering session runState.

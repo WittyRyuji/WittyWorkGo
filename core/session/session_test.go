@@ -1840,6 +1840,105 @@ func newIntegritySession(t *testing.T, fb *fakeStreamBackend) (*core.DataLocal, 
 	return dl, sess
 }
 
+// TestEffortOnlySurvivesOlderRequest keeps an older request's effort local to that request.
+// TestEffortOnlySurvivesOlderRequest 验证旧请求按原档位执行，但不能覆盖新选择。
+func TestEffortOnlySurvivesOlderRequest(t *testing.T) {
+	ctx := context.Background()
+	fb := &fakeStreamBackend{}
+	_, s := newIntegritySession(t, fb)
+	first := s.BindRequestTarget(SwitchTarget{ModelID: "gpt:gpt-5", Effort: provider.EffortLow})
+	if err := s.SelectAndPersistModel(ctx, SwitchTarget{Effort: provider.EffortHigh}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Send(ctx, SendRequest{Text: "already queued", Target: &first}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Send(ctx, SendRequest{Text: "next"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	hdr, err := s.Header()
+	if err != nil || hdr.Effort != provider.EffortHigh {
+		t.Errorf("earlier request overwrote header effort: %q, %v", hdr.Effort, err)
+	}
+	if len(fb.requests) != 2 || fb.requests[0].Effort != provider.EffortLow ||
+		fb.requests[1].Effort != provider.EffortHigh {
+		t.Fatal("expected low then high", fb.requests)
+	}
+}
+
+// TestRetryPreviewLimits compares exact limits with one extra token or UTF-8 byte on the pending input.
+// TestRetryPreviewLimits 验证待重试输入在恰好等于上限和多一个 token 或字节时的判定。
+func TestRetryPreviewLimits(t *testing.T) {
+	fb := &fakeStreamBackend{}
+	_, sess := newIntegritySession(t, fb)
+	sess.mgr.cfg.Switcher.RegisterAgent("acp", &fakeAgentBackend{})
+	ctx := context.Background()
+	for _, tc := range []struct {
+		model  string
+		window int
+		length int
+		reason string
+	}{
+		{"gpt:gpt-5", 32000, (27200 - 4) * 4, "tokens"},
+		{"acp:fake", 128000, 163840, "bytes"},
+	} {
+		opts := RetryOptions{Target: &SwitchTarget{ModelID: tc.model, ContextWindow: tc.window}}
+		sess.hotCache = &HotCache{Status: "failed", Text: strings.Repeat("x", tc.length)}
+		p, err := sess.PreviewRetry(ctx, opts)
+		if err != nil || p.Reason != "" {
+			t.Fatalf("at %s limit: %+v %v", tc.reason, p, err)
+		}
+		sess.hotCache.Text += "x"
+		p, err = sess.PreviewRetry(ctx, opts)
+		if err != nil || p.Reason != tc.reason {
+			t.Fatalf("over %s limit: %+v %v", tc.reason, p, err)
+		}
+		if err := sess.Retry(ctx, opts, nil); !errors.Is(err, ErrTurnOversize) || sess.hotCache == nil {
+			t.Fatal("late rejection lost pending turn", err)
+		}
+	}
+	sess.hotCache = &HotCache{Status: "failed", Text: strings.Repeat("x", int(sess.maxUserMessageBytes())+1)}
+	if err := sess.Retry(ctx, RetryOptions{SkipCompaction: true}, nil); !errors.Is(err, ErrMessageTooLarge) {
+		t.Fatal("forced retry bypassed physical limit", err)
+	}
+	if sess.hotCache == nil || fb.count() != 0 {
+		t.Fatal("size rejection overwrote the pending turn or sent a request")
+	}
+}
+
+// TestAgentBranchMeasurements distinguishes failed, unavailable and valid payloads.
+// TestAgentBranchMeasurements 区分不可达、组装失败与有效分支，独立取字节与 token 峰值。
+func TestAgentBranchMeasurements(t *testing.T) {
+	missing := errors.New("missing fresh body")
+	resumeFailed := errors.New("missing resumed body")
+	est := provider.AgentPayloadEstimate{
+		FreshError:      missing,
+		ResumeTurnParts: []provider.Part{{Kind: provider.PartText, Text: "中"}},
+		ResumeNewBytes:  3,
+	}
+	if _, _, err := measureAgentBranches(est); !errors.Is(err, missing) {
+		t.Fatalf("unreachable resume hid fresh error: %v", err)
+	}
+	est.CanResume = true
+	if tok, n, err := measureAgentBranches(est); err != nil || tok != 6 || n != 3 {
+		t.Fatal("valid resume rejected", tok, n, err)
+	}
+	est.ResumeError = resumeFailed
+	if _, _, err := measureAgentBranches(est); !errors.Is(err, missing) || !errors.Is(err, resumeFailed) {
+		t.Fatal("lost branch errors", err)
+	}
+	est.FreshError = nil
+	est.FreshTurnParts = []provider.Part{{Kind: provider.PartText, Text: "test"}}
+	est.FreshNewBytes = 4
+	if tok, n, err := measureAgentBranches(est); err != nil || tok != 5 || n != 4 {
+		t.Fatal("invalid resume affected fresh estimate", tok, n, err)
+	}
+	est.ResumeError = nil
+	if tok, n, err := measureAgentBranches(est); err != nil || tok != 6 || n != 4 {
+		t.Fatal("expected independent maxima", tok, n, err)
+	}
+}
+
 // integrityImage builds an n-byte image part carrying both Data and DataURL, as attachment_prep does.
 // integrityImage 按 attachment_prep 的方式构造同时带 Data 与 DataURL 的 n 字节图片分片。
 func integrityImage(n int) provider.Part {
