@@ -33,6 +33,7 @@ import { WITTY_KIND } from "./events.ts";
 import { sanitizeMarkdownHtml } from "../component/sanitizeHtml.ts";
 import { DEFAULT_RUNTIME_PREFS } from "./client.ts";
 import { getLocaleCatalog, parseLocaleMarkdown, t } from "./locale.ts";
+import { decodeTextBytesForPreview, prepareComposerAttachments } from "../component/attachmentPrep.ts";
 
 describe("bridge/mappers", () => {
   it("normalizes defaultPermission cleanly across legacy and canonical ask/auto/full values", () => {
@@ -2878,5 +2879,65 @@ describe("bridge/activitySteps (grouped collapsible Steps UI)", () => {
     assert.equal(back.personaMd, "You are Iris.");
     assert.equal(back.globalAgentsMd, "");
     assert.equal(back.globalAgentsMdCleared, true);
+  });
+
+  it("decodes GB18030 preview cleanly, distinguishes 8.4MB logs differing by 1 middle byte, handles UTF-16/emoji/scanned PDF, and formats ACP byte oversize copy (C1/C3/E3)", async () => {
+    // C3: GB18030 sample "中文报告\npanic: tail_err" must preview cleanly without replacement characters.
+    const gbBytes = new Uint8Array([0xd6, 0xd0, 0xce, 0xc4, 0xb1, 0xa8, 0xb8, 0xe6, 0x0a, 0x70, 0x61, 0x6e, 0x69, 0x63]);
+    const gbPreview = decodeTextBytesForPreview(gbBytes);
+    assert.equal(gbPreview.text.includes("中文报告"), true, `expected GB18030 Chinese preview, got: ${gbPreview.text}`);
+    assert.equal(gbPreview.text.includes("\uFFFD"), false, "GB18030 preview must not contain mojibake replacement chars");
+
+    const gbFile = new File([gbBytes], "report.log", { type: "text/plain" });
+    const gbRes = await prepareComposerAttachments([gbFile], "zh-CN", 0, 2048, 20);
+    assert.equal(gbRes.accepted.length, 1);
+    assert.equal(gbRes.accepted[0].textContent?.includes("中文报告"), true);
+    assert.equal(gbRes.accepted[0].sha256?.length, 64);
+
+    // UTF-16LE + non-BMP emoji log preview.
+    const u16Bytes = new Uint8Array([0xff, 0xfe, 0x48, 0x00, 0x69, 0x00]);
+    const u16Res = await prepareComposerAttachments([new File([u16Bytes], "u16.txt")], "en-US", 0, 2048, 20);
+    assert.equal(u16Res.accepted.length, 1);
+    assert.equal(u16Res.accepted[0].textContent, "Hi");
+
+    const emojiLog = new File(["🚀".repeat(100) + "\ntail_ok"], "emoji.log", { type: "text/plain" });
+    const emojiRes = await prepareComposerAttachments([emojiLog], "en-US", 0, 2048, 20);
+    assert.equal(emojiRes.accepted.length, 1);
+    assert.equal(emojiRes.accepted[0].textContent?.endsWith("tail_ok"), true);
+
+    // C1: Two 8,388,609-byte logs identical at head and tail, differing by 1 middle byte, must get distinct SHA-256 and full rawBase64.
+    const size = 8_388_609;
+    const logA = new Uint8Array(size);
+    const logB = new Uint8Array(size);
+    logA.fill(0x61); // 'a'
+    logB.fill(0x61);
+    logB[Math.floor(size / 2)] = 0x62; // 'b' in the middle
+    const resAB = await prepareComposerAttachments(
+      [new File([logA], "a.log"), new File([logB], "b.log")],
+      "en-US",
+      0,
+      2048,
+      20,
+    );
+    assert.equal(resAB.accepted.length, 2);
+    assert.notEqual(resAB.accepted[0].sha256, resAB.accepted[1].sha256, "two 8.4MB logs differing in middle must have distinct SHA-256");
+    assert.notEqual(resAB.accepted[0].rawBase64, resAB.accepted[1].rawBase64, "frontend must not slice away middle bytes before sending to backend");
+
+    // Scanned PDF (no extractable Tj/TJ text) must be rejected with clear screenshot hint.
+    const scannedPdf = new File([new TextEncoder().encode("%PDF-1.4\n%%EOF\n")], "scan.pdf", { type: "application/pdf" });
+    const pdfRes = await prepareComposerAttachments([scannedPdf], "zh-CN", 0, 2048, 20);
+    assert.equal(pdfRes.accepted.length, 0);
+    assert.equal(pdfRes.rejected.length, 1);
+    assert.equal(pdfRes.rejected[0].reason.includes("截图"), true);
+
+    // E3: ACP byte-ceiling oversize copy formats exact byte counts in both EN and ZH.
+    assert.equal(
+      t("en-US", "chat.oversize.body_bytes", { estimated: "165,000", limit: "163,840" }).includes("165,000"),
+      true,
+    );
+    assert.equal(
+      t("zh-CN", "chat.oversize.body_bytes", { estimated: "165,000", limit: "163,840" }).includes("163,840"),
+      true,
+    );
   });
 });

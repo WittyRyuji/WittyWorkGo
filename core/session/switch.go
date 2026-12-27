@@ -220,16 +220,18 @@ func (s *Session) CompactNow(ctx context.Context, opts CompactOptions, emitter c
 }
 
 // SwitchOutcome reports the resolved target model, sanitized active history, resolved prompt state, and whether switching/compaction ran.
-// SwitchOutcome 汇报发送前解析出的目标模型、清洗后的活跃历史、最终提示词与更新块状态以及是否实际执行了切换或压缩。
+// SwitchOutcome 汇报发送前解析出的目标模型、清洗后的活跃历史、最终提示词、执行期用户内容块与新增附件增量以及是否实际执行了切换或压缩。
 type SwitchOutcome struct {
-	Target                  SwitchTarget
-	Switched                bool
-	FromModel               string
-	Compacted               bool
-	SanitizedMessages       []provider.Message
-	ResolvedInstructions    string
-	ResolvedDeveloperUpdate string
-	ResolvedPromptState     *capsule.PromptState
+	Target                   SwitchTarget
+	Switched                 bool
+	FromModel                string
+	Compacted                bool
+	SanitizedMessages        []provider.Message
+	ResolvedInstructions     string
+	ResolvedDeveloperUpdate  string
+	ResolvedUserParts        []provider.Part
+	ResolvedAddedAttachments map[string]capsule.SeenAttachment
+	ResolvedPromptState      *capsule.PromptState
 }
 
 //endregion -----------------------------------------------------------------
@@ -245,6 +247,27 @@ func (s *Session) SelectModel(target SwitchTarget) {
 	cp := target
 	s.pendingModel = &cp
 	s.mu.Unlock()
+}
+
+// EffectiveTarget returns the resolved SwitchTarget (pending model if queued, else active model, enriched with context window)
+// matching the exact precedence used by prepareModelBeforeSend so pre-send oversize checks stay 1:1 aligned.
+// EffectiveTarget 返回与发送前准备完全一致的目标模型与窗口信息（待切模型优先于活动模型），供桌面预检统一使用。
+func (s *Session) EffectiveTarget() SwitchTarget {
+	s.mu.Lock()
+	target := s.activeModel
+	if s.pendingModel != nil && strings.TrimSpace(s.pendingModel.ModelID) != "" {
+		target = *s.pendingModel
+	}
+	s.mu.Unlock()
+	if target.ContextWindow <= 0 && s.cap != nil {
+		if hdr, err := s.cap.Header(); err == nil && hdr.ContextWindow > 0 {
+			target.ContextWindow = hdr.ContextWindow
+		}
+	}
+	if strings.TrimSpace(target.ModelID) != "" {
+		target = enrichSwitchTarget(target)
+	}
+	return target
 }
 
 // SetHeaderModel persists the user-selected session mode/model (such as "Fusion" or a concrete model ID) and effort to session.json and session/index.db without triggering compaction.
@@ -310,8 +333,9 @@ func estimateToolsTokens(tools []provider.ToolDecl) int {
 }
 
 // prepareModelBeforeSend resolves pending model switches lazily on Send:
-// reads neutral current_context.jsonl, sanitizes for B, resolves session prompt instructions/updates, sends directly if it fits B, or compacts using B at normal quality and reassembles prompt.
-// prepareModelBeforeSend 在发送前懒执行 A->B 切换：读中性快照并清洗、按目标模型窗口解析开场块与更新块；装得下 B 直发，超限则用 B 正常质量压缩并在压缩后重组开场块。
+// reads neutral current_context.jsonl, sanitizes for B, resolves session prompt instructions/updates/attachments against live history,
+// sends directly if it fits B (or SkipCompaction is set), or compacts using B at normal quality and reassembles prompt.
+// prepareModelBeforeSend 在发送前懒执行 A->B 切换：读中性快照并清洗、基于最新可见历史解析开场块/更新块/附件；装得下或强制跳过压缩则直发，否则用 B 正常压缩并重组。
 func (s *Session) prepareModelBeforeSend(
 	ctx context.Context,
 	customSum capsule.Summarizer,
@@ -325,7 +349,11 @@ func (s *Session) prepareModelBeforeSend(
 	workingDir string,
 	incomingUserParts []provider.Part,
 	autoCompactDisabled bool,
+	skipCompaction bool,
 	autoCompactPercent int,
+	isRetry bool,
+	stripAttachments bool,
+	pendingAttachments map[string]capsule.SeenAttachment,
 ) (SwitchOutcome, error) {
 	s.mu.Lock()
 	active := s.activeModel
@@ -345,6 +373,11 @@ func (s *Session) prepareModelBeforeSend(
 	if target.ModelID == "" {
 		return SwitchOutcome{}, nil
 	}
+	if target.ContextWindow <= 0 {
+		if curHdr, hErr := s.cap.Header(); hErr == nil && curHdr.ContextWindow > 0 && strings.EqualFold(strings.TrimSpace(curHdr.ModelID), strings.TrimSpace(target.ModelID)) {
+			target.ContextWindow = curHdr.ContextWindow
+		}
+	}
 	target = enrichSwitchTarget(target)
 
 	isACP := false
@@ -353,35 +386,55 @@ func (s *Session) prepareModelBeforeSend(
 		_, isACP = s.mgr.cfg.Switcher.AgentBackend(prefix)
 	}
 
-	var nextPromptState *capsule.PromptState
-	if resolvePrompt != nil {
-		resolved := resolvePrompt(PromptResolveContext{
-			TargetModelID:  target.ModelID,
-			ContextWindow:  target.ContextWindow,
-			IsACP:          isACP,
-			Switched:       switching,
-			Compacted:      false,
-			CompactionUpTo: compactionUpTo,
-			PriorPrompt:    capsule.ClonePromptState(priorPrompt),
-		})
-		instructions = resolved.Instructions
-		developerUpdate = resolved.DeveloperUpdate
-		nextPromptState = resolved.NextState
-	}
-
 	rawMsgs, err := s.cap.Messages()
 	if err != nil {
 		return SwitchOutcome{}, err
 	}
 	sanitized := provider.SanitizeHistory(rawMsgs, target.Origin, target.Caps)
 
+	var nextPromptState *capsule.PromptState
+	var resolvedUserParts []provider.Part
+	var resolvedAddedAttachments map[string]capsule.SeenAttachment
+	if resolvePrompt != nil {
+		resolved := resolvePrompt(PromptResolveContext{
+			TargetModelID:      target.ModelID,
+			ContextWindow:      target.ContextWindow,
+			IsACP:              isACP,
+			Switched:           switching,
+			Compacted:          false,
+			CompactionUpTo:     compactionUpTo,
+			CurrentContextLen:  len(sanitized),
+			ActiveMessages:     sanitized,
+			HasTools:           len(tools) > 0,
+			IsRetry:            isRetry,
+			StripAttachments:   stripAttachments,
+			PendingAttachments: cloneSeenAttachments(pendingAttachments),
+			PriorPrompt:        capsule.ClonePromptState(priorPrompt),
+		})
+		if resolved.Err != nil {
+			return SwitchOutcome{}, resolved.Err
+		}
+		instructions = resolved.Instructions
+		developerUpdate = resolved.DeveloperUpdate
+		nextPromptState = resolved.NextState
+		if len(resolved.UserParts) > 0 {
+			resolvedUserParts = cloneParts(resolved.UserParts)
+			incomingUserParts = resolvedUserParts
+		}
+		resolvedAddedAttachments = cloneSeenAttachments(resolved.AddedAttachments)
+	}
+
 	compactPct := usableWindowNumerator
 	if autoCompactPercent >= 50 && autoCompactPercent <= 95 {
 		compactPct = autoCompactPercent
 	}
 	usableBudget := (target.ContextWindow * compactPct) / usableWindowDenominator
-	estimatePromptBudget := func(hist []provider.Message, inst, devUpd string) int {
-		est := capsule.EstimateMessagesTokens(hist) + estimateToolsTokens(tools)
+	estimatePromptBudget := func(hist []provider.Message, inst, devUpd string, nextSt *capsule.PromptState) int {
+		effHist := hist
+		if !isACP && nextSt != nil && nextSt.OpeningAbsorbedContextLen > 0 {
+			effHist = filterAbsorbedPromptUpdates(hist, nextSt.OpeningAbsorbedContextLen)
+		}
+		est := capsule.EstimateMessagesTokens(effHist) + estimateToolsTokens(tools)
 		if len(incomingUserParts) > 0 {
 			est += capsule.EstimateMessagesTokens([]provider.Message{{Role: provider.RoleUser, Parts: incomingUserParts}})
 		}
@@ -399,7 +452,7 @@ func (s *Session) prepareModelBeforeSend(
 		}
 		return est
 	}
-	estimated := estimatePromptBudget(sanitized, instructions, developerUpdate)
+	estimated := estimatePromptBudget(sanitized, instructions, developerUpdate, nextPromptState)
 	compacted := false
 
 	if switching {
@@ -415,7 +468,7 @@ func (s *Session) prepareModelBeforeSend(
 		s.mgr.cfg.Switcher != nil &&
 		s.mgr.cfg.Switcher.HasRemoteSession(string(s.sid), target.ModelID, workingDir, len(sanitized))
 
-	if !canResumeRemote && usableBudget > 0 && estimated > usableBudget && len(sanitized) > 1 {
+	if !canResumeRemote && !skipCompaction && usableBudget > 0 && estimated > usableBudget && len(sanitized) > 1 {
 		// Step 1a: Fold completed ACP tool loops and >4K-token tool outputs in milliseconds (heals legacy bloated sessions with zero LLM calls).
 		foldedAny := false
 		if foldRes, fErr := s.cap.FoldCompletedToolOutputs(); fErr == nil && foldRes.MaskedCount > 0 {
@@ -439,12 +492,12 @@ func (s *Session) prepareModelBeforeSend(
 		if foldedAny {
 			if refreshed, rErr := s.cap.Messages(); rErr == nil {
 				sanitized = provider.SanitizeHistory(refreshed, target.Origin, target.Caps)
-				estimated = estimatePromptBudget(sanitized, instructions, developerUpdate)
+				estimated = estimatePromptBudget(sanitized, instructions, developerUpdate, nextPromptState)
 			}
 		}
 	}
 
-	if !canResumeRemote && (!autoCompactDisabled || switching) && usableBudget > 0 && estimated > usableBudget && len(sanitized) > 1 {
+	if !canResumeRemote && !skipCompaction && (!autoCompactDisabled || switching) && usableBudget > 0 && estimated > usableBudget && len(sanitized) > 1 {
 		s.setState(StateCompacting)
 		_ = bridge.EmitEvent(core.KindSessionState, StatePayload{State: StateCompacting})
 
@@ -496,17 +549,31 @@ func (s *Session) prepareModelBeforeSend(
 					newUpTo = freshHdr.CompactionUpTo
 				}
 				resolvedAfter := resolvePrompt(PromptResolveContext{
-					TargetModelID:  target.ModelID,
-					ContextWindow:  target.ContextWindow,
-					IsACP:          isACP,
-					Switched:       switching,
-					Compacted:      true,
-					CompactionUpTo: newUpTo,
-					PriorPrompt:    capsule.ClonePromptState(priorPrompt),
+					TargetModelID:      target.ModelID,
+					ContextWindow:      target.ContextWindow,
+					IsACP:              isACP,
+					Switched:           switching,
+					Compacted:          true,
+					CompactionUpTo:     newUpTo,
+					CurrentContextLen:  len(sanitized),
+					ActiveMessages:     sanitized,
+					HasTools:           len(tools) > 0,
+					IsRetry:            isRetry,
+					StripAttachments:   stripAttachments,
+					PendingAttachments: cloneSeenAttachments(pendingAttachments),
+					PriorPrompt:        capsule.ClonePromptState(priorPrompt),
 				})
+				if resolvedAfter.Err != nil {
+					return SwitchOutcome{}, resolvedAfter.Err
+				}
 				instructions = resolvedAfter.Instructions
 				developerUpdate = resolvedAfter.DeveloperUpdate
 				nextPromptState = resolvedAfter.NextState
+				if len(resolvedAfter.UserParts) > 0 {
+					resolvedUserParts = cloneParts(resolvedAfter.UserParts)
+					incomingUserParts = resolvedUserParts
+				}
+				resolvedAddedAttachments = cloneSeenAttachments(resolvedAfter.AddedAttachments)
 			}
 		}
 	}
@@ -541,18 +608,23 @@ func (s *Session) prepareModelBeforeSend(
 		_ = s.cap.UpdateHeader(func(h *capsule.SessionHeader) {
 			h.ModelID = headerModel
 			h.Effort = target.Effort
+			if target.ContextWindow > 0 {
+				h.ContextWindow = target.ContextWindow
+			}
 		})
 	}
 
 	return SwitchOutcome{
-		Target:                  target,
-		Switched:                switching,
-		FromModel:               fromModel,
-		Compacted:               compacted,
-		SanitizedMessages:       sanitized,
-		ResolvedInstructions:    instructions,
-		ResolvedDeveloperUpdate: developerUpdate,
-		ResolvedPromptState:     nextPromptState,
+		Target:                   target,
+		Switched:                 switching,
+		FromModel:                fromModel,
+		Compacted:                compacted,
+		SanitizedMessages:        sanitized,
+		ResolvedInstructions:     instructions,
+		ResolvedDeveloperUpdate:  developerUpdate,
+		ResolvedUserParts:        resolvedUserParts,
+		ResolvedAddedAttachments: resolvedAddedAttachments,
+		ResolvedPromptState:      nextPromptState,
 	}, nil
 }
 

@@ -427,7 +427,7 @@ func normalizeDesktopPrefs(p DesktopPrefsDTO) DesktopPrefsDTO {
 		p.Connections = cleanConns
 	}
 
-	p.PersonaMd = clampUTF8Bytes(p.PersonaMd, 8192)
+	p.PersonaMd = clampUTF8Bytes(p.PersonaMd, 4096)
 	p.GlobalAgentsMd = clampUTF8Bytes(p.GlobalAgentsMd, 32768)
 	if len(p.ProjectAgentsMd) > 0 {
 		clampedProj := make(map[string]string, len(p.ProjectAgentsMd))

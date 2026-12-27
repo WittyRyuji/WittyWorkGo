@@ -134,6 +134,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (*Session, err
 		h.MetaID = strings.TrimSpace(opts.MetaID)
 		h.ModelID = strings.TrimSpace(opts.ModelID)
 		h.Effort = opts.Effort
+		h.ContextWindow = opts.ContextWindow
 		h.PermissionMode = strings.TrimSpace(opts.PermissionMode)
 		h.CreatedAt = now
 		h.UpdatedAt = now
@@ -339,8 +340,9 @@ func (m *Manager) openFromDisk(ctx context.Context, sid core.SessionID) (*Sessio
 		seq:   core.NewDataSequence(),
 		state: StateIdle,
 		activeModel: SwitchTarget{
-			ModelID: hdr.ModelID,
-			Effort:  hdr.Effort,
+			ModelID:       hdr.ModelID,
+			Effort:        hdr.Effort,
+			ContextWindow: hdr.ContextWindow,
 		},
 		ledger:            ledger,
 		hotCache:          recoveredHot,

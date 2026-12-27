@@ -32,8 +32,11 @@ import type {
 export interface OversizeTurnPrompt {
   sid: string;
   isSteer: boolean;
+  oversizeReason?: "tokens" | "bytes";
   estimatedTokens: number;
   limitTokens: number;
+  estimatedBytes?: number;
+  limitBytes?: number;
   largestAttachment?: string;
   largestTokens?: number;
   onEdit: () => void;
@@ -64,6 +67,7 @@ export interface UseTurnExecutionParams {
   setSessionRightActiveTab: Dispatch<SetStateAction<Record<string, string>>>;
   rememberLastSession: (sid: string) => void;
   onReturnSteersToDraft?: (sid: string, returned: ChatMessage[]) => void;
+  onPromptNotices?: (notices: string[]) => void;
 }
 
 export function useTurnExecution({
@@ -88,6 +92,7 @@ export function useTurnExecution({
   setSessionRightActiveTab,
   rememberLastSession,
   onReturnSteersToDraft,
+  onPromptNotices,
 }: UseTurnExecutionParams) {
   // P1-2: Serialize auto-drain of queued follow-up turns per session and cancel pending dispatch timers on Stop/unmount.
   const drainingQueueSidRef = useRef<Set<string>>(new Set());
@@ -667,6 +672,9 @@ export function useTurnExecution({
             revokeAttachmentBlobs();
             return;
           }
+          if (ack?.promptNotices && ack.promptNotices.length > 0) {
+            onPromptNotices?.(ack.promptNotices);
+          }
           if (ack?.needsOversizeConfirm) {
             setSessions((prev) =>
               prev.map((s) =>
@@ -678,8 +686,11 @@ export function useTurnExecution({
             setOversizePrompt({
               sid,
               isSteer: true,
+              oversizeReason: ack.oversizeReason,
               estimatedTokens: ack.estimatedTokens ?? 0,
               limitTokens: ack.limitTokens ?? 0,
+              estimatedBytes: ack.estimatedBytes,
+              limitBytes: ack.limitBytes,
               largestAttachment: ack.largestAttachment,
               largestTokens: ack.largestTokens,
               onEdit: () => {
@@ -1129,6 +1140,9 @@ export function useTurnExecution({
             compactAt: prefsRef.current.compactAt,
           };
           const ack = await desktopApi.session.send(sendPayload);
+          if (ack?.promptNotices && ack.promptNotices.length > 0) {
+            onPromptNotices?.(ack.promptNotices);
+          }
           if (ack?.needsOversizeConfirm) {
             setSessions((prev) =>
               prev.map((s) =>
@@ -1144,8 +1158,11 @@ export function useTurnExecution({
             setOversizePrompt({
               sid,
               isSteer: false,
+              oversizeReason: ack.oversizeReason,
               estimatedTokens: ack.estimatedTokens ?? 0,
               limitTokens: ack.limitTokens ?? 0,
+              estimatedBytes: ack.estimatedBytes,
+              limitBytes: ack.limitBytes,
               largestAttachment: ack.largestAttachment,
               largestTokens: ack.largestTokens,
               onEdit: () => {
@@ -1169,6 +1186,9 @@ export function useTurnExecution({
                 void desktopApi.session
                   .send({ ...sendPayload, forceSend: true })
                   .then((forcedAck) => {
+                    if (forcedAck?.promptNotices && forcedAck.promptNotices.length > 0) {
+                      onPromptNotices?.(forcedAck.promptNotices);
+                    }
                     if (!forcedAck?.accepted) {
                       throw new Error("Backend did not confirm delivery of this turn.");
                     }

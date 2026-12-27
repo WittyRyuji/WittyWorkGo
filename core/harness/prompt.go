@@ -15,6 +15,7 @@
 package harness
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -27,6 +28,7 @@ import (
 
 	"wittycode/core"
 	"wittycode/core/capsule"
+	"wittycode/core/provider"
 	"wittycode/core/tool"
 )
 
@@ -66,32 +68,58 @@ func sha256Hex(raw []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// EscapeClosingTag neutralizes any case-insensitive occurrence of </tagName inside body so untrusted text cannot close its enclosing XML segment.
-// EscapeClosingTag 将正文内不区分大小写的 </tagName 转义为 &lt;/tagName，防止不可信内容提前闭合外层分段标签。
+// asciiEqualFold compares two ASCII strings case-insensitively without UTF-8 byte-length expansion (e.g. avoiding Turkish 'İ' drift).
+// asciiEqualFold 逐字节不区分大小写比对纯 ASCII 字符串，避免 Unicode 大小写映射改变字节偏移。
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca |= 0x20
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb |= 0x20
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+// EscapeClosingTag neutralizes any case-insensitive occurrence of </tagName inside body directly on raw UTF-8 bytes
+// so untrusted text (including multi-byte Unicode like 'İ') cannot close its enclosing XML segment or corrupt offsets.
+// EscapeClosingTag 直接在原始字节上按纯 ASCII 不区分大小写定位并转义 </tagName 为 &lt;/tagName，杜绝 Unicode 字节偏移错位。
 func EscapeClosingTag(body, tagName string) string {
 	if body == "" || tagName == "" {
 		return body
 	}
-	needle := "</" + strings.ToLower(tagName)
-	lower := strings.ToLower(body)
-	if !strings.Contains(lower, needle) {
+	n := 2 + len(tagName)
+	if len(body) < n {
 		return body
 	}
 	var b strings.Builder
-	b.Grow(len(body) + 16)
-	pos := 0
-	for {
-		idx := strings.Index(lower[pos:], needle)
-		if idx < 0 {
-			b.WriteString(body[pos:])
-			break
+	last := 0
+	for i := 0; i <= len(body)-n; {
+		if body[i] == '<' && body[i+1] == '/' && asciiEqualFold(body[i+2:i+n], tagName) {
+			if b.Cap() == 0 {
+				b.Grow(len(body) + 16)
+			}
+			b.WriteString(body[last:i])
+			b.WriteString("&lt;/")
+			b.WriteString(body[i+2 : i+n])
+			i += n
+			last = i
+			continue
 		}
-		abs := pos + idx
-		b.WriteString(body[pos:abs])
-		b.WriteString("&lt;/")
-		b.WriteString(body[abs+2 : abs+len(needle)])
-		pos = abs + len(needle)
+		i++
 	}
+	if last == 0 {
+		return body
+	}
+	b.WriteString(body[last:])
 	return b.String()
 }
 
@@ -109,14 +137,20 @@ func escapeXMLAttr(val string) string {
 	return strings.TrimSpace(r.Replace(val))
 }
 
-// wrapTag wraps body inside <tagName attrs>...</tagName> with inner closing tags safely escaped.
-// wrapTag 将正文包裹在成对 XML 标签内并自动转义正文中的同名闭合标签。
+// wrapTag wraps trimmed rule/prose body inside <tagName attrs>...</tagName> with inner closing tags safely escaped.
+// wrapTag 将去首尾空白后的规则或说明正文包裹在成对 XML 标签内并自动转义同名闭合标签。
 func wrapTag(tagName, attrs, body string) string {
 	clean := strings.TrimSpace(body)
 	if clean == "" {
 		return ""
 	}
-	escaped := EscapeClosingTag(clean, tagName)
+	return wrapVerbatimTag(tagName, attrs, clean)
+}
+
+// wrapVerbatimTag wraps body inside <tagName attrs>...</tagName> preserving leading indentation and trailing newlines verbatim.
+// wrapVerbatimTag 原样保留正文首行缩进与末尾换行，仅转义同名闭合标签后包裹在成对 XML 标签内（专用于代码与文本附件）。
+func wrapVerbatimTag(tagName, attrs, body string) string {
+	escaped := EscapeClosingTag(body, tagName)
 	if strings.TrimSpace(attrs) != "" {
 		return fmt.Sprintf("<%s %s>\n%s\n</%s>", tagName, strings.TrimSpace(attrs), escaped, tagName)
 	}
@@ -517,26 +551,26 @@ func BuildOpeningBlock(in PromptInput) AssembledPrompt {
 		recordSegment("environment", wrapTag("environment", "", envBody))
 	}
 
-	// Segment 3: <persona source="settings"> (Independent 1k budget, does not consume the 8k rule pool).
+	// Segment 3: <persona source="settings"> (Independent 1k token budget, does not consume the 8k rule pool).
 	if personaRaw := strings.TrimSpace(in.Persona); personaRaw != "" {
-		fittedPersona := FitMarkdown(personaRaw, budget.PersonaTokens, in.HasTools)
-		if fittedPersona != personaRaw {
+		personaSeg, personaShrunk := fitWrappedTag("persona", `source="settings"`, personaRaw, budget.PersonaTokens, in.HasTools)
+		if personaShrunk {
 			notices = append(notices, fmt.Sprintf("Persona shrunk to fit %d-token cap.", budget.PersonaTokens))
 		}
-		recordSegment("persona", wrapTag("persona", `source="settings"`, fittedPersona))
+		recordSegment("persona", personaSeg)
 	}
 
-	// Segments 4, 5, 6: Rules sharing budget.RulesTokens (8k on >=128k, 4k on 64k, 2k on 32k).
-	repoRendered, projRendered, globRendered, ruleNotices := buildRuleSegments(in, budget)
+	// Segments 4, 5, 6: Rules sharing exact post-render budget.RulesTokens (8192 on >=128k, 4096 on 64k, 2048 on 32k).
+	repoSeg, projSeg, globSeg, ruleNotices := buildRuleSegments(in, budget)
 	notices = append(notices, ruleNotices...)
-	if !in.IsACP && repoRendered != "" {
-		recordSegment("repository_rules", wrapTag("repository_rules", "", repoRendered))
+	if !in.IsACP && repoSeg != "" {
+		recordSegment("repository_rules", repoSeg)
 	}
-	if projRendered != "" {
-		recordSegment("project_rules", wrapTag("project_rules", `source="settings"`, projRendered))
+	if projSeg != "" {
+		recordSegment("project_rules", projSeg)
 	}
-	if globRendered != "" {
-		recordSegment("global_rules", wrapTag("global_rules", `source="settings"`, globRendered))
+	if globSeg != "" {
+		recordSegment("global_rules", globSeg)
 	}
 
 	// Segment 7: <catalog> (Native only).
@@ -649,14 +683,109 @@ func renderCatalogBody(hasTools bool, entries []CatalogEntry, maxTokens int) str
 	return FitMarkdown(joined, maxTokens, hasTools)
 }
 
-// buildRuleSegments allocates budget.RulesTokens across repository, project, and global rules per Section 4.2.
-// buildRuleSegments 按第 4.2 节保底互借与优先让位规则分配规则池预算（仓库 4k 保底 + 用户 4k 保底，全局至少留 R/8）。
+// fitWrappedTag shrinks rawBody before wrapping in <tagName attrs>...</tagName> so the final rendered string
+// (including tags, attributes, escaping expansion, and omission notices) strictly satisfies EstimateTokens <= maxTotalTokens.
+// fitWrappedTag 先缩减正文再完整包装并复核最终 Token，确保计入标签、转义与省略说明后严格不超过 maxTotalTokens 且绝不截断闭合标签。
+func fitWrappedTag(tagName, attrs, rawBody string, maxTotalTokens int, hasTools bool) (string, bool) {
+	clean := strings.TrimSpace(strings.ReplaceAll(rawBody, "\r\n", "\n"))
+	if clean == "" || maxTotalTokens <= 0 {
+		return "", false
+	}
+	full := wrapTag(tagName, attrs, clean)
+	if estimateTextTokens(full) <= maxTotalTokens {
+		return full, false
+	}
+
+	emptyWrapperTok := estimateTextTokens(wrapVerbatimTag(tagName, attrs, ""))
+	if emptyWrapperTok >= maxTotalTokens {
+		return "", true
+	}
+
+	// Binary search the largest FitMarkdown body budget whose final wrapped+escaped output stays <= maxTotalTokens.
+	lo, hi := 1, max(maxTotalTokens-emptyWrapperTok, 1)
+	best := ""
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		fitted := FitMarkdown(clean, mid, hasTools)
+		if strings.TrimSpace(fitted) == "" {
+			lo = mid + 1
+			continue
+		}
+		cand := wrapTag(tagName, attrs, fitted)
+		if estimateTextTokens(cand) <= maxTotalTokens {
+			best = cand
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if best == "" {
+		// Extreme tiny budget fallback: trim raw prefix safely and wrap intact.
+		rem := max(maxTotalTokens-emptyWrapperTok, 1)
+		cand := wrapTag(tagName, attrs, trimRunesToTokens(clean, rem))
+		for rem > 1 && estimateTextTokens(cand) > maxTotalTokens {
+			rem = (rem * 3) / 4
+			cand = wrapTag(tagName, attrs, trimRunesToTokens(clean, rem))
+		}
+		if estimateTextTokens(cand) <= maxTotalTokens {
+			best = cand
+		}
+	}
+	return best, true
+}
+
+// fitRepoFileBlock renders one repository AGENTS.md <file path="..."> block strictly within maxTokens (accounting for both </file> and </repository_rules> escaping).
+// fitRepoFileBlock 渲染单个仓库 AGENTS.md 的 <file> 块，计入双重闭合标签转义后严格满足 maxTokens 上限。
+func fitRepoFileBlock(labelPath, rawBody string, maxTokens int, hasTools bool) (string, bool) {
+	clean := strings.TrimSpace(strings.ReplaceAll(rawBody, "\r\n", "\n"))
+	if clean == "" || maxTokens <= 0 {
+		return "", false
+	}
+	attrs := fmt.Sprintf(`path="%s"`, escapeXMLAttr(labelPath))
+	renderChecked := func(body string) string {
+		return wrapTag("file", attrs, body)
+	}
+	measureEffective := func(block string) int {
+		return estimateTextTokens(EscapeClosingTag(block, "repository_rules"))
+	}
+	full := renderChecked(clean)
+	if measureEffective(full) <= maxTokens {
+		return full, false
+	}
+
+	wrapperTok := measureEffective(wrapVerbatimTag("file", attrs, ""))
+	if wrapperTok >= maxTokens {
+		return "", true
+	}
+	lo, hi := 1, max(maxTokens-wrapperTok, 1)
+	best := ""
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		fitted := FitMarkdown(clean, mid, hasTools)
+		if strings.TrimSpace(fitted) == "" {
+			lo = mid + 1
+			continue
+		}
+		cand := renderChecked(fitted)
+		if measureEffective(cand) <= maxTokens {
+			best = cand
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best, true
+}
+
+// buildRuleSegments allocates budget.RulesTokens strictly across final wrapped repository, project, and global rule segments.
+// Preserves all short parent/child repository files verbatim whenever total rendered rules fit, and enforces exact post-render ceilings on competition.
+// buildRuleSegments 按最终渲染后精确 Token 分配仓库/项目/全局规则池：全部放得下时原样保留全部父子文件，仅发生竞争时按保底与就近优先严格缩减。
 func buildRuleSegments(in PromptInput, budget PromptBudget) (string, string, string, []string) {
 	totalBudget := budget.RulesTokens
 	if totalBudget <= 0 {
 		return "", "", "", nil
 	}
-	globalFloor := max(totalBudget/8, 128)
+	globalFloor := totalBudget / 8
 	projRaw := strings.TrimSpace(strings.ReplaceAll(in.ProjectRules, "\r\n", "\n"))
 	globRaw := strings.TrimSpace(strings.ReplaceAll(in.GlobalRules, "\r\n", "\n"))
 
@@ -666,33 +795,76 @@ func buildRuleSegments(in PromptInput, budget PromptBudget) (string, string, str
 	}
 
 	var notices []string
-	repoRawTok := 0
-	for _, rf := range repoFiles {
-		if rf.SkippedReason != "" {
-			repoRawTok += estimateTextTokens(rf.SkippedReason) + 12
-		} else if strings.TrimSpace(rf.Content) != "" {
-			repoRawTok += estimateTextTokens(rf.Content) + 20
-		}
+	type repoCandidate struct {
+		labelPath     string
+		content       string
+		skippedNotice string
+		fullBlock     string
+		fullTokens    int
 	}
-	projTok := estimateTextTokens(projRaw)
-	globTok := estimateTextTokens(globRaw)
-	userRawTok := projTok + globTok
+	var repoCands []repoCandidate
+	var fullRepoBlocks []string
+	for _, rf := range repoFiles {
+		labelPath := rf.RelPath
+		if labelPath == "" {
+			labelPath = rf.Path
+		}
+		if rf.SkippedReason != "" {
+			n := fmt.Sprintf("[AGENTS.md at %s skipped: %s]", labelPath, rf.SkippedReason)
+			notices = append(notices, n)
+			repoCands = append(repoCands, repoCandidate{
+				labelPath:     labelPath,
+				skippedNotice: n,
+				fullBlock:     n,
+				fullTokens:    estimateTextTokens(n),
+			})
+			fullRepoBlocks = append(fullRepoBlocks, n)
+			continue
+		}
+		content := strings.TrimSpace(strings.ReplaceAll(rf.Content, "\r\n", "\n"))
+		if content == "" {
+			continue
+		}
+		blk := wrapTag("file", fmt.Sprintf(`path="%s"`, escapeXMLAttr(labelPath)), content)
+		repoCands = append(repoCands, repoCandidate{
+			labelPath:  labelPath,
+			content:    content,
+			fullBlock:  blk,
+			fullTokens: estimateTextTokens(EscapeClosingTag(blk, "repository_rules")),
+		})
+		fullRepoBlocks = append(fullRepoBlocks, blk)
+	}
 
+	fullRepoSeg := ""
+	if len(fullRepoBlocks) > 0 {
+		fullRepoSeg = wrapTag("repository_rules", "", strings.Join(fullRepoBlocks, "\n\n"))
+	}
+	fullProjSeg := wrapTag("project_rules", `source="settings"`, projRaw)
+	fullGlobSeg := wrapTag("global_rules", `source="settings"`, globRaw)
+
+	repoFullTok := estimateTextTokens(fullRepoSeg)
+	projFullTok := estimateTextTokens(fullProjSeg)
+	globFullTok := estimateTextTokens(fullGlobSeg)
+	userFullTok := projFullTok + globFullTok
+
+	// Fast path (A1): when all final wrapped rule segments fit within totalBudget, emit everything verbatim in root -> project order.
+	if repoFullTok+userFullTok <= totalBudget {
+		return fullRepoSeg, fullProjSeg, fullGlobSeg, notices
+	}
+
+	// Competition path: allocate floors (half/half) with unused borrowing.
 	var repoBudget, userBudget int
-	if in.IsACP || len(repoFiles) == 0 {
+	if in.IsACP || len(repoCands) == 0 {
 		repoBudget = 0
 		userBudget = totalBudget
-	} else if repoRawTok+userRawTok <= totalBudget {
-		repoBudget = repoRawTok
-		userBudget = userRawTok
 	} else {
 		half := totalBudget / 2
 		switch {
-		case repoRawTok <= half:
-			repoBudget = repoRawTok
+		case repoFullTok <= half:
+			repoBudget = repoFullTok
 			userBudget = totalBudget - repoBudget
-		case userRawTok <= half:
-			userBudget = userRawTok
+		case userFullTok <= half:
+			userBudget = userFullTok
 			repoBudget = totalBudget - userBudget
 		default:
 			repoBudget = half
@@ -700,89 +872,139 @@ func buildRuleSegments(in PromptInput, budget PromptBudget) (string, string, str
 		}
 	}
 
-	// Allocate userBudget: reserve min(globTok, globalFloor) for global rules, give project priority over remaining,
-	// then let global absorb any unused project headroom.
-	var projOut, globOut string
-	if userBudget > 0 && userRawTok > 0 {
-		globReserved := min(globTok, globalFloor)
-		projBudget := min(projTok, max(userBudget-globReserved, 0))
-		globBudget := max(userBudget-projBudget, 0)
-		if projRaw != "" && projBudget > 0 {
-			projOut = FitMarkdown(projRaw, projBudget, in.HasTools)
-			if projOut != projRaw {
-				notices = append(notices, fmt.Sprintf("Project rules shrunk to fit %d-token rule budget.", projBudget))
+	// Allocate userBudget: reserve min(globFullTok, globalFloor) for global rules, give project priority over remaining,
+	// then let global absorb any unused project headroom (exact post-render token enforcement).
+	var projSeg, globSeg string
+	if userBudget > 0 && userFullTok > 0 {
+		globReserved := min(globFullTok, globalFloor)
+		projMax := max(userBudget-globReserved, 0)
+		if projRaw != "" && projMax > 0 {
+			var shrunk bool
+			projSeg, shrunk = fitWrappedTag("project_rules", `source="settings"`, projRaw, projMax, in.HasTools)
+			if shrunk {
+				notices = append(notices, fmt.Sprintf("Project rules shrunk to fit %d-token rule budget.", projMax))
 			}
 		}
-		if globRaw != "" && globBudget > 0 {
-			globOut = FitMarkdown(globRaw, globBudget, in.HasTools)
-			if globOut != globRaw {
-				notices = append(notices, fmt.Sprintf("Global rules shrunk to fit %d-token rule budget.", globBudget))
+		globMax := max(userBudget-estimateTextTokens(projSeg), 0)
+		if globRaw != "" && globMax > 0 {
+			var shrunk bool
+			globSeg, shrunk = fitWrappedTag("global_rules", `source="settings"`, globRaw, globMax, in.HasTools)
+			if shrunk {
+				notices = append(notices, fmt.Sprintf("Global rules shrunk to fit %d-token rule budget.", globMax))
 			}
 		}
 	}
 
-	// Allocate repoBudget: closest to project directory gets priority first (iterating backward),
-	// parent files receiving < min(512, totalBudget/4) fall back to path-only notices; render root -> project order.
-	var repoOut string
-	if len(repoFiles) > 0 && repoBudget > 0 {
-		parentMin := min(512, max(totalBudget/4, 128))
-		renderedFiles := make([]string, len(repoFiles))
-		rem := repoBudget
-		for i := len(repoFiles) - 1; i >= 0; i-- {
-			rf := repoFiles[i]
-			labelPath := rf.RelPath
-			if labelPath == "" {
-				labelPath = rf.Path
+	// Allocate repoBudget: if all repo files fit within repoBudget, emit verbatim;
+	// otherwise allocate backward from closest (projectDir) to root, only omitting parent files that actually need truncation below parentMin.
+	var repoSeg string
+	if len(repoCands) > 0 && repoBudget > 0 {
+		if repoFullTok <= repoBudget {
+			repoSeg = fullRepoSeg
+		} else {
+			outerOverhead := estimateTextTokens(wrapVerbatimTag("repository_rules", "", "")) + 2
+			innerBudget := max(repoBudget-outerOverhead, 0)
+			parentMin := min(512, max(totalBudget/4, 128))
+
+			buildRepoBlocks := func(avail int) ([]string, []string) {
+				rendered := make([]string, len(repoCands))
+				var localNotices []string
+				rem := avail
+				for i := len(repoCands) - 1; i >= 0; i-- {
+					rc := repoCands[i]
+					joinOverhead := 0
+					if i < len(repoCands)-1 {
+						joinOverhead = 2
+					}
+					if rc.skippedNotice != "" {
+						if rc.fullTokens+joinOverhead <= rem {
+							rendered[i] = rc.skippedNotice
+							rem -= rc.fullTokens + joinOverhead
+						}
+						continue
+					}
+					// If this entire file fits inside remaining budget, keep it verbatim regardless of parentMin (A1).
+					if rc.fullTokens+joinOverhead <= rem {
+						rendered[i] = rc.fullBlock
+						rem -= rc.fullTokens + joinOverhead
+						continue
+					}
+					isClosest := i == len(repoCands)-1
+					usable := rem - joinOverhead
+					if !isClosest && usable < parentMin {
+						omit := fmt.Sprintf("[Parent AGENTS.md at %s omitted due to rule budget]", rc.labelPath)
+						if omitTok := estimateTextTokens(omit); omitTok+joinOverhead <= rem {
+							rendered[i] = omit
+							rem -= omitTok + joinOverhead
+						}
+						localNotices = append(localNotices, omit)
+						continue
+					}
+					if usable <= 24 {
+						omit := fmt.Sprintf("[AGENTS.md at %s omitted due to rule budget]", rc.labelPath)
+						if omitTok := estimateTextTokens(omit); omitTok+joinOverhead <= rem {
+							rendered[i] = omit
+							rem -= omitTok + joinOverhead
+						}
+						localNotices = append(localNotices, omit)
+						continue
+					}
+					blk, shrunk := fitRepoFileBlock(rc.labelPath, rc.content, usable, in.HasTools)
+					if blk != "" {
+						rendered[i] = blk
+						rem = max(rem-estimateTextTokens(EscapeClosingTag(blk, "repository_rules"))-joinOverhead, 0)
+						if shrunk {
+							localNotices = append(localNotices, fmt.Sprintf("Repository AGENTS.md (%s) shrunk to fit rule budget.", rc.labelPath))
+						}
+					} else {
+						omit := fmt.Sprintf("[AGENTS.md at %s omitted due to rule budget]", rc.labelPath)
+						rendered[i] = omit
+						localNotices = append(localNotices, omit)
+					}
+				}
+				var nonEmpty []string
+				for _, item := range rendered {
+					if strings.TrimSpace(item) != "" {
+						nonEmpty = append(nonEmpty, item)
+					}
+				}
+				return nonEmpty, localNotices
 			}
-			if rf.SkippedReason != "" {
-				notice := fmt.Sprintf("[AGENTS.md at %s skipped: %s]", labelPath, rf.SkippedReason)
-				renderedFiles[i] = notice
-				notices = append(notices, notice)
-				continue
+
+			// Verify exact post-render token count of <repository_rules> <= repoBudget (zero tolerance).
+			blocks, repoNotices := buildRepoBlocks(innerBudget)
+			if len(blocks) > 0 {
+				repoSeg = wrapTag("repository_rules", "", strings.Join(blocks, "\n\n"))
 			}
-			content := strings.TrimSpace(strings.ReplaceAll(rf.Content, "\r\n", "\n"))
-			if content == "" {
-				continue
+			for tighten := innerBudget - 16; tighten > 0 && estimateTextTokens(repoSeg) > repoBudget; tighten -= max((estimateTextTokens(repoSeg)-repoBudget)+16, 16) {
+				blocks, repoNotices = buildRepoBlocks(tighten)
+				if len(blocks) > 0 {
+					repoSeg = wrapTag("repository_rules", "", strings.Join(blocks, "\n\n"))
+				} else {
+					repoSeg = ""
+				}
 			}
-			isClosest := i == len(repoFiles)-1
-			tagOverhead := 20
-			if !isClosest && rem < parentMin+tagOverhead {
-				notice := fmt.Sprintf("[Parent AGENTS.md at %s omitted due to rule budget]", labelPath)
-				renderedFiles[i] = notice
-				notices = append(notices, notice)
-				continue
-			}
-			fileAvail := max(rem-tagOverhead, 64)
-			if rem <= tagOverhead {
-				notice := fmt.Sprintf("[AGENTS.md at %s omitted due to rule budget]", labelPath)
-				renderedFiles[i] = notice
-				notices = append(notices, notice)
-				continue
-			}
-			fitted := FitMarkdown(content, fileAvail, in.HasTools)
-			if fitted != content {
-				notices = append(notices, fmt.Sprintf("Repository AGENTS.md (%s) shrunk to fit rule budget.", labelPath))
-			}
-			block := wrapTag("file", fmt.Sprintf(`path="%s"`, escapeXMLAttr(labelPath)), fitted)
-			renderedFiles[i] = block
-			used := estimateTextTokens(block)
-			rem = max(rem-used, 0)
+			notices = append(notices, repoNotices...)
 		}
-		var nonEmpty []string
-		for _, item := range renderedFiles {
-			if strings.TrimSpace(item) != "" {
-				nonEmpty = append(nonEmpty, item)
-			}
-		}
-		repoOut = strings.Join(nonEmpty, "\n\n")
 	}
 
-	return repoOut, projOut, globOut, notices
+	return repoSeg, projSeg, globSeg, notices
+}
+
+// acpProfileOf extracts the ACP agent profile identifier from a Switcher model ID ("acp:<profile>[:<model>]").
+// acpProfileOf 从 Switcher 模型 ID 中提取 ACP 代理档案名，用于在同代理内切模型时保持 session/resume 不误触发重建。
+func acpProfileOf(modelID string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(modelID))
+	rest, ok := strings.CutPrefix(trimmed, "acp:")
+	if !ok {
+		return ""
+	}
+	prof, _, _ := strings.Cut(rest, ":")
+	return strings.TrimSpace(prof)
 }
 
 // ResolveSessionPrompt computes the stable opening block, optional mid-session <prompt_update> developer block,
-// and next PromptState to commit when the turn finishes.
-// Triggers full reassembly on new session, Native<->ACP switch, model/window-tier switch, compaction, or Native cumulative update tokens > 4k.
+// and next PromptState to commit when the turn finishes (convenience wrapper over ResolveSessionPromptDetailed).
 // ResolveSessionPrompt 决定本轮复用既有开场块并生成增量 <prompt_update>，还是在新建/压缩/换模型/原生更新累计超 4k 时触发整块重组。
 func ResolveSessionPrompt(
 	in PromptInput,
@@ -792,6 +1014,22 @@ func ResolveSessionPrompt(
 	compactionUpTo uint32,
 	prior *capsule.PromptState,
 ) (string, string, *capsule.PromptState) {
+	res := ResolveSessionPromptDetailed(in, targetModelID, switched, compacted, compactionUpTo, 0, prior)
+	return res.OpeningBlock, res.DeveloperUpdate, res.NextState
+}
+
+// ResolveSessionPromptDetailed computes the stable opening block, optional mid-session <prompt_update>,
+// updated PromptState (including Initialized and OpeningAbsorbedContextLen boundaries), and non-chat notices.
+// ResolveSessionPromptDetailed 计算本轮开场块、中途更新块、带初始化与吸收边界标记的新 PromptState 以及非对话缩减提示。
+func ResolveSessionPromptDetailed(
+	in PromptInput,
+	targetModelID string,
+	switched bool,
+	compacted bool,
+	compactionUpTo uint32,
+	currentContextLen int,
+	prior *capsule.PromptState,
+) SessionPromptResolution {
 	budget := ResolvePromptBudget(in.ContextWindow)
 	assembled := BuildOpeningBlock(in)
 	ansLang := normalizeLangPref(in.AnswerLanguage)
@@ -812,36 +1050,58 @@ func ResolveSessionPrompt(
 		}
 	}
 
-	buildFresh := func() (string, string, *capsule.PromptState) {
+	buildFresh := func() SessionPromptResolution {
 		next := &capsule.PromptState{
-			OpeningBlock:   assembled.OpeningBlock,
-			OpeningIsACP:   in.IsACP,
-			ModelID:        strings.TrimSpace(targetModelID),
-			WindowTier:     budget.WindowTier,
-			CompactionUpTo: compactionUpTo,
-			SegmentHashes:  copyStringMap(assembled.SegmentHashes),
-			UpdateTokens:   0,
-			LastDate:       today,
-			AnswerLang:     ansLang,
-			ThinkingLang:   thinkLang,
-			WorkingDir:     workDir,
+			Initialized:               true,
+			OpeningBlock:              assembled.OpeningBlock,
+			OpeningIsACP:              in.IsACP,
+			OpeningAbsorbedContextLen: max(currentContextLen, 0),
+			ModelID:                   strings.TrimSpace(targetModelID),
+			WindowTier:                budget.WindowTier,
+			CompactionUpTo:            compactionUpTo,
+			SegmentHashes:             copyStringMap(assembled.SegmentHashes),
+			UpdateTokens:              0,
+			LastDate:                  today,
+			AnswerLang:                ansLang,
+			ThinkingLang:              thinkLang,
+			WorkingDir:                workDir,
 		}
 		preserveAttachments(next)
 		devUpd := ""
 		if !in.IsACP && today != "" {
 			devUpd = wrapTag("prompt_update", "", "Current local date: "+today)
 		}
-		return assembled.OpeningBlock, devUpd, next
+		return SessionPromptResolution{
+			OpeningBlock:    assembled.OpeningBlock,
+			DeveloperUpdate: devUpd,
+			NextState:       next,
+			Notices:         assembled.Notices,
+			Reassembled:     true,
+		}
 	}
 
-	mustReassemble := prior == nil ||
-		strings.TrimSpace(prior.OpeningBlock) == "" ||
-		prior.OpeningIsACP != in.IsACP ||
-		switched ||
-		(prior.ModelID != "" && strings.TrimSpace(targetModelID) != "" && prior.ModelID != strings.TrimSpace(targetModelID)) ||
-		(prior.WindowTier > 0 && prior.WindowTier != budget.WindowTier) ||
-		compacted ||
-		compactionUpTo > prior.CompactionUpTo
+	isInitialized := prior != nil && (prior.Initialized ||
+		strings.TrimSpace(prior.OpeningBlock) != "" ||
+		len(prior.SegmentHashes) > 0 ||
+		strings.TrimSpace(prior.ModelID) != "")
+
+	var mustReassemble bool
+	if !isInitialized || prior.OpeningIsACP != in.IsACP || compacted || compactionUpTo > prior.CompactionUpTo {
+		mustReassemble = true
+	} else if in.IsACP {
+		// On ACP, same-profile sessions reuse remote session/resume; only profile change forces a fresh preamble.
+		prevProf := acpProfileOf(prior.ModelID)
+		curProf := acpProfileOf(targetModelID)
+		if prevProf != "" && curProf != "" && prevProf != curProf {
+			mustReassemble = true
+		}
+	} else {
+		if switched ||
+			(prior.ModelID != "" && strings.TrimSpace(targetModelID) != "" && prior.ModelID != strings.TrimSpace(targetModelID)) ||
+			(prior.WindowTier > 0 && prior.WindowTier != budget.WindowTier) {
+			mustReassemble = true
+		}
+	}
 
 	if mustReassemble {
 		return buildFresh()
@@ -898,6 +1158,10 @@ func ResolveSessionPrompt(
 	}
 
 	next := capsule.ClonePromptState(prior)
+	next.Initialized = true
+	if strings.TrimSpace(targetModelID) != "" {
+		next.ModelID = strings.TrimSpace(targetModelID)
+	}
 	if next.SegmentHashes == nil {
 		next.SegmentHashes = make(map[string]string, len(assembled.SegmentHashes))
 	}
@@ -921,7 +1185,11 @@ func ResolveSessionPrompt(
 	}
 
 	if len(diffItems) == 0 {
-		return prior.OpeningBlock, "", next
+		return SessionPromptResolution{
+			OpeningBlock: prior.OpeningBlock,
+			NextState:    next,
+			Notices:      assembled.Notices,
+		}
 	}
 
 	updateBody := "The following updated instructions or environment lines supersede earlier values for subsequent turns:\n" + strings.Join(diffItems, "\n\n")
@@ -934,7 +1202,12 @@ func ResolveSessionPrompt(
 	}
 
 	next.UpdateTokens = prior.UpdateTokens + deltaTok
-	return prior.OpeningBlock, devUpdate, next
+	return SessionPromptResolution{
+		OpeningBlock:    prior.OpeningBlock,
+		DeveloperUpdate: devUpdate,
+		NextState:       next,
+		Notices:         assembled.Notices,
+	}
 }
 
 // copyStringMap creates a shallow copy of a string map (nil when empty).
@@ -1102,11 +1375,22 @@ func isSubpathWithin(root, target string) bool {
 //endregion -----------------------------------------------------------------
 // region Attachment Preparation, Brief & Dynamic Quote Fences --------------
 
-// PrepareTextAttachment decodes raw/extracted text attachments losslessly, caches text to <DataRoot>/cache/attachment/<sha256[:16]>.txt
-// when no in-place file path exists, generates an ultra-short brief, truncates >120k runes via 80k head + 40k tail,
-// and deduplicates repeated SHA-256 uploads within the same session using self-closing <file ... reused="true" /> tags.
-// PrepareTextAttachment 统一经 DetectAndDecode 解码附件、按内容寻址落盘缓存并生成极短简介与头 8 万/尾 4 万截留，同会话同哈希复附只发自闭合标签。
+// PrepareTextAttachment is a convenience wrapper assuming visible-history reuse for standalone/unit callers.
+// PrepareTextAttachment 为独立调用方提供默认复用上下文的文本附件准备封装，内部委托 PrepareTextAttachmentWithContext。
 func PrepareTextAttachment(local *core.DataLocal, in AttachmentInput, state *capsule.PromptState) (PreparedAttachment, error) {
+	return PrepareTextAttachmentWithContext(local, in, state, AttachmentReuseContext{HasReadTool: true})
+}
+
+// PrepareTextAttachmentWithContext decodes raw/extracted text attachments losslessly, verifies workspace paths or materializes
+// full UTF-8 text atomically to <DataRoot>/cache/attachment/<sha256[:16]>.txt (propagating any write error and resolving DataRoot migration),
+// preserves exact indentation/trailing newlines, truncates >120k runes via 80k head + 40k tail, and enforces the 4-state C2 reuse policy.
+// PrepareTextAttachmentWithContext 统一解码、校验或原子写入附件全文缓存（绝不吞错并支持 DataRoot 迁移重解析），按 C2 四态策略决定发标签还是重发正文。
+func PrepareTextAttachmentWithContext(
+	local *core.DataLocal,
+	in AttachmentInput,
+	state *capsule.PromptState,
+	reuseCtx AttachmentReuseContext,
+) (PreparedAttachment, error) {
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		name = "attachment.txt"
@@ -1114,6 +1398,7 @@ func PrepareTextAttachment(local *core.DataLocal, in AttachmentInput, state *cap
 
 	var fullText string
 	var digestHex string
+	hasIncomingContent := false
 	origBytes := in.OrigBytes
 
 	if len(in.RawBytes) > 0 {
@@ -1123,19 +1408,25 @@ func PrepareTextAttachment(local *core.DataLocal, in AttachmentInput, state *cap
 		}
 		fullText = strings.ReplaceAll(dec.Content, "\r\n", "\n")
 		digestHex = sha256Hex(in.RawBytes)
+		hasIncomingContent = true
 		if origBytes <= 0 {
 			origBytes = len(in.RawBytes)
 		}
-	} else {
+	} else if in.ExtractedText != "" {
 		fullText = strings.ReplaceAll(in.ExtractedText, "\r\n", "\n")
-		if strings.TrimSpace(in.SHA256) != "" {
-			digestHex = strings.ToLower(strings.TrimSpace(in.SHA256))
+		hasIncomingContent = true
+		if cand := normalizeSHA256Hex(in.SHA256); cand != "" {
+			digestHex = cand
 		} else {
 			digestHex = sha256Hex([]byte(fullText))
 		}
 		if origBytes <= 0 {
 			origBytes = len(fullText)
 		}
+	} else if cand := normalizeSHA256Hex(in.SHA256); cand != "" {
+		digestHex = cand
+	} else {
+		digestHex = sha256Hex(nil)
 	}
 
 	lineCount := 0
@@ -1143,108 +1434,319 @@ func PrepareTextAttachment(local *core.DataLocal, in AttachmentInput, state *cap
 		lineCount = strings.Count(fullText, "\n") + 1
 	}
 
-	// Resolve local readable path: keep valid SourcePath if present, otherwise materialize to <DataRoot>/cache/attachment/<sha256[:16]>.txt.
+	// Resolve verified local path (C1): verify SourcePath content hash when provided; otherwise materialize to current DataLocal cache.
 	localPath := ""
-	if src := strings.TrimSpace(in.SourcePath); src != "" {
-		if st, err := os.Stat(src); err == nil && !st.IsDir() {
+	isCached := false
+	if src := strings.TrimSpace(in.SourcePath); src != "" && isReadableRegularFile(src) {
+		if len(in.RawBytes) == 0 || verifyFileSHA256(src, digestHex) {
 			localPath = filepath.Clean(src)
 		}
 	}
-	if localPath == "" && local != nil && len(digestHex) >= 16 {
-		if cachePath, err := local.CacheAttachmentFile(digestHex); err == nil {
-			if _, stErr := os.Stat(cachePath); os.IsNotExist(stErr) {
-				if mkErr := os.MkdirAll(filepath.Dir(cachePath), 0o700); mkErr == nil {
-					_ = writeAttachmentCacheAtomic(cachePath, []byte(fullText))
-				}
-			}
-			localPath = cachePath
+	if localPath == "" && local != nil && len(digestHex) >= 16 && hasIncomingContent {
+		cachedPath, cErr := materializeAttachmentCache(local, digestHex, []byte(fullText))
+		if cErr != nil {
+			return PreparedAttachment{}, cErr
 		}
+		localPath = cachedPath
+		isCached = true
 	}
 
-	brief := buildAttachmentBrief(name, fullText, lineCount)
+	brief := ""
+	if hasIncomingContent {
+		brief = buildAttachmentBrief(name, fullText, lineCount)
+	}
 
-	// Session SHA-256 deduplication: reuse existing file ID and emit self-closing tag with path + brief.
+	// Format allowed model slice (80k head + 40k tail, preserving leading indentation & trailing newlines verbatim).
+	buildInlineSlice := func(targetPath string) (string, int, bool) {
+		runes := []rune(fullText)
+		sentText := fullText
+		truncated := false
+		sentRunes := len(runes)
+		if len(runes) > MaxAttachmentTextRunes {
+			truncated = true
+			omitted := len(runes) - AttachmentHeadRunes - AttachmentTailRunes
+			head := string(runes[:AttachmentHeadRunes])
+			tail := string(runes[len(runes)-AttachmentTailRunes:])
+			locNote := ""
+			if targetPath != "" {
+				locNote = "; full text saved at " + targetPath
+			}
+			sentText = fmt.Sprintf(
+				"%s\n\n... [truncated: omitted %d middle chars (sent first %d + last %d chars of %d total%s)] ...\n\n%s",
+				head, omitted, AttachmentHeadRunes, AttachmentTailRunes, len(runes), locNote, tail,
+			)
+			sentRunes = AttachmentHeadRunes + AttachmentTailRunes
+		}
+		return sentText, sentRunes, truncated
+	}
+
+	// Session SHA-256 deduplication with C1 DataRoot re-resolution & C2 4-state visibility/read-back policy.
 	if state != nil && len(state.SeenAttachments) > 0 {
 		if seen, ok := state.SeenAttachments[digestHex]; ok {
-			p := seen.Path
-			if p == "" {
-				p = localPath
+			resolvedPath := seen.Path
+			resolvedCached := seen.IsCached
+			if localPath != "" && (resolvedCached || !isReadableRegularFile(resolvedPath)) {
+				// Current DataRoot resolved/migrated path supersedes stale absolute path from an earlier DataRoot.
+				resolvedPath = localPath
+				resolvedCached = isCached
+			} else if local != nil && (resolvedCached || !isReadableRegularFile(resolvedPath)) && len(digestHex) >= 16 {
+				if migrated, okMig := lookupExistingAttachmentCache(local, digestHex); okMig {
+					resolvedPath = migrated
+					resolvedCached = true
+				}
 			}
-			b := seen.Brief
-			if b == "" {
-				b = brief
+
+			resolvedBrief := seen.Brief
+			if resolvedBrief == "" {
+				resolvedBrief = brief
 			}
-			attrs := formatFileTagAttrs(seen.ID, name, p, digestHex, seen.Bytes, seen.Lines, b, true)
+			resolvedBytes := seen.Bytes
+			if resolvedBytes <= 0 {
+				resolvedBytes = origBytes
+			}
+			resolvedLines := seen.Lines
+			if resolvedLines <= 0 {
+				resolvedLines = lineCount
+			}
+			updatedEntry := capsule.SeenAttachment{
+				ID:       seen.ID,
+				Name:     name,
+				Path:     resolvedPath,
+				IsCached: resolvedCached,
+				Bytes:    resolvedBytes,
+				Lines:    resolvedLines,
+				Brief:    resolvedBrief,
+			}
+			state.SeenAttachments[digestHex] = updatedEntry
+
+			bodyVisible := hasVisibleFileBody(reuseCtx.ActiveMessages, seen.ID, digestHex)
+			canReadBack := reuseCtx.HasReadTool && !reuseCtx.IsACP && isReadableRegularFile(resolvedPath)
+
+			// C2 Row 1 & Row 2: body is still visible in history OR model has read tool + verified readable local file.
+			if bodyVisible || canReadBack {
+				attrs := formatFileTagAttrs(seen.ID, name, resolvedPath, digestHex, resolvedBytes, resolvedLines, resolvedBrief, true)
+				return PreparedAttachment{
+					FileID:     seen.ID,
+					Name:       name,
+					LocalPath:  resolvedPath,
+					SHA256:     digestHex,
+					OrigBytes:  resolvedBytes,
+					Lines:      resolvedLines,
+					Reused:     true,
+					Brief:      resolvedBrief,
+					WireText:   "<file " + attrs + " />",
+					AddedEntry: &updatedEntry,
+				}, nil
+			}
+
+			// C2 Row 3: body evicted from visible history and model cannot read back, but user re-supplied content -> reuse ID & re-send inline body.
+			if hasIncomingContent {
+				sentText, sentRunes, truncated := buildInlineSlice(resolvedPath)
+				attrs := formatFileTagAttrs(seen.ID, name, resolvedPath, digestHex, resolvedBytes, resolvedLines, resolvedBrief, false)
+				return PreparedAttachment{
+					FileID:     seen.ID,
+					Name:       name,
+					LocalPath:  resolvedPath,
+					SHA256:     digestHex,
+					OrigBytes:  resolvedBytes,
+					Lines:      resolvedLines,
+					SentRunes:  sentRunes,
+					Truncated:  truncated,
+					Reused:     false,
+					Brief:      resolvedBrief,
+					WireText:   wrapVerbatimTag("file", attrs, sentText),
+					AddedEntry: &updatedEntry,
+				}, nil
+			}
+
+			// C2 Row 4: stale pointer only, unreadable, and no incoming content -> explicit unavailable notice.
 			return PreparedAttachment{
-				FileID:    seen.ID,
-				Name:      name,
-				LocalPath: p,
-				SHA256:    digestHex,
-				OrigBytes: seen.Bytes,
-				Lines:     seen.Lines,
-				Reused:    true,
-				Brief:     b,
-				WireText:  "<file " + attrs + " />",
+				FileID:      seen.ID,
+				Name:        name,
+				LocalPath:   "",
+				SHA256:      digestHex,
+				OrigBytes:   resolvedBytes,
+				Lines:       resolvedLines,
+				Unavailable: true,
+				Brief:       resolvedBrief,
+				WireText:    fmt.Sprintf("[Attached file %s (id=%d) is no longer in visible context and cannot be read back locally; please re-attach it.]", name, seen.ID),
 			}, nil
 		}
 	}
 
-	// Head 80,000 + Tail 40,000 rune truncation preserving trailing crash/log diagnostics.
-	runes := []rune(fullText)
-	sentText := fullText
-	truncated := false
-	sentRunes := len(runes)
-	if len(runes) > MaxAttachmentTextRunes {
-		truncated = true
-		omitted := len(runes) - AttachmentHeadRunes - AttachmentTailRunes
-		head := string(runes[:AttachmentHeadRunes])
-		tail := string(runes[len(runes)-AttachmentTailRunes:])
-		locNote := ""
-		if localPath != "" {
-			locNote = "; full text saved at " + localPath
-		}
-		sentText = fmt.Sprintf(
-			"%s\n\n... [truncated: omitted %d middle chars (sent first %d + last %d chars of %d total%s)] ...\n\n%s",
-			head, omitted, AttachmentHeadRunes, AttachmentTailRunes, len(runes), locNote, tail,
-		)
-		sentRunes = AttachmentHeadRunes + AttachmentTailRunes
-	}
+	sentText, sentRunes, truncated := buildInlineSlice(localPath)
 
 	fileID := 1
+	entry := capsule.SeenAttachment{
+		ID:       fileID,
+		Name:     name,
+		Path:     localPath,
+		IsCached: isCached,
+		Bytes:    origBytes,
+		Lines:    lineCount,
+		Brief:    brief,
+	}
 	if state != nil {
 		if state.NextFileID <= 0 {
 			state.NextFileID = 1
 		}
 		fileID = state.NextFileID
 		state.NextFileID++
+		entry.ID = fileID
 		if state.SeenAttachments == nil {
 			state.SeenAttachments = make(map[string]capsule.SeenAttachment, 4)
 		}
-		state.SeenAttachments[digestHex] = capsule.SeenAttachment{
-			ID:    fileID,
-			Name:  name,
-			Path:  localPath,
-			Bytes: origBytes,
-			Lines: lineCount,
-			Brief: brief,
-		}
+		state.SeenAttachments[digestHex] = entry
 	}
 
 	attrs := formatFileTagAttrs(fileID, name, localPath, digestHex, origBytes, lineCount, brief, false)
-	wireText := wrapTag("file", attrs, sentText)
+	wireText := wrapVerbatimTag("file", attrs, sentText)
 	return PreparedAttachment{
-		FileID:    fileID,
-		Name:      name,
-		LocalPath: localPath,
-		SHA256:    digestHex,
-		OrigBytes: origBytes,
-		Lines:     lineCount,
-		SentRunes: sentRunes,
-		Truncated: truncated,
-		Reused:    false,
-		Brief:     brief,
-		WireText:  wireText,
+		FileID:     fileID,
+		Name:       name,
+		LocalPath:  localPath,
+		SHA256:     digestHex,
+		OrigBytes:  origBytes,
+		Lines:      lineCount,
+		SentRunes:  sentRunes,
+		Truncated:  truncated,
+		Reused:     false,
+		Brief:      brief,
+		WireText:   wireText,
+		AddedEntry: &entry,
 	}, nil
+}
+
+// normalizeSHA256Hex validates and lowercases a full 64-char SHA-256 hex digest (returning "" if invalid).
+// normalizeSHA256Hex 校验并小写化完整 64 位 SHA-256 十六进制摘要，非法时返回空串。
+func normalizeSHA256Hex(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if len(s) != 64 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return ""
+		}
+	}
+	return s
+}
+
+// isReadableRegularFile reports whether path exists as a readable non-directory file on disk.
+// isReadableRegularFile 检查目标路径是否为磁盘上真实可读的普通文件。
+func isReadableRegularFile(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return true
+}
+
+// verifyFileSHA256 reports whether the regular file at path has SHA-256 hex equal to wantHex.
+// verifyFileSHA256 校验磁盘文件当前内容的 SHA-256 摘要是否仍与期望摘要一致。
+func verifyFileSHA256(path, wantHex string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	return sha256Hex(raw) == wantHex
+}
+
+// materializeAttachmentCache writes decoded attachment text atomically into <DataRoot>/cache/attachment/,
+// verifying existing files against prefix collisions (falling back to full 64-char name on mismatch) and returning all I/O errors.
+// materializeAttachmentCache 将解码后的附件全文原子落盘至缓存目录，检测前 16 位哈希冲突并严格向上返回所有创建/写入/重命名错误。
+func materializeAttachmentCache(local *core.DataLocal, digestHex string, data []byte) (string, error) {
+	primaryPath, err := local.CacheAttachmentFile(digestHex)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrAttachmentCacheWrite, err)
+	}
+	targetPath := primaryPath
+	if existing, rErr := os.ReadFile(primaryPath); rErr == nil {
+		if bytes.Equal(existing, data) {
+			return primaryPath, nil
+		}
+		// Existing 16-hex file holds different content (prefix collision or tampered file): isolate under full 64-char name.
+		if fullHex := normalizeSHA256Hex(digestHex); fullHex != "" {
+			targetPath = filepath.Join(local.CacheAttachmentDir(), fullHex+".txt")
+			if existingFull, rfErr := os.ReadFile(targetPath); rfErr == nil && bytes.Equal(existingFull, data) {
+				return targetPath, nil
+			}
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0o700); err != nil {
+		return "", fmt.Errorf("%w: create dir: %v", ErrAttachmentCacheWrite, err)
+	}
+	if err := writeAttachmentCacheAtomic(targetPath, data); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrAttachmentCacheWrite, err)
+	}
+	return targetPath, nil
+}
+
+// lookupExistingAttachmentCache checks whether digestHex already exists in the current local cache directory (full 64-hex or 16-hex).
+// lookupExistingAttachmentCache 在当前 DataLocal 缓存目录下查找已存在的附件缓存文件（兼容 64 位与 16 位命名）。
+func lookupExistingAttachmentCache(local *core.DataLocal, digestHex string) (string, bool) {
+	if local == nil {
+		return "", false
+	}
+	if fullHex := normalizeSHA256Hex(digestHex); fullHex != "" {
+		fullPath := filepath.Join(local.CacheAttachmentDir(), fullHex+".txt")
+		if isReadableRegularFile(fullPath) {
+			return fullPath, true
+		}
+	}
+	if primary, err := local.CacheAttachmentFile(digestHex); err == nil && isReadableRegularFile(primary) {
+		return primary, true
+	}
+	return "", false
+}
+
+// hasVisibleFileBody reports whether activeMsgs still contains an inline (non-self-closing) <file id="fileID" ...>...</file> body for digestHex.
+// hasVisibleFileBody 检查本轮发往模型的可见历史中是否仍包含指定附件的完整内联正文（而非自闭合或已压缩消失）。
+func hasVisibleFileBody(activeMsgs []provider.Message, fileID int, digestHex string) bool {
+	if len(activeMsgs) == 0 || fileID <= 0 {
+		return false
+	}
+	idNeedle := fmt.Sprintf(`id="%d"`, fileID)
+	shortHash := digestHex
+	if len(shortHash) > 16 {
+		shortHash = shortHash[:16]
+	}
+	hashNeedle := fmt.Sprintf(`sha256="%s"`, shortHash)
+	for _, m := range activeMsgs {
+		if m.Role != provider.RoleUser {
+			continue
+		}
+		for _, p := range m.Parts {
+			if p.Kind != provider.PartText {
+				continue
+			}
+			t := strings.TrimSpace(p.Text)
+			if !strings.HasPrefix(t, "<file ") || !strings.HasSuffix(t, "</file>") {
+				continue
+			}
+			endOpen := strings.IndexByte(t, '>')
+			if endOpen <= 0 {
+				continue
+			}
+			openTag := t[:endOpen+1]
+			if strings.HasSuffix(openTag, "/>") {
+				continue
+			}
+			if strings.Contains(openTag, idNeedle) && (shortHash == "" || strings.Contains(openTag, hashNeedle)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // formatFileTagAttrs formats the canonical attribute list for a <file ...> tag.

@@ -250,7 +250,7 @@ chat.incomplete.other: "Response ended before completion."
 
 # P4.1 Prompt Customization, Persona & Oversize Turn Confirmation
 settings.custom.persona_heading: "Persona"
-settings.custom.persona_hint: "Defines identity and tone (up to 1k tokens, separate from the 8k rule budget). Clearing stays empty."
+settings.custom.persona_hint: "Defines identity and tone (storage cap 4,096 bytes; effective prompt cap 1,024 tokens, separate from the 8k rule budget). Clearing stays empty."
 settings.custom.persona_placeholder: "Optional persona instructions (e.g. name, voice, communication style)..."
 settings.custom.save_persona: "Save Persona"
 settings.custom.persona_saved: "Persona saved. Active on next message."
@@ -258,6 +258,7 @@ settings.custom.paste_clamped: "Pasted text exceeded the byte limit and was trim
 settings.custom.rules_heading: "AGENTS.md Rules"
 chat.oversize.title: "Message Exceeds Model Context Limit"
 chat.oversize.body: "Estimated size is ~{estimated} tokens, exceeding the {limit}-token send threshold even if all prior history were compacted."
+chat.oversize.body_bytes: "Message size is {estimated} UTF-8 bytes, exceeding the {limit}-byte safe prompt ceiling for ACP agents (nothing was sent yet)."
 chat.oversize.largest: "Largest attachment: {name} (~{tokens} tokens)"
 chat.oversize.edit_btn: "Return & Edit"
 chat.oversize.send_anyway_btn: "Send Anyway"

@@ -408,6 +408,19 @@ export function App() {
     setPendingContextChips(cached.contextChips);
   }, [activeSessionId]);
 
+  const [promptNotices, setPromptNotices] = useState<string[]>([]);
+  const promptNoticeTimerRef = useRef<number>(0);
+  const handlePromptNotices = useCallback((notices: string[]) => {
+    const clean = notices.map((n) => n.trim()).filter(Boolean);
+    if (clean.length === 0) return;
+    setPromptNotices(clean);
+    if (promptNoticeTimerRef.current) window.clearTimeout(promptNoticeTimerRef.current);
+    promptNoticeTimerRef.current = window.setTimeout(() => {
+      promptNoticeTimerRef.current = 0;
+      setPromptNotices([]);
+    }, 7000);
+  }, []);
+
   const handleReturnSteersToDraft = useCallback((targetSid: string, returned: ChatMessage[]) => {
     const merged = returnSteersToSessionDraftCache(targetSid, returned);
     if (targetSid === activeSessionIdRef.current) {
@@ -798,6 +811,7 @@ export function App() {
     setSessionRightActiveTab,
     rememberLastSession,
     onReturnSteersToDraft: handleReturnSteersToDraft,
+    onPromptNotices: handlePromptNotices,
   });
 
   useLiveBootstrap({
@@ -1873,13 +1887,44 @@ export function App() {
       <OversizeMessageModal
         open={Boolean(oversizePrompt)}
         lang={settings.language}
+        oversizeReason={oversizePrompt?.oversizeReason}
         estimatedTokens={oversizePrompt?.estimatedTokens ?? 0}
         limitTokens={oversizePrompt?.limitTokens ?? 0}
+        estimatedBytes={oversizePrompt?.estimatedBytes}
+        limitBytes={oversizePrompt?.limitBytes}
         largestAttachment={oversizePrompt?.largestAttachment}
         largestTokens={oversizePrompt?.largestTokens}
         onEdit={() => oversizePrompt?.onEdit()}
         onSendAnyway={() => oversizePrompt?.onSendAnyway()}
       />
+      {promptNotices.length > 0 && (
+        <div
+          role="status"
+          className="fixed bottom-4 right-4 z-[240] max-w-[420px] rounded-[10px] border px-3.5 py-2.5 text-[11.5px] leading-snug shadow-lg"
+          style={{
+            background: "var(--bg-card)",
+            borderColor: "var(--status-warn)",
+            color: "var(--text-primary)",
+          }}
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1">
+              {promptNotices.map((msg, idx) => (
+                <div key={idx}>{msg}</div>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => setPromptNotices([])}
+              className="calm-ctl shrink-0 cursor-pointer rounded px-1 text-[11px]"
+              style={{ color: "var(--text-muted)" }}
+              aria-label="Dismiss"
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
       {paletteOpen && (
         <LazyErrorBoundary
           resetKey={paletteOpen ? "open" : "closed"}

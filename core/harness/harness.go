@@ -16,6 +16,7 @@ package harness
 import (
 	"errors"
 
+	"wittycode/core/capsule"
 	"wittycode/core/provider"
 )
 
@@ -64,6 +65,10 @@ const (
 // ErrBinaryAttachment indicates an uploaded raw attachment decoded as non-text binary payload.
 // ErrBinaryAttachment 表示上传的原始附件经编码探测为二进制非文本内容，不可作为纯文本内联发送。
 var ErrBinaryAttachment = errors.New("attachment is binary and cannot be sent as text")
+
+// ErrAttachmentCacheWrite indicates decoded attachment text could not be durably written to local cache storage.
+// ErrAttachmentCacheWrite 表示解码后的附件全文无法写入本地缓存目录，严禁静默伪报可读路径。
+var ErrAttachmentCacheWrite = errors.New("failed to write attachment cache")
 
 //endregion -----------------------------------------------------------------
 // region Prompt & Attachment Contracts -------------------------------------
@@ -173,6 +178,24 @@ type AssembledPrompt struct {
 	EstimatedTokens int
 }
 
+// AttachmentReuseContext describes the current turn's visible history and file-read capability for safe attachment deduplication.
+// AttachmentReuseContext 描述本轮模型实际可见历史与 read 工具能力，用于决定同哈希附件发复用标签还是重发正文。
+type AttachmentReuseContext struct {
+	ActiveMessages []provider.Message
+	HasReadTool    bool
+	IsACP          bool
+}
+
+// SessionPromptResolution holds the full output of ResolveSessionPromptDetailed including non-chat notices and reassembly flag.
+// SessionPromptResolution 承载单轮提示词解析的完整结果，含开场块、中途更新块、新状态、非对话缩减提示与是否触发重组标志。
+type SessionPromptResolution struct {
+	OpeningBlock    string
+	DeveloperUpdate string
+	NextState       *capsule.PromptState
+	Notices         []string
+	Reassembled     bool
+}
+
 // AttachmentInput carries one user-attached text/code/document payload for backend decoding, caching, and tag formatting.
 // AttachmentInput 承载单份用户文本/代码/文档附件原始字节或已提取正文，供后端统一解码、落盘与打标。
 type AttachmentInput struct {
@@ -185,19 +208,21 @@ type AttachmentInput struct {
 }
 
 // PreparedAttachment holds the formatted <file> payload, local readable path, ultra-short brief, truncation stats, and reuse flag.
-// PreparedAttachment 保存后端处理后的附件 <file> 标签载荷、本地可读路径、极短简介、截留统计及同哈希复用状态。
+// PreparedAttachment 保存后端处理后的附件 <file> 标签载荷、本地可读路径、极短简介、截留统计、不可用标志及新增登记项。
 type PreparedAttachment struct {
-	FileID    int
-	Name      string
-	LocalPath string
-	SHA256    string
-	OrigBytes int
-	Lines     int
-	SentRunes int
-	Truncated bool
-	Reused    bool
-	Brief     string
-	WireText  string
+	FileID      int
+	Name        string
+	LocalPath   string
+	SHA256      string
+	OrigBytes   int
+	Lines       int
+	SentRunes   int
+	Truncated   bool
+	Reused      bool
+	Unavailable bool
+	Brief       string
+	WireText    string
+	AddedEntry  *capsule.SeenAttachment
 }
 
 // QuoteSnippet describes one code/document excerpt referenced from the editor or preview pane.

@@ -503,10 +503,14 @@ export interface SendAckDTO {
   accepted: boolean;
   cancelled?: boolean;
   needsOversizeConfirm?: boolean;
+  oversizeReason?: "tokens" | "bytes";
   estimatedTokens?: number;
   limitTokens?: number;
+  estimatedBytes?: number;
+  limitBytes?: number;
   largestAttachment?: string;
   largestTokens?: number;
+  promptNotices?: string[];
 }
 
 export interface ModelUsageDTO {

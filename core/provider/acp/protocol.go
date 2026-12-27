@@ -934,6 +934,8 @@ func formatACPHistoryPreamble(instructions string, history []provider.Message) s
 		switch msg.Role {
 		case provider.RoleSystem:
 			roleLabel = "System"
+		case provider.RoleDeveloper:
+			roleLabel = "Developer"
 		case provider.RoleAssistant:
 			roleLabel = "Assistant"
 		case provider.RoleTool:

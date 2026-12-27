@@ -84,6 +84,7 @@ type sessionMetaDoc struct {
 	MetaID         string           `json:"metaId,omitempty"`
 	ModelID        string           `json:"modelId,omitempty"`
 	Effort         provider.Effort  `json:"effort,omitempty"`
+	ContextWindow  int              `json:"contextWindow,omitempty"`
 	PermissionMode string           `json:"permissionMode,omitempty"`
 	TurnCount      uint32           `json:"turnCount"`
 	Pinned         bool             `json:"pinned,omitempty"`
@@ -378,6 +379,7 @@ func headerToMetaDoc(hdr SessionHeader) sessionMetaDoc {
 		MetaID:         hdr.MetaID,
 		ModelID:        hdr.ModelID,
 		Effort:         hdr.Effort,
+		ContextWindow:  hdr.ContextWindow,
 		PermissionMode: strings.TrimSpace(hdr.PermissionMode),
 		TurnCount:      hdr.TurnCount,
 		Pinned:         hdr.Pinned,
@@ -410,6 +412,7 @@ func metaDocToHeader(doc sessionMetaDoc) SessionHeader {
 		MetaID:          doc.MetaID,
 		ModelID:         doc.ModelID,
 		Effort:          doc.Effort,
+		ContextWindow:   doc.ContextWindow,
 		PermissionMode:  strings.TrimSpace(doc.PermissionMode),
 		TurnCount:       doc.TurnCount,
 		Pinned:          doc.Pinned,

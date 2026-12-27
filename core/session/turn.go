@@ -142,7 +142,7 @@ func (s *Session) UnloadHotCacheAttachments() {
 // runs streaming inside the bounded HotCache slot, sinks into Capsule on completion, or persists hot_cache.json on cancel/error.
 // Send 执行一轮新对话：先将上一轮未下沉的失败/中断热回合下沉至 Capsule，流式期在有界 HotCache 槽位运行，完成即下沉、异常则落盘 hot_cache.json。
 func (s *Session) Send(ctx context.Context, req SendRequest, emitter core.DataEmitter) error {
-	return s.executeTurn(ctx, req, emitter, false, false)
+	return s.executeTurn(ctx, req, emitter, false, false, false)
 }
 
 // Retry re-executes the current pending failed/cancelled HotCache in place (optionally stripping attachments) without duplicating history.
@@ -195,6 +195,24 @@ func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.Dat
 	if strings.TrimSpace(opts.WorkingDir) != "" {
 		workDir = strings.TrimSpace(opts.WorkingDir)
 	}
+	pendingAtts := cloneSeenAttachments(hot.AddedAttachments)
+	if len(pendingAtts) == 0 && !opts.StripAttachments && hot.PromptState != nil && len(hot.PromptState.SeenAttachments) > 0 {
+		// Backward-compatible fallback for pre-AddedAttachments hot_cache.json snapshots.
+		hdrCur, _ := s.cap.Header()
+		for k, v := range hot.PromptState.SeenAttachments {
+			if hdrCur.PromptState == nil || hdrCur.PromptState.SeenAttachments == nil {
+				if pendingAtts == nil {
+					pendingAtts = make(map[string]capsule.SeenAttachment)
+				}
+				pendingAtts[k] = v
+			} else if _, exists := hdrCur.PromptState.SeenAttachments[k]; !exists {
+				if pendingAtts == nil {
+					pendingAtts = make(map[string]capsule.SeenAttachment)
+				}
+				pendingAtts[k] = v
+			}
+		}
+	}
 	req := SendRequest{
 		Text:                hot.Text,
 		Parts:               cloneParts(hot.UserParts),
@@ -202,12 +220,14 @@ func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.Dat
 		Instructions:        instructions,
 		DeveloperUpdate:     devUpdate,
 		NextPromptState:     nextPromptState,
+		AddedAttachments:    pendingAtts,
 		ResolvePrompt:       opts.ResolvePrompt,
 		Tools:               append([]provider.ToolDecl(nil), hot.Tools...),
 		WorkingDir:          workDir,
 		ServiceTier:         hot.ServiceTier,
 		Shape:               hot.Shape,
 		AutoCompactDisabled: opts.AutoCompactDisabled,
+		SkipCompaction:      opts.SkipCompaction,
 		AutoCompactPercent:  opts.AutoCompactPercent,
 		OnInteract:          opts.OnInteract,
 		Summarizer:          opts.Summarizer,
@@ -223,8 +243,9 @@ func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.Dat
 		req.Text = plain
 		req.Parts = []provider.Part{{Kind: provider.PartText, Text: plain}}
 		req.HasAttachments = false
+		req.AddedAttachments = nil
 	}
-	return s.executeTurn(ctx, req, emitter, true, false)
+	return s.executeTurn(ctx, req, emitter, true, false, opts.StripAttachments)
 }
 
 // loadFullPendingHotCache returns a deep copy of the session's current pending HotCache, reloading from disk when unloaded.
@@ -567,6 +588,20 @@ func (s *Session) sinkPendingHotCache(ctx context.Context, bridge *StreamBridge)
 		if pending.PromptState != nil {
 			h.PromptState = capsule.ClonePromptState(pending.PromptState)
 		}
+		if len(pending.AddedAttachments) > 0 {
+			if h.PromptState == nil {
+				h.PromptState = &capsule.PromptState{}
+			}
+			if h.PromptState.SeenAttachments == nil {
+				h.PromptState.SeenAttachments = make(map[string]capsule.SeenAttachment, len(pending.AddedAttachments))
+			}
+			for k, v := range pending.AddedAttachments {
+				h.PromptState.SeenAttachments[k] = v
+				if v.ID >= h.PromptState.NextFileID {
+					h.PromptState.NextFileID = v.ID + 1
+				}
+			}
+		}
 		if IsPlaceholderTitle(h.Title) && len(rec.Messages) > 0 {
 			for _, m := range rec.Messages {
 				if m.Role != provider.RoleUser {
@@ -589,17 +624,21 @@ func (s *Session) sinkPendingHotCache(ctx context.Context, bridge *StreamBridge)
 
 // executeTurn runs one single-slot streaming turn (fresh Send, in-place Retry, or FIFO Steer) with bounded HotCache buffering.
 // executeTurn 在单活槽位内执行一轮流式推理（新发送、原地重试或排队引导）：流式期受有界内存保护，成功下沉 Capsule，异常原子写盘 hot_cache.json。
-func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core.DataEmitter, isRetry bool, isSteerTurn bool) error {
+func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core.DataEmitter, isRetry bool, isSteerTurn bool, stripAttachments bool) error {
 	userParts := buildUserParts(req)
-	if len(userParts) == 0 {
+	if len(userParts) == 0 && !(req.HasAttachments && req.ResolvePrompt != nil) {
 		return ErrEmptyInput
 	}
 	if s.mgr.cfg.Switcher == nil {
 		return fmt.Errorf("%w: provider Switcher is nil", ErrInvalidConfig)
 	}
-	userEncodedBytes, sizeErr := s.validateUserMessageSize(userParts)
-	if sizeErr != nil {
-		return sizeErr
+	userEncodedBytes := 0
+	if len(userParts) > 0 {
+		var sizeErr error
+		userEncodedBytes, sizeErr = s.validateUserMessageSize(userParts)
+		if sizeErr != nil {
+			return sizeErr
+		}
 	}
 
 	rawTurnCtx, cancel := context.WithCancel(ctx)
@@ -698,7 +737,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		}
 	}
 
-	// 1. Resolve lazy A->B model switch (sanitize history + resolve prompt + normal-quality compaction with B if exceeding B's window).
+	// 1. Resolve lazy A->B model switch (sanitize history + resolve prompt/attachments + normal-quality compaction with B if exceeding B's window).
 	hdrBefore, _ := s.cap.Header()
 	swOutcome, err := s.prepareModelBeforeSend(
 		turnCtx,
@@ -713,7 +752,11 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		req.WorkingDir,
 		userParts,
 		req.AutoCompactDisabled,
+		req.SkipCompaction,
 		req.AutoCompactPercent,
+		isRetry,
+		stripAttachments,
+		req.AddedAttachments,
 	)
 	if err != nil {
 		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: err.Error()})
@@ -723,16 +766,31 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: ErrNoModelSelected.Error()})
 		return ErrNoModelSelected
 	}
+	if len(swOutcome.ResolvedUserParts) > 0 {
+		userParts = swOutcome.ResolvedUserParts
+	}
+	if len(userParts) == 0 {
+		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: ErrEmptyInput.Error()})
+		return ErrEmptyInput
+	}
+	var sizeErr error
+	userEncodedBytes, sizeErr = s.validateUserMessageSize(userParts)
+	if sizeErr != nil {
+		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Code: ErrCodeMessageTooLarge, Message: sizeErr.Error()})
+		return sizeErr
+	}
 	// Restore StateRunning cleanly if prepareModelBeforeSend transitioned through StateSwitching or StateCompacting.
 	s.setState(StateRunning)
 
 	effectiveInstructions := swOutcome.ResolvedInstructions
 	effectiveDevUpdate := swOutcome.ResolvedDeveloperUpdate
 	effectiveNextPrompt := swOutcome.ResolvedPromptState
+	effectiveAddedAtts := swOutcome.ResolvedAddedAttachments
 	if req.ResolvePrompt == nil {
 		effectiveInstructions = req.Instructions
 		effectiveDevUpdate = req.DeveloperUpdate
 		effectiveNextPrompt = capsule.ClonePromptState(req.NextPromptState)
+		effectiveAddedAtts = cloneSeenAttachments(req.AddedAttachments)
 	}
 
 	hdr, err := s.cap.Header()
@@ -751,23 +809,24 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 
 	// Seed the active in-memory HotCache before streaming starts (zero disk writes during streaming).
 	activeHot := &HotCache{
-		TurnSeq:         turnSeq,
-		Status:          "running",
-		ModelID:         swOutcome.Target.ModelID,
-		Origin:          swOutcome.Target.Origin,
-		Effort:          swOutcome.Target.Effort,
-		Text:            plainText,
-		UserParts:       cloneParts(userParts),
-		Instructions:    effectiveInstructions,
-		DeveloperUpdate: effectiveDevUpdate,
-		PromptState:     capsule.ClonePromptState(effectiveNextPrompt),
-		Tools:           append([]provider.ToolDecl(nil), req.Tools...),
-		WorkingDir:      req.WorkingDir,
-		ServiceTier:     req.ServiceTier,
-		Shape:           req.Shape,
-		HasAttachments:  hasAtt,
-		CreatedAt:       nowUnix,
-		UpdatedAt:       nowUnix,
+		TurnSeq:          turnSeq,
+		Status:           "running",
+		ModelID:          swOutcome.Target.ModelID,
+		Origin:           swOutcome.Target.Origin,
+		Effort:           swOutcome.Target.Effort,
+		Text:             plainText,
+		UserParts:        cloneParts(userParts),
+		Instructions:     effectiveInstructions,
+		DeveloperUpdate:  effectiveDevUpdate,
+		PromptState:      capsule.ClonePromptState(effectiveNextPrompt),
+		AddedAttachments: cloneSeenAttachments(effectiveAddedAtts),
+		Tools:            append([]provider.ToolDecl(nil), req.Tools...),
+		WorkingDir:       req.WorkingDir,
+		ServiceTier:      req.ServiceTier,
+		Shape:            req.Shape,
+		HasAttachments:   hasAtt,
+		CreatedAt:        nowUnix,
+		UpdatedAt:        nowUnix,
 	}
 	s.mu.Lock()
 	s.hotCache = activeHot
@@ -799,10 +858,17 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		}
 	}
 
-	// 2. Build vendor-neutral provider.Request from sanitized active context + optional developer update + new user message.
+	// 2. Build vendor-neutral provider.Request from sanitized active context (filtering absorbed app <prompt_update>s on native reassembly)
+	// + optional developer update + new user message.
+	prefixCheck, _ := s.mgr.cfg.Switcher.BackendOf(swOutcome.Target.ModelID)
+	_, isAgentTarget := s.mgr.cfg.Switcher.AgentBackend(prefixCheck)
+	outboundHistory := swOutcome.SanitizedMessages
+	if !isAgentTarget && effectiveNextPrompt != nil && effectiveNextPrompt.OpeningAbsorbedContextLen > 0 {
+		outboundHistory = filterAbsorbedPromptUpdates(swOutcome.SanitizedMessages, effectiveNextPrompt.OpeningAbsorbedContextLen)
+	}
 	userMsg := provider.Message{Role: provider.RoleUser, Parts: userParts}
-	outboundMsgs := make([]provider.Message, 0, len(swOutcome.SanitizedMessages)+2)
-	outboundMsgs = append(outboundMsgs, swOutcome.SanitizedMessages...)
+	outboundMsgs := make([]provider.Message, 0, len(outboundHistory)+2)
+	outboundMsgs = append(outboundMsgs, outboundHistory...)
 	if strings.TrimSpace(effectiveDevUpdate) != "" {
 		outboundMsgs = append(outboundMsgs, provider.Message{
 			Role:  provider.RoleDeveloper,
@@ -1346,6 +1412,43 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		IncompleteReason: incompleteReason,
 	})
 	return nil
+}
+
+// isAppPromptUpdateMessage reports whether msg is a harness-emitted RoleDeveloper <prompt_update> message (never matching RoleUser prose).
+// isAppPromptUpdateMessage 判断消息是否为应用自身发出的 RoleDeveloper <prompt_update> 更新块（绝不误伤用户正文与其他开发者消息）。
+func isAppPromptUpdateMessage(msg provider.Message) bool {
+	if msg.Role != provider.RoleDeveloper {
+		return false
+	}
+	var sb strings.Builder
+	for _, p := range msg.Parts {
+		if p.Kind == provider.PartText {
+			sb.WriteString(p.Text)
+		}
+	}
+	trimmed := strings.TrimSpace(sb.String())
+	return strings.HasPrefix(trimmed, "<prompt_update>") || strings.HasPrefix(trimmed, "<prompt_update ")
+}
+
+// filterAbsorbedPromptUpdates drops RoleDeveloper <prompt_update> messages strictly before absorbedLen so a freshly reassembled
+// opening block is never overridden by stale pre-reassembly updates while keeping current_context.jsonl and cold shards untouched.
+// filterAbsorbedPromptUpdates 仅过滤早于开场块重组吸收边界 absorbedLen 的旧应用更新块，既避免旧规则覆盖新开场块又不破坏落盘原文。
+func filterAbsorbedPromptUpdates(msgs []provider.Message, absorbedLen int) []provider.Message {
+	if absorbedLen <= 0 || len(msgs) == 0 {
+		return msgs
+	}
+	limit := absorbedLen
+	if limit > len(msgs) {
+		limit = len(msgs)
+	}
+	filtered := make([]provider.Message, 0, len(msgs))
+	for i, m := range msgs {
+		if i < limit && isAppPromptUpdateMessage(m) {
+			continue
+		}
+		filtered = append(filtered, m)
+	}
+	return filtered
 }
 
 // buildUserParts normalizes SendRequest.Text and SendRequest.Parts into a non-empty typed Part slice.

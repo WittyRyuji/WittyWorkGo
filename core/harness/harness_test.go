@@ -17,12 +17,15 @@ import (
 	"bytes"
 	"encoding/binary"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"wittycode/core"
 	"wittycode/core/capsule"
+	"wittycode/core/provider"
 )
 
 // region Opening Block, Priority Order & Budget Scaling --------------------
@@ -117,14 +120,18 @@ func TestRuleBudgetBorrowingCodeFenceAndWindowScaling(t *testing.T) {
 	}
 
 	out := BuildOpeningBlock(in)
-	rulesTotalTok := capsule.EstimateTokens(out.SegmentTexts["repository_rules"]) +
-		capsule.EstimateTokens(out.SegmentTexts["project_rules"]) +
-		capsule.EstimateTokens(out.SegmentTexts["global_rules"])
-	if rulesTotalTok > 8*1024+128 {
-		t.Fatalf("combined rules tokens = %d, exceeds 8k cap", rulesTotalTok)
+	repoTok := capsule.EstimateTokens(out.SegmentTexts["repository_rules"])
+	projTok := capsule.EstimateTokens(out.SegmentTexts["project_rules"])
+	globTok := capsule.EstimateTokens(out.SegmentTexts["global_rules"])
+	rulesTotalTok := repoTok + projTok + globTok
+	if rulesTotalTok > 8*1024 {
+		t.Fatalf("combined rules tokens = %d, strictly exceeds 8192 cap (repo=%d proj=%d glob=%d)", rulesTotalTok, repoTok, projTok, globTok)
 	}
-	if globTok := capsule.EstimateTokens(out.SegmentTexts["global_rules"]); globTok < 400 {
-		t.Fatalf("global rules starved: %d tokens", globTok)
+	if repoTok > 4*1024 || projTok+globTok > 4*1024 {
+		t.Fatalf("floor ceiling exceeded at 128k: repo=%d user=%d (want <= 4096 each)", repoTok, projTok+globTok)
+	}
+	if globTok < 960 {
+		t.Fatalf("global rules reserved floor under-allocated: %d tokens (want >= 960)", globTok)
 	}
 	for _, mustKeep := range []string{
 		"FINAL_REPO_SECURITY_RULE_MUST_SURVIVE",
@@ -136,6 +143,12 @@ func TestRuleBudgetBorrowingCodeFenceAndWindowScaling(t *testing.T) {
 		}
 	}
 
+	// Repeated assembly must be byte-for-byte deterministic.
+	outAgain := BuildOpeningBlock(in)
+	if outAgain.OpeningBlock != out.OpeningBlock {
+		t.Fatalf("BuildOpeningBlock is non-deterministic across identical inputs")
+	}
+
 	// Verify FitMarkdown did NOT treat '# NOT_A_HEADING_INSIDE_CODE' as a Markdown heading.
 	secs := parseMarkdownSections(makeHugeDoc("x", "end"))
 	for _, s := range secs {
@@ -144,18 +157,90 @@ func TestRuleBudgetBorrowingCodeFenceAndWindowScaling(t *testing.T) {
 		}
 	}
 
-	// Verify 32k window shrinks rule pool to <= 2k while preserving base & persona core.
-	in32k := in
-	in32k.ContextWindow = 32_000
-	out32k := BuildOpeningBlock(in32k)
-	rules32k := capsule.EstimateTokens(out32k.SegmentTexts["repository_rules"]) +
-		capsule.EstimateTokens(out32k.SegmentTexts["project_rules"]) +
-		capsule.EstimateTokens(out32k.SegmentTexts["global_rules"])
-	if rules32k > 2*1024+128 {
-		t.Fatalf("32k window rules tokens = %d, exceeds 2k tier", rules32k)
+	// Verify 64k and 32k window tiers enforce exact post-render ceilings with zero tolerance.
+	for _, tier := range []struct {
+		win       int
+		totalCap  int
+		floorCap  int
+		globalCap int
+	}{
+		{win: 64_000, totalCap: 4096, floorCap: 2048, globalCap: 512},
+		{win: 32_000, totalCap: 2048, floorCap: 1024, globalCap: 256},
+	} {
+		inTier := in
+		inTier.ContextWindow = tier.win
+		outTier := BuildOpeningBlock(inTier)
+		rTok := capsule.EstimateTokens(outTier.SegmentTexts["repository_rules"])
+		pTok := capsule.EstimateTokens(outTier.SegmentTexts["project_rules"])
+		gTok := capsule.EstimateTokens(outTier.SegmentTexts["global_rules"])
+		if rTok+pTok+gTok > tier.totalCap {
+			t.Fatalf("%dk rules total = %d, exceeds strict %d cap", tier.win/1000, rTok+pTok+gTok, tier.totalCap)
+		}
+		if rTok > tier.floorCap || pTok+gTok > tier.floorCap {
+			t.Fatalf("%dk floor exceeded: repo=%d user=%d (want <= %d)", tier.win/1000, rTok, pTok+gTok, tier.floorCap)
+		}
+		if gTok < tier.globalCap-64 {
+			t.Fatalf("%dk global reserved floor under-allocated: %d (want >= %d)", tier.win/1000, gTok, tier.globalCap-64)
+		}
+		if !strings.Contains(outTier.OpeningBlock, nativeBaseCharter[:40]) {
+			t.Fatalf("%dk window must never shrink base segment", tier.win/1000)
+		}
 	}
-	if !strings.Contains(out32k.OpeningBlock, nativeBaseCharter[:40]) {
-		t.Fatalf("32k window must never shrink base segment")
+
+	// Single-side borrow & ACP zero-repository-rules checks.
+	inBorrow := PromptInput{
+		GlobalRules:   makeHugeDoc("GLOB_BORROW", "BORROW_TAIL_RULE"),
+		ContextWindow: 128_000,
+	}
+	outBorrow := BuildOpeningBlock(inBorrow)
+	borrowTok := capsule.EstimateTokens(outBorrow.SegmentTexts["global_rules"])
+	if borrowTok <= 4096 || borrowTok > 8192 {
+		t.Fatalf("single-side global borrow expected (4096, 8192], got %d", borrowTok)
+	}
+	inACPNoRepo := in
+	inACPNoRepo.IsACP = true
+	outACPNoRepo := BuildOpeningBlock(inACPNoRepo)
+	if outACPNoRepo.SegmentTexts["repository_rules"] != "" {
+		t.Fatalf("ACP must never include repository_rules, got %q", outACPNoRepo.SegmentTexts["repository_rules"])
+	}
+	acpUserTok := capsule.EstimateTokens(outACPNoRepo.SegmentTexts["project_rules"]) + capsule.EstimateTokens(outACPNoRepo.SegmentTexts["global_rules"])
+	if acpUserTok <= 4096 || acpUserTok > 8192 {
+		t.Fatalf("ACP user rules should borrow full 8192 pool, got %d", acpUserTok)
+	}
+
+	// A2 exact counterexample: 1,560x "<file>Example</file>\n" repo rule + 32 KiB project + 32 KiB global must stay <= 8192 post-escape.
+	inEscape := PromptInput{
+		RepoFiles: []RepoRuleFile{{
+			RelPath: "AGENTS.md",
+			Content: strings.Repeat("<file>Example</file>\n", 1560),
+		}},
+		ProjectRules:  strings.Repeat("project rule ascii line 0123456789abcdef\n", 800),
+		GlobalRules:   strings.Repeat("global rule ascii line 0123456789abcdef!\n", 800),
+		ContextWindow: 128_000,
+	}
+	outEsc := BuildOpeningBlock(inEscape)
+	escTotal := capsule.EstimateTokens(outEsc.SegmentTexts["repository_rules"]) +
+		capsule.EstimateTokens(outEsc.SegmentTexts["project_rules"]) +
+		capsule.EstimateTokens(outEsc.SegmentTexts["global_rules"])
+	if escTotal > 8192 {
+		t.Fatalf("A2 post-escape rules total = %d, exceeds strict 8192 cap", escTotal)
+	}
+	if len(outEsc.Notices) == 0 {
+		t.Fatalf("A2 expected shrinkage notices when 32 KiB rules were reduced")
+	}
+
+	// Single-side borrow: no repo rules -> user rules can borrow up to full 8192; ACP also gets full 8192.
+	for _, isACP := range []bool{false, true} {
+		borrowOut := BuildOpeningBlock(PromptInput{
+			IsACP:         isACP,
+			ProjectRules:  strings.Repeat("project borrow line 0123456789abcdef\n", 800),
+			GlobalRules:   "short global",
+			ContextWindow: 128_000,
+		})
+		uTok := capsule.EstimateTokens(borrowOut.SegmentTexts["project_rules"]) + capsule.EstimateTokens(borrowOut.SegmentTexts["global_rules"])
+		if uTok <= 4096 || uTok > 8192 {
+			t.Fatalf("isACP=%v single-side borrow user tokens = %d, want in (4096, 8192]", isACP, uTok)
+		}
 	}
 }
 
@@ -346,6 +431,212 @@ func TestAttachmentsAndDynamicQuoteFences(t *testing.T) {
 	})
 	if !strings.Contains(quoted, "`````markdown\n") || !strings.HasSuffix(quoted, "\n`````") {
 		t.Fatalf("expected 5-backtick outer fence for 4-backtick inner snippet:\n%s", quoted)
+	}
+}
+
+// TestP41RemediationA1A3B1B2C1C2 verifies all core/harness fixes from docs/p41_fix_recommendations.md:
+// A1 (short parent + child AGENTS.md both preserved + update diff on root edit),
+// A3 (Unicode 'İ' EscapeClosingTag zero offset drift + verbatim code indentation & trailing newline),
+// B1 (OpeningAbsorbedContextLen set on reassembly),
+// B2 (legitimately empty ACP opening block marks Initialized=true and emits Turn 2 update),
+// C1 (unwritable cache dir returns ErrAttachmentCacheWrite, prefix collision falls back to 64-hex, DataRoot migration re-resolves),
+// C2 (4-state attachment reuse policy across visible/read-tool/tool-less/unavailable).
+// TestP41RemediationA1A3B1B2C1C2 覆盖 A1/A3/B1/B2/C1/C2 全部核心反例回归测试。
+func TestP41RemediationA1A3B1B2C1C2(t *testing.T) {
+	// A1: short parent + child AGENTS.md in git repo must both appear verbatim root -> child, and editing root emits update once.
+	repo := t.TempDir()
+	child := filepath.Join(repo, "sub")
+	_ = os.MkdirAll(filepath.Join(repo, ".git"), 0o700)
+	_ = os.MkdirAll(child, 0o700)
+	_ = os.WriteFile(filepath.Join(repo, "AGENTS.md"), []byte("ROOT_RULE"), 0o600)
+	_ = os.WriteFile(filepath.Join(child, "AGENTS.md"), []byte("CHILD_RULE"), 0o600)
+
+	files1, err := DiscoverRepoAgentsFiles(child, false)
+	if err != nil || len(files1) != 2 {
+		t.Fatalf("A1 DiscoverRepoAgentsFiles = (%+v, %v), want 2", files1, err)
+	}
+	inA1 := PromptInput{WorkingDir: child, RepoFiles: files1, ContextWindow: 128_000, LocalDate: "2026-12-27"}
+	resA1 := ResolveSessionPromptDetailed(inA1, "gpt:gpt-5.4", false, false, 0, 0, nil)
+	idxRoot := strings.Index(resA1.OpeningBlock, "ROOT_RULE")
+	idxChild := strings.Index(resA1.OpeningBlock, "CHILD_RULE")
+	if idxRoot < 0 || idxChild <= idxRoot {
+		t.Fatalf("A1 missing or misordered ROOT_RULE/CHILD_RULE:\n%s", resA1.OpeningBlock)
+	}
+	// Modify root rule -> Turn 2 emits <prompt_update> with ROOT_RULE_V2; Turn 3 emits no update.
+	_ = os.WriteFile(filepath.Join(repo, "AGENTS.md"), []byte("ROOT_RULE_V2"), 0o600)
+	files2, _ := DiscoverRepoAgentsFiles(child, false)
+	inA1V2 := inA1
+	inA1V2.RepoFiles = files2
+	resA1T2 := ResolveSessionPromptDetailed(inA1V2, "gpt:gpt-5.4", false, false, 0, 2, resA1.NextState)
+	if !strings.Contains(resA1T2.DeveloperUpdate, "ROOT_RULE_V2") || !strings.Contains(resA1T2.DeveloperUpdate, "CHILD_RULE") {
+		t.Fatalf("A1 Turn 2 update missing ROOT_RULE_V2:\n%s", resA1T2.DeveloperUpdate)
+	}
+	resA1T3 := ResolveSessionPromptDetailed(inA1V2, "gpt:gpt-5.4", false, false, 0, 4, resA1T2.NextState)
+	if resA1T3.DeveloperUpdate != "" {
+		t.Fatalf("A1 Turn 3 should not repeat update, got:\n%s", resA1T3.DeveloperUpdate)
+	}
+
+	// Symlink escape check (best-effort on unprivileged Windows).
+	outside := filepath.Join(t.TempDir(), "secret.md")
+	_ = os.WriteFile(outside, []byte("OUTSIDE_SECRET"), 0o600)
+	symRepo := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(symRepo, ".git"), 0o700)
+	if symErr := os.Symlink(outside, filepath.Join(symRepo, "AGENTS.md")); symErr == nil {
+		symFiles, _ := DiscoverRepoAgentsFiles(symRepo, false)
+		if len(symFiles) != 0 {
+			t.Fatalf("A1 external symlink AGENTS.md must not be loaded: %+v", symFiles)
+		}
+	} else {
+		t.Logf("A1 symlink check skipped (environment privilege): %v", symErr)
+	}
+
+	// Windows Junction directory escape check (works without admin/Developer Mode privileges).
+	if runtime.GOOS == "windows" {
+		outsideDir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(outsideDir, "AGENTS.md"), []byte("OUTSIDE_JUNCTION_SECRET"), 0o600)
+		juncRepo := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(juncRepo, ".git"), 0o700)
+		_ = os.WriteFile(filepath.Join(juncRepo, "AGENTS.md"), []byte("IN_REPO_ROOT"), 0o600)
+		juncLink := filepath.Join(juncRepo, "escaped")
+		if err := exec.Command("cmd", "/c", "mklink", "/J", juncLink, outsideDir).Run(); err == nil {
+			t.Cleanup(func() { _ = os.Remove(juncLink) })
+			jFiles, jErr := DiscoverRepoAgentsFiles(juncLink, false)
+			if jErr != nil {
+				t.Fatalf("A1 junction DiscoverRepoAgentsFiles err: %v", jErr)
+			}
+			for _, f := range jFiles {
+				if strings.Contains(f.Content, "OUTSIDE_JUNCTION_SECRET") {
+					t.Fatalf("A1 external Windows Junction AGENTS.md escaped repo boundary: %+v", jFiles)
+				}
+			}
+			if len(jFiles) != 1 || jFiles[0].Content != "IN_REPO_ROOT" {
+				t.Fatalf("A1 junction expected only IN_REPO_ROOT, got %+v", jFiles)
+			}
+		} else {
+			t.Logf("A1 Windows Junction creation skipped: %v", err)
+		}
+	}
+
+	// A3: Turkish 'İ' byte-length shift in EscapeClosingTag + verbatim code indentation & trailing newline in <file>.
+	if got := EscapeClosingTag("İ text </file>", "file"); got != "İ text &lt;/file>" {
+		t.Fatalf("A3 EscapeClosingTag('İ text </file>') = %q, want %q", got, "İ text &lt;/file>")
+	}
+	if got := EscapeClosingTag("İ </REPOSITORY_RULES> and </prompt_update>", "repository_rules"); got != "İ &lt;/REPOSITORY_RULES> and </prompt_update>" {
+		t.Fatalf("A3 EscapeClosingTag uppercase mismatch: %q", got)
+	}
+	dl1, _ := core.NewDataLocal(t.TempDir())
+	indentedCode := "    func keepIndent() {\n        return\n    }\n"
+	stA3 := &capsule.PromptState{}
+	pA3, err := PrepareTextAttachmentWithContext(dl1, AttachmentInput{
+		Name:     "indent.go",
+		RawBytes: []byte(indentedCode),
+	}, stA3, AttachmentReuseContext{})
+	if err != nil {
+		t.Fatalf("A3 PrepareTextAttachmentWithContext: %v", err)
+	}
+	if !strings.Contains(pA3.WireText, "\n    func keepIndent() {\n        return\n    }\n\n</file>") {
+		t.Fatalf("A3 attachment lost leading indentation or trailing newline:\n%q", pA3.WireText)
+	}
+
+	// B1: >4k reassembly records exact OpeningAbsorbedContextLen.
+	inB1 := PromptInput{GlobalRules: "V1", ContextWindow: 128_000, LocalDate: "2026-12-27"}
+	rB1 := ResolveSessionPromptDetailed(inB1, "gpt:gpt-5.4", false, false, 0, 0, nil)
+	inB1.GlobalRules = "V2"
+	rB2 := ResolveSessionPromptDetailed(inB1, "gpt:gpt-5.4", false, false, 0, 2, rB1.NextState)
+	inB1.GlobalRules = strings.Repeat("V3 long rule line 0123456789abcdef\n", 600)
+	rB3 := ResolveSessionPromptDetailed(inB1, "gpt:gpt-5.4", false, false, 0, 6, rB2.NextState)
+	if !rB3.Reassembled || rB3.NextState.OpeningAbsorbedContextLen != 6 {
+		t.Fatalf("B1 expected Reassembled=true and OpeningAbsorbedContextLen=6, got reassembled=%v absorbed=%d", rB3.Reassembled, rB3.NextState.OpeningAbsorbedContextLen)
+	}
+
+	// B2: empty ACP opening block marks Initialized=true; Turn 2 adding Global rule sends <prompt_update>.
+	inACP := PromptInput{IsACP: true, AnswerLanguage: "auto", ThinkingLanguage: "auto", ContextWindow: 128_000}
+	acp1 := ResolveSessionPromptDetailed(inACP, "acp:fake:m1", false, false, 0, 0, nil)
+	if acp1.OpeningBlock != "" || !acp1.NextState.Initialized {
+		t.Fatalf("B2 empty ACP Turn 1 state = (%q, init=%v)", acp1.OpeningBlock, acp1.NextState.Initialized)
+	}
+	inACP2 := inACP
+	inACP2.GlobalRules = "NEW_ACP_GLOBAL_RULE"
+	acp2 := ResolveSessionPromptDetailed(inACP2, "acp:fake:m1", false, false, 0, 2, acp1.NextState)
+	if acp2.Reassembled || !strings.Contains(acp2.DeveloperUpdate, "NEW_ACP_GLOBAL_RULE") {
+		t.Fatalf("B2 ACP Turn 2 must emit <prompt_update> instead of reassembling silently: reassembled=%v upd=%q", acp2.Reassembled, acp2.DeveloperUpdate)
+	}
+
+	// C1: unwritable cache dir must return ErrAttachmentCacheWrite and NOT register SeenAttachments.
+	badRoot := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(badRoot, "cache"), 0o700)
+	// Place a regular file at cache/attachment so MkdirAll fails deterministically across OSes!
+	_ = os.WriteFile(filepath.Join(badRoot, "cache", "attachment"), []byte("blocker"), 0o600)
+	badDL, _ := core.NewDataLocal(badRoot)
+	stBad := &capsule.PromptState{}
+	if _, err := PrepareTextAttachmentWithContext(badDL, AttachmentInput{
+		Name:     "fail.txt",
+		RawBytes: []byte("hello"),
+	}, stBad, AttachmentReuseContext{}); err == nil {
+		t.Fatalf("C1 unwritable cache/attachment must return error")
+	}
+	if len(stBad.SeenAttachments) != 0 {
+		t.Fatalf("C1 failed cache write must not pollute SeenAttachments: %+v", stBad.SeenAttachments)
+	}
+
+	// C1: DataRoot migration re-resolves cached path to new DataRoot + prefix collision falls back to 64-hex.
+	dl2, _ := core.NewDataLocal(t.TempDir())
+	pMigrated, err := PrepareTextAttachmentWithContext(dl2, AttachmentInput{
+		Name:     "indent.go",
+		RawBytes: []byte(indentedCode),
+	}, stA3, AttachmentReuseContext{HasReadTool: true})
+	if err != nil {
+		t.Fatalf("C1 migrated DataRoot reuse err: %v", err)
+	}
+	if !strings.HasPrefix(pMigrated.LocalPath, dl2.CacheAttachmentDir()) {
+		t.Fatalf("C1 migrated path still points to old DataRoot: %q (want under %q)", pMigrated.LocalPath, dl2.CacheAttachmentDir())
+	}
+
+	// Prefix collision test: pre-seed different bytes at 16-hex path under dl2.
+	dlCol, _ := core.NewDataLocal(t.TempDir())
+	colBytes := []byte("real new attachment content")
+	colHash := sha256Hex(colBytes)
+	col16Path, _ := dlCol.CacheAttachmentFile(colHash)
+	_ = os.MkdirAll(filepath.Dir(col16Path), 0o700)
+	_ = os.WriteFile(col16Path, []byte("different colliding content"), 0o600)
+	pCol, err := PrepareTextAttachmentWithContext(dlCol, AttachmentInput{
+		Name:     "col.txt",
+		RawBytes: colBytes,
+	}, &capsule.PromptState{}, AttachmentReuseContext{})
+	if err != nil {
+		t.Fatalf("C1 collision fallback err: %v", err)
+	}
+	if filepath.Base(pCol.LocalPath) != colHash+".txt" {
+		t.Fatalf("C1 expected 64-hex collision fallback filename, got %q", pCol.LocalPath)
+	}
+
+	// C2: 4-state reuse policy.
+	stC2 := &capsule.PromptState{}
+	c2Raw := []byte("important middle marker 42")
+	firstC2, err := PrepareTextAttachmentWithContext(dl1, AttachmentInput{Name: "doc.txt", RawBytes: c2Raw}, stC2, AttachmentReuseContext{})
+	if err != nil || firstC2.FileID != 1 {
+		t.Fatalf("C2 first upload: (%+v, %v)", firstC2, err)
+	}
+	// Row 1: visible in ActiveMessages -> reused="true" even with HasReadTool=false!
+	visMsgs := []provider.Message{{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: firstC2.WireText}}}}
+	row1, err := PrepareTextAttachmentWithContext(dl1, AttachmentInput{Name: "doc.txt", RawBytes: c2Raw}, stC2, AttachmentReuseContext{ActiveMessages: visMsgs, HasReadTool: false})
+	if err != nil || !row1.Reused || row1.FileID != 1 || !strings.Contains(row1.WireText, `reused="true"`) {
+		t.Fatalf("C2 Row 1 (visible) failed: %+v err=%v", row1, err)
+	}
+	// Row 3: evicted from ActiveMessages (compacted), HasReadTool=false, incoming content provided -> re-sends inline body with same ID 1!
+	row3, err := PrepareTextAttachmentWithContext(dl1, AttachmentInput{Name: "doc.txt", RawBytes: c2Raw}, stC2, AttachmentReuseContext{ActiveMessages: nil, HasReadTool: false})
+	if err != nil || row3.Reused || row3.FileID != 1 || !strings.Contains(row3.WireText, "important middle marker 42") {
+		t.Fatalf("C2 Row 3 (evicted + tool-less + re-attached) must resend body with same ID 1: %+v err=%v", row3, err)
+	}
+	// Row 2: evicted from ActiveMessages, HasReadTool=true & readable cache -> self-closing path+brief tag!
+	row2, err := PrepareTextAttachmentWithContext(dl1, AttachmentInput{Name: "doc.txt", RawBytes: c2Raw}, stC2, AttachmentReuseContext{ActiveMessages: nil, HasReadTool: true})
+	if err != nil || !row2.Reused || row2.FileID != 1 || !strings.Contains(row2.WireText, `path="`) {
+		t.Fatalf("C2 Row 2 (evicted + HasReadTool) failed: %+v err=%v", row2, err)
+	}
+	// Row 4: evicted, no read tool, no incoming content -> explicit Unavailable notice!
+	row4, err := PrepareTextAttachmentWithContext(dl1, AttachmentInput{Name: "doc.txt", SHA256: firstC2.SHA256}, stC2, AttachmentReuseContext{ActiveMessages: nil, HasReadTool: false})
+	if err != nil || !row4.Unavailable || strings.Contains(row4.WireText, `path="`) {
+		t.Fatalf("C2 Row 4 (unavailable pointer) failed: %+v err=%v", row4, err)
 	}
 }
 

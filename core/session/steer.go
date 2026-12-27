@@ -247,7 +247,7 @@ func (s *Session) SendPendingSteer(ctx context.Context, req SendRequest, emitter
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return s.executeTurn(ctx, req, emitter, false, true)
+	return s.executeTurn(ctx, req, emitter, false, true, false)
 }
 
 // ActiveTurn returns a read-only WindowTurn snapshot of the currently running HotCache (user message & attachments) while a turn is actively executing.

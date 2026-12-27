@@ -250,7 +250,7 @@ chat.incomplete.other: "回答未完整结束。"
 
 # P4.1 提示词定制、人设栏与超大消息发送确认
 settings.custom.persona_heading: "人设"
-settings.custom.persona_hint: "定义身份、性格与语气（上限约 1k token，不占 8k 规则池；清空即清空，不回填默认模板）。"
+settings.custom.persona_hint: "定义身份、性格与语气（存储上限 4,096 字节，提示词生效上限 1,024 tokens，不占 8k 规则池；清空即清空，不回填默认模板）。"
 settings.custom.persona_placeholder: "可选人设描述（例如名字、语气、沟通偏好）……"
 settings.custom.save_persona: "保存人设"
 settings.custom.persona_saved: "人设已保存，下一次发送消息时自动生效。"
@@ -258,6 +258,7 @@ settings.custom.paste_clamped: "粘贴内容超出字节上限，已自动裁剪
 settings.custom.rules_heading: "AGENTS.md 规则"
 chat.oversize.title: "本条消息超出当前模型发送水位"
 chat.oversize.body: "预计约 {estimated} tokens，即使压掉全部历史仍超过发送上限 {limit} tokens（尚未压缩历史或发送）。"
+chat.oversize.body_bytes: "本条消息为 {estimated} UTF-8 字节，超过 ACP 代理的 {limit} 字节安全发送上限（尚未发送）。"
 chat.oversize.largest: "最大附件：{name}（约 {tokens} tokens）"
 chat.oversize.edit_btn: "返回修改"
 chat.oversize.send_anyway_btn: "仍然发送"

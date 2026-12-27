@@ -156,24 +156,34 @@ type CreateOptions struct {
 	Caps           provider.Capabilities
 }
 
-// PromptResolveContext supplies resolved target model, window size, switching, and compaction status to a PromptResolver callback.
-// PromptResolveContext 向 PromptResolver 回调提供发送前已解析的目标模型、窗口大小、是否切模型或触发压缩以及会话既有 PromptState。
+// PromptResolveContext supplies resolved target model, window size, visible history, retry metadata, and compaction status to a PromptResolver callback.
+// PromptResolveContext 向 PromptResolver 回调提供目标模型、窗口大小、当前可见历史、重试附件增量及压缩状态。
 type PromptResolveContext struct {
-	TargetModelID  string
-	ContextWindow  int
-	IsACP          bool
-	Switched       bool
-	Compacted      bool
-	CompactionUpTo uint32
-	PriorPrompt    *capsule.PromptState
+	TargetModelID      string
+	ContextWindow      int
+	IsACP              bool
+	Switched           bool
+	Compacted          bool
+	CompactionUpTo     uint32
+	CurrentContextLen  int
+	ActiveMessages     []provider.Message
+	HasTools           bool
+	IsRetry            bool
+	StripAttachments   bool
+	PendingAttachments map[string]capsule.SeenAttachment
+	PriorPrompt        *capsule.PromptState
 }
 
-// PromptResolution carries the resolved opening block, optional mid-session developer update block, and next PromptState to commit.
-// PromptResolution 承载本轮最终采用的开场块、可选中途 RoleDeveloper 更新块及提交回合后需落盘的新 PromptState。
+// PromptResolution carries the resolved opening block, optional developer update, optional execution-time user parts,
+// per-turn added attachment delta, next PromptState to commit, and optional resolution error.
+// PromptResolution 承载本轮开场块、可选更新块、执行期装配的用户内容块、本轮新增附件表、待落盘 PromptState 及可能错误。
 type PromptResolution struct {
-	Instructions    string
-	DeveloperUpdate string
-	NextState       *capsule.PromptState
+	Instructions     string
+	DeveloperUpdate  string
+	UserParts        []provider.Part
+	AddedAttachments map[string]capsule.SeenAttachment
+	NextState        *capsule.PromptState
+	Err              error
 }
 
 // PromptResolver computes session prompt instructions and updates once target model and compaction state are known,
@@ -191,12 +201,14 @@ type SendRequest struct {
 	Instructions        string
 	DeveloperUpdate     string
 	NextPromptState     *capsule.PromptState
+	AddedAttachments    map[string]capsule.SeenAttachment
 	ResolvePrompt       PromptResolver
 	Tools               []provider.ToolDecl
 	WorkingDir          string
 	ServiceTier         string
 	Shape               provider.Shape
 	AutoCompactDisabled bool
+	SkipCompaction      bool
 	AutoCompactPercent  int
 	OnInteract          provider.InteractFunc
 	Summarizer          capsule.Summarizer

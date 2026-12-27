@@ -125,7 +125,7 @@
 | `core/provider` 兼容层 | 头部开场块（`req.Instructions`）编码 | 中途 `RoleDeveloper` 更新块编码 | 额外保缓存机制 |
 |---|---|---|---|
 | `wire/responses.go`（OpenAI BYOK、ChatGPT `gpt`、Grok Responses） | 启用 `Shape.CacheDeveloperInstructions = true`：自动前置编为 `input[0]` 的 `developer` 消息，顶层 `instructions` 留空（避开 GPT-6.2+ 顶层 `instructions` 置后全价不缓存） | 按原时间位置就地编码为尾部 `developer` 项 | 传 `prompt_cache_key = SessionID`；软停用 `tool_choice: "none"` 保留 `tools` |
-| `grok/grok.go` & `api/api.go`（`api.x.ai`） | 同 Responses / Chat | 同 Responses / Chat | 传输层自动附加 `x-grok-conv-id: <SessionID>` 粘性路由头钉死热缓存节点 |
+| `grok/grok.go` & `api/api.go`（`api.x.ai`） | 同 Responses / Chat | 同 Responses / Chat | 传输层自动附加 `x-grok-conv-id: <SessionID>` 粘性路由头钉死热缓存节点；注：`grok` OAuth 代理按兼容要求剥离 `prompt_cache_key` 请求体字段，BYOK 直连按标准 Responses 规则保留 |
 | `wire/chat.go`（DeepSeek、Qwen、OpenRouter 等） | 仅将 `req.Instructions` 及对话开始前的前导系统消息放入 `messages[0]`（`system`） | **不提至 `messages[0]`**；就地并入紧随其后的尾部 `user` 消息开头（兼防严格端报 HTTP 400） | 历史带 `tool_calls` 的 `assistant` 保留 `reasoning_content` |
 | `wire/gemini.go`（Gemini 2.5/3/4 隐式缓存） | 仅将 `req.Instructions` 及首部系统消息放入 `systemInstruction` | **不提至 `systemInstruction`**；就地转为 `contents` 对应轮次尾部 `"user"` 前导块 | 序列化序 `thinkingConfig → tools → systemInstruction → contents`；软停走 `toolConfig.mode="NONE"` 不删 `tools` |
 | `acp/protocol.go`（Antigravity / Devin / Factory） | `session/new` 前言发一次（和历史共用 64 KiB 额度） | `countPriorACPMessages` 锚定在本轮前导 `RoleDeveloper` 之前不断 `session/resume`，提交后按 `len(req.Messages)+1` 更新游标；`buildACPPromptBlocks` 在当次 `session/prompt` 开头补发一次 | 不重建远端会话 |
@@ -241,9 +241,13 @@ and the user's current message overrides all of them.</base>
 
 **顺序**：更新块（3.5，中立存为紧邻本轮 `RoleUser` 之前的 `RoleDeveloper` 消息），随后在 `RoleUser` 内依次为：附件、引用片段、用户的话。材料在前、问题在后：Anthropic 明确建议长材料放顶部、问题放最后；Gemini 建议资料在前、指令和问题放最末。
 
-**附件标签（带本地路径与极短简介）**：
-- 首次发送形如 `<file id="7" name="report.md" path="...\cache\attachment\9f8a1b2c3d4e5f60.txt" sha256="..." bytes="123456" lines="420" brief="Markdown doc, 420 lines · # Report...">...</file>`，编号会话内递增，正文里的同名闭合标签 `</file` 转义为 `&lt;/file`。
-- 同会话同 `sha256` 再次附加、或后续被 P4.2 遮蔽/压缩时，仅保留单行自闭合标签 `<file id="7" name="report.md" path="..." sha256="..." bytes="123456" lines="420" brief="..." reused="true" />`，模型一眼可知附件内容且可直接按 `path` 调用 `read` 回读。
+**附件标签（带本地路径与极短简介，及四态复用规则）**：
+- 首次发送形如 `<file id="7" name="report.md" path="...\cache\attachment\9f8a1b2c3d4e5f60.txt" sha256="..." bytes="123456" lines="420" brief="Markdown doc, 420 lines · # Report...">...</file>`，编号会话内递增，正文保留首行缩进与尾换行，内部同名闭合标签 `</file` 在原始字节上按纯 ASCII 转义为 `&lt;/file`。
+- 同会话再次附加同一完整 64 位 `sha256` 时，按**可见历史与读回能力四态决策**：
+  1. 正文仍在本轮可见历史中 → 保留原 ID，发自闭合 `<file ... reused="true" />`；
+  2. 正文已因遮蔽/压缩移除，且当前模型具备 `read` 权限、本地路径验证完整可读 → 保留原 ID，发带有效 `path + brief` 的自闭合标签；
+  3. 正文已移除且当前模型无读回工具（如 P4.1 无工具会话）或不可读，而用户本轮重新提供了内容 → 复用原 ID，**重新附上本轮允许发送的头 8 万 + 尾 4 万正文**，并按实际出站正文重新估算发送水位；
+  4. 仅剩不可用历史指针且当前未提供正文 → 明确提示附件不可用并请求重新提供，绝不伪称可读回。
 - 引用片段用动态反引号围栏，外层比片段内最长连续反引号多一个（至少 3 个）。
 
 **能省什么、省不了什么**（对应「发送过的文件带 hash，下次复用远端缓存」）：

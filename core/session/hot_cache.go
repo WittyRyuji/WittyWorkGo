@@ -46,28 +46,29 @@ var ErrNoPendingTurn = errors.New("no pending failed or cancelled turn to retry"
 // HotCache represents the sole uncommitted turn slot (in-flight, cancelled, or errored) held outside Capsule.
 // HotCache 表示独立于 Capsule 的单活未下沉回合槽位（流式进行中/中断/出错态），支持原地含附件或纯文本重试。
 type HotCache struct {
-	TurnSeq          uint32               `json:"turnSeq"`
-	Status           string               `json:"status"`
-	ErrorText        string               `json:"errorText,omitempty"`
-	IncompleteReason string               `json:"incompleteReason,omitempty"`
-	ModelID          string               `json:"modelId,omitempty"`
-	Origin           string               `json:"origin,omitempty"`
-	Effort           provider.Effort      `json:"effort,omitempty"`
-	Text             string               `json:"text,omitempty"`
-	UserParts        []provider.Part      `json:"userParts,omitempty"`
-	Instructions     string               `json:"instructions,omitempty"`
-	DeveloperUpdate  string               `json:"developerUpdate,omitempty"`
-	PromptState      *capsule.PromptState `json:"promptState,omitempty"`
-	Tools            []provider.ToolDecl  `json:"tools,omitempty"`
-	WorkingDir       string               `json:"workingDir,omitempty"`
-	ServiceTier      string               `json:"serviceTier,omitempty"`
-	Shape            provider.Shape       `json:"shape,omitempty"`
-	Assistant        *provider.Message    `json:"assistant,omitempty"`
-	Usage            *provider.Usage      `json:"usage,omitempty"`
-	HasAttachments   bool                 `json:"hasAttachments,omitempty"`
-	Truncated        bool                 `json:"truncated,omitempty"`
-	CreatedAt        int64                `json:"createdAt"`
-	UpdatedAt        int64                `json:"updatedAt"`
+	TurnSeq          uint32                            `json:"turnSeq"`
+	Status           string                            `json:"status"`
+	ErrorText        string                            `json:"errorText,omitempty"`
+	IncompleteReason string                            `json:"incompleteReason,omitempty"`
+	ModelID          string                            `json:"modelId,omitempty"`
+	Origin           string                            `json:"origin,omitempty"`
+	Effort           provider.Effort                   `json:"effort,omitempty"`
+	Text             string                            `json:"text,omitempty"`
+	UserParts        []provider.Part                   `json:"userParts,omitempty"`
+	Instructions     string                            `json:"instructions,omitempty"`
+	DeveloperUpdate  string                            `json:"developerUpdate,omitempty"`
+	PromptState      *capsule.PromptState              `json:"promptState,omitempty"`
+	AddedAttachments map[string]capsule.SeenAttachment `json:"addedAttachments,omitempty"`
+	Tools            []provider.ToolDecl               `json:"tools,omitempty"`
+	WorkingDir       string                            `json:"workingDir,omitempty"`
+	ServiceTier      string                            `json:"serviceTier,omitempty"`
+	Shape            provider.Shape                    `json:"shape,omitempty"`
+	Assistant        *provider.Message                 `json:"assistant,omitempty"`
+	Usage            *provider.Usage                   `json:"usage,omitempty"`
+	HasAttachments   bool                              `json:"hasAttachments,omitempty"`
+	Truncated        bool                              `json:"truncated,omitempty"`
+	CreatedAt        int64                             `json:"createdAt"`
+	UpdatedAt        int64                             `json:"updatedAt"`
 }
 
 // PendingTurnView projects an uncommitted HotCache into a UI-ready WindowTurn plus retry capability flags.
@@ -92,6 +93,7 @@ type RetryOptions struct {
 	ResolvePrompt       PromptResolver
 	WorkingDir          string
 	AutoCompactDisabled bool
+	SkipCompaction      bool
 	AutoCompactPercent  int
 	OnInteract          provider.InteractFunc
 	Summarizer          capsule.Summarizer
@@ -214,6 +216,9 @@ func cloneHotCache(src *HotCache) *HotCache {
 	if src.PromptState != nil {
 		cp.PromptState = capsule.ClonePromptState(src.PromptState)
 	}
+	if len(src.AddedAttachments) > 0 {
+		cp.AddedAttachments = cloneSeenAttachments(src.AddedAttachments)
+	}
 	if src.Assistant != nil {
 		msg := provider.Message{
 			Role:  src.Assistant.Role,
@@ -299,6 +304,19 @@ func estimatePartsBytes(parts []provider.Part) int {
 		}
 	}
 	return total
+}
+
+// cloneSeenAttachments deep-copies a SHA-256 keyed SeenAttachment map (nil when empty).
+// cloneSeenAttachments 深拷贝按 SHA-256 索引的已发附件映射表（空时返回 nil）。
+func cloneSeenAttachments(src map[string]capsule.SeenAttachment) map[string]capsule.SeenAttachment {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]capsule.SeenAttachment, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
 }
 
 // isAttachmentPartText reports whether a PartText payload is a formatted file/media attachment block rather than plain user prose.

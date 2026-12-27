@@ -8,8 +8,11 @@ import type { LanguageCode } from "../bridge/types";
 export interface OversizeMessageModalProps {
   open: boolean;
   lang: LanguageCode;
+  oversizeReason?: "tokens" | "bytes";
   estimatedTokens: number;
   limitTokens: number;
+  estimatedBytes?: number;
+  limitBytes?: number;
   largestAttachment?: string;
   largestTokens?: number;
   onEdit: () => void;
@@ -19,8 +22,11 @@ export interface OversizeMessageModalProps {
 export function OversizeMessageModal({
   open,
   lang,
+  oversizeReason = "tokens",
   estimatedTokens,
   limitTokens,
+  estimatedBytes,
+  limitBytes,
   largestAttachment,
   largestTokens,
   onEdit,
@@ -102,10 +108,15 @@ export function OversizeMessageModal({
 
         <div className="space-y-3 px-5 py-4 text-[12.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
           <p>
-            {t(lang, "chat.oversize.body", {
-              estimated: estimatedTokens.toLocaleString(),
-              limit: limitTokens.toLocaleString(),
-            })}
+            {oversizeReason === "bytes"
+              ? t(lang, "chat.oversize.body_bytes", {
+                  estimated: (estimatedBytes ?? 0).toLocaleString(),
+                  limit: (limitBytes ?? 0).toLocaleString(),
+                })
+              : t(lang, "chat.oversize.body", {
+                  estimated: estimatedTokens.toLocaleString(),
+                  limit: limitTokens.toLocaleString(),
+                })}
           </p>
           {largestAttachment && (largestTokens ?? 0) > 0 && (
             <div

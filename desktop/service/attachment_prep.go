@@ -74,13 +74,14 @@ func (s *Session) loadConfiguredFFmpegPath() string {
 }
 
 // preparedTurnUserParts holds P4.1-ordered user message parts (attachments -> quote snippets -> user's words),
-// the largest attachment summary for oversize prompts, and updated session attachment dedup state.
-// preparedTurnUserParts 保存按 P4.1 顺序（附件 → 引用片段 → 用户原话）拼好的用户内容块、最大附件估算以及更新后的附件去重表。
+// the largest attachment summary for oversize prompts, per-turn added attachments, and updated session dedup state.
+// preparedTurnUserParts 保存按 P4.1 顺序（附件 → 引用片段 → 用户原话）拼好的用户内容块、最大附件估算、本轮新增附件增量及更新后的去重表。
 type preparedTurnUserParts struct {
 	parts             []provider.Part
 	largestAttachment string
 	largestTokens     int
 	attachmentState   *capsule.PromptState
+	addedAttachments  map[string]capsule.SeenAttachment
 }
 
 // isExtractedDocumentExt reports whether filename uses browser-side text extraction (Office/PDF) rather than raw text decoding.
@@ -96,8 +97,8 @@ func isExtractedDocumentExt(filename string) bool {
 }
 
 // buildSendTurnPartsForHarness constructs P4.1-ordered multimodal and hash-tagged user parts (attachments -> quote snippets -> user's words)
-// without mutating priorPrompt in place so rejected or oversize-blocked sends leave session state untouched.
-// buildSendTurnPartsForHarness 按「附件 → 引用片段 → 用户原话」顺序构建用户内容块，统一调用 core/harness 解码落盘并去重，不原地修改 priorPrompt。
+// without mutating priorPrompt in place, returning cache I/O failures honestly instead of faking readable cache paths.
+// buildSendTurnPartsForHarness 按「附件 → 引用片段 → 用户原话」顺序构建用户内容块，透传缓存写盘失败，不原地修改 priorPrompt。
 func buildSendTurnPartsForHarness(
 	ctx context.Context,
 	local *core.DataLocal,
@@ -108,7 +109,8 @@ func buildSendTurnPartsForHarness(
 	ffmpegPath string,
 	router *locale.Router,
 	priorPrompt *capsule.PromptState,
-) preparedTurnUserParts {
+	reuseCtx harness.AttachmentReuseContext,
+) (preparedTurnUserParts, error) {
 	res := preparedTurnUserParts{
 		attachmentState: capsule.ClonePromptState(priorPrompt),
 	}
@@ -116,7 +118,7 @@ func buildSendTurnPartsForHarness(
 		res.attachmentState = &capsule.PromptState{}
 	}
 	if len(attachments) == 0 && len(chips) == 0 {
-		return res
+		return res, nil
 	}
 
 	targetSide, maxBytes := tool.ResolveImageBudget(maxImageSide)
@@ -228,28 +230,37 @@ func buildSendTurnPartsForHarness(
 			}
 		}
 
-		// Text, code, or extracted Office/PDF document -> backend DetectAndDecode + cache/attachment + brief + hash dedup.
+		// Text, code, or extracted Office/PDF document -> backend DetectAndDecode + atomic cache + brief + C2 reuse policy.
 		var rawBytes []byte
 		if b64 := strings.TrimSpace(att.RawBase64); b64 != "" && !isExtractedDocumentExt(cleanName) {
 			if decoded, err := base64.StdEncoding.DecodeString(b64); err == nil && len(decoded) > 0 {
 				rawBytes = decoded
 			}
 		}
-		if len(rawBytes) > 0 || strings.TrimSpace(att.TextContent) != "" {
-			prep, err := harness.PrepareTextAttachment(local, harness.AttachmentInput{
+		if len(rawBytes) > 0 || att.TextContent != "" || strings.TrimSpace(att.SHA256) != "" {
+			prep, err := harness.PrepareTextAttachmentWithContext(local, harness.AttachmentInput{
 				Name:          cleanName,
 				SourcePath:    strings.TrimSpace(att.SourcePath),
 				RawBytes:      rawBytes,
 				ExtractedText: att.TextContent,
 				OrigBytes:     att.OrigBytes,
 				SHA256:        strings.TrimSpace(att.SHA256),
-			}, res.attachmentState)
+			}, res.attachmentState, reuseCtx)
 			if err != nil {
+				if errors.Is(err, harness.ErrAttachmentCacheWrite) {
+					return preparedTurnUserParts{}, err
+				}
 				parts = append(parts, provider.Part{
 					Kind: provider.PartText,
 					Text: fmt.Sprintf("[Attached file %s skipped: %v]", cleanName, err),
 				})
 				continue
+			}
+			if prep.AddedEntry != nil {
+				if res.addedAttachments == nil {
+					res.addedAttachments = make(map[string]capsule.SeenAttachment, 2)
+				}
+				res.addedAttachments[prep.SHA256] = *prep.AddedEntry
 			}
 			parts = append(parts, provider.Part{
 				Kind: provider.PartText,
@@ -279,7 +290,7 @@ func buildSendTurnPartsForHarness(
 		parts = append(parts, provider.Part{Kind: provider.PartText, Text: trimmed})
 	}
 	res.parts = parts
-	return res
+	return res, nil
 }
 
 // buildSendTurnParts converts user text and desktop composer attachments into multimodal provider.Part slices using default config.

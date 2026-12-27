@@ -1174,29 +1174,33 @@ func TestPromptStateAndWindowDeveloperHide(t *testing.T) {
 	ctx := context.Background()
 
 	wantState := &PromptState{
-		OpeningBlock:   "<base>core</base>",
-		ModelID:        "gpt:gpt-5.4",
-		WindowTier:     128_000,
-		CompactionUpTo: 1,
-		SegmentHashes:  map[string]string{"base": "h1", "global_rules": "h2"},
-		UpdateTokens:   120,
-		LastDate:       "2026-12-27",
-		AnswerLang:     "zh-CN",
-		ThinkingLang:   "auto",
-		WorkingDir:     `D:\repo`,
-		NextFileID:     2,
+		Initialized:               true,
+		OpeningBlock:              "<base>core</base>",
+		OpeningAbsorbedContextLen: 4,
+		ModelID:                   "gpt:gpt-5.4",
+		WindowTier:                128_000,
+		CompactionUpTo:            1,
+		SegmentHashes:             map[string]string{"base": "h1", "global_rules": "h2"},
+		UpdateTokens:              120,
+		LastDate:                  "2026-12-27",
+		AnswerLang:                "zh-CN",
+		ThinkingLang:              "auto",
+		WorkingDir:                `D:\repo`,
+		NextFileID:                2,
 		SeenAttachments: map[string]SeenAttachment{
 			"abcdef0123456789": {
-				ID:    1,
-				Name:  "server.log",
-				Path:  `C:\cache\attachment\abcdef0123456789.txt`,
-				Bytes: 307200,
-				Lines: 4182,
-				Brief: "Log file, 4182 lines · panic at turn.go:412",
+				ID:       1,
+				Name:     "server.log",
+				Path:     `C:\cache\attachment\abcdef0123456789.txt`,
+				IsCached: true,
+				Bytes:    307200,
+				Lines:    4182,
+				Brief:    "Log file, 4182 lines · panic at turn.go:412",
 			},
 		},
 	}
 	if err := capInst.UpdateHeader(func(h *SessionHeader) {
+		h.ContextWindow = 32_000
 		h.PromptState = ClonePromptState(wantState)
 	}); err != nil {
 		t.Fatalf("UpdateHeader PromptState: %v", err)
@@ -1231,10 +1235,14 @@ func TestPromptStateAndWindowDeveloperHide(t *testing.T) {
 	if err != nil || hdr.PromptState == nil {
 		t.Fatalf("reopened Header PromptState = (%+v, %v)", hdr.PromptState, err)
 	}
-	if hdr.PromptState.OpeningBlock != wantState.OpeningBlock ||
+	if hdr.ContextWindow != 32_000 ||
+		!hdr.PromptState.Initialized ||
+		hdr.PromptState.OpeningAbsorbedContextLen != 4 ||
+		hdr.PromptState.OpeningBlock != wantState.OpeningBlock ||
 		hdr.PromptState.NextFileID != 2 ||
+		!hdr.PromptState.SeenAttachments["abcdef0123456789"].IsCached ||
 		hdr.PromptState.SeenAttachments["abcdef0123456789"].Brief != wantState.SeenAttachments["abcdef0123456789"].Brief {
-		t.Fatalf("PromptState mismatch after reopen: got %+v", hdr.PromptState)
+		t.Fatalf("PromptState mismatch after reopen: hdr.ContextWindow=%d state=%+v", hdr.ContextWindow, hdr.PromptState)
 	}
 
 	win, err := reopened.LoadWindow()

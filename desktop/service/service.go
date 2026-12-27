@@ -173,7 +173,41 @@ func NewBundle(deps Deps) (*Bundle, error) {
 	if deps.ProxyFunc != nil {
 		winSvc.proxyFunc = deps.ProxyFunc
 	}
-	provSvc := NewProvider(deps.Local, router, deps.Switcher, deps.API, deps.GPT, deps.Grok, deps.ACP, deps.HTTPClient, deps.Events)
+	apiCli := deps.API
+	gptCli := deps.GPT
+	grokCli := deps.Grok
+	acpHost := deps.ACP
+	if deps.Switcher != nil {
+		if apiCli == nil {
+			if sb, ok := deps.Switcher.StreamBackend("api"); ok {
+				if c, ok := sb.(*api.Client); ok {
+					apiCli = c
+				}
+			}
+		}
+		if gptCli == nil {
+			if sb, ok := deps.Switcher.StreamBackend("gpt"); ok {
+				if c, ok := sb.(*gpt.Client); ok {
+					gptCli = c
+				}
+			}
+		}
+		if grokCli == nil {
+			if sb, ok := deps.Switcher.StreamBackend("grok"); ok {
+				if c, ok := sb.(*grok.Client); ok {
+					grokCli = c
+				}
+			}
+		}
+		if acpHost == nil {
+			if ab, ok := deps.Switcher.AgentBackend("acp"); ok {
+				if h, ok := ab.(*acp.Host); ok {
+					acpHost = h
+				}
+			}
+		}
+	}
+	provSvc := NewProvider(deps.Local, router, deps.Switcher, apiCli, gptCli, grokCli, acpHost, deps.HTTPClient, deps.Events)
 	provSvc.setAppContext(appCtx)
 	sessSvc := NewSession(deps.Local, router, deps.Sessions, deps.Switcher, deps.Events, deps.Companion)
 	sessSvc.workspace = wsSvc

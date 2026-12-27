@@ -196,16 +196,20 @@ type SendTurnReq struct {
 
 // SendAckDTO confirms that a streaming turn has been accepted onto the session's single execution slot,
 // or reports a synchronous pre-slot oversize confirmation prompt before mutating session state or compacting history.
-// SendAckDTO 确认本次发送已被槽位接收、已取消，或因单条消息超发送水位 L 而同步返回待用户确认的估算统计。
+// SendAckDTO 确认本次发送已被槽位接收、已取消，或因单条消息超发送水位 L / ACP 字节上限而同步返回待用户确认的统计与非对话提示。
 type SendAckDTO struct {
-	SessionID            string `json:"sid"`
-	Accepted             bool   `json:"accepted"`
-	Cancelled            bool   `json:"cancelled,omitempty"`
-	NeedsOversizeConfirm bool   `json:"needsOversizeConfirm,omitempty"`
-	EstimatedTokens      int    `json:"estimatedTokens,omitempty"`
-	LimitTokens          int    `json:"limitTokens,omitempty"`
-	LargestAttachment    string `json:"largestAttachment,omitempty"`
-	LargestTokens        int    `json:"largestTokens,omitempty"`
+	SessionID            string   `json:"sid"`
+	Accepted             bool     `json:"accepted"`
+	Cancelled            bool     `json:"cancelled,omitempty"`
+	NeedsOversizeConfirm bool     `json:"needsOversizeConfirm,omitempty"`
+	OversizeReason       string   `json:"oversizeReason,omitempty"`
+	EstimatedTokens      int      `json:"estimatedTokens,omitempty"`
+	LimitTokens          int      `json:"limitTokens,omitempty"`
+	EstimatedBytes       int      `json:"estimatedBytes,omitempty"`
+	LimitBytes           int      `json:"limitBytes,omitempty"`
+	LargestAttachment    string   `json:"largestAttachment,omitempty"`
+	LargestTokens        int      `json:"largestTokens,omitempty"`
+	PromptNotices        []string `json:"promptNotices,omitempty"`
 }
 
 // CancelResultDTO returns the ordered list of queued steer ClientMessageIDs that had not started before Cancel.
@@ -390,6 +394,9 @@ func (s *Session) Create(ctx context.Context, req CreateSessionReq) (SessionDeta
 		Effort:         provider.NormalizeEffort(req.Effort),
 		PermissionMode: permMode,
 		ContextWindow:  req.ContextWindow,
+	}
+	if opts.ContextWindow <= 0 && opts.ModelID != "" {
+		opts.ContextWindow = s.buildSwitchTarget(opts.ModelID, "", "", opts.Effort, 0).ContextWindow
 	}
 	if strings.TrimSpace(req.WorkspaceID) != "" {
 		wid, err := core.WorkspaceIDParse(req.WorkspaceID)
@@ -657,23 +664,34 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 	}
 
 	turnCtx := context.WithoutCancel(ctx)
-	prepParts := buildSendTurnPartsForHarness(turnCtx, s.local, req.Text, req.Attachments, req.ContextChips, req.MaxImageSide, s.loadConfiguredFFmpegPath(), s.router, hdr.PromptState)
-	resolvePrompt := s.buildHarnessPromptResolver(hdr, derivedWorkDir, req.Instructions, prepParts.attachmentState)
-
-	effModelID := strings.TrimSpace(req.ModelID)
-	if effModelID == "" {
-		effModelID = strings.TrimSpace(hdr.ModelID)
+	ffmpegPath := s.loadConfiguredFFmpegPath()
+	effTarget, isACP := s.resolveEffectiveSendTarget(sess, hdr, req.ModelID, req.SessionModelID, req.Effort)
+	activeMsgs, _ := sess.Capsule().Messages()
+	reuseCtx := harness.AttachmentReuseContext{
+		ActiveMessages: activeMsgs,
+		HasReadTool:    false,
+		IsACP:          isACP,
 	}
-	needsConfirm, estTok, limitTok := s.checkOversizeTurn(hdr, effModelID, req.CompactAt, req.Text, prepParts.parts, resolvePrompt)
-	if needsConfirm && !req.ForceSend {
+	prepParts, prepErr := buildSendTurnPartsForHarness(turnCtx, s.local, req.Text, req.Attachments, req.ContextChips, req.MaxImageSide, ffmpegPath, s.router, hdr.PromptState, reuseCtx)
+	if prepErr != nil {
+		return SendAckDTO{}, prepErr
+	}
+	resolvePrompt := s.buildHarnessPromptResolver(turnCtx, hdr, derivedWorkDir, req.Instructions, req.Text, req.Attachments, req.ContextChips, req.MaxImageSide, ffmpegPath)
+
+	ov := s.checkOversizeTurn(hdr, effTarget, isACP, req.CompactAt, req.Text, prepParts.parts, activeMsgs, resolvePrompt)
+	if ov.needsConfirm && !req.ForceSend {
 		return SendAckDTO{
 			SessionID:            string(sid),
 			Accepted:             false,
 			NeedsOversizeConfirm: true,
-			EstimatedTokens:      estTok,
-			LimitTokens:          limitTok,
+			OversizeReason:       ov.reason,
+			EstimatedTokens:      ov.estTok,
+			LimitTokens:          ov.limitTok,
+			EstimatedBytes:       ov.estBytes,
+			LimitBytes:           ov.limitBytes,
 			LargestAttachment:    prepParts.largestAttachment,
 			LargestTokens:        prepParts.largestTokens,
+			PromptNotices:        ov.notices,
 		}, nil
 	}
 
@@ -696,6 +714,9 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 	if strings.TrimSpace(req.ModelID) != "" {
 		sessionMode := strings.TrimSpace(req.SessionModelID)
 		target := s.buildSwitchTarget(strings.TrimSpace(req.ModelID), sessionMode, "", provider.NormalizeEffort(req.Effort), 0)
+		if target.ContextWindow <= 0 && strings.EqualFold(target.ModelID, effTarget.ModelID) && effTarget.ContextWindow > 0 {
+			target.ContextWindow = effTarget.ContextWindow
+		}
 		sess.SelectModel(target)
 		displayTarget := target
 		if sessionMode != "" {
@@ -719,16 +740,18 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 	})
 
 	go func() {
-		autoCompactDisabled := (req.CompactAuto != nil && !*req.CompactAuto) || (req.ForceSend && needsConfirm)
+		autoCompactDisabled := req.CompactAuto != nil && !*req.CompactAuto
 		initialReq := session.SendRequest{
 			Text:                req.Text,
 			Parts:               prepParts.parts,
-			HasAttachments:      len(req.Attachments) > 0,
+			HasAttachments:      len(req.Attachments) > 0 || len(req.ContextChips) > 0,
 			ClientMessageID:     strings.TrimSpace(req.ClientMessageID),
 			Instructions:        req.Instructions,
+			AddedAttachments:    prepParts.addedAttachments,
 			ResolvePrompt:       resolvePrompt,
 			WorkingDir:          derivedWorkDir,
 			AutoCompactDisabled: autoCompactDisabled,
+			SkipCompaction:      req.ForceSend && ov.needsConfirm,
 			AutoCompactPercent:  req.CompactAt,
 			Shape: provider.Shape{
 				ReasoningSummary:           "auto",
@@ -746,7 +769,7 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 		})
 	}()
 
-	return SendAckDTO{SessionID: string(sid), Accepted: true}, nil
+	return SendAckDTO{SessionID: string(sid), Accepted: true, PromptNotices: ov.notices}, nil
 }
 
 // runTurnLoop drives one initial Send or Retry turn and then drains any FIFO-queued steers sequentially in the same goroutine.
@@ -892,23 +915,34 @@ func (s *Session) Steer(ctx context.Context, req SendTurnReq) (SendAckDTO, error
 	}
 
 	turnCtx := context.WithoutCancel(ctx)
-	prepParts := buildSendTurnPartsForHarness(turnCtx, s.local, req.Text, req.Attachments, req.ContextChips, req.MaxImageSide, s.loadConfiguredFFmpegPath(), s.router, hdr.PromptState)
-	resolvePrompt := s.buildHarnessPromptResolver(hdr, derivedWorkDir, req.Instructions, prepParts.attachmentState)
-
-	effModelID := strings.TrimSpace(req.ModelID)
-	if effModelID == "" {
-		effModelID = strings.TrimSpace(hdr.ModelID)
+	ffmpegPath := s.loadConfiguredFFmpegPath()
+	effTarget, isACP := s.resolveEffectiveSendTarget(sess, hdr, req.ModelID, req.SessionModelID, req.Effort)
+	activeMsgs, _ := sess.Capsule().Messages()
+	reuseCtx := harness.AttachmentReuseContext{
+		ActiveMessages: activeMsgs,
+		HasReadTool:    false,
+		IsACP:          isACP,
 	}
-	needsConfirm, estTok, limitTok := s.checkOversizeTurn(hdr, effModelID, req.CompactAt, req.Text, prepParts.parts, resolvePrompt)
-	if needsConfirm && !req.ForceSend {
+	prepParts, prepErr := buildSendTurnPartsForHarness(turnCtx, s.local, req.Text, req.Attachments, req.ContextChips, req.MaxImageSide, ffmpegPath, s.router, hdr.PromptState, reuseCtx)
+	if prepErr != nil {
+		return SendAckDTO{}, prepErr
+	}
+	resolvePrompt := s.buildHarnessPromptResolver(turnCtx, hdr, derivedWorkDir, req.Instructions, req.Text, req.Attachments, req.ContextChips, req.MaxImageSide, ffmpegPath)
+
+	ov := s.checkOversizeTurn(hdr, effTarget, isACP, req.CompactAt, req.Text, prepParts.parts, activeMsgs, resolvePrompt)
+	if ov.needsConfirm && !req.ForceSend {
 		return SendAckDTO{
 			SessionID:            string(sid),
 			Accepted:             false,
 			NeedsOversizeConfirm: true,
-			EstimatedTokens:      estTok,
-			LimitTokens:          limitTok,
+			OversizeReason:       ov.reason,
+			EstimatedTokens:      ov.estTok,
+			LimitTokens:          ov.limitTok,
+			EstimatedBytes:       ov.estBytes,
+			LimitBytes:           ov.limitBytes,
 			LargestAttachment:    prepParts.largestAttachment,
 			LargestTokens:        prepParts.largestTokens,
+			PromptNotices:        ov.notices,
 		}, nil
 	}
 
@@ -957,6 +991,9 @@ func (s *Session) Steer(ctx context.Context, req SendTurnReq) (SendAckDTO, error
 	if strings.TrimSpace(req.ModelID) != "" {
 		sessionMode := strings.TrimSpace(req.SessionModelID)
 		target := s.buildSwitchTarget(strings.TrimSpace(req.ModelID), sessionMode, "", provider.NormalizeEffort(req.Effort), 0)
+		if target.ContextWindow <= 0 && strings.EqualFold(target.ModelID, effTarget.ModelID) && effTarget.ContextWindow > 0 {
+			target.ContextWindow = effTarget.ContextWindow
+		}
 		targetPtr = &target
 		displayTarget := target
 		if sessionMode != "" {
@@ -967,16 +1004,19 @@ func (s *Session) Steer(ctx context.Context, req SendTurnReq) (SendAckDTO, error
 		s.mu.Unlock()
 	}
 
-	steerAutoCompactDisabled := (req.CompactAuto != nil && !*req.CompactAuto) || (req.ForceSend && needsConfirm)
+	steerAutoCompactDisabled := req.CompactAuto != nil && !*req.CompactAuto
+	// Defer authoritative attachment ID/reuse materialization to serial execution inside ResolvePrompt (D1)
+	// so queued steers A, B, A see each preceding turn's committed PromptState in exact FIFO order.
 	steerReq := session.SendRequest{
 		Text:                req.Text,
-		Parts:               prepParts.parts,
-		HasAttachments:      len(req.Attachments) > 0,
+		Parts:               nil,
+		HasAttachments:      len(req.Attachments) > 0 || len(req.ContextChips) > 0,
 		ClientMessageID:     strings.TrimSpace(req.ClientMessageID),
 		Instructions:        req.Instructions,
 		ResolvePrompt:       resolvePrompt,
 		WorkingDir:          derivedWorkDir,
 		AutoCompactDisabled: steerAutoCompactDisabled,
+		SkipCompaction:      req.ForceSend && ov.needsConfirm,
 		AutoCompactPercent:  req.CompactAt,
 		Shape: provider.Shape{
 			ReasoningSummary:           "auto",
@@ -1013,14 +1053,14 @@ func (s *Session) Steer(ctx context.Context, req SendTurnReq) (SendAckDTO, error
 		if sendErr != nil && strings.Contains(strings.ToLower(sendErr.Error()), "busy") {
 			// Another concurrent Send/Steer won the microsecond idle slot; retry queueing as a Steer instead of dropping.
 			if retryQueued, retryErr := sess.Steer(steerReq, targetPtr); retryErr == nil && retryQueued {
-				return SendAckDTO{SessionID: string(sid), Accepted: true}, nil
+				return SendAckDTO{SessionID: string(sid), Accepted: true, PromptNotices: ov.notices}, nil
 			} else if errors.Is(retryErr, session.ErrSteerCancelled) {
 				return SendAckDTO{SessionID: string(sid), Accepted: false, Cancelled: true}, nil
 			}
 		}
 		return ack, sendErr
 	}
-	return SendAckDTO{SessionID: string(sid), Accepted: true}, nil
+	return SendAckDTO{SessionID: string(sid), Accepted: true, PromptNotices: ov.notices}, nil
 }
 
 // Retry re-executes the session's pending failed or cancelled HotCache in place on the single execution slot.
@@ -1085,7 +1125,7 @@ func (s *Session) Retry(ctx context.Context, req RetryTurnReq) (SendAckDTO, erro
 
 	go func() {
 		autoCompactDisabled := req.CompactAuto != nil && !*req.CompactAuto
-		resolvePrompt := s.buildHarnessPromptResolver(hdr, derivedWorkDir, req.Instructions, nil)
+		resolvePrompt := s.buildHarnessPromptResolver(turnCtx, hdr, derivedWorkDir, req.Instructions, "", nil, nil, req.MaxImageSide, "")
 		retryOpts := session.RetryOptions{
 			StripAttachments:    req.StripAttachments,
 			ModelID:             strings.TrimSpace(req.ModelID),
@@ -1234,28 +1274,98 @@ func (s *Session) resolveProjectRuleText(hdr capsule.SessionHeader, prefs Deskto
 	return ""
 }
 
+// oversizeCheckResult summarizes the synchronous pre-slot oversize evaluation and non-chat prompt notices.
+// oversizeCheckResult 汇总占槽前的同步超限预检结果（区分 token 与 ACP 字节超限）及非对话提示。
+type oversizeCheckResult struct {
+	needsConfirm bool
+	reason       string
+	estTok       int
+	limitTok     int
+	estBytes     int
+	limitBytes   int
+	notices      []string
+}
+
+// resolveEffectiveSendTarget resolves the exact SwitchTarget (model + context window) and ACP flag matching prepareModelBeforeSend.
+// Precedence: explicit reqModelID > session pendingModel > session activeModel > SessionHeader.ContextWindow > builtin spec > 128k fallback.
+// resolveEffectiveSendTarget 按与 prepareModelBeforeSend 1:1 一致的优先级解析目标模型、上下文窗口与 ACP 标识。
+func (s *Session) resolveEffectiveSendTarget(
+	sess *session.Session,
+	hdr capsule.SessionHeader,
+	reqModelID string,
+	reqSessionModelID string,
+	reqEffort string,
+) (session.SwitchTarget, bool) {
+	base := sess.EffectiveTarget()
+	var target session.SwitchTarget
+	if strings.TrimSpace(reqModelID) != "" {
+		target = s.buildSwitchTarget(strings.TrimSpace(reqModelID), strings.TrimSpace(reqSessionModelID), "", provider.NormalizeEffort(reqEffort), 0)
+		if target.ContextWindow <= 0 && strings.EqualFold(target.ModelID, base.ModelID) && base.ContextWindow > 0 {
+			target.ContextWindow = base.ContextWindow
+		}
+	} else {
+		target = base
+		if strings.TrimSpace(target.ModelID) == "" && strings.TrimSpace(hdr.ModelID) != "" {
+			target = s.buildSwitchTarget(strings.TrimSpace(hdr.ModelID), "", "", hdr.Effort, hdr.ContextWindow)
+		} else if target.ContextWindow <= 0 && strings.TrimSpace(target.ModelID) != "" {
+			enriched := s.buildSwitchTarget(target.ModelID, target.SessionModelID, target.Origin, target.Effort, hdr.ContextWindow)
+			if enriched.ContextWindow > 0 {
+				target.ContextWindow = enriched.ContextWindow
+			}
+			if !target.CapsResolved && enriched.CapsResolved {
+				target.Caps = enriched.Caps
+				target.CapsResolved = true
+			}
+		}
+	}
+	if target.ContextWindow <= 0 {
+		if spec, ok := provider.LookupBuiltinSpec(target.ModelID); ok && spec.ContextWindow > 0 {
+			target.ContextWindow = spec.ContextWindow
+		} else {
+			target.ContextWindow = harness.DefaultContextWindow
+		}
+	}
+	isACP := false
+	if s.switcher != nil && strings.TrimSpace(target.ModelID) != "" {
+		prefix, _ := s.switcher.BackendOf(target.ModelID)
+		_, isACP = s.switcher.AgentBackend(prefix)
+	}
+	return target, isACP
+}
+
 // buildHarnessPromptResolver builds a session.PromptResolver closure shared by Send, Steer, and Retry using core/harness.
-// buildHarnessPromptResolver 构造供 Send、Steer、Retry 共用的 core/harness 提示词解析回调（合并本轮新登记的附件哈希表）。
+// At execution time, non-retry turns materialize attachments sequentially against the latest committed PromptState & visible history (D1/C2),
+// while Retry refreshes prompt rules and preserves the pending turn's added attachment registrations unless StripAttachments is set (D2).
+// buildHarnessPromptResolver 构造供 Send、Steer、Retry 共用的提示词与附件执行期解析回调，确保排队 Steer 严格按序分配 ID 且 Retry 不丢失附件登记。
 func (s *Session) buildHarnessPromptResolver(
+	turnCtx context.Context,
 	hdr capsule.SessionHeader,
 	derivedWorkDir string,
 	explicitInstructions string,
-	attachState *capsule.PromptState,
+	rawText string,
+	rawAttachments []AttachmentDTO,
+	rawChips []ContextChipDTO,
+	maxImageSide int,
+	ffmpegPath string,
 ) session.PromptResolver {
-	prefs := s.loadPromptRuntimePrefs()
+	// Snapshot slices so queued steers cannot alias caller slices.
+	attsCopy := append([]AttachmentDTO(nil), rawAttachments...)
+	chipsCopy := append([]ContextChipDTO(nil), rawChips...)
 	isUnbound := hdr.ProjectID == "" || hdr.ProjectID == core.DefaultProjectID
-	repoFiles, _ := harness.DiscoverRepoAgentsFiles(derivedWorkDir, isUnbound)
-	projRules := s.resolveProjectRuleText(hdr, prefs)
-	if extra := strings.TrimSpace(explicitInstructions); extra != "" {
-		if projRules != "" {
-			projRules = projRules + "\n\n" + extra
-		} else {
-			projRules = extra
-		}
-	}
-	today := time.Now().Format("2006-01-02")
 
 	return func(rc session.PromptResolveContext) session.PromptResolution {
+		prefs := s.loadPromptRuntimePrefs()
+		repoFiles, _ := harness.DiscoverRepoAgentsFiles(derivedWorkDir, isUnbound)
+		projRules := s.resolveProjectRuleText(hdr, prefs)
+		if extra := strings.TrimSpace(explicitInstructions); extra != "" {
+			if projRules != "" {
+				projRules = projRules + "\n\n" + extra
+			} else {
+				projRules = extra
+			}
+		}
+		today := time.Now().Format("2006-01-02")
+
 		in := harness.PromptInput{
 			IsACP:            rc.IsACP,
 			AnswerLanguage:   prefs.AnswerLanguage,
@@ -1266,57 +1376,81 @@ func (s *Session) buildHarnessPromptResolver(
 			RepoFiles:        repoFiles,
 			ProjectRules:     projRules,
 			GlobalRules:      prefs.GlobalAgentsMd,
-			HasTools:         false,
+			HasTools:         rc.HasTools,
 			ContextWindow:    rc.ContextWindow,
 		}
-		opening, devUpd, nextState := harness.ResolveSessionPrompt(
+		resolved := harness.ResolveSessionPromptDetailed(
 			in,
 			rc.TargetModelID,
 			rc.Switched,
 			rc.Compacted,
 			rc.CompactionUpTo,
+			rc.CurrentContextLen,
 			rc.PriorPrompt,
 		)
-		if nextState != nil && attachState != nil {
-			if attachState.NextFileID > nextState.NextFileID {
-				nextState.NextFileID = attachState.NextFileID
+
+		out := session.PromptResolution{
+			Instructions:    resolved.OpeningBlock,
+			DeveloperUpdate: resolved.DeveloperUpdate,
+			NextState:       resolved.NextState,
+		}
+
+		if rc.IsRetry {
+			if !rc.StripAttachments && len(rc.PendingAttachments) > 0 && out.NextState != nil {
+				if out.NextState.SeenAttachments == nil {
+					out.NextState.SeenAttachments = make(map[string]capsule.SeenAttachment, len(rc.PendingAttachments))
+				}
+				added := make(map[string]capsule.SeenAttachment, len(rc.PendingAttachments))
+				for k, v := range rc.PendingAttachments {
+					out.NextState.SeenAttachments[k] = v
+					added[k] = v
+					if v.ID >= out.NextState.NextFileID {
+						out.NextState.NextFileID = v.ID + 1
+					}
+				}
+				out.AddedAttachments = added
 			}
-			if len(attachState.SeenAttachments) > 0 {
-				if nextState.SeenAttachments == nil {
-					nextState.SeenAttachments = make(map[string]capsule.SeenAttachment, len(attachState.SeenAttachments))
-				}
-				for k, v := range attachState.SeenAttachments {
-					nextState.SeenAttachments[k] = v
-				}
+			return out
+		}
+
+		if len(attsCopy) > 0 || len(chipsCopy) > 0 {
+			reuseCtx := harness.AttachmentReuseContext{
+				ActiveMessages: rc.ActiveMessages,
+				HasReadTool:    rc.HasTools,
+				IsACP:          rc.IsACP,
+			}
+			prep, err := buildSendTurnPartsForHarness(turnCtx, s.local, rawText, attsCopy, chipsCopy, maxImageSide, ffmpegPath, s.router, out.NextState, reuseCtx)
+			if err != nil {
+				out.Err = err
+				return out
+			}
+			out.UserParts = prep.parts
+			out.AddedAttachments = prep.addedAttachments
+			if out.NextState != nil && prep.attachmentState != nil {
+				out.NextState.NextFileID = prep.attachmentState.NextFileID
+				out.NextState.SeenAttachments = prep.attachmentState.SeenAttachments
 			}
 		}
-		return session.PromptResolution{
-			Instructions:    opening,
-			DeveloperUpdate: devUpd,
-			NextState:       nextState,
-		}
+		return out
 	}
 }
 
 // checkOversizeTurn synchronously checks whether fixed prompt parts plus this single user turn exceed compact limit L
-// (or ACP safe prompt byte ceiling) before occupying the execution slot or compacting history.
-// checkOversizeTurn 在占槽与压缩前同步预检单条消息是否已超发送水位 L（或 ACP 160 KiB 安全字节线），超限时提示用户选择返回修改或仍然发送。
+// (or ACP safe prompt UTF-8 byte ceiling) before occupying the execution slot or compacting history.
+// checkOversizeTurn 使用与执行阶段一致的目标窗口估算单条消息是否超出发送水位 L 或 ACP 160 KiB 安全字节上限，并返回准确超限原因。
 func (s *Session) checkOversizeTurn(
 	hdr capsule.SessionHeader,
-	modelID string,
+	target session.SwitchTarget,
+	isACP bool,
 	compactAt int,
 	text string,
 	parts []provider.Part,
+	activeMsgs []provider.Message,
 	resolvePrompt session.PromptResolver,
-) (bool, int, int) {
-	target := s.buildSwitchTarget(modelID, "", "", "", 0)
+) oversizeCheckResult {
 	ctxWin := target.ContextWindow
 	if ctxWin <= 0 {
-		if spec, ok := provider.LookupBuiltinSpec(target.ModelID); ok && spec.ContextWindow > 0 {
-			ctxWin = spec.ContextWindow
-		} else {
-			ctxWin = harness.DefaultContextWindow
-		}
+		ctxWin = harness.DefaultContextWindow
 	}
 	pct := 85
 	if compactAt >= 50 && compactAt <= 95 {
@@ -1324,7 +1458,7 @@ func (s *Session) checkOversizeTurn(
 	}
 	limitTok := (ctxWin * pct) / 100
 	if limitTok <= 0 {
-		return false, 0, 0
+		return oversizeCheckResult{}
 	}
 
 	userParts := parts
@@ -1332,15 +1466,31 @@ func (s *Session) checkOversizeTurn(
 		userParts = []provider.Part{{Kind: provider.PartText, Text: strings.TrimSpace(text)}}
 	}
 	if len(userParts) == 0 {
-		return false, 0, limitTok
+		return oversizeCheckResult{limitTok: limitTok}
+	}
+
+	// Collect non-chat assembly notices from the opening block preview.
+	var notices []string
+	prefs := s.loadPromptRuntimePrefs()
+	isUnbound := hdr.ProjectID == "" || hdr.ProjectID == core.DefaultProjectID
+	if derivedWD, wdErr := s.resolveWorkingDir(hdr); wdErr == nil {
+		repoFiles, _ := harness.DiscoverRepoAgentsFiles(derivedWD, isUnbound)
+		assembled := harness.BuildOpeningBlock(harness.PromptInput{
+			IsACP:            isACP,
+			AnswerLanguage:   prefs.AnswerLanguage,
+			ThinkingLanguage: prefs.ThinkingLanguage,
+			WorkingDir:       derivedWD,
+			Persona:          prefs.PersonaMd,
+			RepoFiles:        repoFiles,
+			ProjectRules:     s.resolveProjectRuleText(hdr, prefs),
+			GlobalRules:      prefs.GlobalAgentsMd,
+			HasTools:         false,
+			ContextWindow:    ctxWin,
+		})
+		notices = assembled.Notices
 	}
 
 	turnTok := capsule.EstimateMessagesTokens([]provider.Message{{Role: provider.RoleUser, Parts: userParts}})
-	isACP := false
-	if s.switcher != nil && target.ModelID != "" {
-		prefix, _ := s.switcher.BackendOf(target.ModelID)
-		_, isACP = s.switcher.AgentBackend(prefix)
-	}
 	if isACP {
 		utf8Bytes := 0
 		for _, p := range userParts {
@@ -1348,22 +1498,77 @@ func (s *Session) checkOversizeTurn(
 				utf8Bytes += len(p.Text)
 			}
 		}
-		return turnTok > limitTok || utf8Bytes > harness.ACPSafePromptBytes, turnTok, limitTok
+		if turnTok > limitTok {
+			return oversizeCheckResult{
+				needsConfirm: true,
+				reason:       "tokens",
+				estTok:       turnTok,
+				limitTok:     limitTok,
+				estBytes:     utf8Bytes,
+				limitBytes:   harness.ACPSafePromptBytes,
+				notices:      notices,
+			}
+		}
+		if utf8Bytes > harness.ACPSafePromptBytes {
+			return oversizeCheckResult{
+				needsConfirm: true,
+				reason:       "bytes",
+				estTok:       turnTok,
+				limitTok:     limitTok,
+				estBytes:     utf8Bytes,
+				limitBytes:   harness.ACPSafePromptBytes,
+				notices:      notices,
+			}
+		}
+		return oversizeCheckResult{
+			estTok:     turnTok,
+			limitTok:   limitTok,
+			estBytes:   utf8Bytes,
+			limitBytes: harness.ACPSafePromptBytes,
+			notices:    notices,
+		}
 	}
 
 	fixedTok := 0
 	if resolvePrompt != nil {
 		res := resolvePrompt(session.PromptResolveContext{
-			TargetModelID:  target.ModelID,
-			ContextWindow:  ctxWin,
-			IsACP:          false,
-			CompactionUpTo: hdr.CompactionUpTo,
-			PriorPrompt:    hdr.PromptState,
+			TargetModelID:     target.ModelID,
+			ContextWindow:     ctxWin,
+			IsACP:             false,
+			CompactionUpTo:    hdr.CompactionUpTo,
+			CurrentContextLen: len(activeMsgs),
+			ActiveMessages:    activeMsgs,
+			IsRetry:           true, // preview instructions/update only without re-materializing parts twice
+			PriorPrompt:       hdr.PromptState,
 		})
-		fixedTok = capsule.EstimateTokens(res.Instructions) + capsule.EstimateTokens(res.DeveloperUpdate)
+		if strings.TrimSpace(res.Instructions) != "" {
+			fixedTok += capsule.EstimateMessagesTokens([]provider.Message{{
+				Role:  provider.RoleSystem,
+				Parts: []provider.Part{{Kind: provider.PartText, Text: res.Instructions}},
+			}})
+		}
+		if strings.TrimSpace(res.DeveloperUpdate) != "" {
+			fixedTok += capsule.EstimateMessagesTokens([]provider.Message{{
+				Role:  provider.RoleDeveloper,
+				Parts: []provider.Part{{Kind: provider.PartText, Text: res.DeveloperUpdate}},
+			}})
+		}
 	}
 	totalTok := fixedTok + turnTok
-	return totalTok > limitTok, totalTok, limitTok
+	if totalTok > limitTok {
+		return oversizeCheckResult{
+			needsConfirm: true,
+			reason:       "tokens",
+			estTok:       totalTok,
+			limitTok:     limitTok,
+			notices:      notices,
+		}
+	}
+	return oversizeCheckResult{
+		estTok:   totalTok,
+		limitTok: limitTok,
+		notices:  notices,
+	}
 }
 
 // buildSwitchTarget assembles a session.SwitchTarget enriched with cached/configured model capabilities (SupportsImages, ContextWindow, Efforts).

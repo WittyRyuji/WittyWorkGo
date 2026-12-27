@@ -272,30 +272,33 @@ type WindowTurn struct {
 // SeenAttachment records a previously delivered attachment in this session for SHA-256 tag deduplication and post-compaction read-back.
 // SeenAttachment 记录当前会话内已发送过的附件元数据，用于同 SHA-256 复用自闭合标签及压缩后保留「极短简介 + 本地路径」。
 type SeenAttachment struct {
-	ID    int    `json:"id"`
-	Name  string `json:"name"`
-	Path  string `json:"path,omitempty"`
-	Bytes int    `json:"bytes"`
-	Lines int    `json:"lines,omitempty"`
-	Brief string `json:"brief,omitempty"`
+	ID       int    `json:"id"`
+	Name     string `json:"name"`
+	Path     string `json:"path,omitempty"`
+	IsCached bool   `json:"isCached,omitempty"`
+	Bytes    int    `json:"bytes"`
+	Lines    int    `json:"lines,omitempty"`
+	Brief    string `json:"brief,omitempty"`
 }
 
 // PromptState persists a session's stable opening block snapshot, segment fingerprints, cumulative update tokens, and attachment registry inside session.json.
-// PromptState 在 session.json 中持久化单会话稳定的开场块快照、各段指纹、累计更新块 Token、上次自然日与已发附件表。
+// PromptState 在 session.json 中持久化单会话稳定的开场块快照、初始化标记、重组吸收边界、各段指纹、累计更新块 Token、上次自然日与已发附件表。
 type PromptState struct {
-	OpeningBlock    string                    `json:"openingBlock,omitempty"`
-	OpeningIsACP    bool                      `json:"openingIsAcp,omitempty"`
-	ModelID         string                    `json:"modelId,omitempty"`
-	WindowTier      int                       `json:"windowTier,omitempty"`
-	CompactionUpTo  uint32                    `json:"compactionUpto,omitempty"`
-	SegmentHashes   map[string]string         `json:"segmentHashes,omitempty"`
-	UpdateTokens    int                       `json:"updateTokens,omitempty"`
-	LastDate        string                    `json:"lastDate,omitempty"`
-	AnswerLang      string                    `json:"answerLang,omitempty"`
-	ThinkingLang    string                    `json:"thinkingLang,omitempty"`
-	WorkingDir      string                    `json:"workingDir,omitempty"`
-	NextFileID      int                       `json:"nextFileId,omitempty"`
-	SeenAttachments map[string]SeenAttachment `json:"seenAttachments,omitempty"`
+	Initialized               bool                      `json:"initialized,omitempty"`
+	OpeningBlock              string                    `json:"openingBlock,omitempty"`
+	OpeningIsACP              bool                      `json:"openingIsAcp,omitempty"`
+	OpeningAbsorbedContextLen int                       `json:"openingAbsorbedContextLen,omitempty"`
+	ModelID                   string                    `json:"modelId,omitempty"`
+	WindowTier                int                       `json:"windowTier,omitempty"`
+	CompactionUpTo            uint32                    `json:"compactionUpto,omitempty"`
+	SegmentHashes             map[string]string         `json:"segmentHashes,omitempty"`
+	UpdateTokens              int                       `json:"updateTokens,omitempty"`
+	LastDate                  string                    `json:"lastDate,omitempty"`
+	AnswerLang                string                    `json:"answerLang,omitempty"`
+	ThinkingLang              string                    `json:"thinkingLang,omitempty"`
+	WorkingDir                string                    `json:"workingDir,omitempty"`
+	NextFileID                int                       `json:"nextFileId,omitempty"`
+	SeenAttachments           map[string]SeenAttachment `json:"seenAttachments,omitempty"`
 }
 
 // ClonePromptState returns a deep copy of src (or nil when src is nil) so concurrent callers never alias mutable maps.
@@ -334,6 +337,7 @@ type SessionHeader struct {
 	MetaID          string           `json:"metaId,omitempty"`
 	ModelID         string           `json:"modelId,omitempty"`
 	Effort          provider.Effort  `json:"effort,omitempty"`
+	ContextWindow   int              `json:"contextWindow,omitempty"`
 	PermissionMode  string           `json:"permissionMode,omitempty"`
 	TurnCount       uint32           `json:"turnCount"`
 	Pinned          bool             `json:"pinned"`
