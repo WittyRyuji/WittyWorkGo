@@ -5,6 +5,7 @@ import {
   type SetStateAction,
   useEffect,
   useRef,
+  useState,
 } from "react";
 import { desktopApi } from "../../bridge/client";
 import {
@@ -27,6 +28,17 @@ import type {
   SessionRecord,
   WorkspaceFile,
 } from "../../bridge/types";
+
+export interface OversizeTurnPrompt {
+  sid: string;
+  isSteer: boolean;
+  estimatedTokens: number;
+  limitTokens: number;
+  largestAttachment?: string;
+  largestTokens?: number;
+  onEdit: () => void;
+  onSendAnyway: () => void;
+}
 
 export interface UseTurnExecutionParams {
   liveBackend: boolean;
@@ -82,6 +94,7 @@ export function useTurnExecution({
   const queueTimersRef = useRef<Map<string, number>>(new Map());
   // P2-6b: Prevent rapid double-Enter on a blank draft from firing duplicate Session.Create RPCs.
   const creatingDraftRef = useRef<boolean>(false);
+  const [oversizePrompt, setOversizePrompt] = useState<OversizeTurnPrompt | null>(null);
 
   const clearQueueTimer = (sid: string) => {
     const tid = queueTimersRef.current.get(sid);
@@ -194,29 +207,6 @@ export function useTurnExecution({
           retryModelId = canonicalizeModelId(providersRef.current, retryModelId);
         }
         clearSessionUserStopped(sess.id);
-        const retryProj =
-          (sess.projectId
-            ? prefsRef.current.projects.find((p) => p.id === sess.projectId)
-            : undefined) ??
-          (sess.project
-            ? prefsRef.current.projects.find((p) => p.name === sess.project)
-            : undefined);
-        const retryProjRule =
-          (retryProj?.id ? prefsRef.current.projectAgentsMd?.[retryProj.id] : "") ||
-          (sess.project ? prefsRef.current.projectAgentsMd?.[sess.project] : "") ||
-          "";
-        const retryInstructions = [
-          prefsRef.current.globalAgentsMd?.trim(),
-          retryProjRule.trim(),
-          prefsRef.current.answerLanguage && prefsRef.current.answerLanguage !== "auto"
-            ? `Respond in language: ${prefsRef.current.answerLanguage}.`
-            : "",
-          prefsRef.current.thinkingLanguage && prefsRef.current.thinkingLanguage !== "auto"
-            ? `Think/reason internally in language: ${prefsRef.current.thinkingLanguage}.`
-            : "",
-        ]
-          .filter(Boolean)
-          .join("\n\n");
         void desktopApi.session
           .retry({
             sid: sess.id,
@@ -225,7 +215,6 @@ export function useTurnExecution({
             sessionModelId: sess.model === "Fusion" ? "Fusion" : undefined,
             effort: retryEffort,
             permissionMode: sess.permissionMode,
-            instructions: retryInstructions || undefined,
             compactAuto: prefsRef.current.compactAuto,
             compactAt: prefsRef.current.compactAt,
             maxImageSide: prefsRef.current.maxImageSide ?? 2048,
@@ -572,22 +561,6 @@ export function useTurnExecution({
     }
 
     const cleanChips = contextChips && contextChips.length > 0 ? contextChips : undefined;
-    const contextHeader = cleanChips
-      ? cleanChips
-          .map((c) => {
-            const range =
-              c.startLine <= 0
-                ? ""
-                : c.startLine === c.endLine
-                  ? `#L${c.startLine}`
-                  : `#L${c.startLine}-L${c.endLine}`;
-            return c.snippet
-              ? `[${c.kind === "ask" ? "Ask" : "Ref"} ${c.filePath}${range}]\n\`\`\`${c.lang}\n${c.snippet}\n\`\`\``
-              : `[${c.kind === "ask" ? "Ask" : "Ref"} ${c.filePath}${range}]`;
-          })
-          .join("\n\n")
-      : "";
-    const wireText = contextHeader ? `${contextHeader}\n\n${text}` : text;
     const now = new Date().toTimeString().slice(0, 5);
     const goalParsed = parseGoalCommand(text);
     const displayUserText = goalParsed.isGoal ? goalParsed.goalText || text : text;
@@ -639,101 +612,139 @@ export function useTurnExecution({
             name: a.name,
             mimeType: a.mimeType,
             sizeLabel: a.sizeLabel,
+            sourcePath: a.sourcePath,
+            rawBase64: a.rawBase64,
+            origBytes: a.origBytes,
+            sha256: a.sha256,
             dataUrl: a.dataUrl,
             frames: a.frames,
             textContent: a.textContent,
           }))
         : undefined;
+    const wireChips = cleanChips?.map((c) => ({
+      kind: c.kind,
+      filePath: c.filePath,
+      startLine: c.startLine,
+      endLine: c.endLine,
+      lang: c.lang,
+      snippet: c.snippet,
+    }));
 
-    const projectRuleMd =
-      (proj?.id ? prefsRef.current.projectAgentsMd?.[proj.id] : "") ||
-      (target.project ? prefsRef.current.projectAgentsMd?.[target.project] : "") ||
-      "";
-    const customInstructions = [
-      prefsRef.current.globalAgentsMd?.trim(),
-      projectRuleMd.trim(),
-      prefsRef.current.answerLanguage && prefsRef.current.answerLanguage !== "auto"
-        ? `Respond in language: ${prefsRef.current.answerLanguage}.`
-        : "",
-      prefsRef.current.thinkingLanguage && prefsRef.current.thinkingLanguage !== "auto"
-        ? `Think/reason internally in language: ${prefsRef.current.thinkingLanguage}.`
-        : "",
-    ]
-      .filter(Boolean)
-      .join("\n\n");
-
-    void desktopApi.session
-      .steer({
-        sid,
-        text: wireText,
-        clientMessageId: userMsgId,
-        attachments: wireAttachments,
-        instructions: customInstructions || undefined,
-        workingDir: proj?.path ?? "",
-        modelId: dispatchModelId,
-        sessionModelId: target.model === "Fusion" ? "Fusion" : undefined,
-        effort: dispatchEffort.toLowerCase(),
-        permissionMode: target.permissionMode,
-        maxImageSide: prefsRef.current.maxImageSide ?? 2048,
-        compactAuto: prefsRef.current.compactAuto,
-        compactAt: prefsRef.current.compactAt,
-      })
-      .then((ack) => {
-        if (ack?.cancelled) {
-          return;
-        }
-        if (!ack?.accepted) {
-          throw new Error("Backend did not confirm steer delivery.");
-        }
-      })
-      .catch((err) => {
-        const msgText = err instanceof Error ? err.message : String(err);
-        setSessions((prev) =>
-          prev.map((s) =>
-            s.id === sid
-              ? {
-                  ...s,
-                  runState: "error",
-                  messages: [
-                    ...s.messages.map((m) =>
-                      m.id === userMsgId
-                        ? { ...m, deliveryState: "failed" as const, steeringPending: false }
-                        : m,
-                    ),
-                    {
-                      id: `err-steer-${Date.now()}`,
-                      role: "assistant",
-                      authorName: agents[0]?.name || "Iris",
-                      modelName: s.model,
-                      avatarUrl: agents[0].pack.avatarUrl,
-                      timestamp: new Date().toTimeString().slice(0, 5),
-                      deliveryState: "failed",
-                      failed: true,
-                      content: "",
-                      specialCard: {
-                        kind: "error",
-                        code: "ERR_STEER_FAILED",
-                        title: "Could Not Steer Turn",
-                        body: msgText,
-                      },
-                    },
-                  ],
-                }
-              : s,
-          ),
-        );
-      });
-    if (attachments?.length) {
-      for (const att of attachments) {
-        if (att.previewUrl?.startsWith("blob:")) {
-          try {
-            URL.revokeObjectURL(att.previewUrl);
-          } catch {
-            // ignore
+    const revokeAttachmentBlobs = () => {
+      if (attachments?.length) {
+        for (const att of attachments) {
+          if (att.previewUrl?.startsWith("blob:")) {
+            try {
+              URL.revokeObjectURL(att.previewUrl);
+            } catch {
+              // ignore
+            }
           }
         }
       }
-    }
+    };
+
+    const dispatchSteer = (forceSend = false) => {
+      void desktopApi.session
+        .steer({
+          sid,
+          text,
+          clientMessageId: userMsgId,
+          attachments: wireAttachments,
+          contextChips: wireChips,
+          workingDir: proj?.path ?? "",
+          modelId: dispatchModelId,
+          sessionModelId: target.model === "Fusion" ? "Fusion" : undefined,
+          effort: dispatchEffort.toLowerCase(),
+          permissionMode: target.permissionMode,
+          maxImageSide: prefsRef.current.maxImageSide ?? 2048,
+          compactAuto: prefsRef.current.compactAuto,
+          compactAt: prefsRef.current.compactAt,
+          forceSend: forceSend || undefined,
+        })
+        .then((ack) => {
+          if (ack?.cancelled) {
+            revokeAttachmentBlobs();
+            return;
+          }
+          if (ack?.needsOversizeConfirm) {
+            setSessions((prev) =>
+              prev.map((s) =>
+                s.id === sid
+                  ? { ...s, messages: s.messages.filter((m) => m.id !== userMsgId) }
+                  : s,
+              ),
+            );
+            setOversizePrompt({
+              sid,
+              isSteer: true,
+              estimatedTokens: ack.estimatedTokens ?? 0,
+              limitTokens: ack.limitTokens ?? 0,
+              largestAttachment: ack.largestAttachment,
+              largestTokens: ack.largestTokens,
+              onEdit: () => {
+                setOversizePrompt(null);
+                onReturnSteersToDraft?.(sid, [userMsg]);
+              },
+              onSendAnyway: () => {
+                setOversizePrompt(null);
+                setSessions((prev) =>
+                  prev.map((s) =>
+                    s.id === sid
+                      ? { ...s, updatedAgo: "now", messages: [...s.messages, userMsg] }
+                      : s,
+                  ),
+                );
+                dispatchSteer(true);
+              },
+            });
+            return;
+          }
+          if (!ack?.accepted) {
+            throw new Error("Backend did not confirm steer delivery.");
+          }
+          revokeAttachmentBlobs();
+        })
+        .catch((err) => {
+          revokeAttachmentBlobs();
+          const msgText = err instanceof Error ? err.message : String(err);
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === sid
+                ? {
+                    ...s,
+                    runState: "error",
+                    messages: [
+                      ...s.messages.map((m) =>
+                        m.id === userMsgId
+                          ? { ...m, deliveryState: "failed" as const, steeringPending: false }
+                          : m,
+                      ),
+                      {
+                        id: `err-steer-${Date.now()}`,
+                        role: "assistant",
+                        authorName: agents[0]?.name || "Iris",
+                        modelName: s.model,
+                        avatarUrl: agents[0].pack.avatarUrl,
+                        timestamp: new Date().toTimeString().slice(0, 5),
+                        deliveryState: "failed",
+                        failed: true,
+                        content: "",
+                        specialCard: {
+                          kind: "error",
+                          code: "ERR_STEER_FAILED",
+                          title: "Could Not Steer Turn",
+                          body: msgText,
+                        },
+                      },
+                    ],
+                  }
+                : s,
+            ),
+          );
+        });
+    };
+    dispatchSteer(false);
     return true;
   };
 
@@ -1085,33 +1096,29 @@ export function useTurnExecution({
                   name: a.name,
                   mimeType: a.mimeType,
                   sizeLabel: a.sizeLabel,
+                  sourcePath: a.sourcePath,
+                  rawBase64: a.rawBase64,
+                  origBytes: a.origBytes,
+                  sha256: a.sha256,
                   dataUrl: a.dataUrl,
                   frames: a.frames,
                   textContent: a.textContent,
                 }))
               : undefined;
-          const projectRuleMd =
-            (proj?.id ? prefsRef.current.projectAgentsMd?.[proj.id] : "") ||
-            (target.project ? prefsRef.current.projectAgentsMd?.[target.project] : "") ||
-            "";
-          const customInstructions = [
-            prefsRef.current.globalAgentsMd?.trim(),
-            projectRuleMd.trim(),
-            prefsRef.current.answerLanguage && prefsRef.current.answerLanguage !== "auto"
-              ? `Respond in language: ${prefsRef.current.answerLanguage}.`
-              : "",
-            prefsRef.current.thinkingLanguage && prefsRef.current.thinkingLanguage !== "auto"
-              ? `Think/reason internally in language: ${prefsRef.current.thinkingLanguage}.`
-              : "",
-          ]
-            .filter(Boolean)
-            .join("\n\n");
-          const ack = await desktopApi.session.send({
+          const wireChips = cleanChips?.map((c) => ({
+            kind: c.kind,
+            filePath: c.filePath,
+            startLine: c.startLine,
+            endLine: c.endLine,
+            lang: c.lang,
+            snippet: c.snippet,
+          }));
+          const sendPayload = {
             sid,
-            text: wireText,
+            text,
             clientMessageId: userMsgId,
             attachments: wireAttachments,
-            instructions: customInstructions || undefined,
+            contextChips: wireChips,
             workingDir: proj?.path ?? "",
             modelId: dispatchModelId,
             sessionModelId: target.model === "Fusion" ? "Fusion" : undefined,
@@ -1120,7 +1127,94 @@ export function useTurnExecution({
             maxImageSide: prefsRef.current.maxImageSide ?? 2048,
             compactAuto: prefsRef.current.compactAuto,
             compactAt: prefsRef.current.compactAt,
-          });
+          };
+          const ack = await desktopApi.session.send(sendPayload);
+          if (ack?.needsOversizeConfirm) {
+            setSessions((prev) =>
+              prev.map((s) =>
+                s.id === sid
+                  ? {
+                      ...s,
+                      activeGoal: goalParsed.isGoal ? null : s.activeGoal,
+                      messages: s.messages.filter((m) => m.id !== userMsgId),
+                    }
+                  : s,
+              ),
+            );
+            setOversizePrompt({
+              sid,
+              isSteer: false,
+              estimatedTokens: ack.estimatedTokens ?? 0,
+              limitTokens: ack.limitTokens ?? 0,
+              largestAttachment: ack.largestAttachment,
+              largestTokens: ack.largestTokens,
+              onEdit: () => {
+                setOversizePrompt(null);
+                onReturnSteersToDraft?.(sid, [userMsg]);
+              },
+              onSendAnyway: () => {
+                setOversizePrompt(null);
+                setSessions((prev) =>
+                  prev.map((s) =>
+                    s.id === sid
+                      ? {
+                          ...s,
+                          ...nextGoalPatch,
+                          updatedAgo: "now",
+                          messages: [...s.messages, userMsg],
+                        }
+                      : s,
+                  ),
+                );
+                void desktopApi.session
+                  .send({ ...sendPayload, forceSend: true })
+                  .then((forcedAck) => {
+                    if (!forcedAck?.accepted) {
+                      throw new Error("Backend did not confirm delivery of this turn.");
+                    }
+                  })
+                  .catch((forceErr) => {
+                    const msgText = forceErr instanceof Error ? forceErr.message : String(forceErr);
+                    setSessions((prev) =>
+                      prev.map((s) =>
+                        s.id === sid
+                          ? {
+                              ...s,
+                              runState: "error",
+                              activeGoal: null,
+                              messages: [
+                                ...s.messages.map((m) =>
+                                  m.id === userMsgId
+                                    ? { ...m, deliveryState: "failed" as const }
+                                    : m,
+                                ),
+                                {
+                                  id: `err-send-${Date.now()}`,
+                                  role: "assistant",
+                                  authorName: agents[0]?.name || "Iris",
+                                  modelName: s.model,
+                                  avatarUrl: agents[0].pack.avatarUrl,
+                                  timestamp: new Date().toTimeString().slice(0, 5),
+                                  deliveryState: "failed",
+                                  failed: true,
+                                  content: "",
+                                  specialCard: {
+                                    kind: "error",
+                                    code: "ERR_SEND_FAILED",
+                                    title: "Could Not Send Turn",
+                                    body: msgText,
+                                  },
+                                },
+                              ],
+                            }
+                          : s,
+                      ),
+                    );
+                  });
+              },
+            });
+            return;
+          }
           if (!ack?.accepted) {
             throw new Error("Backend did not confirm delivery of this turn.");
           }
@@ -1391,5 +1485,6 @@ export function useTurnExecution({
     handleSendQueuedNow,
     handleSendMessage,
     handleApproveDiff,
+    oversizePrompt,
   };
 }

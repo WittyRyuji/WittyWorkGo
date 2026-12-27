@@ -459,12 +459,18 @@ func turnToWindowTurn(turn TurnRecord) WindowTurn {
 		CreatedAt:        turn.CreatedAt,
 	}
 	for _, msg := range turn.Messages {
+		if msg.Role == provider.RoleSystem || msg.Role == provider.RoleDeveloper {
+			continue
+		}
 		for _, p := range msg.Parts {
 			block := partToWindowBlock(p)
 			if block.Kind == "" {
 				continue
 			}
 			if msg.Role == provider.RoleUser {
+				if block.Kind == "text" {
+					block.Text = CompactUserFileTagForWindow(block.Text)
+				}
 				wt.UserBlocks = append(wt.UserBlocks, block)
 			} else {
 				wt.AssistantBlocks = append(wt.AssistantBlocks, block)
@@ -472,6 +478,59 @@ func turnToWindowTurn(turn TurnRecord) WindowTurn {
 		}
 	}
 	return wt
+}
+
+// CompactUserFileTagForWindow projects bulky <file ...>...</file> attachment parts into concise UI labels for current_window.jsonl
+// while keeping cold shards and current_context.jsonl 100% verbatim for model inference.
+// CompactUserFileTagForWindow 将用户消息中体积庞大的 <file ...>...</file> 附件块投影为紧凑的界面展示标签，冷分片与活跃上下文仍保留完整原文。
+func CompactUserFileTagForWindow(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "<file ") {
+		return text
+	}
+	endTag := strings.IndexByte(trimmed, '>')
+	if endTag <= 0 {
+		return text
+	}
+	openTag := trimmed[:endTag+1]
+	name := extractXMLAttr(openTag, "name")
+	if name == "" {
+		name = "attachment"
+	}
+	bytesAttr := extractXMLAttr(openTag, "bytes")
+	reused := extractXMLAttr(openTag, "reused") == "true"
+	if strings.HasSuffix(openTag, "/>") && len(trimmed) == endTag+1 {
+		if reused {
+			return fmt.Sprintf("[Attached file: %s (reused)]", name)
+		}
+		if bytesAttr != "" {
+			return fmt.Sprintf("[Attached file: %s · %s bytes]", name, bytesAttr)
+		}
+		return fmt.Sprintf("[Attached file: %s]", name)
+	}
+	if strings.HasSuffix(trimmed, "</file>") {
+		if bytesAttr != "" {
+			return fmt.Sprintf("[Attached file: %s · %s bytes]", name, bytesAttr)
+		}
+		return fmt.Sprintf("[Attached file: %s]", name)
+	}
+	return text
+}
+
+// extractXMLAttr extracts the unescaped value of attrName="..." from one XML opening tag header.
+// extractXMLAttr 从单个 XML 开始标签头中提取指定属性 attrName="..." 的值。
+func extractXMLAttr(tagHeader, attrName string) string {
+	needle := attrName + `="`
+	idx := strings.Index(tagHeader, needle)
+	if idx < 0 {
+		return ""
+	}
+	rest := tagHeader[idx+len(needle):]
+	end := strings.IndexByte(rest, '"')
+	if end < 0 {
+		return ""
+	}
+	return rest[:end]
 }
 
 // partToWindowBlock projects one provider.Part into a compact UI WindowBlock.

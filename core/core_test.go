@@ -284,6 +284,21 @@ func TestDataLocalLayoutAndBudget(t *testing.T) {
 		t.Fatalf("SessionHotCacheOversize traversal err = %v, want ErrInvalidID", err)
 	}
 
+	attPath, err := dl.CacheAttachmentFile("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatalf("CacheAttachmentFile: %v", err)
+	}
+	attRel, err := filepath.Rel(dl.Root(), attPath)
+	if err != nil || filepath.ToSlash(attRel) != "cache/attachment/0123456789abcdef.txt" || len(attRel) != 37 {
+		t.Fatalf("CacheAttachmentFile rel = (%q, len=%d, err=%v), want cache/attachment/0123456789abcdef.txt (37 chars)", attRel, len(attRel), err)
+	}
+	if _, err := dl.CacheAttachmentFile("../escape01234567"); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("CacheAttachmentFile traversal err = %v, want ErrInvalidPath", err)
+	}
+	if _, err := dl.CacheAttachmentFile("short"); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("CacheAttachmentFile short hash err = %v, want ErrInvalidPath", err)
+	}
+
 	shardPath, err := dl.SessionContextShard(sid, 7)
 	if err != nil || !strings.HasSuffix(shardPath, filepath.Join("session", string(sid), "context.0007.jsonl")) {
 		t.Fatalf("SessionContextShard = (%q, %v)", shardPath, err)

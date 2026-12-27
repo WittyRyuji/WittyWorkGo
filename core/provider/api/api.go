@@ -300,6 +300,11 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 	}
 
 	baseURL := entry.BaseURL
+	if isXAIHost(baseURL) {
+		if sid := strings.TrimSpace(req.SessionID); sid != "" && headers.Get("x-grok-conv-id") == "" {
+			headers.Set("x-grok-conv-id", sid)
+		}
+	}
 	effective := effectiveRoute(entry.Kind, baseURL)
 	switch effective {
 	case RouteOpenAI:
@@ -581,6 +586,13 @@ func ResolveModelEfforts(
 		return supported, supported[0]
 	}
 	return supported, provider.ClampEffort(requested, supported)
+}
+
+// isXAIHost reports whether baseURL targets xAI endpoints that benefit from x-grok-conv-id sticky prompt-cache routing.
+// isXAIHost 判断目标地址是否为 xAI 端点，以便传输层自动附带 x-grok-conv-id 粘性路由头保持前缀缓存命中。
+func isXAIHost(baseURL string) bool {
+	host := strings.ToLower(strings.TrimSpace(provider.NormalizeOrigin(baseURL)))
+	return host == "api.x.ai" || strings.HasSuffix(host, ".x.ai")
 }
 
 // IsUnsupportedDirectEndpoint reports whether kind or baseURL targets retired native Anthropic or AWS Bedrock protocols/hosts.

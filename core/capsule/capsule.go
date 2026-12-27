@@ -269,6 +269,61 @@ type WindowTurn struct {
 	CreatedAt        int64           `json:"createdAt"`
 }
 
+// SeenAttachment records a previously delivered attachment in this session for SHA-256 tag deduplication and post-compaction read-back.
+// SeenAttachment 记录当前会话内已发送过的附件元数据，用于同 SHA-256 复用自闭合标签及压缩后保留「极短简介 + 本地路径」。
+type SeenAttachment struct {
+	ID    int    `json:"id"`
+	Name  string `json:"name"`
+	Path  string `json:"path,omitempty"`
+	Bytes int    `json:"bytes"`
+	Lines int    `json:"lines,omitempty"`
+	Brief string `json:"brief,omitempty"`
+}
+
+// PromptState persists a session's stable opening block snapshot, segment fingerprints, cumulative update tokens, and attachment registry inside session.json.
+// PromptState 在 session.json 中持久化单会话稳定的开场块快照、各段指纹、累计更新块 Token、上次自然日与已发附件表。
+type PromptState struct {
+	OpeningBlock    string                    `json:"openingBlock,omitempty"`
+	OpeningIsACP    bool                      `json:"openingIsAcp,omitempty"`
+	ModelID         string                    `json:"modelId,omitempty"`
+	WindowTier      int                       `json:"windowTier,omitempty"`
+	CompactionUpTo  uint32                    `json:"compactionUpto,omitempty"`
+	SegmentHashes   map[string]string         `json:"segmentHashes,omitempty"`
+	UpdateTokens    int                       `json:"updateTokens,omitempty"`
+	LastDate        string                    `json:"lastDate,omitempty"`
+	AnswerLang      string                    `json:"answerLang,omitempty"`
+	ThinkingLang    string                    `json:"thinkingLang,omitempty"`
+	WorkingDir      string                    `json:"workingDir,omitempty"`
+	NextFileID      int                       `json:"nextFileId,omitempty"`
+	SeenAttachments map[string]SeenAttachment `json:"seenAttachments,omitempty"`
+}
+
+// ClonePromptState returns a deep copy of src (or nil when src is nil) so concurrent callers never alias mutable maps.
+// ClonePromptState 返回 PromptState 的深拷贝（入参为 nil 时返回 nil），避免并发调用共享内部 map。
+func ClonePromptState(src *PromptState) *PromptState {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if len(src.SegmentHashes) > 0 {
+		cp.SegmentHashes = make(map[string]string, len(src.SegmentHashes))
+		for k, v := range src.SegmentHashes {
+			cp.SegmentHashes[k] = v
+		}
+	} else {
+		cp.SegmentHashes = nil
+	}
+	if len(src.SeenAttachments) > 0 {
+		cp.SeenAttachments = make(map[string]SeenAttachment, len(src.SeenAttachments))
+		for k, v := range src.SeenAttachments {
+			cp.SeenAttachments[k] = v
+		}
+	} else {
+		cp.SeenAttachments = nil
+	}
+	return &cp
+}
+
 // SessionHeader combines human-readable session metadata persisted in session.json with context shard cursors stored in session_self.db.
 // SessionHeader 汇聚存于 session.json 的会话基本信息（唯一真相源）与存于 session_self.db 的上下文分片游标，并与 session/index.db 对齐。
 type SessionHeader struct {
@@ -288,6 +343,7 @@ type SessionHeader struct {
 	LastTurnSeq     uint32           `json:"lastTurnSeq"`
 	CompactionUpTo  uint32           `json:"compactionUpto"`
 	UsageLedgerJSON string           `json:"usageLedgerJson"`
+	PromptState     *PromptState     `json:"promptState,omitempty"`
 	CreatedAt       int64            `json:"createdAt"`
 	UpdatedAt       int64            `json:"updatedAt"`
 	LastOpenedAt    int64            `json:"lastOpenedAt,omitempty"`

@@ -219,14 +219,17 @@ func (s *Session) CompactNow(ctx context.Context, opts CompactOptions, emitter c
 	return res, nil
 }
 
-// SwitchOutcome reports the resolved target model, sanitized active history, and whether switching/compaction ran.
-// SwitchOutcome 汇报发送前解析出的目标模型、清洗后的活跃历史以及是否实际执行了切换或压缩。
+// SwitchOutcome reports the resolved target model, sanitized active history, resolved prompt state, and whether switching/compaction ran.
+// SwitchOutcome 汇报发送前解析出的目标模型、清洗后的活跃历史、最终提示词与更新块状态以及是否实际执行了切换或压缩。
 type SwitchOutcome struct {
-	Target            SwitchTarget
-	Switched          bool
-	FromModel         string
-	Compacted         bool
-	SanitizedMessages []provider.Message
+	Target                  SwitchTarget
+	Switched                bool
+	FromModel               string
+	Compacted               bool
+	SanitizedMessages       []provider.Message
+	ResolvedInstructions    string
+	ResolvedDeveloperUpdate string
+	ResolvedPromptState     *capsule.PromptState
 }
 
 //endregion -----------------------------------------------------------------
@@ -293,14 +296,32 @@ func (s *Session) TouchOpened() error {
 	return s.cap.TouchOpened()
 }
 
+// estimateToolsTokens conservatively estimates token usage for declared tool schemas included in a request.
+// estimateToolsTokens 保守估算请求中常驻工具声明列表的 Token 占用，供压缩水位判断计入固定部分。
+func estimateToolsTokens(tools []provider.ToolDecl) int {
+	if len(tools) == 0 {
+		return 0
+	}
+	total := 0
+	for _, t := range tools {
+		total += capsule.EstimateTokens(t.Name) + capsule.EstimateTokens(t.Description) + capsule.EstimateTokens(string(t.Parameters)) + 16
+	}
+	return total
+}
+
 // prepareModelBeforeSend resolves pending model switches lazily on Send:
-// reads neutral current_context.jsonl, sanitizes for B, sends directly if it fits B (including incoming user message & instructions), or compacts using B at normal quality.
-// prepareModelBeforeSend 在发送前懒执行 A->B 切换：读中性快照并清洗；将本轮用户输入与系统指令纳入预算估算；装得下 B 直发，超限则用 B 正常质量压缩（绝不调 A、绝不强行 EffortOff）。
+// reads neutral current_context.jsonl, sanitizes for B, resolves session prompt instructions/updates, sends directly if it fits B, or compacts using B at normal quality and reassembles prompt.
+// prepareModelBeforeSend 在发送前懒执行 A->B 切换：读中性快照并清洗、按目标模型窗口解析开场块与更新块；装得下 B 直发，超限则用 B 正常质量压缩并在压缩后重组开场块。
 func (s *Session) prepareModelBeforeSend(
 	ctx context.Context,
 	customSum capsule.Summarizer,
 	bridge *StreamBridge,
 	instructions string,
+	developerUpdate string,
+	tools []provider.ToolDecl,
+	resolvePrompt PromptResolver,
+	priorPrompt *capsule.PromptState,
+	compactionUpTo uint32,
 	workingDir string,
 	incomingUserParts []provider.Part,
 	autoCompactDisabled bool,
@@ -326,6 +347,28 @@ func (s *Session) prepareModelBeforeSend(
 	}
 	target = enrichSwitchTarget(target)
 
+	isACP := false
+	if s.mgr != nil && s.mgr.cfg.Switcher != nil {
+		prefix, _ := s.mgr.cfg.Switcher.BackendOf(target.ModelID)
+		_, isACP = s.mgr.cfg.Switcher.AgentBackend(prefix)
+	}
+
+	var nextPromptState *capsule.PromptState
+	if resolvePrompt != nil {
+		resolved := resolvePrompt(PromptResolveContext{
+			TargetModelID:  target.ModelID,
+			ContextWindow:  target.ContextWindow,
+			IsACP:          isACP,
+			Switched:       switching,
+			Compacted:      false,
+			CompactionUpTo: compactionUpTo,
+			PriorPrompt:    capsule.ClonePromptState(priorPrompt),
+		})
+		instructions = resolved.Instructions
+		developerUpdate = resolved.DeveloperUpdate
+		nextPromptState = resolved.NextState
+	}
+
 	rawMsgs, err := s.cap.Messages()
 	if err != nil {
 		return SwitchOutcome{}, err
@@ -337,16 +380,26 @@ func (s *Session) prepareModelBeforeSend(
 		compactPct = autoCompactPercent
 	}
 	usableBudget := (target.ContextWindow * compactPct) / usableWindowDenominator
-	estimated := capsule.EstimateMessagesTokens(sanitized)
-	if len(incomingUserParts) > 0 {
-		estimated += capsule.EstimateMessagesTokens([]provider.Message{{Role: provider.RoleUser, Parts: incomingUserParts}})
+	estimatePromptBudget := func(hist []provider.Message, inst, devUpd string) int {
+		est := capsule.EstimateMessagesTokens(hist) + estimateToolsTokens(tools)
+		if len(incomingUserParts) > 0 {
+			est += capsule.EstimateMessagesTokens([]provider.Message{{Role: provider.RoleUser, Parts: incomingUserParts}})
+		}
+		if strings.TrimSpace(inst) != "" {
+			est += capsule.EstimateMessagesTokens([]provider.Message{{
+				Role:  provider.RoleSystem,
+				Parts: []provider.Part{{Kind: provider.PartText, Text: inst}},
+			}})
+		}
+		if strings.TrimSpace(devUpd) != "" {
+			est += capsule.EstimateMessagesTokens([]provider.Message{{
+				Role:  provider.RoleDeveloper,
+				Parts: []provider.Part{{Kind: provider.PartText, Text: devUpd}},
+			}})
+		}
+		return est
 	}
-	if strings.TrimSpace(instructions) != "" {
-		estimated += capsule.EstimateMessagesTokens([]provider.Message{{
-			Role:  provider.RoleSystem,
-			Parts: []provider.Part{{Kind: provider.PartText, Text: instructions}},
-		}})
-	}
+	estimated := estimatePromptBudget(sanitized, instructions, developerUpdate)
 	compacted := false
 
 	if switching {
@@ -386,16 +439,7 @@ func (s *Session) prepareModelBeforeSend(
 		if foldedAny {
 			if refreshed, rErr := s.cap.Messages(); rErr == nil {
 				sanitized = provider.SanitizeHistory(refreshed, target.Origin, target.Caps)
-				estimated = capsule.EstimateMessagesTokens(sanitized)
-				if len(incomingUserParts) > 0 {
-					estimated += capsule.EstimateMessagesTokens([]provider.Message{{Role: provider.RoleUser, Parts: incomingUserParts}})
-				}
-				if strings.TrimSpace(instructions) != "" {
-					estimated += capsule.EstimateMessagesTokens([]provider.Message{{
-						Role:  provider.RoleSystem,
-						Parts: []provider.Part{{Kind: provider.PartText, Text: instructions}},
-					}})
-				}
+				estimated = estimatePromptBudget(sanitized, instructions, developerUpdate)
 			}
 		}
 	}
@@ -446,6 +490,24 @@ func (s *Session) prepareModelBeforeSend(
 				return SwitchOutcome{}, rErr
 			}
 			sanitized = provider.SanitizeHistory(refreshed, target.Origin, target.Caps)
+			if resolvePrompt != nil {
+				newUpTo := compactionUpTo
+				if freshHdr, hErr := s.cap.Header(); hErr == nil {
+					newUpTo = freshHdr.CompactionUpTo
+				}
+				resolvedAfter := resolvePrompt(PromptResolveContext{
+					TargetModelID:  target.ModelID,
+					ContextWindow:  target.ContextWindow,
+					IsACP:          isACP,
+					Switched:       switching,
+					Compacted:      true,
+					CompactionUpTo: newUpTo,
+					PriorPrompt:    capsule.ClonePromptState(priorPrompt),
+				})
+				instructions = resolvedAfter.Instructions
+				developerUpdate = resolvedAfter.DeveloperUpdate
+				nextPromptState = resolvedAfter.NextState
+			}
 		}
 	}
 
@@ -483,11 +545,14 @@ func (s *Session) prepareModelBeforeSend(
 	}
 
 	return SwitchOutcome{
-		Target:            target,
-		Switched:          switching,
-		FromModel:         fromModel,
-		Compacted:         compacted,
-		SanitizedMessages: sanitized,
+		Target:                  target,
+		Switched:                switching,
+		FromModel:               fromModel,
+		Compacted:               compacted,
+		SanitizedMessages:       sanitized,
+		ResolvedInstructions:    instructions,
+		ResolvedDeveloperUpdate: developerUpdate,
+		ResolvedPromptState:     nextPromptState,
 	}, nil
 }
 

@@ -1,3 +1,4 @@
+import { t } from "../bridge/locale";
 import type { ChatAttachment, LanguageCode } from "../bridge/types";
 
 export const MAX_ATTACHMENTS_PER_MESSAGE = 10;
@@ -6,7 +7,11 @@ export const MIN_MAX_ATTACHMENT_MB = 5;
 export const MAX_MAX_ATTACHMENT_MB = 80;
 const MAX_PREVIEW_BIN_BYTES = 12 * 1024 * 1024;
 const MAX_TEXT_CHARS = 120_000;
-const MAX_RAW_TEXT_READ = 512 * 1024;
+const HEAD_TEXT_CHARS = 80_000;
+const TAIL_TEXT_CHARS = 40_000;
+const MAX_FULL_RAW_TEXT_BYTES = 8 * 1024 * 1024;
+const HEAD_RAW_SLICE_BYTES = 512 * 1024;
+const TAIL_RAW_SLICE_BYTES = 256 * 1024;
 
 function clampAttachmentLimitMB(mb: number | undefined): number {
   if (typeof mb !== "number" || !Number.isFinite(mb) || mb <= 0) {
@@ -131,10 +136,26 @@ function convertNonStdlibImageToPNG(file: File, maxImageSide = 2048): Promise<st
   });
 }
 
-function clampExtractedText(raw: string, fileSize: number): string {
+function clampExtractedText(raw: string, fileSize: number): { text: string; truncated: boolean } {
   const cleaned = raw.replace(/\r\n/g, "\n").trim();
-  if (cleaned.length <= MAX_TEXT_CHARS) return cleaned;
-  return `${cleaned.slice(0, MAX_TEXT_CHARS)}\n\n... [truncated to ${MAX_TEXT_CHARS.toLocaleString()} chars from ${formatBytesShort(fileSize)}] ...`;
+  if (cleaned.length <= MAX_TEXT_CHARS) {
+    return { text: cleaned, truncated: false };
+  }
+  const omitted = cleaned.length - HEAD_TEXT_CHARS - TAIL_TEXT_CHARS;
+  const head = cleaned.slice(0, HEAD_TEXT_CHARS);
+  const tail = cleaned.slice(cleaned.length - TAIL_TEXT_CHARS);
+  return {
+    text: `${head}\n\n... [truncated: omitted ${omitted.toLocaleString()} middle chars from ${formatBytesShort(fileSize)}; sent first ${HEAD_TEXT_CHARS.toLocaleString()} + last ${TAIL_TEXT_CHARS.toLocaleString()} chars] ...\n\n${tail}`,
+    truncated: true,
+  };
+}
+
+function detectUTF16BOM(sample: Uint8Array): "utf-16le" | "utf-16be" | null {
+  if (sample.length >= 2) {
+    if (sample[0] === 0xff && sample[1] === 0xfe) return "utf-16le";
+    if (sample[0] === 0xfe && sample[1] === 0xff) return "utf-16be";
+  }
+  return null;
 }
 
 const MAX_OFFICE_XML_BYTES = 32 * 1024 * 1024;
@@ -308,6 +329,7 @@ async function extractPdfText(bytes: Uint8Array): Promise<string> {
 }
 
 function sniffLooksText(sample: Uint8Array): boolean {
+  if (detectUTF16BOM(sample) !== null) return true;
   const limit = Math.min(sample.length, 8192);
   let suspicious = 0;
   for (let i = 0; i < limit; i++) {
@@ -598,12 +620,16 @@ export async function prepareComposerAttachments(
           continue;
         }
         const bounded = clampExtractedText(extracted, f.size);
+        const sentK = Math.max(1, Math.round((bounded.truncated ? MAX_TEXT_CHARS : bounded.text.length) / 1000));
         accepted.push({
           name,
-          sizeLabel: `${formatBytesShort(f.size)} · ${Math.ceil(bounded.length / 1000)}K chars`,
+          sizeLabel: bounded.truncated
+            ? t(lang, "chat.attach.truncated_chars", { size: formatBytesShort(f.size), chars: sentK })
+            : `${formatBytesShort(f.size)} · ${sentK}K chars`,
           mimeType: f.type || "application/octet-stream",
+          origBytes: f.size,
           rawBase64: bytes.byteLength <= MAX_PREVIEW_BIN_BYTES ? bytesToBase64(bytes) : undefined,
-          textContent: bounded,
+          textContent: bounded.text,
         });
       } catch {
         rejected.push({
@@ -630,7 +656,7 @@ export async function prepareComposerAttachments(
       continue;
     }
 
-    // 5. Code & plain text files (byte-level UTF-8 sniff, read-head 512 KB, bounded by user maxAttachmentMB).
+    // 5. Code & plain text files: preserve UTF-16 BOM, send raw bytes for authoritative Go DetectAndDecode + head/tail truncation.
     if (f.size > maxFileBytes) {
       rejected.push({
         name,
@@ -639,9 +665,8 @@ export async function prepareComposerAttachments(
       continue;
     }
     try {
-      const slice = f.slice(0, MAX_RAW_TEXT_READ);
-      const buf = new Uint8Array(await slice.arrayBuffer());
-      if (!sniffLooksText(buf)) {
+      const headSample = new Uint8Array(await f.slice(0, Math.min(f.size, 8192)).arrayBuffer());
+      if (!sniffLooksText(headSample)) {
         rejected.push({
           name,
           reason:
@@ -651,16 +676,44 @@ export async function prepareComposerAttachments(
         });
         continue;
       }
-      const decoded = new TextDecoder("utf-8", { fatal: false }).decode(buf);
-      const bounded = clampExtractedText(decoded, f.size);
+      const utf16 = detectUTF16BOM(headSample);
+      let rawBytes: Uint8Array;
+      let slicedMiddle = false;
+      if (f.size <= MAX_FULL_RAW_TEXT_BYTES) {
+        rawBytes = new Uint8Array(await f.arrayBuffer());
+      } else {
+        slicedMiddle = true;
+        const headBuf = new Uint8Array(await f.slice(0, HEAD_RAW_SLICE_BYTES).arrayBuffer());
+        const tailStart = Math.max(HEAD_RAW_SLICE_BYTES, f.size - TAIL_RAW_SLICE_BYTES);
+        const alignedTailStart = utf16 && tailStart % 2 === 1 ? tailStart + 1 : tailStart;
+        const tailBuf = new Uint8Array(await f.slice(alignedTailStart, f.size).arrayBuffer());
+        if (utf16) {
+          const merged = new Uint8Array(headBuf.byteLength + tailBuf.byteLength);
+          merged.set(headBuf, 0);
+          merged.set(tailBuf, headBuf.byteLength);
+          rawBytes = merged;
+        } else {
+          const marker = new TextEncoder().encode("\n\n... [middle bytes omitted] ...\n\n");
+          const merged = new Uint8Array(headBuf.byteLength + marker.byteLength + tailBuf.byteLength);
+          merged.set(headBuf, 0);
+          merged.set(marker, headBuf.byteLength);
+          merged.set(tailBuf, headBuf.byteLength + marker.byteLength);
+          rawBytes = merged;
+        }
+      }
+      const previewDecoded = new TextDecoder(utf16 ?? "utf-8", { fatal: false }).decode(rawBytes);
+      const bounded = clampExtractedText(previewDecoded, f.size);
+      const wasTruncated = slicedMiddle || bounded.truncated;
+      const sentK = Math.max(1, Math.round((wasTruncated ? MAX_TEXT_CHARS : bounded.text.length) / 1000));
       accepted.push({
         name,
-        sizeLabel:
-          f.size > MAX_RAW_TEXT_READ
-            ? `${formatBytesShort(f.size)} (head)`
-            : formatBytesShort(f.size),
+        sizeLabel: wasTruncated
+          ? t(lang, "chat.attach.truncated_chars", { size: formatBytesShort(f.size), chars: sentK })
+          : formatBytesShort(f.size),
         mimeType: f.type || "text/plain",
-        textContent: bounded,
+        origBytes: f.size,
+        rawBase64: bytesToBase64(rawBytes),
+        textContent: bounded.text,
       });
     } catch {
       rejected.push({

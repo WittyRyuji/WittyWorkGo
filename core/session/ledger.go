@@ -238,12 +238,27 @@ func DeriveTitleFromText(raw string) string {
 	return collapsed
 }
 
-// deriveSessionTitle produces a concise default sidebar title from the first user message.
-// deriveSessionTitle 从首条用户消息中提取简洁的默认侧栏标题。
+// deriveSessionTitle produces a concise default sidebar title from the first user message,
+// preferring the user's own question text over prepended <file> attachment blocks or quote headers.
+// deriveSessionTitle 从首条用户消息中提取简洁的默认侧栏标题，优先取用户提问正文而非前置附件块。
 func deriveSessionTitle(parts []provider.Part) string {
+	for i := len(parts) - 1; i >= 0; i-- {
+		p := parts[i]
+		if p.Kind != provider.PartText {
+			continue
+		}
+		trimmed := strings.TrimSpace(p.Text)
+		if trimmed == "" || isAttachmentPartText(trimmed) {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[Ref ") || strings.HasPrefix(trimmed, "[Ask ") {
+			continue
+		}
+		return DeriveTitleFromText(trimmed)
+	}
 	for _, p := range parts {
 		if p.Kind == provider.PartText && strings.TrimSpace(p.Text) != "" {
-			return DeriveTitleFromText(p.Text)
+			return DeriveTitleFromText(capsule.CompactUserFileTagForWindow(p.Text))
 		}
 	}
 	return "New Session"

@@ -90,6 +90,7 @@ type sessionMetaDoc struct {
 	Archived       bool             `json:"archived,omitempty"`
 	Revision       int64            `json:"revision"`
 	Usage          json.RawMessage  `json:"usage,omitempty"`
+	PromptState    *PromptState     `json:"promptState,omitempty"`
 	CreatedAt      int64            `json:"createdAt"`
 	UpdatedAt      int64            `json:"updatedAt"`
 	LastOpenedAt   int64            `json:"lastOpenedAt,omitempty"`
@@ -383,6 +384,7 @@ func headerToMetaDoc(hdr SessionHeader) sessionMetaDoc {
 		Archived:       hdr.Archived,
 		Revision:       hdr.Revision,
 		Usage:          usageRaw,
+		PromptState:    ClonePromptState(hdr.PromptState),
 		CreatedAt:      hdr.CreatedAt,
 		UpdatedAt:      hdr.UpdatedAt,
 		LastOpenedAt:   hdr.LastOpenedAt,
@@ -414,6 +416,7 @@ func metaDocToHeader(doc sessionMetaDoc) SessionHeader {
 		Archived:        doc.Archived,
 		Revision:        doc.Revision,
 		UsageLedgerJSON: usageStr,
+		PromptState:     ClonePromptState(doc.PromptState),
 		CreatedAt:       doc.CreatedAt,
 		UpdatedAt:       doc.UpdatedAt,
 		LastOpenedAt:    doc.LastOpenedAt,

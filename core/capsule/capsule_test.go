@@ -1166,4 +1166,101 @@ func TestSQLiteHashPathAndMidFileOversizedLine(t *testing.T) {
 	}
 }
 
+// TestPromptStateAndWindowDeveloperHide verifies PromptState round-trip persistence in session.json,
+// hiding RoleDeveloper/RoleSystem update blocks from current_window.jsonl, and compacting <file> UI previews while shards remain verbatim.
+// TestPromptStateAndWindowDeveloperHide 验证 session.json 中 PromptState 完整持久化、窗口投影隐藏 RoleDeveloper 更新块，以及 <file> 正文紧凑投影且冷分片保真。
+func TestPromptStateAndWindowDeveloperHide(t *testing.T) {
+	capInst, local, sid := newTestCapsule(t, nil)
+	ctx := context.Background()
+
+	wantState := &PromptState{
+		OpeningBlock:   "<base>core</base>",
+		ModelID:        "gpt:gpt-5.4",
+		WindowTier:     128_000,
+		CompactionUpTo: 1,
+		SegmentHashes:  map[string]string{"base": "h1", "global_rules": "h2"},
+		UpdateTokens:   120,
+		LastDate:       "2026-12-27",
+		AnswerLang:     "zh-CN",
+		ThinkingLang:   "auto",
+		WorkingDir:     `D:\repo`,
+		NextFileID:     2,
+		SeenAttachments: map[string]SeenAttachment{
+			"abcdef0123456789": {
+				ID:    1,
+				Name:  "server.log",
+				Path:  `C:\cache\attachment\abcdef0123456789.txt`,
+				Bytes: 307200,
+				Lines: 4182,
+				Brief: "Log file, 4182 lines · panic at turn.go:412",
+			},
+		},
+	}
+	if err := capInst.UpdateHeader(func(h *SessionHeader) {
+		h.PromptState = ClonePromptState(wantState)
+	}); err != nil {
+		t.Fatalf("UpdateHeader PromptState: %v", err)
+	}
+
+	largeBody := strings.Repeat("log line\n", 2000)
+	filePart := `<file id="1" name="server.log" path="C:\cache\attachment\abcdef0123456789.txt" sha256="abcdef0123456789" bytes="307200" lines="4182" brief="Log file">` + "\n" + largeBody + "\n</file>"
+	if _, _, err := capInst.AppendTurn(ctx, TurnRecord{
+		ModelID: "gpt:gpt-5.4",
+		Messages: []provider.Message{
+			{Role: provider.RoleDeveloper, Parts: []provider.Part{{Kind: provider.PartText, Text: "<prompt_update>rule changed</prompt_update>"}}},
+			{Role: provider.RoleUser, Parts: []provider.Part{
+				{Kind: provider.PartText, Text: filePart},
+				{Kind: provider.PartText, Text: "diagnose crash"},
+			}},
+			{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "found root cause"}}},
+		},
+	}); err != nil {
+		t.Fatalf("AppendTurn with developer update: %v", err)
+	}
+
+	if err := capInst.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := New(Config{Local: local, SessionID: sid})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	hdr, err := reopened.Header()
+	if err != nil || hdr.PromptState == nil {
+		t.Fatalf("reopened Header PromptState = (%+v, %v)", hdr.PromptState, err)
+	}
+	if hdr.PromptState.OpeningBlock != wantState.OpeningBlock ||
+		hdr.PromptState.NextFileID != 2 ||
+		hdr.PromptState.SeenAttachments["abcdef0123456789"].Brief != wantState.SeenAttachments["abcdef0123456789"].Brief {
+		t.Fatalf("PromptState mismatch after reopen: got %+v", hdr.PromptState)
+	}
+
+	win, err := reopened.LoadWindow()
+	if err != nil || len(win.Turns) != 1 {
+		t.Fatalf("LoadWindow = (%+v, %v)", win, err)
+	}
+	for _, b := range win.Turns[0].AssistantBlocks {
+		if strings.Contains(b.Text, "prompt_update") {
+			t.Fatalf("RoleDeveloper update leaked into AssistantBlocks: %+v", b)
+		}
+	}
+	if len(win.Turns[0].UserBlocks) != 2 || win.Turns[0].UserBlocks[0].Text != "[Attached file: server.log · 307200 bytes]" || win.Turns[0].UserBlocks[1].Text != "diagnose crash" {
+		t.Fatalf("unexpected compacted UserBlocks: %+v", win.Turns[0].UserBlocks)
+	}
+
+	// Verify active context retains verbatim RoleDeveloper + full <file> payload for model inference.
+	activeMsgs, err := reopened.Messages()
+	if err != nil || len(activeMsgs) != 3 {
+		t.Fatalf("active context len = (%d, %v), want 3", len(activeMsgs), err)
+	}
+	if activeMsgs[0].Role != provider.RoleDeveloper || !strings.Contains(activeMsgs[0].Parts[0].Text, "prompt_update") {
+		t.Fatalf("activeMsgs[0] = %+v, want verbatim RoleDeveloper", activeMsgs[0])
+	}
+	if !strings.Contains(activeMsgs[1].Parts[0].Text, largeBody) {
+		t.Fatalf("activeMsgs[1] lost verbatim <file> body")
+	}
+}
+
 //endregion -----------------------------------------------------------------

@@ -129,7 +129,9 @@ export function mergeDesktopPrefsFromGo(
       dto.thinkingLanguage === "zh-CN" || dto.thinkingLanguage === "en-US"
         ? dto.thinkingLanguage
         : "auto",
+    personaMd: dto.personaMd ?? base.personaMd ?? "",
     globalAgentsMd: dto.globalAgentsMd ?? base.globalAgentsMd,
+    globalAgentsMdCleared: Boolean(dto.globalAgentsMdCleared),
     projectAgentsMd: dto.projectAgentsMd ?? base.projectAgentsMd,
     aafMode: dto.aafMode === "custom" ? "custom" : "auto",
     aafPath: dto.aafPath ?? base.aafPath,
@@ -210,7 +212,9 @@ export function toDesktopPrefsDTO(
     fusionMaxStepsAdaptive: prefs.fusionMaxStepsAdaptive,
     answerLanguage: prefs.answerLanguage,
     thinkingLanguage: prefs.thinkingLanguage,
+    personaMd: prefs.personaMd ?? "",
     globalAgentsMd: prefs.globalAgentsMd,
+    globalAgentsMdCleared: Boolean(prefs.globalAgentsMdCleared),
     projectAgentsMd: prefs.projectAgentsMd,
     aafEnabled,
     aafMode: prefs.aafMode,

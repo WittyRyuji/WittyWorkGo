@@ -200,6 +200,29 @@ func (d *DataLocal) CacheSyncCursorDB() string {
 	return filepath.Join(d.CacheDir(), "sync_cursor.db")
 }
 
+// CacheAttachmentDir returns <DataRoot>/cache/attachment for local-only content-addressed decoded text attachments.
+// CacheAttachmentDir 返回本机内容寻址解码文本附件缓存目录 <DataRoot>/cache/attachment（可随临时缓存清理）。
+func (d *DataLocal) CacheAttachmentDir() string {
+	return filepath.Join(d.CacheDir(), "attachment")
+}
+
+// CacheAttachmentFile validates a SHA-256 hex digest and returns <DataRoot>/cache/attachment/<sha256[:16]>.txt (37-char relative path).
+// CacheAttachmentFile 校验 SHA-256 十六进制摘要并返回内容寻址附件缓存路径 <DataRoot>/cache/attachment/<sha256[:16]>.txt（37 字符相对路径）。
+func (d *DataLocal) CacheAttachmentFile(sha256Hex string) (string, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(sha256Hex))
+	if len(trimmed) < 16 {
+		return "", fmt.Errorf("%w: attachment hash too short", ErrInvalidPath)
+	}
+	prefix := trimmed[:16]
+	for i := 0; i < len(prefix); i++ {
+		c := prefix[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return "", fmt.Errorf("%w: invalid hex char in attachment hash", ErrInvalidPath)
+		}
+	}
+	return filepath.Join(d.CacheAttachmentDir(), prefix+".txt"), nil
+}
+
 // CacheWallpaperDir returns <DataRoot>/cache/wallpaper for local-only imported desktop wallpapers.
 // CacheWallpaperDir 返回本机桌面自定义壁纸缓存目录 <DataRoot>/cache/wallpaper（永不同步）。
 func (d *DataLocal) CacheWallpaperDir() string {

@@ -721,7 +721,7 @@ func runACPTurn(
 		}
 		if isSteerCancel {
 			if sessionID != "" {
-				h.saveRemoteSession(req.SessionID, profile.ID, cwd, sessionID, priorMsgCount+2)
+				h.saveRemoteSession(req.SessionID, profile.ID, cwd, sessionID, len(req.Messages)+1)
 			}
 		} else if !resumed || isACPSessionInvalidError(promptErr) {
 			// Only drop the remote session binding when a fresh session/new never completed or the remote session itself is invalid.
@@ -731,7 +731,7 @@ func runACPTurn(
 		return wrapACPError(origin, true, "session/prompt", promptErr)
 	}
 	if sessionID != "" {
-		h.saveRemoteSession(req.SessionID, profile.ID, cwd, sessionID, priorMsgCount+2)
+		h.saveRemoteSession(req.SessionID, profile.ID, cwd, sessionID, len(req.Messages)+1)
 	}
 
 	stopReason := strings.TrimSpace(promptRes.StopReason)
@@ -752,15 +752,34 @@ func runACPTurn(
 
 // region Prompt Block & History Assembly -----------------------------------
 
-// countPriorACPMessages returns the count of messages preceding the latest user message in msgs.
-// countPriorACPMessages 计算最新用户消息之前的历史消息条数，用于校验远端 ACP 会话是否与本地上下文同步。
-func countPriorACPMessages(msgs []provider.Message) int {
+// resolveACPTurnStart locates the latest RoleUser message and steps backward over any immediately preceding RoleDeveloper/RoleSystem update blocks belonging to the current turn.
+// resolveACPTurnStart 定位最新一条用户消息并向前回溯紧邻的前导 RoleDeveloper/RoleSystem 更新块，保证中途改规则不误判历史条数漂移。
+func resolveACPTurnStart(msgs []provider.Message) (int, int) {
+	lastUserIdx := -1
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if msgs[i].Role == provider.RoleUser {
-			return i
+			lastUserIdx = i
+			break
 		}
 	}
-	return 0
+	if lastUserIdx < 0 {
+		return -1, -1
+	}
+	turnStartIdx := lastUserIdx
+	for turnStartIdx > 0 && (msgs[turnStartIdx-1].Role == provider.RoleDeveloper || msgs[turnStartIdx-1].Role == provider.RoleSystem) {
+		turnStartIdx--
+	}
+	return turnStartIdx, lastUserIdx
+}
+
+// countPriorACPMessages returns the count of messages committed before the current turn (excluding current-turn leading developer update blocks).
+// countPriorACPMessages 计算本轮之前的已提交历史消息条数（跳过本轮紧邻的 RoleDeveloper 更新块），用于校验远端 ACP 会话是否可无损 session/resume。
+func countPriorACPMessages(msgs []provider.Message) int {
+	turnStartIdx, _ := resolveACPTurnStart(msgs)
+	if turnStartIdx < 0 {
+		return 0
+	}
+	return turnStartIdx
 }
 
 // ACP history preamble UTF-8 byte ceilings protecting stdin JSON-RPC framing from AGY's ~180 KiB truncation wall.
@@ -783,20 +802,14 @@ const (
 // serialized once as a clean conversation transcript plus up to 6 recent historical images ahead of the latest user turn; resumed sessions send only the latest turn.
 // buildACPPromptBlocks 构造 ACP session/prompt 内容块；新会话（session/new）会自动附带同会话历史文本及近期历史原图块，已恢复会话仅发本轮最新输入以防重复膨胀。
 func buildACPPromptBlocks(req provider.Request, includeHistory bool) []acpContentBlock {
-	lastUserIdx := -1
-	for i := len(req.Messages) - 1; i >= 0; i-- {
-		if req.Messages[i].Role == provider.RoleUser {
-			lastUserIdx = i
-			break
-		}
-	}
+	turnStartIdx, lastUserIdx := resolveACPTurnStart(req.Messages)
 	if lastUserIdx < 0 {
 		return nil
 	}
 
 	var blocks []acpContentBlock
 	if includeHistory {
-		history := req.Messages[:lastUserIdx]
+		history := req.Messages[:turnStartIdx]
 		if preamble := formatACPHistoryPreamble(req.Instructions, history); preamble != "" {
 			blocks = append(blocks, acpContentBlock{Type: "text", Text: preamble})
 		}
@@ -806,6 +819,14 @@ func buildACPPromptBlocks(req provider.Request, includeHistory bool) []acpConten
 				Text: fmt.Sprintf("[Attached %d recent image(s) from earlier turns in this session for visual reference]", len(histImages)),
 			})
 			blocks = append(blocks, histImages...)
+		}
+	}
+
+	for i := turnStartIdx; i < lastUserIdx; i++ {
+		for _, p := range req.Messages[i].Parts {
+			if p.Kind == provider.PartText && strings.TrimSpace(p.Text) != "" {
+				blocks = append(blocks, acpContentBlock{Type: "text", Text: p.Text})
+			}
 		}
 	}
 

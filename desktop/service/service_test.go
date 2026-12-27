@@ -4132,4 +4132,186 @@ func TestIntegritySteerBusyAndHandoffCancelRaces50x(t *testing.T) {
 	}
 }
 
+// p41MockStreamBackend captures provider.Request payloads during P4.1 desktop service tests.
+// p41MockStreamBackend 在 P4.1 桌面服务单测中捕获模型请求并立即返回完成流。
+type p41MockStreamBackend struct {
+	mu       sync.Mutex
+	requests []provider.Request
+	doneCh   chan struct{}
+}
+
+// Models returns one mock model for Switcher discovery.
+// Models 返回供 Switcher 发现的测试模型元数据。
+func (m *p41MockStreamBackend) Models(context.Context) ([]provider.ModelInfo, error) {
+	return []provider.ModelInfo{{
+		ID:          "mock:m1",
+		NativeID:    "m1",
+		DisplayName: "Mock M1",
+		Kind:        provider.BackendAPI,
+		Caps:        provider.Capabilities{ContextWindow: 128_000, Tools: true},
+	}}, nil
+}
+
+// Stream records req and emits a minimal completed response.
+// Stream 记录请求并发射最小完成流事件。
+func (m *p41MockStreamBackend) Stream(_ context.Context, req provider.Request, emit provider.EmitFunc) error {
+	m.mu.Lock()
+	m.requests = append(m.requests, req)
+	ch := m.doneCh
+	m.mu.Unlock()
+	_ = emit(provider.ModelData{Kind: provider.DataStarted})
+	_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "ok"})
+	err := emit(provider.ModelData{Kind: provider.DataFinished, Finish: &provider.FinishInfo{StopReason: "stop"}})
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	return err
+}
+
+// TestP41PersonaClearGlobalRulesAndOversizePrecheck verifies:
+// (1) PersonaMd persists cleanly and clears without template backfill;
+// (2) GlobalAgentsMdCleared keeps global rules genuinely empty across restarts;
+// (3) Oversized single turn returns NeedsOversizeConfirm synchronously with 0 model calls and 0 history compaction, then ForceSend delivers cleanly.
+// TestP41PersonaClearGlobalRulesAndOversizePrecheck 验证 P4.1 人设持久化、全局规则真正可清空不回弹，以及超大单条消息占槽前同步返回确认态且历史零压缩。
+func TestP41PersonaClearGlobalRulesAndOversizePrecheck(t *testing.T) {
+	ctx := context.Background()
+	fb := &p41MockStreamBackend{doneCh: make(chan struct{}, 8)}
+
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dl.EnsureBaseDirs(); err != nil {
+		t.Fatal(err)
+	}
+	sw := provider.NewSwitcher()
+	sw.RegisterStream("mock", fb)
+	mgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+	box, err := provider.NewSecretBox(dl.AuthDir())
+	if err != nil {
+		t.Fatalf("NewSecretBox: %v", err)
+	}
+	t.Cleanup(func() { box.Close() })
+	b, err := NewBundle(Deps{
+		Local:     dl,
+		Sessions:  mgr,
+		Switcher:  sw,
+		SecretBox: box,
+		Events:    &memEventSink{},
+	})
+	if err != nil {
+		t.Fatalf("NewBundle: %v", err)
+	}
+	t.Cleanup(func() { b.Close() })
+
+	waitIdle := func(sidStr string) {
+		t.Helper()
+		parsed, _ := core.SessionIDParse(sidStr)
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			b.Session.mu.Lock()
+			st := b.Session.runStates[parsed]
+			b.Session.mu.Unlock()
+			if st != "working" && st != "asking" {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("session %s did not return idle", sidStr)
+	}
+
+	// 1. PersonaMd saves & GlobalAgentsMdCleared prevents default template backfill.
+	prefs, err := b.Settings.RuntimePrefs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefs.PersonaMd = "You are Iris."
+	prefs.GlobalAgentsMd = ""
+	prefs.GlobalAgentsMdCleared = true
+	saved, err := b.Settings.UpdateRuntimePrefs(prefs)
+	if err != nil {
+		t.Fatalf("UpdateRuntimePrefs: %v", err)
+	}
+	if saved.PersonaMd != "You are Iris." || saved.GlobalAgentsMd != "" || !saved.GlobalAgentsMdCleared {
+		t.Fatalf("unexpected saved prefs: persona=%q global=%q cleared=%v", saved.PersonaMd, saved.GlobalAgentsMd, saved.GlobalAgentsMdCleared)
+	}
+	reloaded, err := b.Settings.RuntimePrefs()
+	if err != nil || reloaded.GlobalAgentsMd != "" || !reloaded.GlobalAgentsMdCleared || reloaded.PersonaMd != "You are Iris." {
+		t.Fatalf("reloaded prefs reverted empty global rules: %+v err=%v", reloaded, err)
+	}
+
+	// 2. Normal turn receives backend-assembled 8-segment opening block with PersonaMd & CacheDeveloperInstructions=true.
+	created, err := b.Session.Create(ctx, CreateSessionReq{Title: "P41", ModelID: "mock:m1", ContextWindow: 128_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := created.Catalog.SessionID
+	ack1, err := b.Session.Send(ctx, SendTurnReq{SessionID: sid, Text: "hello"})
+	if err != nil || !ack1.Accepted {
+		t.Fatalf("Turn 1 Send = (%+v, %v)", ack1, err)
+	}
+	<-fb.doneCh
+	waitIdle(sid)
+	fb.mu.Lock()
+	got1 := fb.requests[0]
+	fb.mu.Unlock()
+	if !got1.Shape.CacheDeveloperInstructions || !strings.Contains(got1.Instructions, "<persona source=\"settings\">\nYou are Iris.\n</persona>") || strings.Contains(got1.Instructions, `<global_rules source="settings">`) {
+		t.Fatalf("Turn 1 instructions/shape mismatch: shape=%+v inst=%q", got1.Shape, got1.Instructions)
+	}
+
+	// 3. Oversized attachment (120k CJK chars -> ~180k tokens > 108.8k L on 128k window) prompts synchronously without compacting or calling model.
+	hugeCJK := strings.Repeat("汉", 120_000)
+	ackBig, err := b.Session.Send(ctx, SendTurnReq{
+		SessionID: sid,
+		Text:      "read this",
+		Attachments: []AttachmentDTO{{
+			Name:        "big_cn.txt",
+			TextContent: hugeCJK,
+			OrigBytes:   len(hugeCJK),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("oversize Send err: %v", err)
+	}
+	if ackBig.Accepted || !ackBig.NeedsOversizeConfirm || ackBig.LargestAttachment != "big_cn.txt" || ackBig.EstimatedTokens <= ackBig.LimitTokens {
+		t.Fatalf("expected NeedsOversizeConfirm, got %+v", ackBig)
+	}
+	fb.mu.Lock()
+	callsAfterAsk := len(fb.requests)
+	fb.mu.Unlock()
+	if callsAfterAsk != 1 {
+		t.Fatalf("oversize prompt must not invoke model or compaction, calls=%d", callsAfterAsk)
+	}
+
+	// 4. ForceSend=true delivers cleanly and preserves Turn 1 history (zero futile compaction).
+	ackForce, err := b.Session.Send(ctx, SendTurnReq{
+		SessionID: sid,
+		Text:      "read this",
+		ForceSend: true,
+		Attachments: []AttachmentDTO{{
+			Name:        "big_cn.txt",
+			TextContent: hugeCJK,
+			OrigBytes:   len(hugeCJK),
+		}},
+	})
+	if err != nil || !ackForce.Accepted {
+		t.Fatalf("ForceSend = (%+v, %v)", ackForce, err)
+	}
+	<-fb.doneCh
+	waitIdle(sid)
+	fb.mu.Lock()
+	callsAfterForce := len(fb.requests)
+	fb.mu.Unlock()
+	if callsAfterForce != 2 {
+		t.Fatalf("ForceSend should make 1 direct model call without futile compaction, calls=%d", callsAfterForce)
+	}
+}
+
 //endregion -----------------------------------------------------------------

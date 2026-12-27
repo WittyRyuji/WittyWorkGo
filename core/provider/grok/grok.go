@@ -314,6 +314,9 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, emit provider
 			"x-grok-client-version": []string{ProxyClientVersion},
 			"x-grok-model-override": []string{native},
 		}
+		if sid := strings.TrimSpace(req.SessionID); sid != "" {
+			headers.Set("x-grok-conv-id", sid)
+		}
 		streamErr := wire.StreamResponses(ctx, c.httpClient, wire.Options{
 			ProviderName:     "grok",
 			BaseURL:          c.proxyBaseURL,

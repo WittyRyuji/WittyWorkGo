@@ -26,6 +26,7 @@ import {
   settleRuntimeAgents,
   splitInlineThinkTags,
   summarizeActivitySteps,
+  toDesktopPrefsDTO,
   upsertRuntimeSubAgentFromTool,
 } from "./mappers.ts";
 import { WITTY_KIND } from "./events.ts";
@@ -2812,5 +2813,70 @@ describe("bridge/activitySteps (grouped collapsible Steps UI)", () => {
 
     clearSessionDraftEntry(sidA);
     clearSessionDraftEntry(sidB);
+  });
+
+  it("maps P4.1 personaMd and globalAgentsMdCleared round-trip between DesktopPrefsDTO and RuntimePreferences", () => {
+    const mapped = mergeDesktopPrefsFromGo(DEFAULT_RUNTIME_PREFS, {
+      answerLanguage: "zh-CN",
+      thinkingLanguage: "auto",
+      personaMd: "You are Iris.",
+      globalAgentsMd: "",
+      globalAgentsMdCleared: true,
+      projectAgentsMd: { "p1a2-b3c4": "project rule" },
+      aafEnabled: true,
+      aafMode: "auto",
+      aafPath: "",
+      defaultAgentName: "Iris",
+      defaultAgentAvatar: "",
+      defaultModel: "",
+      defaultEffort: "medium",
+      defaultPermission: "auto",
+      startupBehavior: "blank-new",
+      followUpMode: "queue",
+      maxImageSide: 2048,
+      maxAttachmentMB: 20,
+      compactAuto: true,
+      compactAt: 85,
+      maskAuto: true,
+      maskKeep: 1,
+      maskAt: 50,
+      maxStepsEnabled: false,
+      maxSteps: 80,
+      maxOpenSessions: 8,
+      reconnectIntervalSec: 5,
+      reconnectLimit: 3,
+      soundEnabled: true,
+      soundQuestion: "",
+      soundComplete: "",
+      soundError: "",
+      fusionMain: { model: "", effort: "high" },
+      fusionWorkers: [],
+      fusionLights: [],
+      fusionGroups: [],
+      fusionRoleBindings: [],
+      fusionPreference: 65,
+      fusionMaxSeconds: 600,
+      fusionMaxSecondsAdaptive: true,
+      fusionMinSteps: 4,
+      fusionMinStepsAdaptive: true,
+      fusionMaxSteps: 40,
+      fusionMaxStepsAdaptive: true,
+      storageMaxGiB: 8,
+      storageAlertAt: 80,
+      storageFullPolicy: "stop",
+      storageShares: { history: 60, dump: 15, cache: 15, index: 10 },
+      cleanTempCache: true,
+      cleanRebuildableIndex: true,
+      hiddenModels: [],
+      shortcuts: [],
+    });
+    assert.equal(mapped.personaMd, "You are Iris.");
+    assert.equal(mapped.globalAgentsMd, "");
+    assert.equal(mapped.globalAgentsMdCleared, true);
+
+    const back = toDesktopPrefsDTO(mapped, true);
+    assert.equal(back.personaMd, "You are Iris.");
+    assert.equal(back.globalAgentsMd, "");
+    assert.equal(back.globalAgentsMdCleared, true);
   });
 });

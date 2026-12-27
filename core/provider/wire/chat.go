@@ -182,14 +182,12 @@ func EncodeChatRequest(opts Options, req provider.Request) ([]byte, error) {
 	})
 
 	var messages []chatMessage
-	if sys := collectSystemText(req.Instructions, sanitized); sys != "" {
+	sys, dialogue := splitLeadingSystemAndDialogue(req.Instructions, sanitized)
+	if sys != "" {
 		messages = append(messages, chatMessage{Role: "system", Content: sys})
 	}
 
-	for _, msg := range sanitized {
-		if msg.Role == provider.RoleSystem || msg.Role == provider.RoleDeveloper {
-			continue
-		}
+	for _, msg := range dialogue {
 		messages = append(messages, encodeChatMessage(msg, opts.SupportsImages)...)
 	}
 

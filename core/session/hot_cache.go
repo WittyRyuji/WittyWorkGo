@@ -46,26 +46,28 @@ var ErrNoPendingTurn = errors.New("no pending failed or cancelled turn to retry"
 // HotCache represents the sole uncommitted turn slot (in-flight, cancelled, or errored) held outside Capsule.
 // HotCache 表示独立于 Capsule 的单活未下沉回合槽位（流式进行中/中断/出错态），支持原地含附件或纯文本重试。
 type HotCache struct {
-	TurnSeq          uint32              `json:"turnSeq"`
-	Status           string              `json:"status"`
-	ErrorText        string              `json:"errorText,omitempty"`
-	IncompleteReason string              `json:"incompleteReason,omitempty"`
-	ModelID          string              `json:"modelId,omitempty"`
-	Origin           string              `json:"origin,omitempty"`
-	Effort           provider.Effort     `json:"effort,omitempty"`
-	Text             string              `json:"text,omitempty"`
-	UserParts        []provider.Part     `json:"userParts,omitempty"`
-	Instructions     string              `json:"instructions,omitempty"`
-	Tools            []provider.ToolDecl `json:"tools,omitempty"`
-	WorkingDir       string              `json:"workingDir,omitempty"`
-	ServiceTier      string              `json:"serviceTier,omitempty"`
-	Shape            provider.Shape      `json:"shape,omitempty"`
-	Assistant        *provider.Message   `json:"assistant,omitempty"`
-	Usage            *provider.Usage     `json:"usage,omitempty"`
-	HasAttachments   bool                `json:"hasAttachments,omitempty"`
-	Truncated        bool                `json:"truncated,omitempty"`
-	CreatedAt        int64               `json:"createdAt"`
-	UpdatedAt        int64               `json:"updatedAt"`
+	TurnSeq          uint32               `json:"turnSeq"`
+	Status           string               `json:"status"`
+	ErrorText        string               `json:"errorText,omitempty"`
+	IncompleteReason string               `json:"incompleteReason,omitempty"`
+	ModelID          string               `json:"modelId,omitempty"`
+	Origin           string               `json:"origin,omitempty"`
+	Effort           provider.Effort      `json:"effort,omitempty"`
+	Text             string               `json:"text,omitempty"`
+	UserParts        []provider.Part      `json:"userParts,omitempty"`
+	Instructions     string               `json:"instructions,omitempty"`
+	DeveloperUpdate  string               `json:"developerUpdate,omitempty"`
+	PromptState      *capsule.PromptState `json:"promptState,omitempty"`
+	Tools            []provider.ToolDecl  `json:"tools,omitempty"`
+	WorkingDir       string               `json:"workingDir,omitempty"`
+	ServiceTier      string               `json:"serviceTier,omitempty"`
+	Shape            provider.Shape       `json:"shape,omitempty"`
+	Assistant        *provider.Message    `json:"assistant,omitempty"`
+	Usage            *provider.Usage      `json:"usage,omitempty"`
+	HasAttachments   bool                 `json:"hasAttachments,omitempty"`
+	Truncated        bool                 `json:"truncated,omitempty"`
+	CreatedAt        int64                `json:"createdAt"`
+	UpdatedAt        int64                `json:"updatedAt"`
 }
 
 // PendingTurnView projects an uncommitted HotCache into a UI-ready WindowTurn plus retry capability flags.
@@ -85,6 +87,9 @@ type RetryOptions struct {
 	Effort              provider.Effort
 	Instructions        string
 	HasInstructions     bool
+	DeveloperUpdate     string
+	NextPromptState     *capsule.PromptState
+	ResolvePrompt       PromptResolver
 	WorkingDir          string
 	AutoCompactDisabled bool
 	AutoCompactPercent  int
@@ -206,6 +211,9 @@ func cloneHotCache(src *HotCache) *HotCache {
 	if len(src.Tools) > 0 {
 		cp.Tools = append([]provider.ToolDecl(nil), src.Tools...)
 	}
+	if src.PromptState != nil {
+		cp.PromptState = capsule.ClonePromptState(src.PromptState)
+	}
 	if src.Assistant != nil {
 		msg := provider.Message{
 			Role:  src.Assistant.Role,
@@ -293,6 +301,17 @@ func estimatePartsBytes(parts []provider.Part) int {
 	return total
 }
 
+// isAttachmentPartText reports whether a PartText payload is a formatted file/media attachment block rather than plain user prose.
+// isAttachmentPartText 判断纯文本内容块是否为格式化的文件或媒体附件载荷（兼容新版 <file ...> 标签与旧版文本前缀），以便自动命名与纯文本重试准确识别。
+func isAttachmentPartText(text string) bool {
+	t := strings.TrimSpace(text)
+	return strings.HasPrefix(t, "<file ") ||
+		strings.HasPrefix(t, "[Attached file:") ||
+		strings.HasPrefix(t, "[Attached video:") ||
+		strings.HasPrefix(t, "[Video ") ||
+		strings.HasPrefix(t, "[Animated GIF ")
+}
+
 // detectHasAttachments reports whether userParts contain any non-text media or formatted attachment payload.
 // detectHasAttachments 判断本轮用户输入是否携带图片、视频抽帧或文件附件载荷。
 func detectHasAttachments(userParts []provider.Part, plainText string) bool {
@@ -303,9 +322,7 @@ func detectHasAttachments(userParts []provider.Part, plainText string) bool {
 		if p.Kind != provider.PartText {
 			return true
 		}
-		if strings.HasPrefix(strings.TrimSpace(p.Text), "[Attached file:") ||
-			strings.HasPrefix(strings.TrimSpace(p.Text), "[Video ") ||
-			strings.HasPrefix(strings.TrimSpace(p.Text), "[Animated GIF ") {
+		if isAttachmentPartText(p.Text) {
 			return true
 		}
 	}
@@ -435,7 +452,13 @@ func appendBoundedJSONString(dst *strings.Builder, delta string, remaining int) 
 // hotCacheToTurnRecord converts a HotCache into a durable capsule.TurnRecord ready to sink into Capsule.
 // hotCacheToTurnRecord 将未下沉的热回合转换为可正式写入 Capsule 的 TurnRecord。
 func hotCacheToTurnRecord(hot *HotCache, turnSeq uint32) capsule.TurnRecord {
-	msgs := make([]provider.Message, 0, 2)
+	msgs := make([]provider.Message, 0, 3)
+	if strings.TrimSpace(hot.DeveloperUpdate) != "" {
+		msgs = append(msgs, provider.Message{
+			Role:  provider.RoleDeveloper,
+			Parts: []provider.Part{{Kind: provider.PartText, Text: hot.DeveloperUpdate}},
+		})
+	}
 	if len(hot.UserParts) > 0 {
 		msgs = append(msgs, provider.Message{
 			Role:  provider.RoleUser,
@@ -492,7 +515,7 @@ func hotCacheToWindowTurn(hot *HotCache) capsule.WindowTurn {
 		wt.Usage = &u
 	}
 	if len(hot.UserParts) > 0 {
-		wt.UserBlocks = partsToWindowBlocks(hot.UserParts)
+		wt.UserBlocks = partsToUserWindowBlocks(hot.UserParts)
 	} else if strings.TrimSpace(hot.Text) != "" {
 		wt.UserBlocks = []capsule.WindowBlock{{Kind: "text", Text: strings.TrimSpace(hot.Text)}}
 	}
@@ -500,6 +523,18 @@ func hotCacheToWindowTurn(hot *HotCache) capsule.WindowTurn {
 		wt.AssistantBlocks = partsToWindowBlocks(hot.Assistant.Parts)
 	}
 	return wt
+}
+
+// partsToUserWindowBlocks converts user provider.Part items into UI WindowBlocks while compacting bulky <file> attachment payloads.
+// partsToUserWindowBlocks 将用户输入块映射为前端 WindowBlock，并将超长 <file> 附件文本压缩为紧凑标签。
+func partsToUserWindowBlocks(parts []provider.Part) []capsule.WindowBlock {
+	blocks := partsToWindowBlocks(parts)
+	for i := range blocks {
+		if blocks[i].Kind == "text" {
+			blocks[i].Text = capsule.CompactUserFileTagForWindow(blocks[i].Text)
+		}
+	}
+	return blocks
 }
 
 // partsToWindowBlocks converts vendor-neutral provider.Part items into structured capsule.WindowBlock entries.

@@ -2216,4 +2216,110 @@ func TestIntegrityPrematureEOFAndIncompleteReasonPersistence(t *testing.T) {
 	}
 }
 
+// TestPromptResolverAndAttachmentFirstTitle verifies PromptResolver reassembles on compaction, commits PromptState only on durable turn commit,
+// preserves RoleDeveloper updates ahead of user messages, and derives session title from user prose rather than prepended <file> tags.
+// TestPromptResolverAndAttachmentFirstTitle 验证 PromptResolver 在压缩后触发重组、仅回合提交时落盘 PromptState、在用户消息前保留 RoleDeveloper 更新块，且自动标题跳过前置 <file> 标签。
+func TestPromptResolverAndAttachmentFirstTitle(t *testing.T) {
+	ctx := context.Background()
+	var captured []provider.Request
+	failSecond := true
+	fb := &fakeStreamBackend{
+		onStream: func(_ context.Context, req provider.Request, emit provider.EmitFunc) error {
+			captured = append(captured, req)
+			if len(captured) == 2 && failSecond {
+				failSecond = false
+				return errors.New("transient error")
+			}
+			_ = emit(provider.ModelData{Kind: provider.DataStarted})
+			_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "ok"})
+			return emit(provider.ModelData{Kind: provider.DataFinished, Finish: &provider.FinishInfo{StopReason: "stop"}})
+		},
+	}
+	_, sess := newIntegritySession(t, fb)
+	if err := sess.Capsule().UpdateHeader(func(h *capsule.SessionHeader) { h.Title = "" }); err != nil {
+		t.Fatalf("clear title: %v", err)
+	}
+
+	makeResolver := func(ruleVer string) PromptResolver {
+		return func(rc PromptResolveContext) PromptResolution {
+			if rc.PriorPrompt == nil || rc.Compacted || rc.Switched {
+				return PromptResolution{
+					Instructions: "<base>v1</base><global_rules>" + ruleVer + "</global_rules>",
+					NextState: &capsule.PromptState{
+						OpeningBlock:   "<base>v1</base><global_rules>" + ruleVer + "</global_rules>",
+						ModelID:        rc.TargetModelID,
+						CompactionUpTo: rc.CompactionUpTo,
+						SegmentHashes:  map[string]string{"global_rules": ruleVer},
+					},
+				}
+			}
+			if rc.PriorPrompt.SegmentHashes["global_rules"] != ruleVer {
+				next := capsule.ClonePromptState(rc.PriorPrompt)
+				next.SegmentHashes["global_rules"] = ruleVer
+				return PromptResolution{
+					Instructions:    rc.PriorPrompt.OpeningBlock,
+					DeveloperUpdate: "<prompt_update><global_rules>" + ruleVer + "</global_rules></prompt_update>",
+					NextState:       next,
+				}
+			}
+			return PromptResolution{
+				Instructions: rc.PriorPrompt.OpeningBlock,
+				NextState:    capsule.ClonePromptState(rc.PriorPrompt),
+			}
+		}
+	}
+
+	// Turn 1 with attachment-first parts: auto-title must pick user's question, not "<file id=...".
+	filePart := `<file id="1" name="app.log" path="C:\tmp\app.log" sha256="0123456789abcdef" bytes="128" lines="3" brief="log">hello</file>`
+	if err := sess.Send(ctx, SendRequest{
+		Text: "explain the crash",
+		Parts: []provider.Part{
+			{Kind: provider.PartText, Text: filePart},
+			{Kind: provider.PartText, Text: "explain the crash"},
+		},
+		HasAttachments: true,
+		ResolvePrompt:  makeResolver("r1"),
+	}, nil); err != nil {
+		t.Fatalf("Turn 1 Send: %v", err)
+	}
+	hdr1, err := sess.Header()
+	if err != nil || hdr1.Title != "explain the crash" {
+		t.Fatalf("Turn 1 Title = (%q, %v), want %q", hdr1.Title, err, "explain the crash")
+	}
+	if hdr1.PromptState == nil || hdr1.PromptState.SegmentHashes["global_rules"] != "r1" {
+		t.Fatalf("Turn 1 PromptState = %+v, want r1", hdr1.PromptState)
+	}
+
+	// Turn 2 with edited rule fails -> PromptState in session.json must remain "r1" so Retry still sends <prompt_update>!
+	if err := sess.Send(ctx, SendRequest{
+		Text:          "second question",
+		ResolvePrompt: makeResolver("r2"),
+	}, nil); err == nil {
+		t.Fatal("expected Turn 2 failure")
+	}
+	hdrAfterFail, _ := sess.Header()
+	if hdrAfterFail.PromptState == nil || hdrAfterFail.PromptState.SegmentHashes["global_rules"] != "r1" {
+		t.Fatalf("failed Turn 2 mutated committed PromptState: %+v", hdrAfterFail.PromptState)
+	}
+
+	// Retry Turn 2 -> succeeds and sends RoleDeveloper <prompt_update> right before RoleUser.
+	if err := sess.Retry(ctx, RetryOptions{ResolvePrompt: makeResolver("r2")}, nil); err != nil {
+		t.Fatalf("Turn 2 Retry: %v", err)
+	}
+	if len(captured) != 3 {
+		t.Fatalf("captured requests = %d, want 3", len(captured))
+	}
+	retryReq := captured[2]
+	if retryReq.Instructions != "<base>v1</base><global_rules>r1</global_rules>" {
+		t.Fatalf("retry opening block mutated: %q", retryReq.Instructions)
+	}
+	if len(retryReq.Messages) < 2 || retryReq.Messages[len(retryReq.Messages)-2].Role != provider.RoleDeveloper {
+		t.Fatalf("expected RoleDeveloper update before RoleUser, got %+v", retryReq.Messages)
+	}
+	hdr2, _ := sess.Header()
+	if hdr2.PromptState == nil || hdr2.PromptState.SegmentHashes["global_rules"] != "r2" {
+		t.Fatalf("committed PromptState after Retry = %+v, want r2", hdr2.PromptState)
+	}
+}
+
 //endregion -----------------------------------------------------------------

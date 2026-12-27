@@ -56,6 +56,7 @@ import { useFusionRoster } from "./hooks/useFusionRoster";
 import { useRightPaneModules } from "./hooks/useRightPaneModules";
 import { NewProjectModal } from "../component/NewProjectModal";
 import { FullAccessUnlockModal } from "../component/FullAccessUnlockModal";
+import { OversizeMessageModal } from "../component/OversizeMessageModal";
 import { GlobalWindowChromeOverlays } from "../component/GlobalEditContextMenu";
 import { useProviderCatalog } from "./hooks/useProviderCatalog";
 import { useWorkspaceExplorer } from "./hooks/useWorkspaceExplorer";
@@ -772,6 +773,7 @@ export function App() {
     handleSendQueuedNow,
     handleSendMessage,
     handleApproveDiff,
+    oversizePrompt,
   } = useTurnExecution({
     liveBackend,
     settings,
@@ -1867,6 +1869,16 @@ export function App() {
           }
         }}
         onConfirm={handleConfirmFullUnlock}
+      />
+      <OversizeMessageModal
+        open={Boolean(oversizePrompt)}
+        lang={settings.language}
+        estimatedTokens={oversizePrompt?.estimatedTokens ?? 0}
+        limitTokens={oversizePrompt?.limitTokens ?? 0}
+        largestAttachment={oversizePrompt?.largestAttachment}
+        largestTokens={oversizePrompt?.largestTokens}
+        onEdit={() => oversizePrompt?.onEdit()}
+        onSendAnyway={() => oversizePrompt?.onSendAnyway()}
       />
       {paletteOpen && (
         <LazyErrorBoundary

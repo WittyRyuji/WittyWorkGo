@@ -156,14 +156,42 @@ type CreateOptions struct {
 	Caps           provider.Capabilities
 }
 
+// PromptResolveContext supplies resolved target model, window size, switching, and compaction status to a PromptResolver callback.
+// PromptResolveContext 向 PromptResolver 回调提供发送前已解析的目标模型、窗口大小、是否切模型或触发压缩以及会话既有 PromptState。
+type PromptResolveContext struct {
+	TargetModelID  string
+	ContextWindow  int
+	IsACP          bool
+	Switched       bool
+	Compacted      bool
+	CompactionUpTo uint32
+	PriorPrompt    *capsule.PromptState
+}
+
+// PromptResolution carries the resolved opening block, optional mid-session developer update block, and next PromptState to commit.
+// PromptResolution 承载本轮最终采用的开场块、可选中途 RoleDeveloper 更新块及提交回合后需落盘的新 PromptState。
+type PromptResolution struct {
+	Instructions    string
+	DeveloperUpdate string
+	NextState       *capsule.PromptState
+}
+
+// PromptResolver computes session prompt instructions and updates once target model and compaction state are known,
+// allowing Layer 2 core/harness to supply prompt assembly without core/session importing core/harness.
+// PromptResolver 在目标模型与压缩状态落定后计算开场块与中途更新块，保持 core/session 绝不反向导入 core/harness。
+type PromptResolver func(ctx PromptResolveContext) PromptResolution
+
 // SendRequest carries one user turn input and optional runtime callbacks for Session.Send.
-// SendRequest 承载单次用户发送的输入内容、系统指令、可用工具及可选交互/摘要回调。
+// SendRequest 承载单次用户发送的输入内容、系统指令、可用工具及可选交互/摘要/提示词解析回调。
 type SendRequest struct {
 	Text                string
 	Parts               []provider.Part
 	HasAttachments      bool
 	ClientMessageID     string
 	Instructions        string
+	DeveloperUpdate     string
+	NextPromptState     *capsule.PromptState
+	ResolvePrompt       PromptResolver
 	Tools               []provider.ToolDecl
 	WorkingDir          string
 	ServiceTier         string

@@ -15,11 +15,15 @@ package service
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"wittycode/core"
+	"wittycode/core/capsule"
+	"wittycode/core/harness"
 	"wittycode/core/locale"
 	"wittycode/core/provider"
 	"wittycode/core/tool"
@@ -67,6 +71,215 @@ func (s *Session) loadConfiguredFFmpegPath() string {
 		return strings.TrimSpace(sec.Prefs.FFmpegPath)
 	}
 	return ""
+}
+
+// preparedTurnUserParts holds P4.1-ordered user message parts (attachments -> quote snippets -> user's words),
+// the largest attachment summary for oversize prompts, and updated session attachment dedup state.
+// preparedTurnUserParts 保存按 P4.1 顺序（附件 → 引用片段 → 用户原话）拼好的用户内容块、最大附件估算以及更新后的附件去重表。
+type preparedTurnUserParts struct {
+	parts             []provider.Part
+	largestAttachment string
+	largestTokens     int
+	attachmentState   *capsule.PromptState
+}
+
+// isExtractedDocumentExt reports whether filename uses browser-side text extraction (Office/PDF) rather than raw text decoding.
+// isExtractedDocumentExt 判断文件后缀是否为前端已提取纯文本的 Office/PDF 文档（防止对 ZIP/PDF 原始字节误做文本解码）。
+func isExtractedDocumentExt(filename string) bool {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(filename)))
+	switch ext {
+	case ".docx", ".xlsx", ".xls", ".pptx", ".pdf":
+		return true
+	default:
+		return false
+	}
+}
+
+// buildSendTurnPartsForHarness constructs P4.1-ordered multimodal and hash-tagged user parts (attachments -> quote snippets -> user's words)
+// without mutating priorPrompt in place so rejected or oversize-blocked sends leave session state untouched.
+// buildSendTurnPartsForHarness 按「附件 → 引用片段 → 用户原话」顺序构建用户内容块，统一调用 core/harness 解码落盘并去重，不原地修改 priorPrompt。
+func buildSendTurnPartsForHarness(
+	ctx context.Context,
+	local *core.DataLocal,
+	text string,
+	attachments []AttachmentDTO,
+	chips []ContextChipDTO,
+	maxImageSide int,
+	ffmpegPath string,
+	router *locale.Router,
+	priorPrompt *capsule.PromptState,
+) preparedTurnUserParts {
+	res := preparedTurnUserParts{
+		attachmentState: capsule.ClonePromptState(priorPrompt),
+	}
+	if res.attachmentState == nil {
+		res.attachmentState = &capsule.PromptState{}
+	}
+	if len(attachments) == 0 && len(chips) == 0 {
+		return res
+	}
+
+	targetSide, maxBytes := tool.ResolveImageBudget(maxImageSide)
+	var parts []provider.Part
+	recordAttachment := func(name string, estTok int) {
+		if estTok > res.largestTokens {
+			res.largestTokens = estTok
+			res.largestAttachment = name
+		}
+	}
+
+	// 1. Attachments first (materials before question per Section 3.6).
+	for _, att := range attachments {
+		cleanName := strings.TrimSpace(att.Name)
+		if cleanName == "" {
+			cleanName = "attachment"
+		}
+		if len(att.Frames) > 0 {
+			validCount := 0
+			var frameParts []provider.Part
+			for i, fr := range att.Frames {
+				if validCount >= tool.MaxVideoExtractedFrame {
+					break
+				}
+				rawURL := strings.TrimSpace(fr.DataURL)
+				if rawURL == "" {
+					continue
+				}
+				parsedMime, rawBytes, ok := provider.ParseDataURL(rawURL)
+				if !ok || len(rawBytes) == 0 {
+					continue
+				}
+				normMime, normBytes, normURL := tool.NormalizeImageWithBudget(parsedMime, rawBytes, rawURL, targetSide, maxBytes)
+				label := strings.TrimSpace(fr.Label)
+				if label == "" {
+					label = fmt.Sprintf("frame %d", i+1)
+				}
+				validCount++
+				frameParts = append(frameParts,
+					provider.Part{Kind: provider.PartText, Text: fmt.Sprintf("[%s %s]", cleanName, label)},
+					provider.Part{Kind: provider.PartImage, Image: &provider.ImagePart{DataURL: normURL, MimeType: normMime, Data: normBytes}},
+				)
+			}
+			if validCount > 0 {
+				parts = append(parts, provider.Part{
+					Kind: provider.PartText,
+					Text: fmt.Sprintf("[Attached video: %s · %d keyframes extracted]", cleanName, validCount),
+				})
+				parts = append(parts, frameParts...)
+				recordAttachment(cleanName, validCount*512)
+				continue
+			}
+		}
+		if rawURL := strings.TrimSpace(att.DataURL); rawURL != "" {
+			if parsedMime, rawBytes, ok := provider.ParseDataURL(rawURL); ok && len(rawBytes) > 0 {
+				mime := strings.TrimSpace(att.MimeType)
+				if mime == "" {
+					mime = parsedMime
+				}
+				lowerMime := strings.ToLower(mime)
+				if lowerMime == "image/gif" {
+					gifFrames := tool.ExtractGIFFrames3(att.Name, rawBytes, targetSide, maxBytes)
+					if len(gifFrames) > 0 {
+						for _, fr := range gifFrames {
+							if fr.Label != "" {
+								parts = append(parts, provider.Part{Kind: provider.PartText, Text: fr.Label})
+							}
+							parts = append(parts, provider.Part{
+								Kind: provider.PartImage,
+								Image: &provider.ImagePart{
+									DataURL:  fr.DataURL,
+									MimeType: fr.MimeType,
+									Data:     fr.Data,
+								},
+							})
+						}
+						recordAttachment(cleanName, len(gifFrames)*512)
+						continue
+					}
+				}
+				if strings.HasPrefix(lowerMime, "image/") {
+					normMime, normBytes, normURL := tool.NormalizeImageWithBudget(lowerMime, rawBytes, rawURL, targetSide, maxBytes)
+					parts = append(parts, provider.Part{
+						Kind: provider.PartImage,
+						Image: &provider.ImagePart{
+							DataURL:  normURL,
+							MimeType: normMime,
+							Data:     normBytes,
+						},
+					})
+					recordAttachment(cleanName, 512)
+					if content := strings.TrimSpace(att.TextContent); content != "" {
+						parts = append(parts, provider.Part{Kind: provider.PartText, Text: content})
+					}
+					continue
+				}
+				if strings.HasPrefix(lowerMime, "video/") {
+					vidParts := extractVideoFramesFFmpeg(ctx, att.Name, rawBytes, targetSide, maxBytes, ffmpegPath, router)
+					parts = append(parts, vidParts...)
+					imgCount := 0
+					for _, vp := range vidParts {
+						if vp.Kind == provider.PartImage {
+							imgCount++
+						}
+					}
+					recordAttachment(cleanName, max(imgCount, 1)*512)
+					continue
+				}
+			}
+		}
+
+		// Text, code, or extracted Office/PDF document -> backend DetectAndDecode + cache/attachment + brief + hash dedup.
+		var rawBytes []byte
+		if b64 := strings.TrimSpace(att.RawBase64); b64 != "" && !isExtractedDocumentExt(cleanName) {
+			if decoded, err := base64.StdEncoding.DecodeString(b64); err == nil && len(decoded) > 0 {
+				rawBytes = decoded
+			}
+		}
+		if len(rawBytes) > 0 || strings.TrimSpace(att.TextContent) != "" {
+			prep, err := harness.PrepareTextAttachment(local, harness.AttachmentInput{
+				Name:          cleanName,
+				SourcePath:    strings.TrimSpace(att.SourcePath),
+				RawBytes:      rawBytes,
+				ExtractedText: att.TextContent,
+				OrigBytes:     att.OrigBytes,
+				SHA256:        strings.TrimSpace(att.SHA256),
+			}, res.attachmentState)
+			if err != nil {
+				parts = append(parts, provider.Part{
+					Kind: provider.PartText,
+					Text: fmt.Sprintf("[Attached file %s skipped: %v]", cleanName, err),
+				})
+				continue
+			}
+			parts = append(parts, provider.Part{
+				Kind: provider.PartText,
+				Text: prep.WireText,
+			})
+			recordAttachment(cleanName, capsule.EstimateTokens(prep.WireText))
+		}
+	}
+
+	// 2. Quote snippets second (dynamic backtick fences).
+	for _, chip := range chips {
+		formatted := harness.FormatQuoteSnippet(harness.QuoteSnippet{
+			Kind:      chip.Kind,
+			FilePath:  chip.FilePath,
+			StartLine: chip.StartLine,
+			EndLine:   chip.EndLine,
+			Lang:      chip.Lang,
+			Snippet:   chip.Snippet,
+		})
+		if strings.TrimSpace(formatted) != "" {
+			parts = append(parts, provider.Part{Kind: provider.PartText, Text: formatted})
+		}
+	}
+
+	// 3. User's own words last.
+	if trimmed := strings.TrimSpace(text); trimmed != "" {
+		parts = append(parts, provider.Part{Kind: provider.PartText, Text: trimmed})
+	}
+	res.parts = parts
+	return res
 }
 
 // buildSendTurnParts converts user text and desktop composer attachments into multimodal provider.Part slices using default config.

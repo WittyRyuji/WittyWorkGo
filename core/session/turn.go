@@ -113,10 +113,7 @@ func (s *Session) PendingTurn() *PendingTurnView {
 	canRetryText := strings.TrimSpace(snap.Text) != ""
 	if !canRetryText {
 		for _, p := range snap.UserParts {
-			if p.Kind == provider.PartText && strings.TrimSpace(p.Text) != "" &&
-				!strings.HasPrefix(strings.TrimSpace(p.Text), "[Attached file:") &&
-				!strings.HasPrefix(strings.TrimSpace(p.Text), "[Video ") &&
-				!strings.HasPrefix(strings.TrimSpace(p.Text), "[Animated GIF ") {
+			if p.Kind == provider.PartText && strings.TrimSpace(p.Text) != "" && !isAttachmentPartText(p.Text) {
 				canRetryText = true
 				break
 			}
@@ -186,6 +183,14 @@ func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.Dat
 	if opts.HasInstructions {
 		instructions = opts.Instructions
 	}
+	devUpdate := hot.DeveloperUpdate
+	if opts.DeveloperUpdate != "" {
+		devUpdate = opts.DeveloperUpdate
+	}
+	nextPromptState := capsule.ClonePromptState(hot.PromptState)
+	if opts.NextPromptState != nil {
+		nextPromptState = capsule.ClonePromptState(opts.NextPromptState)
+	}
 	workDir := hot.WorkingDir
 	if strings.TrimSpace(opts.WorkingDir) != "" {
 		workDir = strings.TrimSpace(opts.WorkingDir)
@@ -195,6 +200,9 @@ func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.Dat
 		Parts:               cloneParts(hot.UserParts),
 		HasAttachments:      hot.HasAttachments,
 		Instructions:        instructions,
+		DeveloperUpdate:     devUpdate,
+		NextPromptState:     nextPromptState,
+		ResolvePrompt:       opts.ResolvePrompt,
 		Tools:               append([]provider.ToolDecl(nil), hot.Tools...),
 		WorkingDir:          workDir,
 		ServiceTier:         hot.ServiceTier,
@@ -255,7 +263,7 @@ func extractPlainUserText(parts []provider.Part) string {
 			continue
 		}
 		t := strings.TrimSpace(p.Text)
-		if t == "" || strings.HasPrefix(t, "[Attached file:") || strings.HasPrefix(t, "[Video ") || strings.HasPrefix(t, "[Animated GIF ") {
+		if t == "" || isAttachmentPartText(t) {
 			continue
 		}
 		lines = append(lines, t)
@@ -556,9 +564,18 @@ func (s *Session) sinkPendingHotCache(ctx context.Context, bridge *StreamBridge)
 		if ledgerJSON != "" {
 			h.UsageLedgerJSON = ledgerJSON
 		}
+		if pending.PromptState != nil {
+			h.PromptState = capsule.ClonePromptState(pending.PromptState)
+		}
 		if IsPlaceholderTitle(h.Title) && len(rec.Messages) > 0 {
-			if derived := deriveSessionTitle(rec.Messages[0].Parts); !IsPlaceholderTitle(derived) {
-				h.Title = derived
+			for _, m := range rec.Messages {
+				if m.Role != provider.RoleUser {
+					continue
+				}
+				if derived := deriveSessionTitle(m.Parts); !IsPlaceholderTitle(derived) {
+					h.Title = derived
+				}
+				break
 			}
 		}
 	})
@@ -681,8 +698,23 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		}
 	}
 
-	// 1. Resolve lazy A->B model switch (sanitize history + normal-quality compaction with B if exceeding B's window).
-	swOutcome, err := s.prepareModelBeforeSend(turnCtx, req.Summarizer, bridge, req.Instructions, req.WorkingDir, userParts, req.AutoCompactDisabled, req.AutoCompactPercent)
+	// 1. Resolve lazy A->B model switch (sanitize history + resolve prompt + normal-quality compaction with B if exceeding B's window).
+	hdrBefore, _ := s.cap.Header()
+	swOutcome, err := s.prepareModelBeforeSend(
+		turnCtx,
+		req.Summarizer,
+		bridge,
+		req.Instructions,
+		req.DeveloperUpdate,
+		req.Tools,
+		req.ResolvePrompt,
+		hdrBefore.PromptState,
+		hdrBefore.CompactionUpTo,
+		req.WorkingDir,
+		userParts,
+		req.AutoCompactDisabled,
+		req.AutoCompactPercent,
+	)
 	if err != nil {
 		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: err.Error()})
 		return err
@@ -693,6 +725,15 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 	}
 	// Restore StateRunning cleanly if prepareModelBeforeSend transitioned through StateSwitching or StateCompacting.
 	s.setState(StateRunning)
+
+	effectiveInstructions := swOutcome.ResolvedInstructions
+	effectiveDevUpdate := swOutcome.ResolvedDeveloperUpdate
+	effectiveNextPrompt := swOutcome.ResolvedPromptState
+	if req.ResolvePrompt == nil {
+		effectiveInstructions = req.Instructions
+		effectiveDevUpdate = req.DeveloperUpdate
+		effectiveNextPrompt = capsule.ClonePromptState(req.NextPromptState)
+	}
 
 	hdr, err := s.cap.Header()
 	if err != nil {
@@ -710,21 +751,23 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 
 	// Seed the active in-memory HotCache before streaming starts (zero disk writes during streaming).
 	activeHot := &HotCache{
-		TurnSeq:        turnSeq,
-		Status:         "running",
-		ModelID:        swOutcome.Target.ModelID,
-		Origin:         swOutcome.Target.Origin,
-		Effort:         swOutcome.Target.Effort,
-		Text:           plainText,
-		UserParts:      cloneParts(userParts),
-		Instructions:   req.Instructions,
-		Tools:          append([]provider.ToolDecl(nil), req.Tools...),
-		WorkingDir:     req.WorkingDir,
-		ServiceTier:    req.ServiceTier,
-		Shape:          req.Shape,
-		HasAttachments: hasAtt,
-		CreatedAt:      nowUnix,
-		UpdatedAt:      nowUnix,
+		TurnSeq:         turnSeq,
+		Status:          "running",
+		ModelID:         swOutcome.Target.ModelID,
+		Origin:          swOutcome.Target.Origin,
+		Effort:          swOutcome.Target.Effort,
+		Text:            plainText,
+		UserParts:       cloneParts(userParts),
+		Instructions:    effectiveInstructions,
+		DeveloperUpdate: effectiveDevUpdate,
+		PromptState:     capsule.ClonePromptState(effectiveNextPrompt),
+		Tools:           append([]provider.ToolDecl(nil), req.Tools...),
+		WorkingDir:      req.WorkingDir,
+		ServiceTier:     req.ServiceTier,
+		Shape:           req.Shape,
+		HasAttachments:  hasAtt,
+		CreatedAt:       nowUnix,
+		UpdatedAt:       nowUnix,
 	}
 	s.mu.Lock()
 	s.hotCache = activeHot
@@ -756,15 +799,21 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		}
 	}
 
-	// 2. Build vendor-neutral provider.Request from sanitized active context + new user message.
+	// 2. Build vendor-neutral provider.Request from sanitized active context + optional developer update + new user message.
 	userMsg := provider.Message{Role: provider.RoleUser, Parts: userParts}
-	outboundMsgs := make([]provider.Message, 0, len(swOutcome.SanitizedMessages)+1)
+	outboundMsgs := make([]provider.Message, 0, len(swOutcome.SanitizedMessages)+2)
 	outboundMsgs = append(outboundMsgs, swOutcome.SanitizedMessages...)
+	if strings.TrimSpace(effectiveDevUpdate) != "" {
+		outboundMsgs = append(outboundMsgs, provider.Message{
+			Role:  provider.RoleDeveloper,
+			Parts: []provider.Part{{Kind: provider.PartText, Text: effectiveDevUpdate}},
+		})
+	}
 	outboundMsgs = append(outboundMsgs, userMsg)
 
 	provReq := provider.Request{
 		ModelID:      swOutcome.Target.ModelID,
-		Instructions: req.Instructions,
+		Instructions: effectiveInstructions,
 		Messages:     outboundMsgs,
 		Tools:        req.Tools,
 		Effort:       swOutcome.Target.Effort,
@@ -1165,7 +1214,14 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		return streamErr
 	}
 
-	turnMsgs := []provider.Message{userMsg}
+	turnMsgs := make([]provider.Message, 0, 3)
+	if strings.TrimSpace(effectiveDevUpdate) != "" {
+		turnMsgs = append(turnMsgs, provider.Message{
+			Role:  provider.RoleDeveloper,
+			Parts: []provider.Part{{Kind: provider.PartText, Text: effectiveDevUpdate}},
+		})
+	}
+	turnMsgs = append(turnMsgs, userMsg)
 	if len(assistantParts) > 0 {
 		turnMsgs = append(turnMsgs, provider.Message{
 			Role:  provider.RoleAssistant,
@@ -1258,6 +1314,9 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		}
 		if ledgerJSON != "" {
 			h.UsageLedgerJSON = ledgerJSON
+		}
+		if effectiveNextPrompt != nil {
+			h.PromptState = capsule.ClonePromptState(effectiveNextPrompt)
 		}
 		if IsPlaceholderTitle(h.Title) {
 			autoTitle = deriveSessionTitle(userParts)

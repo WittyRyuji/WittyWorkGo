@@ -870,4 +870,128 @@ func TestWireIncompleteReasonNormalizationAndGeminiSeal(t *testing.T) {
 	}
 }
 
+// TestPrefixCacheReshapingAcrossThreeWireCodecs verifies P4.1 prefix-cache compatibility in wire encoders:
+// (1) Responses places Instructions into input[0] role=developer and omits top-level instructions when CacheDeveloperInstructions=true;
+// (2) Chat keeps messages[0] system frozen on req.Instructions and folds mid-conversation RoleDeveloper updates into the tail user turn;
+// (3) Gemini keeps systemInstruction frozen on req.Instructions and folds mid-conversation RoleDeveloper updates into tail contents.
+// TestPrefixCacheReshapingAcrossThreeWireCodecs 验证三协议线层的前缀缓存保真编码：Responses 消费 CacheDeveloperInstructions，Chat/Gemini 头部系统提示冻结且中途更新块转入尾部用户块。
+func TestPrefixCacheReshapingAcrossThreeWireCodecs(t *testing.T) {
+	baseMsgs := []provider.Message{
+		{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "turn 1"}}},
+		{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "reply 1"}}},
+	}
+	updateMsgs := append(append([]provider.Message(nil), baseMsgs...),
+		provider.Message{Role: provider.RoleDeveloper, Parts: []provider.Part{{Kind: provider.PartText, Text: "<prompt_update>new rule</prompt_update>"}}},
+		provider.Message{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "turn 2"}}},
+	)
+
+	// 1. Responses: CacheDeveloperInstructions=true moves Instructions to input[0] developer and clears top-level instructions.
+	rawResp, err := EncodeResponsesRequest(Options{NativeModel: "gpt-5.4"}, provider.Request{
+		Instructions: "<base>stable opening</base>",
+		Messages:     updateMsgs,
+		Shape:        provider.Shape{CacheDeveloperInstructions: true},
+	})
+	if err != nil {
+		t.Fatalf("EncodeResponsesRequest: %v", err)
+	}
+	var respObj struct {
+		Instructions string `json:"instructions"`
+		Input        []struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"input"`
+	}
+	if err := json.Unmarshal(rawResp, &respObj); err != nil {
+		t.Fatalf("decode responses payload: %v", err)
+	}
+	if respObj.Instructions != "" {
+		t.Fatalf("top-level instructions = %q, want empty when CacheDeveloperInstructions=true", respObj.Instructions)
+	}
+	if len(respObj.Input) != 5 || respObj.Input[0].Role != "developer" || respObj.Input[0].Content[0].Text != "<base>stable opening</base>" {
+		t.Fatalf("responses input[0] mismatch: %+v", respObj.Input)
+	}
+	if respObj.Input[3].Role != "developer" || respObj.Input[3].Content[0].Text != "<prompt_update>new rule</prompt_update>" {
+		t.Fatalf("responses tail developer update mismatch: %+v", respObj.Input[3])
+	}
+
+	// 2. Chat: messages[0] system stays byte-identical before and after mid-conversation RoleDeveloper update.
+	rawChat1, err := EncodeChatRequest(Options{NativeModel: "deepseek-reasoner"}, provider.Request{
+		Instructions: "<base>stable opening</base>",
+		Messages:     baseMsgs,
+	})
+	if err != nil {
+		t.Fatalf("EncodeChatRequest turn 1: %v", err)
+	}
+	rawChat2, err := EncodeChatRequest(Options{NativeModel: "deepseek-reasoner"}, provider.Request{
+		Instructions: "<base>stable opening</base>",
+		Messages:     updateMsgs,
+	})
+	if err != nil {
+		t.Fatalf("EncodeChatRequest turn 2: %v", err)
+	}
+	var chat1, chat2 struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(rawChat1, &chat1); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(rawChat2, &chat2); err != nil {
+		t.Fatal(err)
+	}
+	if chat1.Messages[0].Content != "<base>stable opening</base>" || chat2.Messages[0].Content != chat1.Messages[0].Content {
+		t.Fatalf("chat system prefix mutated: %q vs %q", chat1.Messages[0].Content, chat2.Messages[0].Content)
+	}
+	if len(chat2.Messages) != 4 || chat2.Messages[3].Role != "user" || !strings.Contains(chat2.Messages[3].Content, "<prompt_update>new rule</prompt_update>") || !strings.Contains(chat2.Messages[3].Content, "turn 2") {
+		t.Fatalf("chat tail user fold mismatch: %+v", chat2.Messages)
+	}
+
+	// 3. Gemini: systemInstruction stays byte-identical and update folds into tail contents.
+	rawGem1, err := EncodeGeminiRequest(Options{NativeModel: "gemini-3-pro"}, provider.Request{
+		Instructions: "<base>stable opening</base>",
+		Messages:     baseMsgs,
+	})
+	if err != nil {
+		t.Fatalf("EncodeGeminiRequest turn 1: %v", err)
+	}
+	rawGem2, err := EncodeGeminiRequest(Options{NativeModel: "gemini-3-pro"}, provider.Request{
+		Instructions: "<base>stable opening</base>",
+		Messages:     updateMsgs,
+	})
+	if err != nil {
+		t.Fatalf("EncodeGeminiRequest turn 2: %v", err)
+	}
+	var gem1, gem2 struct {
+		SystemInstruction struct {
+			Parts []struct {
+				Text string `json:"text"`
+			} `json:"parts"`
+		} `json:"systemInstruction"`
+		Contents []struct {
+			Role  string `json:"role"`
+			Parts []struct {
+				Text string `json:"text"`
+			} `json:"parts"`
+		} `json:"contents"`
+	}
+	if err := json.Unmarshal(rawGem1, &gem1); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(rawGem2, &gem2); err != nil {
+		t.Fatal(err)
+	}
+	if gem1.SystemInstruction.Parts[0].Text != "<base>stable opening</base>" ||
+		gem2.SystemInstruction.Parts[0].Text != gem1.SystemInstruction.Parts[0].Text {
+		t.Fatalf("gemini systemInstruction mutated: %+v vs %+v", gem1.SystemInstruction, gem2.SystemInstruction)
+	}
+	lastContent := gem2.Contents[len(gem2.Contents)-1]
+	if lastContent.Role != "user" || !strings.Contains(lastContent.Parts[0].Text, "<prompt_update>new rule</prompt_update>") {
+		t.Fatalf("gemini tail contents mismatch: %+v", lastContent)
+	}
+}
+
 //endregion -----------------------------------------------------------------

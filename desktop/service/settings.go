@@ -246,7 +246,9 @@ type DesktopPrefsDTO struct {
 	FusionMaxStepsAdaptive   bool                   `json:"fusionMaxStepsAdaptive"`
 	AnswerLanguage           string                 `json:"answerLanguage"`
 	ThinkingLanguage         string                 `json:"thinkingLanguage"`
+	PersonaMd                string                 `json:"personaMd,omitempty"`
 	GlobalAgentsMd           string                 `json:"globalAgentsMd"`
+	GlobalAgentsMdCleared    bool                   `json:"globalAgentsMdCleared,omitempty"`
 	ProjectAgentsMd          map[string]string      `json:"projectAgentsMd,omitempty"`
 	AAFEnabled               bool                   `json:"aafEnabled"`
 	AAFMode                  string                 `json:"aafMode"`

@@ -204,9 +204,22 @@ func EncodeResponsesRequest(opts Options, req provider.Request) ([]byte, error) 
 	})
 
 	inputs := encodeResponsesInput(sanitized, origin)
+	topInstructions := strings.TrimSpace(req.Instructions)
+	if req.Shape.CacheDeveloperInstructions && topInstructions != "" {
+		devHead := responsesMessageItem{
+			Type: "message",
+			Role: "developer",
+			Content: []responsesContentPart{{
+				Type: "input_text",
+				Text: topInstructions,
+			}},
+		}
+		inputs = append([]any{devHead}, inputs...)
+		topInstructions = ""
+	}
 	payload := responsesRequest{
 		Model:           opts.NativeModel,
-		Instructions:    strings.TrimSpace(req.Instructions),
+		Instructions:    topInstructions,
 		Input:           inputs,
 		Store:           false,
 		Stream:          true,

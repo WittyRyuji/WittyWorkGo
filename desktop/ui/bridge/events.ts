@@ -85,7 +85,9 @@ export interface DesktopPrefsDTO {
   fusionMaxStepsAdaptive: boolean;
   answerLanguage: string;
   thinkingLanguage: string;
+  personaMd?: string;
   globalAgentsMd: string;
+  globalAgentsMdCleared?: boolean;
   projectAgentsMd?: Record<string, string>;
   aafEnabled: boolean;
   aafMode: string;
@@ -474,13 +476,37 @@ export interface WindowBlockDTO {
   isError?: boolean;
 }
 
+export interface SendContextChipDTO {
+  kind: string;
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  lang: string;
+  snippet: string;
+}
+
 export interface SendAttachmentDTO {
   name: string;
   mimeType?: string;
   sizeLabel?: string;
+  sourcePath?: string;
+  rawBase64?: string;
+  origBytes?: number;
+  sha256?: string;
   dataUrl?: string;
   frames?: Array<{ label: string; dataUrl: string }>;
   textContent?: string;
+}
+
+export interface SendAckDTO {
+  sid: string;
+  accepted: boolean;
+  cancelled?: boolean;
+  needsOversizeConfirm?: boolean;
+  estimatedTokens?: number;
+  limitTokens?: number;
+  largestAttachment?: string;
+  largestTokens?: number;
 }
 
 export interface ModelUsageDTO {
@@ -1164,6 +1190,7 @@ export const desktopApi = {
       text: string;
       clientMessageId?: string;
       attachments?: SendAttachmentDTO[];
+      contextChips?: SendContextChipDTO[];
       maxImageSide?: number;
       instructions?: string;
       workingDir?: string;
@@ -1173,12 +1200,14 @@ export const desktopApi = {
       permissionMode?: string;
       compactAuto?: boolean;
       compactAt?: number;
-    }) => invokeGo<{ sid: string; accepted: boolean }>("wittycode/desktop/service.Session.Send", req),
+      forceSend?: boolean;
+    }) => invokeGo<SendAckDTO>("wittycode/desktop/service.Session.Send", req),
     steer: (req: {
       sid: string;
       text: string;
       clientMessageId?: string;
       attachments?: SendAttachmentDTO[];
+      contextChips?: SendContextChipDTO[];
       maxImageSide?: number;
       instructions?: string;
       workingDir?: string;
@@ -1188,7 +1217,8 @@ export const desktopApi = {
       permissionMode?: string;
       compactAuto?: boolean;
       compactAt?: number;
-    }) => invokeGo<{ sid: string; accepted: boolean; cancelled?: boolean }>("wittycode/desktop/service.Session.Steer", req),
+      forceSend?: boolean;
+    }) => invokeGo<SendAckDTO>("wittycode/desktop/service.Session.Steer", req),
     retry: (req: {
       sid: string;
       stripAttachments?: boolean;
@@ -1200,7 +1230,7 @@ export const desktopApi = {
       compactAuto?: boolean;
       compactAt?: number;
       maxImageSide?: number;
-    }) => invokeGo<{ sid: string; accepted: boolean }>("wittycode/desktop/service.Session.Retry", req),
+    }) => invokeGo<SendAckDTO>("wittycode/desktop/service.Session.Retry", req),
     compact: (req: {
       sid: string;
       modelId?: string;

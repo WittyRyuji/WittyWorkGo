@@ -209,11 +209,12 @@ func EncodeGeminiRequest(opts Options, req provider.Request) ([]byte, error) {
 		Images: opts.SupportsImages,
 	})
 
+	sys, dialogue := splitLeadingSystemAndDialogue(req.Instructions, sanitized)
 	payload := geminiRequest{
-		Contents: encodeGeminiContents(sanitized, origin, opts.NativeModel, opts.SupportsImages),
+		Contents: encodeGeminiContents(dialogue, origin, opts.NativeModel, opts.SupportsImages),
 	}
 
-	if sys := collectSystemText(req.Instructions, sanitized); sys != "" {
+	if sys != "" {
 		payload.SystemInstruction = &geminiContent{
 			Parts: []geminiPart{{Text: sys}},
 		}

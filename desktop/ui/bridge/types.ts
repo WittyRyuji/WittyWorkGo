@@ -122,6 +122,9 @@ export interface ChatAttachment {
   frames?: VideoFrameAttachment[];
   previewUrl?: string;
   rawBase64?: string;
+  origBytes?: number;
+  sourcePath?: string;
+  sha256?: string;
   textContent?: string;
 }
 
@@ -542,7 +545,9 @@ export interface RuntimePreferences {
   // Customization
   answerLanguage: "auto" | "zh-CN" | "en-US";
   thinkingLanguage: "auto" | "zh-CN" | "en-US";
+  personaMd: string;
   globalAgentsMd: string;
+  globalAgentsMdCleared?: boolean;
   projectAgentsMd: Record<string, string>;
   // Shared Memory
   memoryEnabled: boolean;

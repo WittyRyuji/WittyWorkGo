@@ -1,9 +1,9 @@
 # P4.1 提示词装配：结构、预算、文件处理
 
 
-> 状态：**第四稿**（2026-12-23，代码基线 `baa1314`）。
+> 状态：**正式定稿 v1.0（已拍板）**（2026-12-27，对齐 P3.5 `3abff50` 后基线）。
 > 上级文档：[Harness 总图 v2](harness_design_v2.md) 的 P4.1 卡片。
-> 本稿定：三层结构、开场块八段、预算和压缩后的空间分配、用户发送的数据怎么进上下文。文件处理的细则（编码、分段、各类型上限）暂缓，见第 5 节。
+> 本稿定：三层结构与跨线路前缀缓存兼容（中立结构固定，重排下沉至 `core/provider`）、开场块八段、预算和压缩后的空间分配、规则文件与附件编码/本地路径/极短简介处理及 P4.1 归属验收。
 
 **版本记录**
 
@@ -11,30 +11,23 @@
 |---|---|---|
 | 第一稿 | 2026-12-22 | 初稿：32k/16k 的上限建议 |
 | 第二稿 | 2026-12-23 | 四项决定确认；七段（越靠后越优先）；预算、缩减和文件处理 |
-
 | 第三稿 | 2026-12-23 | 改为正序八段（1 最高）；新增人设、目录、项目地图三段和用户数据的规划；开场块从顶层 `instructions` 挪到 `input` 开头的 developer 消息；压缩实测与修法；第 5、7 节暂缓，原文移到附录 A、B |
 | 第四稿 | 2026-12-23 | 四项拍板落稿：规则优先级改为仓库 > 项目 > 全局、检测到冲突时指出并询问；人设来源、附件标签、T 公式确认；待确认表清空，只剩「中途改规则」的追加更新块待点头；补回规则超出时的缩减规则（4.2） |
+| 正式定稿 v1.0 | 2026-12-27 | 拍板「中途改规则/人设改用追加 `<prompt_update>` 更新块（累计 >4k 重组）」；明确 `core.DataWitty`/`provider.Message`/`current_context.jsonl` 保持中立固定，全线路前缀缓存重排下沉至 `core/provider` 兼容层（含 Grok `x-grok-conv-id`）；附件遮蔽/压缩保留「极短简介 + 本地路径（`cache/attachment/<sha256[:16]>.txt`）」；修正 3.4 标签示例顺序并定稿第 5、7 节 |
 
-**已确认的决定**（2026-12-23）
+**已确认的决定**（全部拍板）
 
 | 问题 | 决定 | 在本稿里 |
 |---|---|---|
-| 固定部分的上限 | 24k token，其中规则 8k | 4.1、4.2 |
-| 规则文件名 | 只认 `AGENTS.md` | 第 5 节（暂缓）；细则见附录 A 的 5.2 |
-| 一条消息大到压缩全部历史也放不下 | 先询问，不压缩也不发送，保留「仍然发送」 | 3.6、4.6；附录 A 的 5.4 |
-
-| 会话中途改了规则文件 | 下一条消息生效。**第三稿把做法改为追加更新块，不再让前缀整段失效**，见下面的说明 | 3.5 |
+| 固定部分的上限 | 24k token，其中规则 8k（64k 窗 16k/4k，32k 窗 12k/2k） | 4.1、4.2、4.4 |
+| 规则文件名 | 只认 `AGENTS.md`（未绑定项目的 `workspace/default/` `defa-ult0` 不自动读） | 5.2 |
+| 一条消息大到压缩全部历史也放不下 | 占槽与压缩前同步询问，保留草稿供选「返回修改 / 仍然发送」 | 3.6、5.4 |
+| 会话中途改了规则文件或人设 | **已拍板**：下一条消息前追加 `<prompt_update>` 更新块（中立存为前导 `RoleDeveloper`，各线路在 `core/provider` 兼容层保前缀缓存编码）；累计超过 4k token 时重组开场块 | 3.1、3.5 |
 | 三份规则的优先级 | 仓库 > 项目 > 全局；检测到冲突时指出并询问用户，不悄悄选边 | 3.2 |
-| 人设的来源 | 设置里新增独立一栏，上限 1k，不占规则的 8k | 3.3 |
-| 附件的复用方式 | 正文进历史一次且不改动；同 hash 再附只发标签；遮蔽或压缩后留标签、可读回 | 3.6 |
+| 人设的来源 | 设置里新增独立一栏，上限 1k token，不占规则的 8k，清空不回填 | 3.3 |
+| 附件的复用与压缩留存 | 正文进历史一次且不改动；同 `sha256` 再附只发自闭合标签；非工作区/提取类文本落 `<DataRoot>/cache/attachment/<sha256[:16]>.txt`；遮蔽或压缩后保留「极短简介 + 本地路径」供 `read` 回读 | 3.6、5.3 |
 | 压缩后的目标大小 | T = max(10%W, min(40%W, 32k)) | 4.4、4.5 |
-
-> 「中途改规则」一条需要重新点头：原决定是接受一次缓存失效；第三稿改为在下一条用户消息前追加更新块（写明替换哪段、带新整段），已发出的开场块不动，缓存命中到变化点为止；更新块累计超过 4k 才整体重组。效果不变（下一条消息生效），代价从「整段重算」变成「新增部分计一次」。
-
-
-**待确认**：只剩一处，上面说明的「中途改规则改用追加更新块」（第二稿原决定的后半句）。2026-12-23 拍板的四项已并入上表：规则优先级、人设来源、附件标签、压缩后目标 T。
-
-**推出来、没有单独确认的**：更新块的 4k 重组线（3.5）；日期不进开场块、每天追加一行（3.5）；换模型后重组（3.1）；内置工具声明常驻、目录段只放一句话（3.3、4.1）；人设排第 3 位（3.2）；4.1 的内部分配和 4.4 的 L、T、摘要上限、原文下限公式。
+| 中立契约与缓存重排分层 | `DataWitty`、`ModelData`、`Message`、`Request`、`current_context.jsonl` 100% 保持固定中立；各厂商前缀缓存重排全部在 `core/provider` 兼容层完成 | 3.1 |
 
 ---
 
@@ -123,29 +116,30 @@
 
 ## 3. 结构
 
-### 3.1 三层和「只发一次」
+### 3.1 三层、中立数据结构与 `core/provider` 前缀缓存兼容层
 
-**做不到的**：原生三条线路每次请求都带全部上下文（HTTP 无状态；ChatGPT 账号线路明说 `store:false`、不能 `previous_response_id`）。「基础引导只发一次」在这些线路上字面做不到。等价做法：开场块**逐字不变**，靠前缀缓存把重复部分的价钱降到约 0.1 倍。顶层 `instructions` 字段从 GPT-6.2 起追加在 `input` 之后、每次全价、不进缓存，所以开场块不能放那里，要放 `input` 开头的 developer 消息。
+**中立结构固定不变**：`core.DataWitty`、`provider.ModelData`、`provider.Message`、`provider.Request` 与 `current_context.jsonl` 保持 100% 厂商中立，不往 `current_context.jsonl` 首行硬塞开场块。开场块快照、各段指纹、累计更新块 token、上次自然日与已发附件表作为轻量强类型 `PromptState` 保存在 `session.json` 中，每轮通过 `provider.Request.Instructions` 传给底层；中途规则/人设/环境变更仅作为标准 `RoleDeveloper`（`<prompt_update>`）消息按时间顺序追加在本轮 `RoleUser` 之前。
 
-**做得到的**：ACP 远端会话有状态，指令随新建会话的前言真的只发一次；改了规则在下一条消息前补一段（指纹对比）。追加的更新块不改动已发出的前缀，缓存命中到变化点为止。
+**各线路前缀缓存重排 100% 下沉至 `core/provider` 兼容层**：原生三条 HTTP 线路无状态，依赖「请求头部字节稳定 + 前缀 KV 缓存」降本提速；ACP 远端会话有状态，指令随 `session/new` 前言只发一次。各协议适配器按下表消化同一份中立 `provider.Request`：
 
-| 线路 | 开场块放哪 | 更新块放哪 |
-|---|---|---|
-| Responses（API key、ChatGPT 账号、Grok） | `input` 第一条 developer 消息（system 角色就地编码为 developer，`core/provider/wire/responses.go:323-326`）；顶层 `instructions` 留空或只放一句固定的话 | 追加 developer 消息 |
-| Chat 兼容（DeepSeek、Qwen、OpenRouter 等） | 第一条 system 消息（`collectSystemText` 的位置，`core/provider/wire/wire.go:111-125`；历史里的 system/developer 都会被合并到最前，`wire/chat.go:185-187`） | 本回合用户消息开头（system 角色不能中途用） |
-| Gemini | `systemInstruction`（`core/provider/wire/gemini.go:213-217`） | 同上 |
-| ACP | 新建远端会话的前言，和历史共用 64 KiB 额度（`core/provider/acp/protocol.go:616`、`:741-746`） | 下一条用户消息开头 |
+| `core/provider` 兼容层 | 头部开场块（`req.Instructions`）编码 | 中途 `RoleDeveloper` 更新块编码 | 额外保缓存机制 |
+|---|---|---|---|
+| `wire/responses.go`（OpenAI BYOK、ChatGPT `gpt`、Grok Responses） | 启用 `Shape.CacheDeveloperInstructions = true`：自动前置编为 `input[0]` 的 `developer` 消息，顶层 `instructions` 留空（避开 GPT-6.2+ 顶层 `instructions` 置后全价不缓存） | 按原时间位置就地编码为尾部 `developer` 项 | 传 `prompt_cache_key = SessionID`；软停用 `tool_choice: "none"` 保留 `tools` |
+| `grok/grok.go` & `api/api.go`（`api.x.ai`） | 同 Responses / Chat | 同 Responses / Chat | 传输层自动附加 `x-grok-conv-id: <SessionID>` 粘性路由头钉死热缓存节点 |
+| `wire/chat.go`（DeepSeek、Qwen、OpenRouter 等） | 仅将 `req.Instructions` 及对话开始前的前导系统消息放入 `messages[0]`（`system`） | **不提至 `messages[0]`**；就地并入紧随其后的尾部 `user` 消息开头（兼防严格端报 HTTP 400） | 历史带 `tool_calls` 的 `assistant` 保留 `reasoning_content` |
+| `wire/gemini.go`（Gemini 2.5/3/4 隐式缓存） | 仅将 `req.Instructions` 及首部系统消息放入 `systemInstruction` | **不提至 `systemInstruction`**；就地转为 `contents` 对应轮次尾部 `"user"` 前导块 | 序列化序 `thinkingConfig → tools → systemInstruction → contents`；软停走 `toolConfig.mode="NONE"` 不删 `tools` |
+| `acp/protocol.go`（Antigravity / Devin / Factory） | `session/new` 前言发一次（和历史共用 64 KiB 额度） | `countPriorACPMessages` 锚定在本轮前导 `RoleDeveloper` 之前不断 `session/resume`，提交后按 `len(req.Messages)+1` 更新游标；`buildACPPromptBlocks` 在当次 `session/prompt` 开头补发一次 | 不重建远端会话 |
 
-**组装放后端**：开场块各段文本加指纹随会话保存；前端不再拼指令，只传偏好。`Send`、`Steer`、`Retry` 共用同一份。
+**组装放后端**：通过 `session.PromptResolver` 回调由 `core/harness` 组装（`core/session` 不 import `core/harness`）；前端不再拼指令，只传偏好。`Send`、`Steer`、`Retry` 共用同一份。
 
-**重组时机**（重组 = 按同样输入重拼，逐字节相同）：
+**重组时机**（重组 = 按同样输入重拼，逐字节相同，同时重置 `UpdateTokens = 0`）：
 
 | 时机 | 说明 |
 |---|---|
-| 新建会话 | 第一次组装 |
-| 压缩后 | 开场块随压缩后的新请求整体重发 |
-| 换模型后 | 必须重发：前缀缓存按模型分开，新模型那里没有热缓存；内容不变，逐字节相同 |
-| 更新块累计超过 4k | 改成一次重组，免得对话里堆满变更 |
+| 新建会话 / 首次 P4.1 回合 | 第一次组装开场块 |
+| 压缩后 | 自动压缩或手动 `/compact`（`CompactionUpTo` 推进）后重组 |
+| 换模型 / 切窗口档位 / 原生↔ACP 切换 | 新模型冷缓存或通道变化，按目标窗口重组 |
+| 原生会话更新块累计超过 4k token | 改成一次整体重组，免得对话里堆满变更 |
 
 ### 3.2 开场块的八段
 
@@ -206,9 +200,9 @@
 Segments are ordered by priority: segment 1 overrides everything below,
 and the user's current message overrides all of them.</base>
 <environment>Answer language: ... Working directory: ... OS: ... Shell: ...</environment>
-<persona>...</persona>
+<persona source="settings">...</persona>
+<repository_rules><file path="D:\repo\AGENTS.md">...</file></repository_rules>
 <project_rules source="settings">...</project_rules>
-<repository_rules path="D:\repo\AGENTS.md">...</repository_rules>
 <global_rules source="settings">...</global_rules>
 <catalog>read: Read a file from disk. ...</catalog>
 <project_map>core/session: session state machine and model switching. ...</project_map>
@@ -245,18 +239,21 @@ and the user's current message overrides all of them.</base>
 | 回合中途的引导（Steer） | 按顺序追加为用户消息 |
 | 重试 | 复用已拼好的内容，不重拼 |
 
-**顺序**：更新块（3.5）、附件、引用片段、用户的话。材料在前、问题在后：Anthropic 明确建议长材料放顶部、问题放最后；Gemini 建议资料在前、指令和问题放最末。
+**顺序**：更新块（3.5，中立存为紧邻本轮 `RoleUser` 之前的 `RoleDeveloper` 消息），随后在 `RoleUser` 内依次为：附件、引用片段、用户的话。材料在前、问题在后：Anthropic 明确建议长材料放顶部、问题放最后；Gemini 建议资料在前、指令和问题放最末。
 
-**附件标签**：形如 `<file id="7" name="report.md" sha256="..." bytes="123456" />`，编号会话内递增；正文用同名开始和结束标签包住，正文里的同名标签转义。引用片段用反引号围栏，外层比里面最长的围栏多一个反引号。
+**附件标签（带本地路径与极短简介）**：
+- 首次发送形如 `<file id="7" name="report.md" path="...\cache\attachment\9f8a1b2c3d4e5f60.txt" sha256="..." bytes="123456" lines="420" brief="Markdown doc, 420 lines · # Report...">...</file>`，编号会话内递增，正文里的同名闭合标签 `</file` 转义为 `&lt;/file`。
+- 同会话同 `sha256` 再次附加、或后续被 P4.2 遮蔽/压缩时，仅保留单行自闭合标签 `<file id="7" name="report.md" path="..." sha256="..." bytes="123456" lines="420" brief="..." reused="true" />`，模型一眼可知附件内容且可直接按 `path` 调用 `read` 回读。
+- 引用片段用动态反引号围栏，外层比片段内最长连续反引号多一个（至少 3 个）。
 
 **能省什么、省不了什么**（对应「发送过的文件带 hash，下次复用远端缓存」）：
 
-- 能做到：正文进历史一次且逐字不改动（前缀缓存命中它）；同 hash 再附只发标签；遮蔽或压缩后留标签，正文本地还在，模型可用工具读回。
+- 能做到：正文进历史一次且逐字不改动（前缀缓存命中它）；同 hash 再附只发自闭合标签；遮蔽或压缩后留「极短简介 + 本地可读路径」，正文既在 `<DataRoot>/cache/attachment/<sha256[:16]>.txt`（或工作区原路径）又在冷分片，模型可用 `read` 直接按路径读回。
 - 省不了窗口：12 万汉字按估算器约 180k token，第一次之后每次请求它都占着窗口。缓存只把**价钱**降到约 0.1 倍，不会把它从上下文里拿掉。
-- 没有的接口：上游没有「发内容 hash 取缓存」的 API。OpenAI 的缓存按请求**前缀逐字匹配**，`prompt_cache_key` 只是路由提示；Gemini、xAI 同样是前缀匹配。所以 hash 只在本地有用（识别「同一个文件」），当不了远端的取件凭证。
+- 没有的接口：上游没有「发内容 hash 取缓存」的 API。OpenAI 的缓存按请求**前缀逐字匹配**，`prompt_cache_key` 只是路由提示；Gemini、xAI 同样是前缀匹配。所以 hash 只在本地有用（识别「同一个文件」与内容寻址落盘），当不了远端的取件凭证。
 - 厂商的文件上传接口（Files API 一类）本阶段不做；做了也是另一条通道，不占这个窗口。
 
-各类型的上限、编码、分段、超限询问，第 5 节定稿后写（暂缓）。
+各类型的编码、头尾截留、本地落盘与超限询问细则见第 5 节。
 
 ### 3.7 不放进提示词的
 
@@ -390,150 +387,77 @@ and the user's current message overrides all of them.</base>
 
 ---
 
-## 5. 文件处理（暂缓）
-
-文件处理的细则排在结构和预算定稿之后（见版本记录）。仍然有效的两条已确认决定：
-
-- 规则文件**只认 `AGENTS.md`**；查找、编码、链接、子目录、未绑定会话的细则见附录 A 的 5.2，定稿时按新结构复核。
-- 一条消息大到压缩全部历史也放不下：**先询问**，不压缩也不发送，保留「仍然发送」（附录 A 的 5.4）。
-
-其余（各类型上限、编码、分段、界面提示）暂缓，重写时以 3.6 的标签和 4.5 的空间分配为底。
-
-## 6. 用户看得到什么（只定原则）
-
-- 会话里**不显示**「已载入 `AGENTS.md`」这类条目。
-- **显示数字**：固定部分的字节和 token、开场块各段大小、压缩前后的估算、附件的实际发送量（字节、token、截断了多少）。
-- 显示模型的返回本身。
-
-具体词条和位置，界面阶段再定。
-
-## 7. 归属和验收（暂缓）
-
-
-四项已拍板；等第 5 节定稿后重写。旧稿见附录 B。
-
-## 8. 依据和未验证的部分
-
-**来源**（2026-12-23 查阅）
-
-- OpenAI：<https://developers.openai.com/api/docs/guides/prompt-caching>、<https://developers.openai.com/api/docs/guides/prompt-engineering>、<https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations>
-- Anthropic：<https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices>
-- Gemini：<https://ai.google.dev/gemini-api/docs/prompting-strategies>、<https://ai.google.dev/gemini-api/docs/caching>
-- xAI：<https://docs.x.ai/developers/advanced-api-usage/prompt-caching/how-it-works>
-- Codex：<https://learn.chatgpt.com/docs/agent-configuration/agents-md>；压缩源码 codex-rs/core/src/compact.rs（摘要加最近用户消息，上限 20k token）
-- Claude Code：<https://code.claude.com/docs/en/memory>、<https://code.claude.com/docs/en/context-window>（压缩后重载什么）、<https://code.claude.com/docs/en/skills>（正文进对话后不再重读）
-- Droid：<https://docs.factory.ai/cli/configuration/agents-md>；Antigravity：<https://antigravity.google/docs/rules>；Devin：<https://docs.devin.ai/cli/extensibility/rules>、<https://docs.devin.ai/onboard-devin/agents-md>
-- 旧版 WittyCode：`core/harness/compact.py`、`core/fusion/first_pack.py`、`core/prompt/turn_instructions.py`、`docs/fusion-route-design-2026-11-18.md`（第 6、7、8.3 节），仓库在 `D:\Development\WittyCode`
-- 本仓库：`core/session/switch.go`、`core/capsule/history.go`、`core/provider/wire/*`、`core/provider/acp/protocol.go`、`desktop/service/*`、`desktop/ui/src/hooks/useTurnExecution.ts`
-
-**没有验证**
-
-- 成对标签和围栏的逐模型兼容性没有实测。写代码前每条线路各试一个真实模型，含「正文里出现同名标签」的转义。
-- developer 消息在 ChatGPT 账号线路是否接受、是否命中前缀缓存，未实测（文档说可用，实测才算数）；顶层 `instructions` 留空是否被接受，未实测。
-- Gemini、Chat 兼容线路的前缀缓存未实测（Gemini 隐式缓存要求前缀逐 token 一致、4,096 token 起算，方向对，具体命中未测）。
-- 分段次数（6 段、60 段）按公式算出，没有跑过。
-- 2.4 的压缩实测用假上游，它不拒绝超窗请求；真实上游拒绝后会话变成什么样，未测。
-- 估算器与真实 token 的差距未测（对中文偏高是设计意图）。
-- 三个 ACP 后端自己读 `AGENTS.md` 是文档说法，未逐个实测。
-- 4.4 的 L、T、摘要上限、原文下限是自定公式（沿用旧版思想），没有数据支撑；人设 1k、目录 4k、地图 2k 的上限也是自定。
-- 「1 最高」的优先级约定对模型实际的服从度没有验证；基础段必须写明优先级规则，正因为不保证遵守。
-
----
-
-## 附录 A：第二稿第 5 节的原文（文件怎么处理）
-
-> 段号沿用第二稿的七段编号，未按第三稿的八段更新。定稿第 5 节时以此为底本改写。
+## 5. 文件处理（正式定稿）
 
 ### 5.1 按进来的方式分
 
 | 怎么进来的 | 放在哪 | 管多久 | 负责阶段 |
 |---|---|---|---|
-| 应用在项目里自动找到的规则文件 | 指令第 5 段 | 每个回合都在 | P4.1 |
-| 用户在设置里写的规则 | 指令第 4、6 段 | 每个回合都在 | P4.1 |
-| 用户拖进输入框的附件 | 这条用户消息 | 留在历史里，直到被压缩 | P4.1 定规则和上限，P4.2 管旧附件 |
-| 用户在编辑器里引用的片段 | 这条用户消息 | 同上 | 同上 |
-| 模型自己打开的文件 | 工具结果 | 可以被遮蔽 | P4.2、P4.5 |
-| skill、MCP 配置 | 扩展段和工具声明 | 每个回合都在 | P4.8 |
+| 应用在绑定项目里自动找到的 `AGENTS.md` | 开场块第 4 段（`<repository_rules>`） | 随开场块，变动时发 `<prompt_update>` | P4.1 |
+| 用户在设置里写的人设、项目规则、全局规则 | 开场块第 3、5、6 段 | 同上 | P4.1 |
+| 用户拖进输入框的附件 | 本条用户消息（排在用户的话之前） | 首次发正文并落本地可读路径，同 hash 复附/遮蔽/压缩留「极短简介 + 路径」标签 | P4.1 定规则与落盘，P4.2 管遮蔽/压缩 |
+| 用户在编辑器里引用的片段 | 本条用户消息（附件之后、用户的话之前） | 随该轮历史，动态反引号围栏 | P4.1 |
+| 模型自己打开的文件 | 工具结果 | 可被遮蔽 | P4.2、P4.5 |
+| skill、MCP 说明书 | 开场块第 7 段一句话目录，正文经 `read` 按需读进对话 | 压缩后靠重建提示提醒路径 | P4.5、P4.8 |
 
-例子：用户把别的项目的 `AGENTS.md` 拖进来，它就是一个附件，是「请看这个文件」，不会变成规则。
-
-### 5.2 规则文件
+### 5.2 规则文件（`AGENTS.md`）
 
 | 问题 | 规则 |
 |---|---|
-| 认哪些名字 | 只认 `AGENTS.md` |
-| 不认哪些 | `CLAUDE.md`、`GEMINI.md`、`.cursor/rules`、`.claude/rules`、`*.local.md`、`AGENTS.override.md`、Copilot 说明等。只有 `CLAUDE.md` 的仓库，按没有规则文件处理。个人补充写在设置的项目规则里 |
-| 从哪找 | 从项目目录往上，到含 `.git` 的目录为止，最多 12 层。`.git` 是文件也算，worktree 就是这样。找不到 `.git` 时**只看项目目录**，避免捡到无关的上级文件 |
-| 子目录里的 | 开头不读。P4.5 有工具后，模型碰到那个目录时再带上，放进工具结果 |
-| 没绑定项目的会话 | 不读。它的工作目录是应用的数据根目录（`desktop/service/session.go:606-615`），所有这类会话共用 |
-| 什么时候读 | 每个回合开始时读一次，回合中途不变。文件改了，下一条消息就用新内容，代价是那一次缓存失效 |
-| 编码 | 用现有的 `DetectAndDecode`（`core/tool/encoding.go:95`），支持 UTF-8、UTF-16、GB18030 等 |
-| 链接 | 解析后必须仍在仓库根目录内，否则不读 |
-| 太大、读不了、是二进制 | 超过 1 MiB 或解码失败就不载入，并提示原因。空文件直接忽略 |
-| `@路径` 引用 | 原样保留，不展开。展开会带来越界读取和预算失控两个问题 |
-
-**为什么只认一个名字**：`AGENTS.md` 是通用约定，三个 ACP 后端读的也是它。`CLAUDE.md` 常有只对 Claude Code 有效的内容。
+| 认哪些名字 | 只认 `AGENTS.md`（目录项大小写不敏感精确匹配，不认 `CLAUDE.md`、`GEMINI.md`、`.cursor/rules`、`*.local.md`、`AGENTS.override.md`） |
+| 从哪找 | 从绑定项目目录向上查至含 `.git`（目录或 worktree `.git` 文件）的仓库根，最多 12 层。找不到 `.git` 时**只看项目目录**。按「仓库根 → 项目目录」顺序拼入 `<repository_rules>`，预算分配时离项目目录近的优先 |
+| 子目录里的 | 开头不读；P4.5 有工具后模型触达该子目录时按需带入工具结果 |
+| 未绑定项目的会话 | **不读**。P3.5（`3abff50`）后未绑定会话共用共享默认项目 `<DataRoot>/workspace/default/`（保留 ID `defa-ult0`），自动读入会导致某次代理写入的 `AGENTS.md` 污染此后所有未绑定会话 |
+| 什么时候读 | 每轮发送前读取，并与 `session.json` 的 `PromptState.SegmentHashes` 对比；变化时追加 `<prompt_update>`（原生累计超 4k 重组） |
+| 编码与安全 | 经 `core/tool.DetectAndDecode` 解码（支持 UTF-8 / UTF-16 / GB18030 等）；`EvalSymlinks` 必须留在仓库根内；空文件忽略；超过 1 MiB 或二进制不载入并记录跳过提示；`@路径` 原样保留不展开 |
 
 ### 5.3 附件和引用片段
 
-各类型的处理沿用现状，只改标「改」的部分。
-
 | 类型 | 处理 |
 |---|---|
-| 代码、文本 | 正文进消息，单个最多 12 万字符。**改**：先认编码再解码，和规则文件同一套。**改**：超长时留开头 8 万和结尾 4 万字符，日志的错误多半在最后 |
-| Word、PPT、Excel、PDF | 提取文字，单个最多 12 万字符，超长同上。扫描版 PDF 提示改用截图 |
-| 图片 | 缩放后发送 |
-| GIF | 取 3 帧 |
-| 视频 | 抽最多 8 帧 |
-| 音频、压缩包、可执行文件 | 拒收并说明 |
+| 代码、纯文本 | 前端先检测 UTF-16LE/BE BOM 再做二进制嗅探（不误杀 UTF-16），传原始字节至后端经 `core/tool.DetectAndDecode` 无损解码；单个正文上限 12 万字符，超长时保留**前 8 万字符 + 省略字数与本地路径说明 + 尾 4 万字符**（保留日志尾部报错堆栈） |
+| Word、PPT、Excel、PDF | 前端提取纯文本后同后端 12 万字符（头 8 万 + 尾 4 万）规范；扫描版 PDF 提示改用截图 |
+| 图片 / GIF / 视频 | 沿用现有 `core/tool/media.go` 缩放、GIF 3 帧、视频最多 8 帧链路 |
+| 音频、压缩包、可执行文件 | 拒收并明确提示 |
+| 本地可读路径与极短简介 | 具工作区原路径的保留 `path`；其余（拖拽流/提取文档）按内容寻址写入 `<DataRoot>/cache/attachment/<sha256[:16]>.txt`（37 字符相对路径，免私有区拦截、可随临时缓存清理）。入库同步生成 ≤120 字确定性 `brief`（文件类型 + 行数 + 首标题或尾报错特征），首次发 `<file ...>正文</file>`，同会话同 `sha256` 再附发 `<file ... reused="true" />` |
+| 引用片段 | 围栏反引号数 = `max(3, 片段内最长连续反引号 + 1)` |
+| 界面气泡投影 | `current_window.jsonl` 将 `<file ...>...</file>` 投影为紧凑附件头 `[Attached file: name · bytes]`，跳过 `RoleDeveloper` 更新块；冷分片与 `current_context.jsonl` 保持 100% 原文 |
 
-另外三处修改：
+### 5.4 一条消息太大时（同步预检询问）
 
-- 附件用带名字的开始和结束标签包住，正文里的同名标签转义。
-- 引用片段用三个反引号包代码，片段自己含三个反引号时会提前结束。改为外层比里面最长的多一个。
-- 附件标签显示真实发送量，例如「300 KB，只发送 12 万字」。
+- **触发条件**：`Send` / `Steer` 占槽与压缩之前，估算原生模型的 `固定部分 + 本轮消息 > L`（`CompactAt% × 窗口`，默认 85%），或 ACP 的 `本轮消息 > L` / UTF-8 字节 `> 160 KiB`；且未传 `forceSend: true`。
+- **处理**：不占执行槽、不触发历史压缩、不写 `PromptState`，同步返回 `SendAckDTO{Accepted: false, NeedsOversizeConfirm: true, EstimatedTokens, LimitTokens, LargestAttachment, LargestTokens}`；前端撤回乐观气泡并将草稿、附件与引用原样退回输入框，弹出确认框供选「返回修改」或「仍然发送」（带 `forceSend: true` 且跳过无意义的历史压缩）。
+- **物理硬顶独立生效**：~14.8 MiB JSON 序列化单记录上限（`validateUserMessageSize` / `ErrMessageTooLarge`）独立把关。
 
-### 5.4 一条消息太大时
+## 6. 用户看得到什么（原则）
 
-**判断**：固定部分加这条消息，已经超过压缩水位（默认窗口的 85%）。到这一步，把历史全压掉也放不下。
+- 会话流里**不显示**「已载入 `AGENTS.md`」或 `<prompt_update>` 内部块。
+- 附件标签展示真实发送量（如截断至 12 万字时明确标注），规则框与人设框粘贴超限时发出裁剪提示。
+- 超大单条消息弹窗给出明确数字（预计 token、发送上限 L、最大附件名与估算量）。
 
-**处理**：先不压缩历史，也不发送。告诉用户大约多少 token、这个模型能放多少、哪个附件最大，给两个选择：「返回修改」和「仍然发送」。输入内容和附件都保留。
+## 7. 归属和验收（正式定稿）
 
-- 必须留「仍然发送」。估算对中文偏高，估算超了，实际可能放得下。直接拒绝会挡住现在能用的情况。
-- 检查放在后端，在压缩和落盘之前。前端不知道指令和窗口的实际大小。
-- 落盘大小的检查按 P3.5 修复文档的 1.4 (b)，两者独立，都要过。
-- ACP 会话只算这条消息，因为 CLI 自己的提示词有多大，我们不知道。
-- Antigravity 可能需要另设字节上限。如果约 180 KiB 截断属实，一个 12 万汉字的附件（约 350 KiB）会丢掉后半段，而按窗口算未必会触发询问。写代码前先实测，属实就按字节再查一次。
+**P4.1 落地范围**：`core/harness/{harness.go,prompt.go,harness_test.go}`、`core.DataLocal.CacheAttachmentDir/File`、`session.json` `PromptState`、`core/provider` 四线路前缀保真兼容层（`wire/{responses,wire,chat,gemini}.go`、`grok/grok.go`、`api/api.go`、`acp/protocol.go`）、`core/session` `PromptResolver` 回调接缝、`desktop/service` 人设/清空全局规则/后端附件解码与超大消息预检、`desktop/ui` 设置页人设栏/删前端拼指令/超大消息弹窗及 `tests/harness_p41_test.go` L2 前缀字节零漂移测试。
 
-例子（128k 窗口，固定部分 5k，还能放约 104k）：
+**交给后续阶段**：
+- **P4.2**：步边界切分压缩、分段连续摘要、旧附件与大工具参数纯函数 Mask（遮蔽后留 `<file ... path="..." brief="..." />`）、$T$ 空间复核与图片估算校准。
+- **P4.5 / P4.8**：7 个基础工具（`read`, `list`, `search`, `edit`, `write`, `shell`, `recall`）与 `cache/skill/` 目录按需读取。
+- **P4.10（QS）**：Post-P4 基准评测，含 `7 vs 5`（合并 `edit+write`、`list+search`）同任务集 A/B 对比实验。
 
-| 附件 | 估算 | 结果 |
-|---|---:|---|
-| 1 个 12 万字符的英文文件 | 30k | 直接发 |
-| 3 个同样的 | 90k | 直接发，较早的历史可能被压缩 |
-| 4 个同样的 | 120k | 询问 |
-| 1 个 12 万汉字的文件 | 180k | 询问 |
+**P4.1 验收要点**：
+1. 无工具会话的开场块明确声明本会话无工具，不声称能读文件或跑命令。
+2. `Send`、`Steer`、`Retry` 均经后端 `core/harness` 组装，相同输入逐字节一致。
+3. 全局、项目、仓库规则各 32 KiB 含代码块 `#` 注释同时存在时，总估算 ≤ 8192 token，仓库与用户各保底 4k，全局至少留 1k，末尾规则章节存活且代码块 `#` 不误判标题。
+4. 无仓库规则或 ACP 会话时用户规则可用满 8k；64k/32k 窗口按分档缩减且 7k 核心不缩。
+5. 无 `.git` 的项目不读上级 `AGENTS.md`；仅含 `CLAUDE.md` 时不载入；worktree `.git` 文件、GB18030 文件、仓库外软链与 `defa-ult0` 未绑会话均按 5.2 正确处理。
+6. 正文含 `</repository_rules>` 或 `</file>` 经转义不逃逸分段；含三重反引号的引用片段自动升至四重围栏。
+7. L2 假上游字节审计：中途改规则后，Responses 顶层 `instructions` 为空且前序 `input` 逐字节一致；Grok 带恒定 `x-grok-conv-id`；Gemini `systemInstruction` 与 Chat `messages[0] (system)` 一字未改；ACP 不断 `session/resume` 且仅在下一轮补发一次。
+8. UTF-16 / GB18030 附件无乱码解码；300 KB 日志保留末行；同 `sha256` 二次发送只发自闭合标签并保留 `path + brief`；超 $L$ 消息弹窗时历史零压缩且草稿完好。
 
-## 附录 B：第二稿第 7 节的原文（归属和验收）
+## 8. 依据和未验证的部分
 
-**P4.1 做**：七段装配、预算和缩减、规则文件查找、附件格式和编码、超大消息的询问、第 6 节的提示。
+**来源**：OpenAI Prompt Caching / Responses 文档、Gemini Implicit Caching 文档、xAI Grok Prompt Caching（`x-grok-conv-id` / `prompt_cache_key`）文档、DeepSeek Context Caching & Thinking Mode 文档、Codex / Claude Code / Droid / Antigravity / Devin 规则文档，以及本仓库 `core/provider/*`、`core/capsule/*`、`core/session/*`、`desktop/*`。
 
-**交给别的阶段**
-
-| 阶段 | 内容 |
-|---|---|
-| P4.2 | 旧附件正文的遮蔽。现在最近 4 条消息原样保留，上一条的大附件会让下一条继续超窗（2.3 第 1 条）。发送前估算要算上工具声明。图片固定按 512 估算，需要校准 |
-| P4.5 | 工具用法段；子目录规则文件；放不下的大文件改为存到本地，让模型分段读 |
-| P4.8 | 扩展段的 8k 怎么分，MCP 工具按需载入 |
-
-**验收要点**
-
-1. 没有工具的会话里，指令不声称能读文件。
-2. `Send`、`Steer`、`Retry` 三个入口拼出的内容一致，同样输入逐字节相同。
-3. 全局、项目、仓库规则各 32 KiB 英文同时存在，合计不超过 8k，仓库和用户各占 4k，全局规则至少有 1k，写在最后的规则章节还在。
-4. 仓库没有规则文件时，用户规则可以用到 8k；ACP 会话同样。32k 窗口下规则不超过 2k，基础和工具不缩。
-5. 没有 `.git` 的项目，上级目录里的 `AGENTS.md` 不会被读进来。只有 `CLAUDE.md` 的仓库，不载入任何规则文件。
-6. worktree、GB18030 文件、指向仓库外的链接，各按 5.2 处理。
-7. 规则文件里写了 `</repository_rules>`，不会影响后面的段。
-8. 2.3 第 1 条的场景：弹出询问，历史一条不少，压缩次数为 0。
-9. GBK 附件能正常读出；300 KB 日志的最后一行能到模型手里。
+**待 L3 受控实网冒烟复核项（不在离线 CI 自动跑）**：
+- 真实 OpenAI/ChatGPT Plan、Gemini、DeepSeek/Chat、xAI Grok 上游在 Turn 2 及改规则后 Turn 3 的实测 `CachedTokens` 命中率。
+- 三个外部 ACP CLI（Antigravity / Devin / Factory）各自独立读仓库 `AGENTS.md` 的实机表现。

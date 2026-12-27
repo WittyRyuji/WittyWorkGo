@@ -1976,4 +1976,37 @@ func TestACPPermissionBackfillAndUpdatePreservation(t *testing.T) {
 	}
 }
 
+// TestACPDeveloperUpdatePreservesResumeAndForwardsOnce verifies that mid-session RoleDeveloper updates
+// anchor countPriorACPMessages before the current turn's update block so session/resume stays valid and forward the update block once.
+// TestACPDeveloperUpdatePreservesResumeAndForwardsOnce 验证中途 RoleDeveloper 更新块不破坏 session/resume 消息游标且仅在当轮前置转发一次。
+func TestACPDeveloperUpdatePreservesResumeAndForwardsOnce(t *testing.T) {
+	turn2Msgs := []provider.Message{
+		{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "u1"}}},
+		{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "a1"}}},
+		{Role: provider.RoleDeveloper, Parts: []provider.Part{{Kind: provider.PartText, Text: "<prompt_update>updated rule</prompt_update>"}}},
+		{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "u2"}}},
+	}
+	if got := countPriorACPMessages(turn2Msgs); got != 2 {
+		t.Fatalf("countPriorACPMessages(turn2Msgs) = %d, want 2 (matching committed turn 1)", got)
+	}
+	blocks := buildACPPromptBlocks(provider.Request{
+		Instructions: "<persona>old</persona>",
+		Messages:     turn2Msgs,
+	}, false)
+	if len(blocks) != 2 || blocks[0].Text != "<prompt_update>updated rule</prompt_update>" || blocks[1].Text != "u2" {
+		t.Fatalf("resumed ACP prompt blocks = %+v, want [update, u2]", blocks)
+	}
+	turn3Msgs := append(append([]provider.Message(nil), turn2Msgs...),
+		provider.Message{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "a2"}}},
+		provider.Message{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "u3"}}},
+	)
+	if got := countPriorACPMessages(turn3Msgs); got != 5 {
+		t.Fatalf("countPriorACPMessages(turn3Msgs) = %d, want 5 (matching len(turn2Msgs)+1)", got)
+	}
+	blocks3 := buildACPPromptBlocks(provider.Request{Messages: turn3Msgs}, false)
+	if len(blocks3) != 1 || blocks3[0].Text != "u3" {
+		t.Fatalf("turn 3 resumed ACP blocks = %+v, want [u3] only", blocks3)
+	}
+}
+
 //endregion -----------------------------------------------------------------
