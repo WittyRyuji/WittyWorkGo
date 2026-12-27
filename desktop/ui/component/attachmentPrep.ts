@@ -587,32 +587,55 @@ async function inflateBytesDetailed(data: Uint8Array): Promise<InflateResult> {
   return sawExceeded ? { status: "exceeded" } : { status: "failed" };
 }
 
-function decodePdfLiteralStrings(content: string): string[] {
-  const parts: string[] = [];
-  const tjRe = /\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj|\[([\s\S]*?)\]\s*TJ/g;
-  const unescapePdf = (s: string) =>
-    s
-      .replace(/\\n/g, "\n")
-      .replace(/\\r/g, "\r")
-      .replace(/\\t/g, "\t")
-      .replace(/\\([()\\])/g, "$1");
-  let m: RegExpExecArray | null;
-  while ((m = tjRe.exec(content)) !== null) {
-    if (m[1]) {
-      const txt = unescapePdf(m[1]).trim();
-      if (txt) parts.push(txt);
-    } else if (m[2]) {
-      const innerRe = /\(([^()\\]*(?:\\.[^()\\]*)*)\)/g;
-      let im: RegExpExecArray | null;
-      const joined: string[] = [];
-      while ((im = innerRe.exec(m[2])) !== null) {
-        joined.push(unescapePdf(im[1]));
-      }
-      const txt = joined.join("").trim();
-      if (txt) parts.push(txt);
+// Bare high bytes and control codes may be font-specific glyph IDs. Do not
+// invent Unicode text for these without a mapping.
+function decodePdfHexString(source: string): string | null {
+  const hex = source.replace(/[\x00\t\n\f\r ]/g, "");
+  if (/[^0-9a-f]/i.test(hex)) return null;
+  const bytes = new Uint8Array(Math.ceil(hex.length / 2));
+  for (let i = 0; i < hex.length; i += 2) {
+    bytes[i / 2] = Number.parseInt(hex.slice(i, i + 2).padEnd(2, "0"), 16);
+  }
+  const utf16 = detectUTF16BOM(bytes);
+  if (utf16) {
+    try {
+      return new TextDecoder(utf16, { fatal: true }).decode(bytes);
+    } catch {
+      return null;
     }
   }
-  return parts;
+  if (bytes.some((b) => (b < 32 && b !== 9 && b !== 10 && b !== 13) || b > 126)) return null;
+  return bytesToRawISO88591(bytes);
+}
+
+function decodePdfTextOperators(content: string): { lines: string[]; partial: boolean } {
+  const lines: string[] = [];
+  let partial = false;
+  // Tj takes one string. TJ can mix literal strings, hex strings and spacing values.
+  const op = /\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj\b|<([^<>]*)>\s*Tj\b|\[([\s\S]*?)\]\s*TJ\b/g;
+  const decode = (literal: string | undefined, hex: string) => {
+    if (literal !== undefined) {
+      return literal.replace(/\\([nrt()\\])/g, (_, escaped: string) =>
+        escaped === "n" ? "\n" : escaped === "r" ? "\r" : escaped === "t" ? "\t" : escaped,
+      );
+    }
+    const decoded = decodePdfHexString(hex);
+    if (decoded === null) partial = true;
+    return decoded ?? "";
+  };
+  let match: RegExpExecArray | null;
+  while ((match = op.exec(content)) !== null) {
+    let text = "";
+    if (match[3] === undefined) {
+      text = decode(match[1], match[2]);
+    } else {
+      const item = /\(([^()\\]*(?:\\.[^()\\]*)*)\)|<([^<>]*)>/g;
+      let part: RegExpExecArray | null;
+      while ((part = item.exec(match[3])) !== null) text += decode(part[1], part[2]);
+    }
+    if (text.trim()) lines.push(text.trim());
+  }
+  return { lines, partial };
 }
 
 const MAX_PDF_STREAMS = 160;
@@ -771,29 +794,30 @@ async function extractPdfText(bytes: Uint8Array): Promise<ExtractedDocResult> {
         failedStreams++;
         continue;
       }
-      processedOK++;
       textChunk = bytesToRawISO88591(inf.data);
     } else if (looksLikeZlibHeader(rawSlice)) {
       const inf = await inflateBytesDetailed(rawSlice);
       if (inf.status === "ok") {
-        processedOK++;
         textChunk = bytesToRawISO88591(inf.data);
       } else if (inf.status === "exceeded") {
         failedStreams++;
         continue;
       } else {
-        processedOK++;
         textChunk = bytesToRawISO88591(rawSlice);
       }
     } else {
-      processedOK++;
       textChunk = bytesToRawISO88591(rawSlice);
     }
 
     if (textChunk.includes("Tj") || textChunk.includes("TJ")) {
-      const lines = decodePdfLiteralStrings(textChunk);
-      if (lines.length > 0) extracted.push(lines.join(" "));
+      const decoded = decodePdfTextOperators(textChunk);
+      if (decoded.lines.length > 0) extracted.push(decoded.lines.join(" "));
+      if (decoded.partial) {
+        unsupportedStreams++;
+        continue;
+      }
     }
+    processedOK++;
   }
 
   const partial =

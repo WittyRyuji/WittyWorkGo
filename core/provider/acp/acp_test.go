@@ -1093,13 +1093,14 @@ func TestACPPromptHistoryAndRemoteSessionMapping(t *testing.T) {
 	if _, ok := h.lookupRemoteSession("local-sid-1", "antigravity", "/repo", 0); ok {
 		t.Fatalf("empty host must not return a remote session")
 	}
-	h.saveRemoteSession("local-sid-1", "antigravity", "/repo", "remote-uuid-aaa", 2)
-	if rid, ok := h.lookupRemoteSession("local-sid-1", "antigravity", "/repo", 2); !ok || rid != "remote-uuid-aaa" {
-		t.Fatalf("same profile/cwd/count lookup = (%q, %v), want (remote-uuid-aaa, true)", rid, ok)
+	digest := strings.Repeat("a", 64)
+	h.saveRemoteSession("local-sid-1", "antigravity", "/repo", "remote-uuid-aaa", 2, map[string]bool{digest: true})
+	if rid, ok := h.lookupRemoteSession("local-sid-1", "antigravity", "/repo", 2); !ok || rid.RemoteID != "remote-uuid-aaa" {
+		t.Fatalf("same profile/cwd/count lookup = (%q, %v), want (remote-uuid-aaa, true)", rid.RemoteID, ok)
 	}
 	restarted := New(Config{RemoteSessionFile: cacheFile})
-	if rid, ok := restarted.lookupRemoteSession("local-sid-1", "antigravity", "/repo", 2); !ok || rid != "remote-uuid-aaa" {
-		t.Fatalf("restarted host must recover persisted remote ACP session binding, got (%q, %v)", rid, ok)
+	if rid, ok := restarted.lookupRemoteSession("local-sid-1", "antigravity", "/repo", 2); !ok || rid.RemoteID != "remote-uuid-aaa" || !rid.VisibleBodies[digest] {
+		t.Fatalf("restarted host must recover persisted remote ACP session binding, got (%q, %v)", rid.RemoteID, ok)
 	}
 	// Switching to another ACP profile or having an intervening non-ACP turn (priorMsgCount=4) MUST invalidate reuse.
 	if _, ok := h.lookupRemoteSession("local-sid-1", "devin", "/repo", 2); ok {
@@ -1257,7 +1258,7 @@ func TestACPHistoryPreambleByteBudgetAndFinalText(t *testing.T) {
 		{Role: provider.RoleAssistant, Parts: tools},
 	}
 	inst := strings.Repeat("系统指令 ", 200)
-	preamble := formatACPHistoryPreamble(inst, prior)
+	preamble := formatACPHistoryPreamble(inst, prior, nil, nil)
 	if !utf8.ValidString(preamble) {
 		t.Fatalf("preamble must be valid UTF-8")
 	}
@@ -1290,9 +1291,9 @@ func TestACPHistoryPreambleByteBudgetAndFinalText(t *testing.T) {
 	if !strings.Contains(preamble, "Tools used (40)") {
 		t.Fatalf("formatACPHistoryPreamble missing compact tool manifest: %q", preamble)
 	}
-	h.saveRemoteSession("sid-cwd", "antigravity", `D:\Repo\`, "remote-1", 4)
-	if rid, ok := h.lookupRemoteSession("sid-cwd", "antigravity", `D:\Repo`, 4); !ok || rid != "remote-1" {
-		t.Fatalf("lookupRemoteSession must normalize trailing slashes, got (%q, %v)", rid, ok)
+	h.saveRemoteSession("sid-cwd", "antigravity", `D:\Repo\`, "remote-1", 4, nil)
+	if rid, ok := h.lookupRemoteSession("sid-cwd", "antigravity", `D:\Repo`, 4); !ok || rid.RemoteID != "remote-1" {
+		t.Fatalf("lookupRemoteSession must normalize trailing slashes, got (%q, %v)", rid.RemoteID, ok)
 	}
 	if !isACPSessionInvalidError(fmt.Errorf("rpc: session not found")) || isACPSessionInvalidError(context.Canceled) {
 		t.Fatalf("isACPSessionInvalidError classification mismatch")

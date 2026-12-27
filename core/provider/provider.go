@@ -205,6 +205,7 @@ type AgentTurnOptions struct {
 	FreshUserParts       []Part
 	AbsorbedHistoryCount int
 	AttachmentRefs       []AgentAttachmentPartRef
+	HistoryDigests       map[int]string // registered file ID to full digest, never a claim of remote delivery
 	MaxTurnBytes         int
 	MaxTurnTokens        int
 	EnforceBudget        bool

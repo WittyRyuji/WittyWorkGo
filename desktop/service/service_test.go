@@ -3981,6 +3981,41 @@ func TestIntegrityCancelReturnsUnsentSteersAndBlocksLateSteer(t *testing.T) {
 	}
 }
 
+// TestInitialOversizeErrorKeepsClientID verifies normal Send rejection can restore the correct draft.
+// TestInitialOversizeErrorKeepsClientID 验证普通发送在执行期被退回时能定位原草稿。
+func TestInitialOversizeErrorKeepsClientID(t *testing.T) {
+	b, _, sink, _, _ := newTestBundle(t)
+	ctx := context.Background()
+	dto, err := b.Session.Create(ctx, CreateSessionReq{Title: "Budget", ModelID: "test:m1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := b.Session.openValidated(ctx, dto.Catalog.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Session.runTurnLoop(ctx, sess, sess.ID(), "Budget", "idle", newDeltaCoalescer(time.Millisecond, func(core.DataWitty) {}), "draft-1", func() error { return session.ErrTurnOversize })
+	count := 0
+	for _, event := range sink.snapshot() {
+		env, ok := event.payload.(core.DataWitty)
+		if !ok || env.Kind != core.KindSystemError {
+			continue
+		}
+		raw, _ := json.Marshal(env.Payload)
+		var p session.ErrorPayload
+		if err := json.Unmarshal(raw, &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.Code != session.ErrCodeTurnOversize || p.ClientMessageID != "draft-1" {
+			t.Fatalf("unexpected error event: %s", raw)
+		}
+		count++
+	}
+	if count != 1 {
+		t.Fatalf("oversize events = %d", count)
+	}
+}
+
 // TestIntegritySteerBusyAndHandoffCancelRaces50x stress-tests ErrSessionBusy requeue and Cancel-during-handoff races across 50 iterations each.
 // TestIntegritySteerBusyAndHandoffCancelRaces50x 通过 50 次以上重复并发验证 ErrSessionBusy 放回队首不丢不重以及取出未开跑窗口被 Cancel 原子拦截。
 func TestIntegritySteerBusyAndHandoffCancelRaces50x(t *testing.T) {
@@ -4039,7 +4074,7 @@ func TestIntegritySteerBusyAndHandoffCancelRaces50x(t *testing.T) {
 		done1 := make(chan struct{})
 		go func() {
 			defer close(done1)
-			b.Session.runTurnLoop(ctx, sess, sess.ID(), "BusyRace", "idle", newDeltaCoalescer(time.Millisecond, func(core.DataWitty) {}), func() error {
+			b.Session.runTurnLoop(ctx, sess, sess.ID(), "BusyRace", "idle", newDeltaCoalescer(time.Millisecond, func(core.DataWitty) {}), "", func() error {
 				return sess.Send(ctx, session.SendRequest{Text: "first", ClientMessageID: "u1"}, nil)
 			})
 		}()

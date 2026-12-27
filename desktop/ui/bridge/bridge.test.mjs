@@ -3074,6 +3074,34 @@ describe("bridge/activitySteps (grouped collapsible Steps UI)", () => {
     assert.equal(compRes.accepted[1].textContent?.includes("LAST_PAGE_B"), true, "P1-6 compressed PDF B lost page 2 LAST_PAGE_B");
     assert.notEqual(compRes.accepted[0].sha256, compRes.accepted[1].sha256, "P1-6 compressed PDFs differing on page 2 must have distinct SHA-256");
 
+    // A PDF hex string is text too, both in Tj and in a mixed TJ array.
+    for (const compressed of [false, true]) {
+      const pdf = (op, name) => {
+        const bytes = Buffer.from("BT " + op + " ET");
+        const doc = buildCompressedTwoPagePdf(
+          compressed ? deflateSync(bytes) : bytes,
+          compressed ? "/Filter /FlateDecode " : "",
+        );
+        return new File([doc], name, { type: "application/pdf" });
+      };
+      const result = await prepareComposerAttachments([
+        pdf("<4C4153545F50 4147455F41> Tj", "hex-a.pdf"),
+        pdf("<4C4153545F504147455F42> Tj", "hex-b.pdf"),
+        pdf("[(LAST_) 20 <50414745> (_C)] TJ", "mixed.pdf"),
+        pdf("<FEFF4E2D6587> Tj", "unicode.pdf"),
+        pdf("<0041FF> Tj", "unknown-encoding.pdf"),
+      ], "en-US", 0, 2048, 20);
+      assert.equal(result.accepted.length, 5);
+      const [a, b, mixed, unicode, unknown] = result.accepted;
+      assert.match(a.textContent, /LAST_PAGE_A/);
+      assert.match(b.textContent, /LAST_PAGE_B/);
+      assert.notEqual(a.sha256, b.sha256);
+      assert.match(mixed.textContent, /LAST_PAGE_C/);
+      assert.match(unicode.textContent, /中文/);
+      assert.equal(unknown.partial, true);
+      assert.ok(unknown.partialReason);
+    }
+
     // Corrupt /FlateDecode stream on page 2 (while page 1 is plaintext) must report partial=true.
     const corruptFlate = new Uint8Array([0x78, 0x9c, 0xff, 0xff, 0x00, 0xde, 0xad, 0xbe, 0xef]);
     const corruptRes = await prepareComposerAttachments(

@@ -21,7 +21,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -581,7 +583,9 @@ func runACPTurnWithOptions(
 		strings.TrimSpace(string(initRes.AgentCapabilities.SessionCapabilities.Resume)) != "null"
 	canLoad := initRes.AgentCapabilities != nil && initRes.AgentCapabilities.LoadSession
 
-	if cachedRemoteID, ok := h.lookupRemoteSession(req.SessionID, profile.ID, cwd, priorMsgCount); ok {
+	cached, matched := h.lookupRemoteSession(req.SessionID, profile.ID, cwd, priorMsgCount)
+	if matched {
+		cachedRemoteID := cached.RemoteID
 		if canResume {
 			resCtx, resCancel := context.WithTimeout(ctx, h.initTimeout)
 			if rErr := rpc.Call(resCtx, "session/resume", acpSessionResumeParams{
@@ -678,6 +682,25 @@ func runACPTurnWithOptions(
 		modCancel()
 	}
 
+	// Validate the actual branch before emitting a start event or recording a remote delivery.
+	// 在通知回合开始或登记远端投递前，按实际分支检查正文与预算。
+	prompt := assembleACPPromptBlocks(req, opts, !resumed, cached.VisibleBodies)
+	if prompt.err != nil {
+		if !resumed && matched {
+			h.clearRemoteSession(req.SessionID)
+		}
+		return prompt.err
+	}
+	if opts != nil && opts.EnforceBudget {
+		actualBytes := countACPBlocksUTF8Bytes(prompt.turn)
+		actualTok := estimateACPBlocksTokens(prompt.turn)
+		if (opts.MaxTurnBytes > 0 && actualBytes > opts.MaxTurnBytes) ||
+			(opts.MaxTurnTokens > 0 && actualTok > opts.MaxTurnTokens) {
+			return fmt.Errorf("%w: actual branch bytes=%d (limit %d) tokens=%d (limit %d)",
+				provider.ErrAgentTurnOversize, actualBytes, opts.MaxTurnBytes, actualTok, opts.MaxTurnTokens)
+		}
+	}
+
 	// Anchor Antigravity sidecar root transcript at pre-prompt EOF so resumed sessions count strictly this turn's new steps.
 	emitMu.Lock()
 	metrics.profileID = strings.ToLower(strings.TrimSpace(profile.ID))
@@ -710,23 +733,10 @@ func runACPTurnWithOptions(
 		}
 	}()
 
-	// 3. Assemble final prompt blocks for the ACTUAL remote branch (!resumed) and enforce pre-prompt budget guard (P1-3).
-	_, turnBlocks, allBlocks := assembleACPPromptBlocks(req, opts, !resumed)
-	if opts != nil && opts.EnforceBudget {
-		actualBytes := countACPBlocksUTF8Bytes(turnBlocks)
-		actualTok := estimateACPBlocksTokens(turnBlocks)
-		if (opts.MaxTurnBytes > 0 && actualBytes > opts.MaxTurnBytes) ||
-			(opts.MaxTurnTokens > 0 && actualTok > opts.MaxTurnTokens) {
-			close(cancelDone)
-			return fmt.Errorf("%w: actual branch bytes=%d (limit %d) tokens=%d (limit %d)",
-				provider.ErrAgentTurnOversize, actualBytes, opts.MaxTurnBytes, actualTok, opts.MaxTurnTokens)
-		}
-	}
-
 	var promptRes acpPromptResult
 	promptErr := rpc.Call(ctx, "session/prompt", acpPromptParams{
 		SessionID: sessionID,
-		Prompt:    allBlocks,
+		Prompt:    prompt.all,
 	}, &promptRes)
 	close(cancelDone)
 
@@ -747,7 +757,11 @@ func runACPTurnWithOptions(
 		}
 		if isSteerCancel {
 			if sessionID != "" {
-				h.saveRemoteSession(req.SessionID, profile.ID, cwd, sessionID, len(req.Messages)+1)
+				var previousBodies map[string]bool
+				if resumed {
+					previousBodies = cached.VisibleBodies
+				}
+				h.saveRemoteSession(req.SessionID, profile.ID, cwd, sessionID, len(req.Messages)+1, previousBodies)
 			}
 		} else if !resumed || isACPSessionInvalidError(promptErr) {
 			// Only drop the remote session binding when a fresh session/new never completed or the remote session itself is invalid.
@@ -757,7 +771,7 @@ func runACPTurnWithOptions(
 		return wrapACPError(origin, true, "session/prompt", promptErr)
 	}
 	if sessionID != "" {
-		h.saveRemoteSession(req.SessionID, profile.ID, cwd, sessionID, len(req.Messages)+1)
+		h.saveRemoteSession(req.SessionID, profile.ID, cwd, sessionID, len(req.Messages)+1, prompt.visible)
 	}
 
 	stopReason := strings.TrimSpace(promptRes.StopReason)
@@ -823,41 +837,50 @@ const (
 	maxACPHistoryImageBytes = 6 * 1024 * 1024
 )
 
-// buildACPPromptBlocks builds the ACP session/prompt content blocks from req.
-// When includeHistory is true (fresh session/new), prior turns in req.Messages and req.Instructions are
-// serialized once as a clean conversation transcript plus up to 6 recent historical images ahead of the latest user turn; resumed sessions send only the latest turn.
-// buildACPPromptBlocks 构造 ACP session/prompt 内容块；新会话（session/new）会自动附带同会话历史文本及近期历史原图块，已恢复会话仅发本轮最新输入以防重复膨胀。
-// buildACPPromptBlocks builds the ACP session/prompt content blocks from req without extra StatefulAgentBackend options.
-// buildACPPromptBlocks 构造标准 ACP session/prompt 内容块，委托共享 assembleACPPromptBlocks 保持单口径。
+// buildACPPromptBlocks builds plain ACP requests without optional session state.
+// buildACPPromptBlocks 为没有附加会话状态的标准请求组装内容块。
 func buildACPPromptBlocks(req provider.Request, includeHistory bool) []acpContentBlock {
-	_, _, all := assembleACPPromptBlocks(req, nil, includeHistory)
-	return all
+	return assembleACPPromptBlocks(req, nil, includeHistory, nil).all
 }
 
-// assembleACPPromptBlocks is the single source of truth shared by EstimateAgentPayload and runACPTurn (P1-2/P1-3).
-// Returns (preambleText, newTurnBlocks, allPromptBlocks), matching trusted AttachmentRefs by PartIndex and full 64-char SHA-256
-// so the same file body is emitted at most once per fresh session while preserving each attachment's filename and ID.
-// assembleACPPromptBlocks 是预检与真实 ACP 发送共用的唯一组装函数：按可信下标与完整 64 位摘要追踪可见正文，确保同内容正文只发一次且保留各自文件名。
-func assembleACPPromptBlocks(req provider.Request, opts *provider.AgentTurnOptions, includeHistory bool) (string, []acpContentBlock, []acpContentBlock) {
+// acpPrompt describes one candidate delivery. Only a successful prompt publishes its visible bodies.
+// acpPrompt 描述一个候选投递结果，仅在提问成功后提交正文可见性。
+type acpPrompt struct {
+	turn, all []acpContentBlock
+	visible   map[string]bool
+	err       error
+}
+
+// assembleACPPromptBlocks projects the same remote state for preflight and delivery without mutating it.
+// assembleACPPromptBlocks 让预检和实际发送使用同一份远端状态，组装时不修改该状态。
+func assembleACPPromptBlocks(req provider.Request, opts *provider.AgentTurnOptions, includeHistory bool, known map[string]bool) acpPrompt {
 	turnStartIdx, lastUserIdx := resolveACPTurnStart(req.Messages)
 	if lastUserIdx < 0 {
-		return "", nil, nil
+		return acpPrompt{}
 	}
 
 	var allBlocks []acpContentBlock
 	var turnBlocks []acpContentBlock
-	preamble := ""
+	visibleFullBodySHA := make(map[string]bool)
 	skipTurnAppUpdates := false
-	if includeHistory {
+	if !includeHistory {
+		maps.Copy(visibleFullBodySHA, known)
+	} else {
+		digests := make(map[int]string)
 		history := req.Messages[:turnStartIdx]
 		inst := req.Instructions
 		if opts != nil {
 			inst = opts.FreshInstructions
 			history = filterACPAbsorbedPromptUpdates(history, opts.AbsorbedHistoryCount)
 			skipTurnAppUpdates = true
+			maps.Copy(digests, opts.HistoryDigests)
+			for _, ref := range opts.AttachmentRefs {
+				if !ref.Partial && ref.ID > 0 {
+					digests[ref.ID] = ref.SHA256
+				}
+			}
 		}
-		if p := formatACPHistoryPreamble(inst, history); p != "" {
-			preamble = p
+		if p := formatACPHistoryPreamble(inst, history, digests, visibleFullBodySHA); p != "" {
 			allBlocks = append(allBlocks, acpContentBlock{Type: "text", Text: p})
 		}
 		if histImages := extractRecentACPHistoryImageBlocks(history); len(histImages) > 0 {
@@ -886,56 +909,24 @@ func assembleACPPromptBlocks(req provider.Request, opts *provider.AgentTurnOptio
 	var freshParts []provider.Part
 	refByIdx := make(map[int]provider.AgentAttachmentPartRef)
 	if opts != nil {
-		if includeHistory && len(opts.FreshUserParts) > 0 {
-			freshParts = opts.FreshUserParts
-		}
+		freshParts = opts.FreshUserParts
 		for _, r := range opts.AttachmentRefs {
 			refByIdx[r.PartIndex] = r
-		}
-	}
-
-	// Track full 64-char SHA-256 digests whose complete non-reused body is ALREADY present in preamble or earlier in this turn (P1-2).
-	visibleFullBodySHA := make(map[string]bool)
-	if includeHistory && preamble != "" {
-		for _, r := range refByIdx {
-			if r.Partial || len(r.SHA256) < 16 {
-				continue
-			}
-			if acpPreambleContainsCompleteFileBody(preamble, fmt.Sprintf("%d", r.ID), r.SHA256[:16]) {
-				visibleFullBodySHA[r.SHA256] = true
-			}
 		}
 	}
 
 	for pi, p := range userParts {
 		ref, hasTrustedRef := refByIdx[pi]
 		if hasTrustedRef && !ref.Partial && ref.SHA256 != "" && p.Kind == provider.PartText {
-			_, _, isReused := parseReusedFileTag(p.Text)
-			if !isReused && isCompleteInlineFileTag(p.Text) {
-				// Inline body already present in this turn -> mark full SHA visible so later reused copies stay reused!
+			if isCompleteInlineFileTag(p.Text) {
 				visibleFullBodySHA[ref.SHA256] = true
-			} else if isReused && includeHistory && len(freshParts) > 0 && !visibleFullBodySHA[ref.SHA256] {
-				if repl, ok := matchFreshUserPartExact(freshParts, pi, ref); ok {
-					p = repl
-					visibleFullBodySHA[ref.SHA256] = true
+			} else if _, _, reused := parseReusedFileTag(p.Text); reused && !visibleFullBodySHA[ref.SHA256] {
+				repl, ok := matchFreshUserPartExact(freshParts, pi, ref)
+				if !ok {
+					return acpPrompt{err: fmt.Errorf("attachment %s (id=%d) unavailable for this ACP session, please re-attach it", ref.Name, ref.ID)}
 				}
-			}
-		} else if !hasTrustedRef && len(refByIdx) == 0 && includeHistory && len(freshParts) > 0 && p.Kind == provider.PartText {
-			// Fallback when caller supplied FreshUserParts without explicit AttachmentRefs.
-			if fileID, shaPrefix, isReused := parseReusedFileTag(p.Text); isReused {
-				dedupKey := fileID + "|" + shaPrefix
-				if !visibleFullBodySHA[dedupKey] && !acpPreambleContainsCompleteFileBody(preamble, fileID, shaPrefix) {
-					if repl, ok := matchFreshUserPart(freshParts, pi, fileID, shaPrefix); ok {
-						p = repl
-						visibleFullBodySHA[dedupKey] = true
-					}
-				}
-			} else if isCompleteInlineFileTag(p.Text) {
-				id := extractTagAttr(p.Text, "id")
-				sha := extractTagAttr(p.Text, "sha256")
-				if id != "" || sha != "" {
-					visibleFullBodySHA[id+"|"+sha] = true
-				}
+				p = repl
+				visibleFullBodySHA[ref.SHA256] = true
 			}
 		}
 
@@ -953,7 +944,7 @@ func assembleACPPromptBlocks(req provider.Request, opts *provider.AgentTurnOptio
 			}
 		}
 	}
-	return preamble, turnBlocks, allBlocks
+	return acpPrompt{turn: turnBlocks, all: allBlocks, visible: visibleFullBodySHA}
 }
 
 // countACPBlocksUTF8Bytes sums UTF-8 byte length of all text blocks in blocks.
@@ -1006,22 +997,15 @@ func estimateACPBlocksTokens(blocks []acpContentBlock) int {
 		if b.Type != "text" || b.Text == "" {
 			continue
 		}
-		ascii, cjk, other := 0, 0, 0
+		ascii, nonASCII := 0, 0
 		for _, r := range b.Text {
-			switch {
-			case r < 128:
+			if r < utf8.RuneSelf {
 				ascii++
-			case (r >= 0x4E00 && r <= 0x9FFF) || (r >= 0x3400 && r <= 0x4DBF) || (r >= 0x3040 && r <= 0x30FF) || (r >= 0xAC00 && r <= 0xD7AF):
-				cjk++
-			default:
-				other++
+			} else {
+				nonASCII++
 			}
 		}
-		est := (ascii+3)/4 + (cjk*3+1)/2 + (other+1)/2
-		if est < 1 {
-			est = 1
-		}
-		total += est
+		total += (ascii+3)/4 + (nonASCII*3+1)/2
 	}
 	return total
 }
@@ -1041,41 +1025,25 @@ func isCompleteInlineFileTag(text string) bool {
 	return !strings.HasSuffix(openTag, "/>") && !strings.Contains(openTag, `reused="true"`)
 }
 
-// acpPreambleContainsCompleteFileBody reports whether preamble retains a complete untruncated non-reused <file>...</file> body for fileID and shaPrefix.
-// acpPreambleContainsCompleteFileBody 检查 64 KiB 历史前言中是否完整保留指定附件的非复用正文（同时要求 ID 与摘要匹配且闭合标签完整）。
-func acpPreambleContainsCompleteFileBody(preamble, fileID, shaPrefix string) bool {
-	if preamble == "" || fileID == "" || shaPrefix == "" {
-		return false
+// recordRetainedBodies counts only complete, registered user parts in the actual retained transcript.
+// recordRetainedBodies 仅登记实际保留的历史中完整且能匹配已知摘要的用户附件块。
+func recordRetainedBodies(parts []provider.Part, retained string, digests map[int]string, visible map[string]bool) {
+	if len(digests) == 0 {
+		return
 	}
-	search := preamble
-	for {
-		idx := strings.Index(search, "<file ")
-		if idx < 0 {
-			return false
-		}
-		rest := search[idx:]
-		end := strings.IndexByte(rest, '>')
-		if end < 0 {
-			return false
-		}
-		openTag := rest[:end+1]
-		afterOpen := rest[end+1:]
-		search = afterOpen
-		if strings.HasSuffix(openTag, "/>") || strings.Contains(openTag, `reused="true"`) {
+	for _, part := range parts {
+		if part.Kind != provider.PartText || !isCompleteInlineFileTag(part.Text) {
 			continue
 		}
-		if strings.Contains(openTag, `id="`+fileID+`"`) && strings.Contains(openTag, `sha256="`+shaPrefix+`"`) {
-			closeIdx := strings.Index(afterOpen, "</file>")
-			if closeIdx < 0 {
-				return false
-			}
-			// Guard against preamble truncation markers slicing inside the file body.
-			bodySlice := afterOpen[:closeIdx]
-			if strings.Contains(bodySlice, "... [earlier history truncated") {
-				return false
-			}
-			return true
+		text := strings.TrimSpace(part.Text)
+		head, _, _ := strings.Cut(text, ">")
+		id, err := strconv.Atoi(extractTagAttr(head, "id"))
+		digest := digests[id]
+		if err != nil || id <= 0 || len(digest) != 64 || extractTagAttr(head, "partial") == "true" ||
+			extractTagAttr(head, "sha256") != digest[:16] || !strings.Contains(retained, text) {
+			continue
 		}
+		visible[digest] = true
 	}
 }
 
@@ -1152,34 +1120,6 @@ func extractTagAttr(tag, attr string) string {
 	return rest[:end]
 }
 
-// matchFreshUserPart finds the inline-expanded fallback part corresponding to a reused <file> tag at partIndex.
-// matchFreshUserPart 按附件 ID/SHA 或原始槽位从 FreshFallback.UserParts 中定位需补发的内联附件正文块。
-func matchFreshUserPart(freshParts []provider.Part, partIndex int, fileID, shaPrefix string) (provider.Part, bool) {
-	if partIndex >= 0 && partIndex < len(freshParts) && freshParts[partIndex].Kind == provider.PartText {
-		txt := freshParts[partIndex].Text
-		if strings.HasPrefix(strings.TrimSpace(txt), "<file ") && !strings.Contains(txt, `reused="true"`) {
-			if (fileID == "" || strings.Contains(txt, `id="`+fileID+`"`)) &&
-				(shaPrefix == "" || strings.Contains(txt, `sha256="`+shaPrefix+`"`)) {
-				return freshParts[partIndex], true
-			}
-		}
-	}
-	for _, fp := range freshParts {
-		if fp.Kind != provider.PartText {
-			continue
-		}
-		txt := fp.Text
-		if !strings.HasPrefix(strings.TrimSpace(txt), "<file ") || strings.Contains(txt, `reused="true"`) {
-			continue
-		}
-		if (fileID != "" && strings.Contains(txt, `id="`+fileID+`"`)) ||
-			(shaPrefix != "" && strings.Contains(txt, `sha256="`+shaPrefix+`"`)) {
-			return fp, true
-		}
-	}
-	return provider.Part{}, false
-}
-
 // encodeACPImageBlock converts one provider.ImagePart into an ACP base64 image content block.
 // encodeACPImageBlock 将单张 provider.ImagePart 编码为标准 ACP image 内容块。
 func encodeACPImageBlock(img *provider.ImagePart) (acpContentBlock, bool) {
@@ -1249,15 +1189,16 @@ func extractRecentACPHistoryImageBlocks(history []provider.Message) []acpContent
 // formatACPHistoryPreamble renders session instructions and prior same-session messages into a UTF-8 byte-bounded neutral transcript for a fresh ACP session.
 // Deducts instructions length from maxACPHistoryTotalBytes and keeps newest messages (and tail prose on single-message overflow) so current user prompts are never truncated.
 // formatACPHistoryPreamble 按 UTF-8 字节上限（扣除指令长度）渲染历史转录文本，优先保留最新轮次及单轮尾部正文结论，杜绝突破 ACP 180 KB 截断线。
-func formatACPHistoryPreamble(instructions string, history []provider.Message) string {
+func formatACPHistoryPreamble(instructions string, history []provider.Message, digests map[int]string, visible map[string]bool) string {
 	inst := strings.TrimSpace(instructions)
 	histBudget := maxACPHistoryTotalBytes - len(inst) - 256
 	if histBudget < 8*1024 {
 		histBudget = 8 * 1024
 	}
 	type renderedMsg struct {
-		text  string
-		bytes int
+		text      string
+		bytes     int
+		userParts []provider.Part
 	}
 	rendered := make([]renderedMsg, 0, len(history))
 	for _, msg := range history {
@@ -1277,7 +1218,11 @@ func formatACPHistoryPreamble(instructions string, history []provider.Message) s
 			roleLabel = "Tool"
 		}
 		entry := "[" + roleLabel + "]\n" + body + "\n\n"
-		rendered = append(rendered, renderedMsg{text: entry, bytes: len(entry)})
+		renderedEntry := renderedMsg{text: entry, bytes: len(entry)}
+		if msg.Role == provider.RoleUser {
+			renderedEntry.userParts = msg.Parts
+		}
+		rendered = append(rendered, renderedEntry)
 	}
 	// Walk backwards so recent turns always fit inside the UTF-8 byte budget; older turns are omitted cleanly with a marker.
 	usedBytes := 0
@@ -1294,14 +1239,13 @@ func formatACPHistoryPreamble(instructions string, history []provider.Message) s
 		histBuf.WriteString(fmt.Sprintf("[... %d earlier message(s) omitted to stay within ACP context transfer budget ...]\n\n", startIdx))
 	}
 	for i := startIdx; i < len(rendered); i++ {
+		retained := rendered[i].text
 		if i == startIdx && rendered[i].bytes > histBudget {
-			// Preserve the TAIL of a single oversized message so the assistant's final PartText conclusion survives instead of early tool dumps.
 			histBuf.WriteString("[... earlier portion truncated ...]\n")
-			histBuf.WriteString(trimACPTailUTF8Bytes(rendered[i].text, histBudget))
-			histBuf.WriteString("\n\n")
-			continue
+			retained = trimACPTailUTF8Bytes(retained, histBudget) + "\n\n"
 		}
-		histBuf.WriteString(rendered[i].text)
+		histBuf.WriteString(retained)
+		recordRetainedBodies(rendered[i].userParts, retained, digests, visible)
 	}
 	histText := strings.TrimSpace(histBuf.String())
 	if inst == "" && histText == "" {

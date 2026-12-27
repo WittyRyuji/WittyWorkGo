@@ -815,6 +815,11 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 	} else if len(effectiveAttRefs) == 0 && !stripAttachments && len(req.AttachmentRefs) > 0 {
 		effectiveAttRefs = append([]PendingAttachmentRef(nil), req.AttachmentRefs...)
 	}
+	// Older HotCaches kept partial document IDs only in the pending prompt counter.
+	// 旧热回合仅在待提交的提示词计数器中保留部分提取文档的编号。
+	if isRetry && !stripAttachments && req.HasAttachments && effectiveNextPrompt != nil && req.NextPromptState != nil {
+		effectiveNextPrompt.NextFileID = max(effectiveNextPrompt.NextFileID, req.NextPromptState.NextFileID)
+	}
 
 	hdr, err := s.cap.Header()
 	if err != nil {
@@ -920,24 +925,20 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 			pct = req.AutoCompactPercent
 		}
 		maxTok := (swOutcome.Target.ContextWindow * pct) / usableWindowDenominator
-		attRefs := make([]provider.AgentAttachmentPartRef, 0, len(effectiveAttRefs))
-		for _, ar := range effectiveAttRefs {
-			attRefs = append(attRefs, provider.AgentAttachmentPartRef{
-				PartIndex: ar.PartIndex,
-				ID:        ar.ID,
-				Name:      ar.Name,
-				SHA256:    ar.SHA256,
-				Partial:   ar.Partial,
-			})
-		}
 		agentOpts = &provider.AgentTurnOptions{
 			FreshInstructions:    swOutcome.ResolvedFreshInstructions,
 			FreshUserParts:       cloneParts(swOutcome.ResolvedFreshUserParts),
 			AbsorbedHistoryCount: len(outboundHistory),
-			AttachmentRefs:       attRefs,
+			AttachmentRefs:       agentAttachmentRefs(effectiveAttRefs),
 			MaxTurnBytes:         160 * 1024,
 			MaxTurnTokens:        maxTok,
 			EnforceBudget:        req.RejectOversizeUnconfirmed && !req.SkipCompaction,
+		}
+		if effectiveNextPrompt != nil && len(effectiveNextPrompt.SeenAttachments) > 0 {
+			agentOpts.HistoryDigests = make(map[int]string, len(effectiveNextPrompt.SeenAttachments))
+			for digest, entry := range effectiveNextPrompt.SeenAttachments {
+				agentOpts.HistoryDigests[entry.ID] = digest
+			}
 		}
 	}
 
@@ -1435,8 +1436,11 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 	_ = s.clearHotCacheFile()
 
 	autoTitle := ""
+	newer, keepSelection := s.pendingSelection()
 	if uErr := s.cap.UpdateHeader(func(h *capsule.SessionHeader) {
-		if strings.TrimSpace(swOutcome.Target.SessionModelID) != "" {
+		if keepSelection {
+			h.ModelID, h.Effort, h.ContextWindow = newer.ModelID, newer.Effort, newer.ContextWindow
+		} else if strings.TrimSpace(swOutcome.Target.SessionModelID) != "" {
 			h.ModelID = strings.TrimSpace(swOutcome.Target.SessionModelID)
 		} else if swOutcome.Target.ModelID != "" {
 			h.ModelID = swOutcome.Target.ModelID

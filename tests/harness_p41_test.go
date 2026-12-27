@@ -2764,6 +2764,121 @@ func TestP41ThirdReviewBatch1_P23_P15(t *testing.T) {
 		}
 	}
 
+	t.Run("RegressionExplicitTargetConsumesOlderSelection", func(t *testing.T) {
+		env := newB1Env(t, "")
+		dto, err := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "Model order", ModelID: "api:t3-m1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid := dto.Catalog.SessionID
+		if err := env.bundle.Session.SelectModel(ctx, service.SelectModelReq{SessionID: sid, ModelID: "api:t3-m2"}); err != nil {
+			t.Fatal(err)
+		}
+		obj, err := env.mgr.Open(ctx, core.SessionID(sid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, model := range []string{"api:t3-m2", "api:t3-m3", ""} {
+			ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, ModelID: model, Text: "plain question"})
+			if err != nil || !ack.Accepted {
+				t.Fatalf("turn %d: %+v %v", i+1, ack, err)
+			}
+			waitTurn(t, env.bundle, sid, uint32(i+1))
+			h, _ := obj.Header()
+			d, _ := env.bundle.Session.Open(ctx, sid)
+			effective := obj.EffectiveTarget().ModelID
+			if i > 0 && (h.ModelID != "api:t3-m3" || d.Catalog.ModelID != h.ModelID || effective != h.ModelID) {
+				t.Errorf("turn %d: header=%s display=%s effective=%s, want m3", i+1, h.ModelID, d.Catalog.ModelID, effective)
+			}
+		}
+		if n := len(getReqs(env, "/m3/v1/responses")); n != 2 {
+			t.Errorf("m3 requests=%d want 2", n)
+		}
+	})
+
+	t.Run("RegressionQueuedTargetKeepsNewerSelection", func(t *testing.T) {
+		env := newB1Env(t, "")
+		dto, err := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "Queued model", ModelID: "api:t3-m1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid := dto.Catalog.SessionID
+		started, release := make(chan struct{}), make(chan struct{})
+		env.gateMu.Lock()
+		env.gateStarted, env.gateRelease = started, release
+		env.gateMu.Unlock()
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		if ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "running"}); err != nil || !ack.Accepted {
+			t.Fatalf("initial send: %+v %v", ack, err)
+		}
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("initial send did not reach the server")
+		}
+		ack, err := env.bundle.Session.Steer(ctx, service.SendTurnReq{
+			SessionID: sid, ClientMessageID: "queued-m2", ModelID: "api:t3-m2", Text: "queued",
+		})
+		if err != nil || !ack.Accepted {
+			t.Fatalf("steer: %+v %v", ack, err)
+		}
+		if err := env.bundle.Session.SelectModel(ctx, service.SelectModelReq{SessionID: sid, ModelID: "api:t3-m3", ContextWindow: 32000}); err != nil {
+			t.Fatal(err)
+		}
+		unblock()
+		waitTurn(t, env.bundle, sid, 2)
+		obj, err := env.mgr.Open(ctx, core.SessionID(sid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := obj.Header()
+		if err != nil || h.ModelID != "api:t3-m3" || h.ContextWindow != 32000 || obj.EffectiveTarget().ModelID != h.ModelID {
+			t.Fatalf("newer model selection lost: header=%s window=%d effective=%s err=%v", h.ModelID, h.ContextWindow, obj.EffectiveTarget().ModelID, err)
+		}
+		if ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "next"}); err != nil || !ack.Accepted {
+			t.Fatalf("implicit send: %+v %v", ack, err)
+		}
+		waitTurn(t, env.bundle, sid, 3)
+		if len(getReqs(env, "/m2/v1/responses")) != 1 || len(getReqs(env, "/m3/v1/responses")) != 1 {
+			t.Fatal("queued turn must run on m2 and the following turn on m3")
+		}
+	})
+
+	t.Run("RegressionSameModelWindowOverride", func(t *testing.T) {
+		env := newB1Env(t, "")
+		dto, err := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "Window", ModelID: "api:t3-m1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid := dto.Catalog.SessionID
+		if err := env.bundle.Session.SelectModel(ctx, service.SelectModelReq{SessionID: sid, ModelID: "api:t3-m1", ContextWindow: 32000}); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"", "api:t3-m1"} {
+			ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, ModelID: id, Text: strings.Repeat("题", 20000)})
+			if err != nil || ack.Accepted || !ack.NeedsOversizeConfirm || ack.LimitTokens != 27200 {
+				if ack.Accepted {
+					waitTurn(t, env.bundle, sid, 1)
+				}
+				t.Fatalf("model=%q: expected 32000 window, got %+v %v", id, ack, err)
+			}
+		}
+		if len(getReqs(env, "/m1/v1/responses")) != 0 {
+			t.Fatal("sent before confirmation")
+		}
+		ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, ModelID: "api:t3-m1", Text: "short"})
+		if err != nil || !ack.Accepted {
+			t.Fatal(ack, err)
+		}
+		waitTurn(t, env.bundle, sid, 1)
+		s, _ := env.mgr.Open(ctx, core.SessionID(sid))
+		h, _ := s.Header()
+		if h.ContextWindow != 32000 || s.EffectiveTarget().ContextWindow != 32000 {
+			t.Fatalf("stored=%d effective=%d", h.ContextWindow, s.EffectiveTarget().ContextWindow)
+		}
+	})
+
 	// P2-3: Legacy session.json with ContextWindow=0 for api:p41-32k -> explicit AND omitted ModelID must both ask at 27,200 with 0 calls and without mutating legacy header.
 	t.Run("P2_3_LegacyZeroWindowExplicitAndImplicitParity", func(t *testing.T) {
 		env := newB1Env(t, "")
@@ -3304,6 +3419,79 @@ func TestP41ThirdReviewBatch3_P21_P14_P22(t *testing.T) {
 		t.Fatalf("session %s did not enter error state", sid)
 	}
 
+	t.Run("RegressionLegacyPartialRetry", func(t *testing.T) {
+		for _, strip := range []bool{false, true} {
+			env := newB3Env(t, "")
+			dto, err := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "Legacy partial", ModelID: "api:b3-128k"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sid := dto.Catalog.SessionID
+			env.failNextResp.Store(true)
+			ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{
+				SessionID: sid, Text: "read partial", Attachments: []service.AttachmentDTO{
+					{Name: "notes.pdf", TextContent: "PARTIAL_PDF_A", Partial: true, PartialReason: "truncated"},
+				},
+			})
+			if err != nil || !ack.Accepted {
+				t.Fatal(ack, err)
+			}
+			waitError(t, env.bundle, sid)
+			path, err := env.dl.SessionHotCache(core.SessionID(sid))
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := env.dl.Root()
+			env.bundle.Close()
+			_ = env.mgr.Close()
+			// 015ec9f serialized NextFileID, but omitted refs for partial documents.
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var hot session.HotCache
+			if err := json.Unmarshal(raw, &hot); err != nil {
+				t.Fatal(err)
+			}
+			if hot.PromptState == nil || hot.PromptState.NextFileID != 2 {
+				t.Fatal("missing pending counter")
+			}
+			hot.AttachmentRefs = nil
+			raw, err = json.Marshal(hot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			env2 := newB3Env(t, root)
+			ack, err = env2.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid, StripAttachments: strip})
+			if err != nil || !ack.Accepted {
+				t.Fatal(ack, err)
+			}
+			waitTurn(t, env2.bundle, sid, 1)
+			ack, err = env2.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "read new", Attachments: []service.AttachmentDTO{{Name: "new.txt", TextContent: "FULL_B"}}})
+			if err != nil || !ack.Accepted {
+				t.Fatal(ack, err)
+			}
+			waitTurn(t, env2.bundle, sid, 2)
+			s, _ := env2.mgr.Open(ctx, core.SessionID(sid))
+			h, _ := s.Header()
+			want := 2
+			if strip {
+				want = 1
+			}
+			if h.PromptState == nil || len(h.PromptState.SeenAttachments) != 1 || h.PromptState.NextFileID != want+1 {
+				t.Fatalf("strip=%v: expected only new.txt registered and NextFileID=%d", strip, want+1)
+			}
+			for _, att := range h.PromptState.SeenAttachments {
+				if att.ID != want || att.Name != "new.txt" {
+					t.Fatalf("strip=%v: %+v", strip, att)
+				}
+			}
+		}
+	})
+
 	// P2-1: Plain user text starting with `<file name="demo.txt" /> ...` must retry verbatim without being treated as an attachment.
 	t.Run("P2_1_RetryLiteralFileTagUserTextNotAttachment", func(t *testing.T) {
 		env := newB3Env(t, "")
@@ -3534,6 +3722,8 @@ func TestP41ThirdReviewBatch4_Interface_P12_P13(t *testing.T) {
 		bundle         *service.Bundle
 		acpLogPath     string
 		failResumeOnce string
+		failPromptOnce string
+		sw             *provider.Switcher
 	}
 	newB4Env := func(t *testing.T) *b4Env {
 		t.Helper()
@@ -3555,6 +3745,7 @@ func TestP41ThirdReviewBatch4_Interface_P12_P13(t *testing.T) {
 					"WITTY_P41_ACP_HELPER=1",
 					"WITTY_P41_ACP_LOG=" + logPath,
 					"WITTY_P41_ACP_FAIL_RESUME_ONCE=" + failResume,
+					"WITTY_P41_ACP_FAIL_PROMPT_ONCE=" + failResume + ".prompt",
 				},
 				ProtocolVersion: 1,
 			}},
@@ -3565,7 +3756,7 @@ func TestP41ThirdReviewBatch4_Interface_P12_P13(t *testing.T) {
 		t.Cleanup(func() { _ = mgr.Close() })
 		bundle, _ := service.NewBundle(service.Deps{Local: dl, Sessions: mgr, Switcher: sw, SecretBox: box, Events: noopSink{}, Window: autoConfirmWindow{}})
 		t.Cleanup(func() { bundle.Close() })
-		return &b4Env{dl: dl, mgr: mgr, bundle: bundle, acpLogPath: logPath, failResumeOnce: failResume}
+		return &b4Env{sw: sw, failPromptOnce: failResume + ".prompt", dl: dl, mgr: mgr, bundle: bundle, acpLogPath: logPath, failResumeOnce: failResume}
 	}
 	waitTurn := func(t *testing.T, bundle *service.Bundle, sid string, want uint32) {
 		t.Helper()
@@ -3608,6 +3799,159 @@ func TestP41ThirdReviewBatch4_Interface_P12_P13(t *testing.T) {
 		prefs.GlobalAgentsMdCleared = rule == ""
 		_, _ = bundle.Settings.UpdateRuntimePrefs(prefs)
 	}
+
+	sendACP := func(t *testing.T, env *b4Env, sid string, turn uint32, text string, atts ...service.AttachmentDTO) {
+		t.Helper()
+		ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{
+			SessionID: sid, Text: text, Attachments: atts, ClientMessageID: fmt.Sprintf("regression-%d", turn),
+		})
+		if err != nil || !ack.Accepted {
+			t.Fatal(ack, err)
+		}
+		waitTurn(t, env.bundle, sid, turn)
+	}
+	setupHistory := func(t *testing.T, env *b4Env) (string, service.AttachmentDTO) {
+		t.Helper()
+		setGlobal(t, env.bundle, "")
+		dto, err := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "Visibility", ModelID: "acp:fake"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid := dto.Catalog.SessionID
+		att := service.AttachmentDTO{Name: "a.txt", TextContent: strings.Repeat("A", 12000) + "BODY_A_MIDDLE_CHECK" + strings.Repeat("B", 12000)}
+		sendACP(t, env, sid, 1, "read A", att)
+		sendACP(t, env, sid, 2, strings.Repeat("x", 70000))
+		return sid, att
+	}
+	t.Run("RegressionResumeAfterNewNeedsBody", func(t *testing.T) {
+		env := newB4Env(t)
+		sid, att := setupHistory(t, env)
+		if err := os.WriteFile(env.failResumeOnce, []byte("1"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		sendACP(t, env, sid, 3, "next question")
+		sendACP(t, env, sid, 4, "look at A again", att)
+		sendACP(t, env, sid, 5, "and again", att)
+		prompts := readACPPrompts(t, env.acpLogPath)
+		if len(prompts) != 5 {
+			t.Fatalf("got %d prompts", len(prompts))
+		}
+		for i, want := range []int{1, 0, 0, 1, 0} {
+			body := strings.Join(prompts[i], "")
+			if got := strings.Count(body, "BODY_A_MIDDLE_CHECK"); got != want {
+				t.Errorf("T%d has %d bodies, want %d", i+1, got, want)
+			}
+		}
+		if !strings.Contains(strings.Join(prompts[4], ""), `reused="true"`) {
+			t.Fatal("resumed session did not retain delivered attachment")
+		}
+	})
+	t.Run("RegressionResumeKeepsPreambleBody", func(t *testing.T) {
+		env := newB4Env(t)
+		dto, err := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "Retain", ModelID: "acp:fake"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid := dto.Catalog.SessionID
+		att := service.AttachmentDTO{Name: "keep.txt", TextContent: strings.Repeat("A", 200) + "KEPT_FROM_HISTORY"}
+		sendACP(t, env, sid, 1, "load", att)
+		if err := os.WriteFile(env.failResumeOnce, []byte("1"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		sendACP(t, env, sid, 2, "another question")
+		sendACP(t, env, sid, 3, "reuse", att)
+		prompts := readACPPrompts(t, env.acpLogPath)
+		if len(prompts) != 3 || !strings.Contains(strings.Join(prompts[1], ""), "KEPT_FROM_HISTORY") ||
+			strings.Contains(strings.Join(prompts[2], ""), "KEPT_FROM_HISTORY") || !strings.Contains(strings.Join(prompts[2], ""), `reused="true"`) {
+			t.Fatal("body retained in new preamble must be reused on subsequent resume")
+		}
+	})
+	t.Run("RegressionFreshOnlyBudget", func(t *testing.T) {
+		env := newB4Env(t)
+		setGlobal(t, env.bundle, "")
+		dto, err := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "Fresh", ModelID: "acp:fake"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid := dto.Catalog.SessionID
+		sendACP(t, env, sid, 1, "one")
+		env.sw.ClearRemoteSession(sid)
+		rule := strings.Repeat("R", 26000)
+		setGlobal(t, env.bundle, rule)
+		sendACP(t, env, sid, 2, strings.Repeat("a", 161000))
+		prompts := readACPPrompts(t, env.acpLogPath)
+		if len(prompts) != 2 || strings.Count(strings.Join(prompts[1], ""), rule) != 1 || strings.Contains(strings.Join(prompts[1], ""), "<prompt_update>") {
+			t.Fatal("expected one rule copy in fresh preamble only")
+		}
+	})
+	t.Run("RegressionRetryFreshNeedsVerifiedBody", func(t *testing.T) {
+		env := newB4Env(t)
+		sid, att := setupHistory(t, env)
+		if err := os.WriteFile(env.failPromptOnce, []byte("1"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "try A", Attachments: []service.AttachmentDTO{att}})
+		if err != nil || !ack.Accepted {
+			t.Fatal(ack, err)
+		}
+		waitError := func() {
+			t.Helper()
+			for end := time.Now().Add(4 * time.Second); time.Now().Before(end); {
+				d, e := env.bundle.Session.Open(ctx, sid)
+				if e == nil && d.Catalog.RunState == "error" {
+					return
+				}
+				if e == nil && d.Catalog.TurnCount > 2 {
+					t.Fatal("committed request despite missing body")
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			t.Fatal("expected retryable error")
+		}
+		waitError()
+		ss, _ := env.mgr.Open(ctx, core.SessionID(sid))
+		h, _ := ss.Header()
+		var path string
+		for _, entry := range h.PromptState.SeenAttachments {
+			if entry.IsCached {
+				path = entry.Path
+			}
+		}
+		if path == "" || !strings.HasPrefix(path, env.dl.CacheAttachmentDir()) {
+			t.Fatal("missing temporary cache")
+		}
+		good, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("MODIFIED_EXAMPLE"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(env.failResumeOnce, []byte("1"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		retry := func() {
+			t.Helper()
+			ack, err := env.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid})
+			if err != nil || !ack.Accepted {
+				t.Fatal(ack, err)
+			}
+		}
+		retry()
+		waitError()
+		if ss.PendingTurn() == nil || len(readACPPrompts(t, env.acpLogPath)) != 2 {
+			t.Fatal("missing pending turn or sent dangling reference")
+		}
+		if err := os.WriteFile(path, good, 0600); err != nil {
+			t.Fatal(err)
+		}
+		retry()
+		waitTurn(t, env.bundle, sid, 3)
+		prompts := readACPPrompts(t, env.acpLogPath)
+		if len(prompts) != 3 || strings.Count(strings.Join(prompts[2], ""), "BODY_A_MIDDLE_CHECK") != 1 {
+			t.Fatal("repair did not restore verified body")
+		}
+	})
 
 	// P1-2: ACP Turn 1 attaches notes.txt + file2.txt with identical 91,000-byte body -> strictly 1 body copy, both filenames preserved, id="1", second reused="true", accepted without false oversize!
 	t.Run("P1_2_ACPSameTurnTwoFilenamesSingleBody", func(t *testing.T) {

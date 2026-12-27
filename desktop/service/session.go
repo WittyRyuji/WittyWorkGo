@@ -736,12 +736,7 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 	}
 	var sendTargetPtr *session.SwitchTarget
 	if strings.TrimSpace(req.ModelID) != "" {
-		sessionMode := strings.TrimSpace(req.SessionModelID)
-		target := s.buildSwitchTarget(strings.TrimSpace(req.ModelID), sessionMode, "", provider.NormalizeEffort(req.Effort), 0)
-		if target.ContextWindow <= 0 && strings.EqualFold(target.ModelID, effTarget.ModelID) && effTarget.ContextWindow > 0 {
-			target.ContextWindow = effTarget.ContextWindow
-		}
-		sendTargetPtr = &target
+		sendTargetPtr = &effTarget
 	}
 	prevRunState := s.runStates[sid]
 	s.runStates[sid] = "working"
@@ -787,7 +782,7 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 				return s.awaitInteraction(iCtx, sid, hdr.Title, derivedWorkDir, ir)
 			},
 		}
-		s.runTurnLoop(turnCtx, sess, sid, hdr.Title, prevRunState, coalescer, func() error {
+		s.runTurnLoop(turnCtx, sess, sid, hdr.Title, prevRunState, coalescer, initialReq.ClientMessageID, func() error {
 			return sess.Send(turnCtx, initialReq, coalescer)
 		})
 	}()
@@ -806,6 +801,7 @@ func (s *Session) runTurnLoop(
 	fallbackTitle string,
 	prevRunState string,
 	coalescer *deltaCoalescer,
+	initialClientID string,
 	runInitial func() error,
 ) {
 	defer coalescer.Flush()
@@ -887,7 +883,7 @@ func (s *Session) runTurnLoop(
 				return
 			}
 
-			errClientMsgID := ""
+			errClientMsgID := strings.TrimSpace(initialClientID)
 			if runningSteer {
 				errClientMsgID = strings.TrimSpace(curSteerReq.ClientMessageID)
 			}
@@ -1073,12 +1069,7 @@ func (s *Session) Steer(ctx context.Context, req SendTurnReq) (SendAckDTO, error
 
 	var targetPtr *session.SwitchTarget
 	if strings.TrimSpace(req.ModelID) != "" {
-		sessionMode := strings.TrimSpace(req.SessionModelID)
-		target := s.buildSwitchTarget(strings.TrimSpace(req.ModelID), sessionMode, "", provider.NormalizeEffort(req.Effort), 0)
-		if target.ContextWindow <= 0 && strings.EqualFold(target.ModelID, effTarget.ModelID) && effTarget.ContextWindow > 0 {
-			target.ContextWindow = effTarget.ContextWindow
-		}
-		targetPtr = &target
+		targetPtr = &effTarget
 	}
 
 	// Defer authoritative attachment ID/reuse materialization to serial execution inside ResolvePrompt (D1)
@@ -1177,8 +1168,7 @@ func (s *Session) Retry(ctx context.Context, req RetryTurnReq) (SendAckDTO, erro
 	}
 	var retryTargetPtr *session.SwitchTarget
 	if strings.TrimSpace(req.ModelID) != "" {
-		sessionMode := strings.TrimSpace(req.SessionModelID)
-		target := s.buildSwitchTarget(strings.TrimSpace(req.ModelID), sessionMode, "", provider.NormalizeEffort(req.Effort), 0)
+		target, _ := s.resolveEffectiveSendTarget(sess, hdr, req.ModelID, req.SessionModelID, req.Effort)
 		retryTargetPtr = &target
 	}
 	prevRunState := s.runStates[sid]
@@ -1217,7 +1207,7 @@ func (s *Session) Retry(ctx context.Context, req RetryTurnReq) (SendAckDTO, erro
 				return s.awaitInteraction(iCtx, sid, hdr.Title, derivedWorkDir, ir)
 			},
 		}
-		s.runTurnLoop(turnCtx, sess, sid, hdr.Title, prevRunState, coalescer, func() error {
+		s.runTurnLoop(turnCtx, sess, sid, hdr.Title, prevRunState, coalescer, "", func() error {
 			return sess.Retry(turnCtx, retryOpts, coalescer)
 		})
 	}()
@@ -1271,7 +1261,7 @@ func (s *Session) Compact(ctx context.Context, req CompactSessionReq) (CompactRe
 		s.mu.Lock()
 		s.runStates[sid] = "working"
 		s.mu.Unlock()
-		go s.runTurnLoop(turnCtx, sess, sid, hdr.Title, "idle", nextCoalescer, func() error {
+		go s.runTurnLoop(turnCtx, sess, sid, hdr.Title, "idle", nextCoalescer, nextReq.ClientMessageID, func() error {
 			return sess.SendPendingSteer(turnCtx, nextReq, nextCoalescer)
 		})
 	} else {
@@ -1397,10 +1387,13 @@ func (s *Session) resolveEffectiveSendTarget(
 	base := sess.EffectiveTargetRaw()
 	var target session.SwitchTarget
 	if strings.TrimSpace(reqModelID) != "" {
-		target = s.buildSwitchTarget(strings.TrimSpace(reqModelID), strings.TrimSpace(reqSessionModelID), "", provider.NormalizeEffort(reqEffort), 0)
-		if target.ContextWindow <= 0 && strings.EqualFold(target.ModelID, base.ModelID) && base.ContextWindow > 0 {
-			target.ContextWindow = base.ContextWindow
+		window := 0
+		if strings.EqualFold(strings.TrimSpace(reqModelID), strings.TrimSpace(hdr.ModelID)) && hdr.ContextWindow > 0 {
+			window = hdr.ContextWindow
+		} else if strings.EqualFold(strings.TrimSpace(reqModelID), strings.TrimSpace(base.ModelID)) {
+			window = base.ContextWindow
 		}
+		target = sess.BindRequestTarget(s.buildSwitchTarget(reqModelID, reqSessionModelID, "", provider.NormalizeEffort(reqEffort), window))
 	} else {
 		target = base
 		if strings.TrimSpace(target.ModelID) == "" && strings.TrimSpace(hdr.ModelID) != "" {
@@ -1532,7 +1525,14 @@ func (s *Session) buildHarnessPromptResolver(
 					}
 				}
 				if rc.IsACP && hasAnyReusedFilePart(rebuilt) {
-					if freshRebuilt, _, fErr := s.rebuildRetryUserParts(rc.PendingUserParts, rc.PendingAttachmentRefs, rc.HasAttachments, out.NextState, nil, false, true); fErr == nil && len(freshRebuilt) > 0 {
+					freshRebuilt, _, fErr := s.rebuildRetryUserParts(rc.PendingUserParts, rc.PendingAttachmentRefs, rc.HasAttachments, out.NextState, nil, false, true)
+					// Resume may already hold the body. ACP checks the selected branch before sending a prompt.
+					// 已恢复的会话可能已有正文，仅允许缺失的备用内容交由 ACP 在实际发送前按所选分支判断。
+					if fErr != nil && !errors.Is(fErr, harness.ErrAttachmentUnavailable) {
+						out.Err = fErr
+						return out
+					}
+					if fErr == nil {
 						out.FreshUserParts = freshRebuilt
 					}
 				}
@@ -1677,66 +1677,10 @@ func (s *Session) checkOversizeTurn(
 			}
 		}
 
-		previewMsgs := make([]provider.Message, 0, len(sanitized)+2)
-		previewMsgs = append(previewMsgs, sanitized...)
-		if strings.TrimSpace(previewDevUpd) != "" {
-			previewMsgs = append(previewMsgs, provider.Message{
-				Role:  provider.RoleDeveloper,
-				Parts: []provider.Part{{Kind: provider.PartText, Text: previewDevUpd}},
-			})
-		}
-		previewMsgs = append(previewMsgs, provider.Message{Role: provider.RoleUser, Parts: userParts})
-
-		attRefs := make([]provider.AgentAttachmentPartRef, 0, len(prepParts.attachmentRefs))
-		for _, ar := range prepParts.attachmentRefs {
-			attRefs = append(attRefs, provider.AgentAttachmentPartRef{
-				PartIndex: ar.PartIndex,
-				ID:        ar.ID,
-				Name:      ar.Name,
-				SHA256:    ar.SHA256,
-				Partial:   ar.Partial,
-			})
-		}
-		previewReq := provider.Request{
-			ModelID:      target.ModelID,
-			Instructions: previewInst,
-			Messages:     previewMsgs,
-			Effort:       target.Effort,
-			SessionID:    string(hdr.SessionID),
-			WorkingDir:   derivedWD,
-		}
-		previewOpts := provider.AgentTurnOptions{
-			FreshInstructions:    previewFreshInst,
-			FreshUserParts:       freshParts,
-			AbsorbedHistoryCount: len(sanitized),
-			AttachmentRefs:       attRefs,
-		}
-
-		maxTok := turnTok
-		maxBytes := 0
-		if s.switcher != nil {
-			if est, ok := s.switcher.EstimateAgentPayload(previewReq, previewOpts); ok {
-				freshTok := capsule.EstimateMessagesTokens([]provider.Message{{Role: provider.RoleUser, Parts: est.FreshTurnParts}})
-				maxTok = freshTok
-				maxBytes = est.FreshNewBytes
-				if est.CanResume {
-					resumeTok := capsule.EstimateMessagesTokens([]provider.Message{{Role: provider.RoleUser, Parts: est.ResumeTurnParts}})
-					if resumeTok > maxTok {
-						maxTok = resumeTok
-					}
-					if est.ResumeNewBytes > maxBytes {
-						maxBytes = est.ResumeNewBytes
-					}
-				}
-			} else {
-				maxBytes = len(previewDevUpd)
-				for _, p := range userParts {
-					if p.Kind == provider.PartText {
-						maxBytes += len(p.Text)
-					}
-				}
-			}
-		}
+		maxTok, maxBytes := session.EstimateAgentTurn(s.switcher, string(hdr.SessionID), target, derivedWD, sanitized, session.PromptResolution{
+			Instructions: previewInst, FreshInstructions: previewFreshInst, DeveloperUpdate: previewDevUpd,
+			UserParts: userParts, FreshUserParts: freshParts, AttachmentRefs: prepParts.attachmentRefs,
+		})
 
 		if maxTok > limitTok {
 			return oversizeCheckResult{
