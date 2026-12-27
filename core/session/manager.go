@@ -425,7 +425,7 @@ func (m *Manager) Fork(ctx context.Context, srcSID core.SessionID, uptoTurnSeq u
 
 	forkCtxWindow := srcHdr.ContextWindow
 	if forkCtxWindow <= 0 && !strings.EqualFold(strings.TrimSpace(srcHdr.ModelID), "Fusion") {
-		if eff := src.EffectiveTarget(); eff.ContextWindow > 0 && strings.EqualFold(strings.TrimSpace(eff.ModelID), strings.TrimSpace(srcHdr.ModelID)) {
+		if eff := src.EffectiveTargetRaw(); eff.ContextWindow > 0 && strings.EqualFold(strings.TrimSpace(eff.ModelID), strings.TrimSpace(srcHdr.ModelID)) {
 			forkCtxWindow = eff.ContextWindow
 		}
 	}

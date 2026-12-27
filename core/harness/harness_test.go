@@ -794,4 +794,69 @@ func TestP41SecondReviewS1S3S4S5R5(t *testing.T) {
 	}
 }
 
+// TestP41ThirdReviewBatch5_P24 encodes the baseline-failing P2-4 heading-less fenced code block trimming counterexample
+// verifying that trailing rules stay outside code blocks while kept code lines stay inside balanced fences across 32k/64k/128k.
+// TestP41ThirdReviewBatch5_P24 固化第 5 批 P2-4 无标题规则裁剪的代码围栏语义保真反例与多围栏对照测试。
+func TestP41ThirdReviewBatch5_P24(t *testing.T) {
+	global32k := strings.Repeat("global rule line 0123456789abcdef\n", 950)
+	for _, fence := range []string{"~~~", "```", "~~~~"} {
+		doc := "Examples:\n" + fence + "python\n# comment inside code\n" + strings.Repeat("print(4)\n", 3400) + fence + "\nSAFETY_RULE_OUTSIDE\n"
+		for _, tier := range []struct {
+			win int
+			cap int
+		}{
+			{32_000, 2048},
+			{64_000, 4096},
+			{128_000, 8192},
+		} {
+			out := BuildOpeningBlock(PromptInput{
+				RepoFiles:     []RepoRuleFile{{RelPath: "AGENTS.md", Content: doc}},
+				GlobalRules:   global32k,
+				ContextWindow: tier.win,
+			})
+			totalTok := capsule.EstimateTokens(out.SegmentTexts["repository_rules"]) +
+				capsule.EstimateTokens(out.SegmentTexts["project_rules"]) +
+				capsule.EstimateTokens(out.SegmentTexts["global_rules"])
+			if totalTok > tier.cap {
+				t.Fatalf("P2-4 fence=%s %dk total=%d exceeds strict cap %d", fence, tier.win/1000, totalTok, tier.cap)
+			}
+			repoSeg := out.SegmentTexts["repository_rules"]
+			if _, _, _, unclosed := scanUnclosedFence(repoSeg); unclosed {
+				t.Fatalf("P2-4 fence=%s %dk left unclosed fence", fence, tier.win/1000)
+			}
+			safetyIdx := strings.Index(repoSeg, "SAFETY_RULE_OUTSIDE")
+			if safetyIdx < 0 {
+				t.Fatalf("P2-4 fence=%s %dk lost SAFETY_RULE_OUTSIDE", fence, tier.win/1000)
+			}
+			if _, _, _, insideCode := scanUnclosedFence(repoSeg[:safetyIdx]); insideCode {
+				t.Fatalf("P2-4 fence=%s %dk wrapped SAFETY_RULE_OUTSIDE inside a code block!\n%s", fence, tier.win/1000, repoSeg[max(0, safetyIdx-200):])
+			}
+			// Every surviving `print(4)` line MUST remain inside a code fence!
+			offset := 0
+			for {
+				idx := strings.Index(repoSeg[offset:], "print(4)")
+				if idx < 0 {
+					break
+				}
+				absIdx := offset + idx
+				if _, _, _, inCode := scanUnclosedFence(repoSeg[:absIdx]); !inCode {
+					t.Fatalf("P2-4 fence=%s %dk leaked print(4) outside a code fence!\n%s", fence, tier.win/1000, repoSeg[max(0, absIdx-120):min(len(repoSeg), absIdx+120)])
+				}
+				offset = absIdx + len("print(4)")
+			}
+		}
+	}
+
+	// Control: plain heading-less prose without fences still trims cleanly within budget keeping head + tail.
+	plainDoc := "PLAIN_HEAD\n" + strings.Repeat("plain rule sentence 0123456789\n", 1500) + "PLAIN_TAIL_RULE\n"
+	outPlain := BuildOpeningBlock(PromptInput{
+		RepoFiles:     []RepoRuleFile{{RelPath: "AGENTS.md", Content: plainDoc}},
+		GlobalRules:   global32k,
+		ContextWindow: 32_000,
+	})
+	if !strings.Contains(outPlain.SegmentTexts["repository_rules"], "PLAIN_HEAD") || !strings.Contains(outPlain.SegmentTexts["repository_rules"], "PLAIN_TAIL_RULE") {
+		t.Fatalf("P2-4 plain prose control lost head/tail")
+	}
+}
+
 //endregion -----------------------------------------------------------------

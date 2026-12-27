@@ -525,8 +525,24 @@ async function extractXlsxText(bytes: Uint8Array): Promise<string> {
 
 const MAX_INFLATE_OUTPUT_BYTES = 16 * 1024 * 1024;
 
-async function inflateBytes(data: Uint8Array): Promise<Uint8Array | null> {
-  if (typeof DecompressionStream === "undefined") return null;
+type InflateResult =
+  | { status: "ok"; data: Uint8Array }
+  | { status: "exceeded" }
+  | { status: "failed" };
+
+// True 1:1 ISO-8859-1 raw byte-to-codepoint conversion (0x00..0xFF), never using WHATWG TextDecoder("latin1") which maps to Windows-1252 and corrupts 0x80..0x9F bytes like zlib 0x9C (P1-6).
+function bytesToRawISO88591(data: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let out = "";
+  for (let i = 0; i < data.length; i += chunkSize) {
+    out += String.fromCharCode(...data.subarray(i, i + chunkSize));
+  }
+  return out;
+}
+
+async function inflateBytesDetailed(data: Uint8Array): Promise<InflateResult> {
+  if (typeof DecompressionStream === "undefined") return { status: "failed" };
+  let sawExceeded = false;
   for (const fmt of ["deflate", "deflate-raw"] as const) {
     try {
       const ds = new DecompressionStream(fmt);
@@ -551,7 +567,10 @@ async function inflateBytes(data: Uint8Array): Promise<Uint8Array | null> {
       } finally {
         reader.releaseLock();
       }
-      if (exceeded) return null;
+      if (exceeded) {
+        sawExceeded = true;
+        continue;
+      }
       if (total > 0) {
         const merged = new Uint8Array(total);
         let offset = 0;
@@ -559,13 +578,13 @@ async function inflateBytes(data: Uint8Array): Promise<Uint8Array | null> {
           merged.set(c, offset);
           offset += c.byteLength;
         }
-        return merged;
+        return { status: "ok", data: merged };
       }
     } catch {
       // Try next format.
     }
   }
-  return null;
+  return sawExceeded ? { status: "exceeded" } : { status: "failed" };
 }
 
 function decodePdfLiteralStrings(content: string): string[] {
@@ -597,48 +616,193 @@ function decodePdfLiteralStrings(content: string): string[] {
 }
 
 const MAX_PDF_STREAMS = 160;
+const PDF_KW_STREAM = new Uint8Array([0x73, 0x74, 0x72, 0x65, 0x61, 0x6d]); // "stream"
+const PDF_KW_ENDSTREAM = new Uint8Array([0x65, 0x6e, 0x64, 0x73, 0x74, 0x72, 0x65, 0x61, 0x6d]); // "endstream"
 
-// Extract all PDF text streams up to the resource stream ceiling (never stopping at the 120k model-slice cap so trailing pages participate in full SHA-256 identity and tail slices — R5).
+function findAsciiBytes(haystack: Uint8Array, needle: Uint8Array, from: number): number {
+  const limit = haystack.length - needle.length;
+  outer: for (let i = Math.max(0, from); i <= limit; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return i;
+  }
+  return -1;
+}
+
+function isPdfDelimiterOrWS(b: number): boolean {
+  return b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d || b === 0x0c || b === 0x3e || b === 0x5d;
+}
+
+function parsePdfStreamDict(dictText: string): {
+  length: number | null;
+  filters: string[];
+  isImage: boolean;
+} {
+  let length: number | null = null;
+  const lenMatch = /\/Length\s+(\d+)(?!\s+\d+\s+R\b)/.exec(dictText);
+  if (lenMatch?.[1]) {
+    const n = Number(lenMatch[1]);
+    if (Number.isSafeInteger(n) && n >= 0) length = n;
+  }
+  const filters: string[] = [];
+  const arrMatch = /\/Filter\s*\[([^\]]*)\]/.exec(dictText);
+  if (arrMatch?.[1]) {
+    const nameRe = /\/([A-Za-z0-9]+)/g;
+    let nm: RegExpExecArray | null;
+    while ((nm = nameRe.exec(arrMatch[1])) !== null) {
+      filters.push(nm[1]);
+    }
+  } else {
+    const singleMatch = /\/Filter\s*\/([A-Za-z0-9]+)/.exec(dictText);
+    if (singleMatch?.[1]) {
+      filters.push(singleMatch[1]);
+    }
+  }
+  const isImage = /\/Subtype\s*\/Image\b/.test(dictText);
+  return { length, filters, isImage };
+}
+
+function looksLikeZlibHeader(b: Uint8Array): boolean {
+  if (b.length < 2 || b[0] !== 0x78) return false;
+  return b[1] === 0x01 || b[1] === 0x5e || b[1] === 0x9c || b[1] === 0xda;
+}
+
+// Extract PDF text directly from raw Uint8Array byte ranges honoring /Length and /Filter (P1-6/R5).
+// Never passes raw compressed binary through Windows-1252/latin1 decoding, never treats failed compressed streams as plaintext,
+// and explicitly marks partial=true whenever streams exceed limits, fail decompression, or use unsupported filters.
 async function extractPdfText(bytes: Uint8Array): Promise<ExtractedDocResult> {
-  const latin = new TextDecoder("latin1").decode(bytes);
   const extracted: string[] = [];
-  const streamRe = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
-  let match: RegExpExecArray | null;
+  let cursor = 0;
   let totalStreams = 0;
-  let processedStreams = 0;
+  let processedOK = 0;
   let skippedOversize = 0;
-  while ((match = streamRe.exec(latin)) !== null) {
-    totalStreams++;
-    if (processedStreams >= MAX_PDF_STREAMS) {
+  let failedStreams = 0;
+  let unsupportedStreams = 0;
+
+  while (cursor < bytes.length) {
+    const kwIdx = findAsciiBytes(bytes, PDF_KW_STREAM, cursor);
+    if (kwIdx < 0) break;
+    // Reject substrings like "endstream" or identifiers ending in "stream".
+    if (kwIdx > 0 && !isPdfDelimiterOrWS(bytes[kwIdx - 1])) {
+      cursor = kwIdx + 1;
       continue;
     }
-    const rawSlice = match[1];
-    if (!rawSlice) continue;
-    if (rawSlice.length > 2 * 1024 * 1024) {
+    const afterKw = kwIdx + PDF_KW_STREAM.length;
+    if (afterKw >= bytes.length) break;
+    let dataStart = -1;
+    if (bytes[afterKw] === 0x0d && afterKw + 1 < bytes.length && bytes[afterKw + 1] === 0x0a) {
+      dataStart = afterKw + 2;
+    } else if (bytes[afterKw] === 0x0a) {
+      dataStart = afterKw + 1;
+    } else if (bytes[afterKw] === 0x0d) {
+      dataStart = afterKw + 1;
+    } else {
+      cursor = afterKw;
+      continue;
+    }
+
+    // Parse enclosing << ... >> stream dictionary immediately preceding "stream".
+    const dictWindowStart = Math.max(0, kwIdx - 1024);
+    const dictWindow = bytesToRawISO88591(bytes.subarray(dictWindowStart, kwIdx));
+    const dictOpen = dictWindow.lastIndexOf("<<");
+    const dictText = dictOpen >= 0 ? dictWindow.slice(dictOpen) : "";
+    const meta = parsePdfStreamDict(dictText);
+
+    // Resolve exact raw byte range [dataStart, dataEnd) directly inside Uint8Array.
+    let dataEnd = -1;
+    let nextCursor = dataStart;
+    if (meta.length !== null && dataStart + meta.length <= bytes.length) {
+      let checkPos = dataStart + meta.length;
+      while (checkPos < bytes.length && (bytes[checkPos] === 0x0d || bytes[checkPos] === 0x0a || bytes[checkPos] === 0x20)) {
+        checkPos++;
+      }
+      const endCheck = findAsciiBytes(bytes, PDF_KW_ENDSTREAM, checkPos);
+      if (endCheck === checkPos) {
+        dataEnd = dataStart + meta.length;
+        nextCursor = endCheck + PDF_KW_ENDSTREAM.length;
+      }
+    }
+    if (dataEnd < 0) {
+      const endIdx = findAsciiBytes(bytes, PDF_KW_ENDSTREAM, dataStart);
+      if (endIdx < 0) break;
+      dataEnd = endIdx;
+      if (dataEnd >= dataStart + 2 && bytes[dataEnd - 2] === 0x0d && bytes[dataEnd - 1] === 0x0a) {
+        dataEnd -= 2;
+      } else if (dataEnd >= dataStart + 1 && (bytes[dataEnd - 1] === 0x0a || bytes[dataEnd - 1] === 0x0d)) {
+        dataEnd -= 1;
+      }
+      nextCursor = endIdx + PDF_KW_ENDSTREAM.length;
+    }
+    cursor = nextCursor;
+
+    // Ignore embedded raster image XObjects so images in text PDFs do not falsely flag text extraction as partial.
+    if (
+      meta.isImage &&
+      meta.filters.some((f) => /^(DCTDecode|JPXDecode|JBIG2Decode|CCITTFaxDecode)$/i.test(f))
+    ) {
+      continue;
+    }
+
+    totalStreams++;
+    if (totalStreams > MAX_PDF_STREAMS) {
+      continue;
+    }
+
+    const rawSlice = bytes.subarray(dataStart, dataEnd);
+    if (rawSlice.byteLength === 0) {
+      processedOK++;
+      continue;
+    }
+    if (rawSlice.byteLength > 2 * 1024 * 1024) {
       skippedOversize++;
       continue;
     }
-    processedStreams++;
-    const rawBytes = new Uint8Array(rawSlice.length);
-    for (let i = 0; i < rawSlice.length; i++) rawBytes[i] = rawSlice.charCodeAt(i) & 0xff;
+
     let textChunk = "";
-    const inflated = await inflateBytes(rawBytes);
-    if (inflated) {
-      textChunk = new TextDecoder("latin1").decode(inflated);
+    if (meta.filters.length > 0) {
+      const isSingleFlate = meta.filters.length === 1 && /^FlateDecode$/i.test(meta.filters[0]);
+      if (!isSingleFlate) {
+        unsupportedStreams++;
+        continue;
+      }
+      const inf = await inflateBytesDetailed(rawSlice);
+      if (inf.status !== "ok") {
+        failedStreams++;
+        continue;
+      }
+      processedOK++;
+      textChunk = bytesToRawISO88591(inf.data);
+    } else if (looksLikeZlibHeader(rawSlice)) {
+      const inf = await inflateBytesDetailed(rawSlice);
+      if (inf.status === "ok") {
+        processedOK++;
+        textChunk = bytesToRawISO88591(inf.data);
+      } else if (inf.status === "exceeded") {
+        failedStreams++;
+        continue;
+      } else {
+        processedOK++;
+        textChunk = bytesToRawISO88591(rawSlice);
+      }
     } else {
-      textChunk = rawSlice;
+      processedOK++;
+      textChunk = bytesToRawISO88591(rawSlice);
     }
+
     if (textChunk.includes("Tj") || textChunk.includes("TJ")) {
       const lines = decodePdfLiteralStrings(textChunk);
       if (lines.length > 0) extracted.push(lines.join(" "));
     }
   }
-  const partial = totalStreams > MAX_PDF_STREAMS || skippedOversize > 0;
+
+  const partial =
+    totalStreams > MAX_PDF_STREAMS || skippedOversize > 0 || failedStreams > 0 || unsupportedStreams > 0;
   return {
     text: extracted.join("\n").trim(),
     partial,
     partialKind: partial ? "pdf" : undefined,
-    processed: processedStreams,
+    processed: processedOK,
     total: totalStreams,
   };
 }

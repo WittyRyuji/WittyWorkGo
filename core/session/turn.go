@@ -152,12 +152,16 @@ func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.Dat
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(opts.ModelID) != "" {
-		s.SelectModel(SwitchTarget{
+	var retryTarget *SwitchTarget
+	if opts.Target != nil && strings.TrimSpace(opts.Target.ModelID) != "" {
+		cp := *opts.Target
+		retryTarget = &cp
+	} else if strings.TrimSpace(opts.ModelID) != "" {
+		retryTarget = &SwitchTarget{
 			ModelID:        strings.TrimSpace(opts.ModelID),
 			SessionModelID: strings.TrimSpace(opts.SessionModelID),
 			Effort:         opts.Effort,
-		})
+		}
 	} else if hot.ModelID != "" {
 		s.mu.Lock()
 		hasPending := s.pendingModel != nil
@@ -170,12 +174,12 @@ func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.Dat
 			if isFusionHeader {
 				sessionMode = "Fusion"
 			}
-			s.SelectModel(SwitchTarget{
+			retryTarget = &SwitchTarget{
 				ModelID:        hot.ModelID,
 				SessionModelID: sessionMode,
 				Origin:         hot.Origin,
 				Effort:         hot.Effort,
-			})
+			}
 		}
 	}
 
@@ -217,6 +221,8 @@ func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.Dat
 		Text:                hot.Text,
 		Parts:               cloneParts(hot.UserParts),
 		HasAttachments:      hot.HasAttachments,
+		Target:              retryTarget,
+		LookupModelCaps:     opts.LookupModelCaps,
 		Instructions:        instructions,
 		DeveloperUpdate:     devUpdate,
 		NextPromptState:     nextPromptState,
@@ -751,6 +757,8 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		turnCtx,
 		req.Summarizer,
 		bridge,
+		req.Target,
+		req.LookupModelCaps,
 		req.Instructions,
 		req.DeveloperUpdate,
 		req.Tools,
@@ -764,6 +772,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		req.RejectOversizeUnconfirmed,
 		req.AutoCompactPercent,
 		isRetry,
+		req.HasAttachments,
 		stripAttachments,
 		req.AddedAttachments,
 		req.AttachmentRefs,
@@ -892,26 +901,44 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 	}
 	outboundMsgs = append(outboundMsgs, userMsg)
 
-	var freshFallback *provider.FreshSessionFallback
-	if isAgentTarget && req.ResolvePrompt != nil {
-		freshFallback = &provider.FreshSessionFallback{
-			Instructions:         swOutcome.ResolvedFreshInstructions,
-			UserParts:            cloneParts(swOutcome.ResolvedFreshUserParts),
-			AbsorbedHistoryCount: len(outboundHistory),
-		}
+	provReq := provider.Request{
+		ModelID:      swOutcome.Target.ModelID,
+		Instructions: effectiveInstructions,
+		Messages:     outboundMsgs,
+		Tools:        req.Tools,
+		Effort:       swOutcome.Target.Effort,
+		SessionID:    string(s.sid),
+		ServiceTier:  req.ServiceTier,
+		WorkingDir:   req.WorkingDir,
+		Shape:        req.Shape,
 	}
 
-	provReq := provider.Request{
-		ModelID:       swOutcome.Target.ModelID,
-		Instructions:  effectiveInstructions,
-		Messages:      outboundMsgs,
-		Tools:         req.Tools,
-		Effort:        swOutcome.Target.Effort,
-		SessionID:     string(s.sid),
-		ServiceTier:   req.ServiceTier,
-		WorkingDir:    req.WorkingDir,
-		Shape:         req.Shape,
-		FreshFallback: freshFallback,
+	var agentOpts *provider.AgentTurnOptions
+	if isAgentTarget && req.ResolvePrompt != nil {
+		pct := usableWindowNumerator
+		if req.AutoCompactPercent >= 50 && req.AutoCompactPercent <= 95 {
+			pct = req.AutoCompactPercent
+		}
+		maxTok := (swOutcome.Target.ContextWindow * pct) / usableWindowDenominator
+		attRefs := make([]provider.AgentAttachmentPartRef, 0, len(effectiveAttRefs))
+		for _, ar := range effectiveAttRefs {
+			attRefs = append(attRefs, provider.AgentAttachmentPartRef{
+				PartIndex: ar.PartIndex,
+				ID:        ar.ID,
+				Name:      ar.Name,
+				SHA256:    ar.SHA256,
+				Partial:   ar.Partial,
+			})
+		}
+		agentOpts = &provider.AgentTurnOptions{
+			FreshInstructions:    swOutcome.ResolvedFreshInstructions,
+			FreshUserParts:       cloneParts(swOutcome.ResolvedFreshUserParts),
+			AbsorbedHistoryCount: len(outboundHistory),
+			AttachmentRefs:       attRefs,
+			MaxTurnBytes:         160 * 1024,
+			MaxTurnTokens:        maxTok,
+			EnforceBudget:        req.RejectOversizeUnconfirmed && !req.SkipCompaction,
+		}
 	}
 
 	// 3. Stream from Switcher with strict JSON-encoded byte budget to prevent OOM and ErrRecordTooLarge deadlocks.
@@ -1175,7 +1202,18 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 	_, isAgent := s.mgr.cfg.Switcher.AgentBackend(prefix)
 	var streamErr error
 	if isAgent {
-		streamErr = s.mgr.cfg.Switcher.RunAgent(turnCtx, provReq, emitCB, req.OnInteract)
+		if agentOpts != nil {
+			streamErr = s.mgr.cfg.Switcher.RunAgentWithOptions(turnCtx, provReq, *agentOpts, emitCB, req.OnInteract)
+		} else {
+			streamErr = s.mgr.cfg.Switcher.RunAgent(turnCtx, provReq, emitCB, req.OnInteract)
+		}
+		if errors.Is(streamErr, provider.ErrAgentTurnOversize) {
+			s.mu.Lock()
+			s.hotCache = nil
+			s.hotCachePersisted = false
+			s.mu.Unlock()
+			return fmt.Errorf("%w: %v", ErrTurnOversize, streamErr)
+		}
 	} else {
 		streamErr = s.mgr.cfg.Switcher.Stream(turnCtx, provReq, emitCB)
 	}

@@ -181,6 +181,53 @@ type AgentBackend interface {
 	RunAgent(ctx context.Context, req Request, emit EmitFunc, onInteract InteractFunc) error
 }
 
+// ErrAgentTurnOversize indicates an unconfirmed stateful agent turn exceeded its safe byte or token ceiling
+// once the actual remote branch (session/resume vs session/new) was resolved.
+// ErrAgentTurnOversize 表示未确认的有状态代理回合在确定真实远端分支后超出安全字节或 Token 上限。
+var ErrAgentTurnOversize = errors.New("agent turn exceeds safe prompt budget")
+
+// AgentAttachmentPartRef identifies one trusted attachment slot inside the latest user message's Parts
+// so stateful agent backends can match exact filename, ID, and full SHA-256 without parsing user prose.
+// AgentAttachmentPartRef 标识本轮用户消息中可信附件块的下标、编号、文件名与完整摘要，供有状态代理精确去重补发。
+type AgentAttachmentPartRef struct {
+	PartIndex int
+	ID        int
+	Name      string
+	SHA256    string
+	Partial   bool
+}
+
+// AgentTurnOptions supplies optional fresh-session fallback materials and execution-time budget guards
+// to StatefulAgentBackend implementations without extending the frozen 9-field Request struct.
+// AgentTurnOptions 向可选的 StatefulAgentBackend 传递新建回退材料与执行期预算护栏，保持 9 字段 Request 绝对中立。
+type AgentTurnOptions struct {
+	FreshInstructions    string
+	FreshUserParts       []Part
+	AbsorbedHistoryCount int
+	AttachmentRefs       []AgentAttachmentPartRef
+	MaxTurnBytes         int
+	MaxTurnTokens        int
+	EnforceBudget        bool
+}
+
+// AgentPayloadEstimate reports side-effect-free new-turn payload sizes across reachable remote session branches.
+// AgentPayloadEstimate 返回无副作用的可达远端分支（恢复/新建）本轮新增字节与内容块，供预检与执行共用同一组装逻辑。
+type AgentPayloadEstimate struct {
+	CanResume       bool
+	ResumeNewBytes  int
+	FreshNewBytes   int
+	ResumeTurnParts []Part
+	FreshTurnParts  []Part
+}
+
+// StatefulAgentBackend is optionally implemented by stateful AgentBackends (such as ACP) that support
+// fresh-session fallback assembly and side-effect-free payload estimation without changing AgentBackend.RunAgent.
+// StatefulAgentBackend 由有状态代理后端可选实现，提供新建回退参数执行与无副作用载荷估算，不改动公开 RunAgent 签名。
+type StatefulAgentBackend interface {
+	RunAgentWithOptions(ctx context.Context, req Request, opts AgentTurnOptions, emit EmitFunc, onInteract InteractFunc) error
+	EstimateAgentPayload(req Request, opts AgentTurnOptions) AgentPayloadEstimate
+}
+
 // RemoteSessionResumer is optionally implemented by stateful AgentBackends that retain live server-side sessions.
 // RemoteSessionResumer 由维护远端会话状态的 AgentBackend（如 ACP）可选实现，用于告知上层可直接远端续聊或在手动压缩后清理远端绑定。
 type RemoteSessionResumer interface {
@@ -213,28 +260,18 @@ type ModelData struct {
 	Finish       *FinishInfo
 }
 
-// FreshSessionFallback supplies up-to-date full instructions, absorbed history boundary, and expanded user parts
-// for stateful agent backends when a remote session cannot be resumed and must start fresh (session/new).
-// FreshSessionFallback 为有状态代理后端在远端恢复失败退回新建会话时提供最新完整开场指令、已吸收历史边界与可补发的附件正文。
-type FreshSessionFallback struct {
-	Instructions         string
-	UserParts            []Part
-	AbsorbedHistoryCount int
-}
-
 // Request is the strongly-typed vendor-neutral inference or agent turn envelope.
 // Request 是强类型、厂商中立的单次模型推理或代理回合请求信封。
 type Request struct {
-	ModelID       string
-	Instructions  string
-	Messages      []Message
-	Tools         []ToolDecl
-	Effort        Effort
-	SessionID     string
-	ServiceTier   string
-	WorkingDir    string
-	Shape         Shape
-	FreshFallback *FreshSessionFallback
+	ModelID      string
+	Instructions string
+	Messages     []Message
+	Tools        []ToolDecl
+	Effort       Effort
+	SessionID    string
+	ServiceTier  string
+	WorkingDir   string
+	Shape        Shape
 }
 
 // Shape captures optional wire-level request shaping knobs.
@@ -699,6 +736,46 @@ func (s *Switcher) RunAgent(ctx context.Context, req Request, emit EmitFunc, onI
 		}
 	}
 	return backend.RunAgent(ctx, req, emit, onInteract)
+}
+
+// RunAgentWithOptions routes one external agent turn with optional stateful fallback options,
+// falling back transparently to AgentBackend.RunAgent when the backend does not implement StatefulAgentBackend.
+// RunAgentWithOptions 携带可选有状态回退参数路由代理回合；后端未实现扩展接口时自动退回标准 RunAgent。
+func (s *Switcher) RunAgentWithOptions(ctx context.Context, req Request, opts AgentTurnOptions, emit EmitFunc, onInteract InteractFunc) error {
+	if emit == nil {
+		return &Error{Kind: ErrInvalidRequest, Message: "emit callback is required"}
+	}
+
+	prefix, _ := s.BackendOf(req.ModelID)
+	backend, ok := s.AgentBackend(prefix)
+	if !ok {
+		return &Error{
+			Kind:    ErrNotFound,
+			Message: fmt.Sprintf("no agent backend registered for prefix %q", prefix),
+		}
+	}
+	if sb, ok := backend.(StatefulAgentBackend); ok {
+		return sb.RunAgentWithOptions(ctx, req, opts, emit, onInteract)
+	}
+	return backend.RunAgent(ctx, req, emit, onInteract)
+}
+
+// EstimateAgentPayload performs a side-effect-free outbound payload estimate on the registered StatefulAgentBackend for req.ModelID.
+// EstimateAgentPayload 在目标 StatefulAgentBackend 上执行无副作用的本轮出站载荷估算（不拉起子进程、不改远端绑定）。
+func (s *Switcher) EstimateAgentPayload(req Request, opts AgentTurnOptions) (AgentPayloadEstimate, bool) {
+	if strings.TrimSpace(req.ModelID) == "" {
+		return AgentPayloadEstimate{}, false
+	}
+	prefix, _ := s.BackendOf(req.ModelID)
+	backend, ok := s.AgentBackend(prefix)
+	if !ok {
+		return AgentPayloadEstimate{}, false
+	}
+	sb, ok := backend.(StatefulAgentBackend)
+	if !ok {
+		return AgentPayloadEstimate{}, false
+	}
+	return sb.EstimateAgentPayload(req, opts), true
 }
 
 // HasRemoteSession reports whether the registered AgentBackend for modelID holds a valid remote session matching sessionID, workingDir, and priorMsgCount.

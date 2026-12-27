@@ -3035,5 +3035,66 @@ describe("bridge/activitySteps (grouped collapsible Steps UI)", () => {
     assert.equal(r3After.messages.some((m) => m.id === "u-steer-big"), false, "rejected queued steer bubble must be removed");
     const r3ErrCard = r3After.messages.find((m) => m.specialCard?.kind === "error");
     assert.equal(r3ErrCard?.specialCard?.pendingTurn, false);
+
+    // P1-6: Compressed /FlateDecode (zlib level 6 with 0x78 0x9C header) 2-page PDFs differing only on page 2 must preserve trailing page & distinct SHA-256;
+    // corrupt or unsupported compressed streams must report partial=true (never falsely complete).
+    const { deflateSync } = await import("node:zlib");
+    const buildCompressedTwoPagePdf = (page2PayloadBytes, filterDecl = "/Filter /FlateDecode ") => {
+      const enc = new TextEncoder();
+      const p1 = enc.encode(
+        "%PDF-1.4\n1 0 obj\n<< /Length 16 >>\nstream\n(first page) Tj\nendstream\nendobj\n" +
+          `2 0 obj\n<< ${filterDecl}/Length ${page2PayloadBytes.length} >>\nstream\n`,
+      );
+      const p3 = enc.encode("\nendstream\nendobj\n%%EOF\n");
+      const merged = new Uint8Array(p1.length + page2PayloadBytes.length + p3.length);
+      merged.set(p1, 0);
+      merged.set(page2PayloadBytes, p1.length);
+      merged.set(p3, p1.length + page2PayloadBytes.length);
+      return merged;
+    };
+    const flateA = new Uint8Array(deflateSync(Buffer.from("(LAST_PAGE_A) Tj"), { level: 6 }));
+    const flateB = new Uint8Array(deflateSync(Buffer.from("(LAST_PAGE_B) Tj"), { level: 6 }));
+    assert.equal(flateA[0], 0x78);
+    assert.equal(flateA[1], 0x9c, "zlib level-6 header must contain 0x9C byte");
+    const compRes = await prepareComposerAttachments(
+      [
+        new File([buildCompressedTwoPagePdf(flateA)], "comp_a.pdf", { type: "application/pdf" }),
+        new File([buildCompressedTwoPagePdf(flateB)], "comp_b.pdf", { type: "application/pdf" }),
+      ],
+      "en-US",
+      0,
+      2048,
+      20,
+    );
+    assert.equal(compRes.accepted.length, 2);
+    assert.equal(compRes.accepted[0].partial, undefined);
+    assert.equal(compRes.accepted[1].partial, undefined);
+    assert.equal(compRes.accepted[0].textContent?.includes("first page"), true);
+    assert.equal(compRes.accepted[0].textContent?.includes("LAST_PAGE_A"), true, "P1-6 compressed PDF A lost page 2 LAST_PAGE_A");
+    assert.equal(compRes.accepted[1].textContent?.includes("LAST_PAGE_B"), true, "P1-6 compressed PDF B lost page 2 LAST_PAGE_B");
+    assert.notEqual(compRes.accepted[0].sha256, compRes.accepted[1].sha256, "P1-6 compressed PDFs differing on page 2 must have distinct SHA-256");
+
+    // Corrupt /FlateDecode stream on page 2 (while page 1 is plaintext) must report partial=true.
+    const corruptFlate = new Uint8Array([0x78, 0x9c, 0xff, 0xff, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+    const corruptRes = await prepareComposerAttachments(
+      [new File([buildCompressedTwoPagePdf(corruptFlate)], "corrupt.pdf", { type: "application/pdf" })],
+      "en-US",
+      0,
+      2048,
+      20,
+    );
+    assert.equal(corruptRes.accepted.length, 1);
+    assert.equal(corruptRes.accepted[0].partial, true, "P1-6 corrupt compressed stream must be marked partial");
+
+    // Unsupported /LZWDecode filter on page 2 must report partial=true.
+    const lzwRes = await prepareComposerAttachments(
+      [new File([buildCompressedTwoPagePdf(new Uint8Array([0x80, 0x01, 0x02]), "/Filter /LZWDecode ")], "lzw.pdf", { type: "application/pdf" })],
+      "en-US",
+      0,
+      2048,
+      20,
+    );
+    assert.equal(lzwRes.accepted.length, 1);
+    assert.equal(lzwRes.accepted[0].partial, true, "P1-6 unsupported /LZWDecode stream must be marked partial");
   });
 });

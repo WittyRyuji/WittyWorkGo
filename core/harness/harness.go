@@ -223,15 +223,16 @@ type AttachmentInput struct {
 // visibility against current history and re-inline verified content from disk when compaction evicted it.
 // RetryAttachmentInput 保存待重试回合的轻量附件元数据，供 Retry 按最新可见历史重新判断复用或从已校验缓存补发正文。
 type RetryAttachmentInput struct {
-	ID         int
-	Name       string
-	SHA256     string
-	SourcePath string
-	CachePath  string
-	IsCached   bool
-	OrigBytes  int
-	Lines      int
-	Brief      string
+	ID          int
+	Name        string
+	SHA256      string
+	CacheSHA256 string
+	SourcePath  string
+	CachePath   string
+	IsCached    bool
+	OrigBytes   int
+	Lines       int
+	Brief       string
 }
 
 // PreparedAttachment holds the formatted <file> payload, local readable path, ultra-short brief, truncation stats, and reuse flag.
@@ -241,6 +242,7 @@ type PreparedAttachment struct {
 	Name        string
 	LocalPath   string
 	SHA256      string
+	CacheSHA256 string
 	OrigBytes   int
 	Lines       int
 	SentRunes   int

@@ -286,33 +286,39 @@ func buildSendTurnPartsForHarness(
 				Kind: provider.PartText,
 				Text: prep.WireText,
 			})
-			if !att.Partial && prep.FileID > 0 {
+			if prep.FileID > 0 {
 				isCached := false
-				if prep.AddedEntry != nil {
-					isCached = prep.AddedEntry.IsCached
-				} else if res.attachmentState != nil && prep.SHA256 != "" {
-					if seen, ok := res.attachmentState.SeenAttachments[prep.SHA256]; ok {
-						isCached = seen.IsCached
+				if !att.Partial {
+					if prep.AddedEntry != nil {
+						isCached = prep.AddedEntry.IsCached
+					} else if res.attachmentState != nil && prep.SHA256 != "" {
+						if seen, ok := res.attachmentState.SeenAttachments[prep.SHA256]; ok {
+							isCached = seen.IsCached
+						}
 					}
 				}
 				cachePath := ""
 				srcPath := strings.TrimSpace(att.SourcePath)
-				if isCached {
-					cachePath = prep.LocalPath
-				} else if srcPath == "" {
-					srcPath = prep.LocalPath
+				if !att.Partial {
+					if isCached {
+						cachePath = prep.LocalPath
+					} else if srcPath == "" {
+						srcPath = prep.LocalPath
+					}
 				}
 				res.attachmentRefs = append(res.attachmentRefs, session.PendingAttachmentRef{
-					PartIndex:  partIdx,
-					ID:         prep.FileID,
-					Name:       cleanName,
-					SHA256:     prep.SHA256,
-					SourcePath: srcPath,
-					CachePath:  cachePath,
-					IsCached:   isCached,
-					OrigBytes:  prep.OrigBytes,
-					Lines:      prep.Lines,
-					Brief:      prep.Brief,
+					PartIndex:   partIdx,
+					ID:          prep.FileID,
+					Name:        cleanName,
+					SHA256:      prep.SHA256,
+					CacheSHA256: prep.CacheSHA256,
+					SourcePath:  srcPath,
+					CachePath:   cachePath,
+					IsCached:    isCached,
+					Partial:     att.Partial,
+					OrigBytes:   prep.OrigBytes,
+					Lines:       prep.Lines,
+					Brief:       prep.Brief,
 				})
 			}
 			recordAttachment(cleanName, capsule.EstimateTokens(prep.WireText))

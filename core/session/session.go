@@ -177,6 +177,7 @@ type PromptResolveContext struct {
 	ActiveMessages        []provider.Message
 	HasTools              bool
 	IsRetry               bool
+	HasAttachments        bool
 	StripAttachments      bool
 	PendingUserParts      []provider.Part
 	PendingAttachments    map[string]capsule.SeenAttachment
@@ -211,6 +212,8 @@ type SendRequest struct {
 	Parts                     []provider.Part
 	HasAttachments            bool
 	ClientMessageID           string
+	Target                    *SwitchTarget
+	LookupModelCaps           func(modelID string) (provider.Capabilities, bool)
 	Instructions              string
 	DeveloperUpdate           string
 	NextPromptState           *capsule.PromptState
@@ -281,6 +284,7 @@ type Session struct {
 	state               State
 	activeModel         SwitchTarget
 	pendingModel        *SwitchTarget
+	pendingModelSeq     uint64
 	ledger              TokenLedger
 	cancelTurn          context.CancelFunc
 	turnDone            chan struct{}

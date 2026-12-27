@@ -31,6 +31,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -146,6 +147,13 @@ func TestP41ACPHelperProcess(t *testing.T) {
 				"jsonrpc": "2.0",
 				"id":      req.ID,
 				"result":  map[string]any{"sessionId": activeSessID},
+			})
+		case "session/set_model", "session/set_config_option":
+			appendLog(map[string]any{"method": req.Method})
+			writeMsg(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{},
 			})
 		case "session/prompt":
 			var p struct {
@@ -2610,6 +2618,1141 @@ func TestP41SecondReviewR1ThroughS7(t *testing.T) {
 		rawLog, _ := os.ReadFile(env.acpLogPath)
 		if strings.Count(string(rawLog), `"method":"session/prompt"`) != 1 {
 			t.Fatalf("S7 precheck must not invoke ACP Turn 2 before confirmation:\n%s", string(rawLog))
+		}
+	})
+}
+
+// TestP41ThirdReviewBatch1_P23_P15 encodes baseline-failing tests for P2-3 (legacy zero ContextWindow parity)
+// and P1-5 (rejected/cancelled Steer must never pollute subsequent model selection or pendingModel).
+// TestP41ThirdReviewBatch1_P23_P15 固化第 1 批 P2-3（旧会话零窗口显隐一致）与 P1-5（被拒引导不污染后续模型选型）反例及对照测试。
+func TestP41ThirdReviewBatch1_P23_P15(t *testing.T) {
+	t.Setenv("WITTYCODE_OFFLINE", "1")
+	ctx := context.Background()
+
+	type b1Env struct {
+		dl          *core.DataLocal
+		mgr         *session.Manager
+		bundle      *service.Bundle
+		srv         *httptest.Server
+		sink        *recordingEventSink
+		mu          sync.Mutex
+		reqs        map[string][]recordedHTTPReq
+		gateMu      sync.Mutex
+		gateStarted chan struct{}
+		gateRelease chan struct{}
+	}
+	newB1Env := func(t *testing.T, existingRoot string) *b1Env {
+		t.Helper()
+		env := &b1Env{
+			reqs: make(map[string][]recordedHTTPReq),
+			sink: &recordingEventSink{},
+		}
+		env.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			route := r.URL.Path
+			env.mu.Lock()
+			env.reqs[route] = append(env.reqs[route], recordedHTTPReq{Path: route, Headers: r.Header.Clone(), Body: append([]byte(nil), body...)})
+			env.mu.Unlock()
+
+			env.gateMu.Lock()
+			started := env.gateStarted
+			release := env.gateRelease
+			env.gateStarted = nil
+			env.gateRelease = nil
+			env.gateMu.Unlock()
+			if started != nil {
+				close(started)
+			}
+			if release != nil {
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"delta\":\"ok\"}\n\n")
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}\n\n")
+		}))
+		t.Cleanup(env.srv.Close)
+
+		root := existingRoot
+		if root == "" {
+			root = t.TempDir()
+		}
+		dl, err := core.NewDataLocal(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dl.EnsureBaseDirs(); err != nil {
+			t.Fatal(err)
+		}
+		box, err := provider.NewSecretBox(dl.AuthDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { box.Close() })
+
+		httpCli := provider.NewHTTPClient(provider.HTTPConfig{IdleTimeout: 10 * time.Second})
+		apiCli := api.New(api.Config{
+			ModelsFile:  dl.AuthModelsFile(),
+			SidecarFile: dl.AuthProvidersFile(),
+			HTTP:        httpCli,
+			SecretBox:   box,
+		})
+		if err := apiCli.SaveModels(api.ModelsDocument{
+			CustomModels: []api.RawModelRecord{
+				{ID: "p41-32k", Model: "custom-32k", Provider: "openai", BaseURL: env.srv.URL + "/m32k/v1", APIKey: "sk-32", MaxContextLimit: 32_000},
+				{ID: "t3-m1", Model: "custom-m1", Provider: "openai", BaseURL: env.srv.URL + "/m1/v1", APIKey: "sk-1", MaxContextLimit: 128_000},
+				{ID: "t3-m2", Model: "custom-m2", Provider: "openai", BaseURL: env.srv.URL + "/m2/v1", APIKey: "sk-2", MaxContextLimit: 128_000},
+				{ID: "t3-m3", Model: "custom-m3", Provider: "openai", BaseURL: env.srv.URL + "/m3/v1", APIKey: "sk-3", MaxContextLimit: 128_000},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sw := provider.NewSwitcher()
+		sw.RegisterStream("api", apiCli)
+		mgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+		bundle, err := service.NewBundle(service.Deps{
+			Local:     dl,
+			Sessions:  mgr,
+			Switcher:  sw,
+			SecretBox: box,
+			Events:    env.sink,
+			Window:    autoConfirmWindow{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { bundle.Close() })
+		env.dl = dl
+		env.mgr = mgr
+		env.bundle = bundle
+		return env
+	}
+	getReqs := func(env *b1Env, route string) []recordedHTTPReq {
+		env.mu.Lock()
+		defer env.mu.Unlock()
+		return append([]recordedHTTPReq(nil), env.reqs[route]...)
+	}
+	waitTurn := func(t *testing.T, bundle *service.Bundle, sid string, want uint32) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			det, err := bundle.Session.Open(ctx, sid)
+			if err == nil && det.Catalog.TurnCount >= want && det.Catalog.RunState != "working" {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("session %s did not reach turn %d", sid, want)
+	}
+	setGlobal := func(t *testing.T, bundle *service.Bundle, rule string) {
+		t.Helper()
+		prefs, err := bundle.Settings.RuntimePrefs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefs.GlobalAgentsMd = rule
+		prefs.GlobalAgentsMdCleared = rule == ""
+		if _, err := bundle.Settings.UpdateRuntimePrefs(prefs); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// P2-3: Legacy session.json with ContextWindow=0 for api:p41-32k -> explicit AND omitted ModelID must both ask at 27,200 with 0 calls and without mutating legacy header.
+	t.Run("P2_3_LegacyZeroWindowExplicitAndImplicitParity", func(t *testing.T) {
+		env := newB1Env(t, "")
+		sessDTO, err := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "P23", ModelID: "api:p41-32k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid := sessDTO.Catalog.SessionID
+		root := env.dl.Root()
+		env.bundle.Close()
+		_ = env.mgr.Close()
+
+		// Rewrite session.json on disk to simulate a legacy header with contextWindow=0.
+		metaPath, err := env.dl.SessionMetaFile(core.SessionID(sid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawMeta, err := os.ReadFile(metaPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(rawMeta, &doc); err != nil {
+			t.Fatal(err)
+		}
+		delete(doc, "contextWindow")
+		patched, _ := json.MarshalIndent(doc, "", "  ")
+		if err := os.WriteFile(metaPath, patched, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reopen fresh process on the legacy DataRoot.
+		env2 := newB1Env(t, root)
+		q20k := strings.Repeat("题", 20_000)
+
+		// Implicit (omitting ModelID) MUST ask at LimitTokens=27200 with 0 calls.
+		ackImplicit, err := env2.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: q20k})
+		if err != nil {
+			t.Fatalf("P2-3 implicit send err: %v", err)
+		}
+		if ackImplicit.Accepted || !ackImplicit.NeedsOversizeConfirm || ackImplicit.LimitTokens != 27200 {
+			t.Fatalf("P2-3 implicit send on legacy zero-window header expected confirm(limit=27200), got %+v", ackImplicit)
+		}
+		// Explicit ModelID MUST match identically.
+		ackExplicit, err := env2.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, ModelID: "api:p41-32k", Text: q20k})
+		if err != nil || ackExplicit.Accepted || !ackExplicit.NeedsOversizeConfirm || ackExplicit.LimitTokens != 27200 {
+			t.Fatalf("P2-3 explicit send expected confirm(limit=27200), got (%+v, %v)", ackExplicit, err)
+		}
+		if n := len(getReqs(env2, "/m32k/v1/responses")); n != 0 {
+			t.Fatalf("P2-3 precheck must make 0 upstream calls, got %d", n)
+		}
+		// Precheck must NOT silently rewrite legacy session.json header.
+		afterPrecheckRaw, _ := os.ReadFile(metaPath)
+		var afterDoc map[string]any
+		_ = json.Unmarshal(afterPrecheckRaw, &afterDoc)
+		if cw, exists := afterDoc["contextWindow"]; exists && cw != float64(0) {
+			t.Fatalf("P2-3 precheck silently mutated legacy session.json contextWindow=%v", cw)
+		}
+
+		// Controls: Fork from legacy session, effort-only change, 32k -> 128k, and 128k -> 32k.
+		forkDTO, err := env2.bundle.Session.Fork(ctx, service.ForkSessionReq{SessionID: sid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ackF, err := env2.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: forkDTO.Catalog.SessionID, Text: q20k}); err != nil || ackF.Accepted || !ackF.NeedsOversizeConfirm || ackF.LimitTokens != 27200 {
+			t.Fatalf("P2-3 forked legacy session expected confirm(limit=27200), got (%+v, %v)", ackF, err)
+		}
+		if err := env2.bundle.Session.SelectModel(ctx, service.SelectModelReq{SessionID: sid, Effort: "high"}); err != nil {
+			t.Fatal(err)
+		}
+		if ackEff, err := env2.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: q20k}); err != nil || ackEff.Accepted || !ackEff.NeedsOversizeConfirm || ackEff.LimitTokens != 27200 {
+			t.Fatalf("P2-3 effort-only change expected confirm(limit=27200), got (%+v, %v)", ackEff, err)
+		}
+		// 32k -> 128k -> 32k round-trip.
+		if err := env2.bundle.Session.SelectModel(ctx, service.SelectModelReq{SessionID: sid, ModelID: "api:t3-m1"}); err != nil {
+			t.Fatal(err)
+		}
+		if ack128, err := env2.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: q20k}); err != nil || !ack128.Accepted {
+			t.Fatalf("P2-3 32k->128k should accept 20k CJK, got (%+v, %v)", ack128, err)
+		}
+		waitTurn(t, env2.bundle, sid, 1)
+		if err := env2.bundle.Session.SelectModel(ctx, service.SelectModelReq{SessionID: sid, ModelID: "api:p41-32k"}); err != nil {
+			t.Fatal(err)
+		}
+		if ackBack, err := env2.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: q20k}); err != nil || ackBack.Accepted || !ackBack.NeedsOversizeConfirm || ackBack.LimitTokens != 27200 {
+			t.Fatalf("P2-3 128k->32k expected confirm(limit=27200), got (%+v, %v)", ackBack, err)
+		}
+	})
+
+	// P1-5: Rejected Steer targeting m2 must NEVER leave pendingModel or selectedModels pointing at m2; next omitted-ModelID Send must still run on m1.
+	t.Run("P1_5_RejectedSteerNeverPollutesSubsequentModel", func(t *testing.T) {
+		env := newB1Env(t, "")
+		sessDTO, err := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "P15", ModelID: "api:t3-m1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid := sessDTO.Catalog.SessionID
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		env.gateMu.Lock()
+		env.gateStarted = started
+		env.gateRelease = release
+		env.gateMu.Unlock()
+
+		if ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "m1 running"}); err != nil || !ack.Accepted {
+			t.Fatalf("P1-5 m1 start: (%+v, %v)", ack, err)
+		}
+		<-started
+
+		// Queue Steer targeting m2 with 71,000 "测" (~106,500 tok <= 108,800 -> queued cleanly).
+		ackSteer, err := env.bundle.Session.Steer(ctx, service.SendTurnReq{
+			SessionID:       sid,
+			ClientMessageID: "p15-steer-m2",
+			ModelID:         "api:t3-m2",
+			Text:            strings.Repeat("测", 71_000),
+		})
+		if err != nil || !ackSteer.Accepted {
+			t.Fatalf("P1-5 steer enqueue: (%+v, %v)", ackSteer, err)
+		}
+
+		// While m1 is running, expand Global rule by NEW_RULE x 3600 so dequeue hits > 108,800 -> ERR_TURN_OVERSIZE!
+		setGlobal(t, env.bundle, strings.Repeat("NEW_RULE", 3600))
+		close(release)
+
+		deadline := time.Now().Add(6 * time.Second)
+		for time.Now().Before(deadline) {
+			if env.sink.hasErrorWithClientID(session.ErrCodeTurnOversize, "p15-steer-m2") {
+				det, dErr := env.bundle.Session.Open(ctx, sid)
+				if dErr == nil && det.Catalog.RunState != "working" {
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if errCount := env.sink.countErrorCode(session.ErrCodeTurnOversize); errCount != 1 {
+			t.Fatalf("P1-5 expected strictly 1 ERR_TURN_OVERSIZE event, got %d", errCount)
+		}
+		if n := len(getReqs(env, "/m2/v1/responses")); n != 0 {
+			t.Fatalf("P1-5 rejected steer must make 0 calls to m2, got %d", n)
+		}
+		sObj, _ := env.mgr.Open(ctx, core.SessionID(sid))
+		hdr, _ := sObj.Header()
+		if hdr.ModelID != "api:t3-m1" {
+			t.Fatalf("P1-5 header model polluted: got %q, want api:t3-m1", hdr.ModelID)
+		}
+		if eff := sObj.EffectiveTarget().ModelID; eff != "api:t3-m1" {
+			t.Fatalf("P1-5 EffectiveTarget polluted: got %q, want api:t3-m1", eff)
+		}
+		det, err := env.bundle.Session.Open(ctx, sid)
+		if err != nil || det.Catalog.ModelID != "api:t3-m1" {
+			t.Fatalf("P1-5 UI Catalog.ModelID polluted: got %q (err=%v), want api:t3-m1", det.Catalog.ModelID, err)
+		}
+
+		// Clear large rule, then send next message WITHOUT ModelID -> MUST route to m1, NOT m2!
+		setGlobal(t, env.bundle, "")
+		m1Before := len(getReqs(env, "/m1/v1/responses"))
+		if ackNext, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "follow up without model"}); err != nil || !ackNext.Accepted {
+			t.Fatalf("P1-5 next send: (%+v, %v)", ackNext, err)
+		}
+		waitTurn(t, env.bundle, sid, 2)
+		if len(getReqs(env, "/m2/v1/responses")) != 0 || len(getReqs(env, "/m1/v1/responses")) != m1Before+1 {
+			t.Fatalf("P1-5 next omitted-model send routed wrong: m1=%d m2=%d", len(getReqs(env, "/m1/v1/responses")), len(getReqs(env, "/m2/v1/responses")))
+		}
+
+		// Control 1: User selects m3 while a rejected m2 steer is queued -> m3 must NOT be overwritten; subsequent omitted-ModelID Send goes to m3!
+		started2 := make(chan struct{})
+		release2 := make(chan struct{})
+		env.gateMu.Lock()
+		env.gateStarted = started2
+		env.gateRelease = release2
+		env.gateMu.Unlock()
+		_, _ = env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "m1 running 2"})
+		<-started2
+		_, _ = env.bundle.Session.Steer(ctx, service.SendTurnReq{
+			SessionID:       sid,
+			ClientMessageID: "p15-steer-m2-ctrl",
+			ModelID:         "api:t3-m2",
+			Text:            strings.Repeat("测", 71_000),
+		})
+		if err := env.bundle.Session.SelectModel(ctx, service.SelectModelReq{SessionID: sid, ModelID: "api:t3-m3"}); err != nil {
+			t.Fatal(err)
+		}
+		setGlobal(t, env.bundle, strings.Repeat("NEW_RULE", 3600))
+		close(release2)
+		deadline2 := time.Now().Add(6 * time.Second)
+		for time.Now().Before(deadline2) {
+			if env.sink.hasErrorWithClientID(session.ErrCodeTurnOversize, "p15-steer-m2-ctrl") {
+				det2, dErr := env.bundle.Session.Open(ctx, sid)
+				if dErr == nil && det2.Catalog.RunState != "working" {
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		setGlobal(t, env.bundle, "")
+		if ackM3, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "should use m3"}); err != nil || !ackM3.Accepted {
+			t.Fatalf("P1-5 control m3 send: (%+v, %v)", ackM3, err)
+		}
+		waitTurn(t, env.bundle, sid, 4)
+		if len(getReqs(env, "/m3/v1/responses")) != 1 || len(getReqs(env, "/m2/v1/responses")) != 0 {
+			t.Fatalf("P1-5 control m3 selection was clobbered: m3=%d m2=%d", len(getReqs(env, "/m3/v1/responses")), len(getReqs(env, "/m2/v1/responses")))
+		}
+
+		// Control 2 & 3: Cancel queued steer targeting m2 keeps session on m3; then normal accepted steer targeting m2 switches cleanly to m2.
+		started3 := make(chan struct{})
+		release3 := make(chan struct{})
+		env.gateMu.Lock()
+		env.gateStarted = started3
+		env.gateRelease = release3
+		env.gateMu.Unlock()
+		_, _ = env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "m3 running"})
+		<-started3
+		_, _ = env.bundle.Session.Steer(ctx, service.SendTurnReq{
+			SessionID:       sid,
+			ClientMessageID: "p15-cancel-m2",
+			ModelID:         "api:t3-m2",
+			Text:            "cancelled m2 steer",
+		})
+		_, _ = env.bundle.Session.Cancel(ctx, sid, []string{"p15-cancel-m2"})
+		close(release3)
+		time.Sleep(60 * time.Millisecond)
+		if eff := sObj.EffectiveTarget().ModelID; eff != "api:t3-m3" {
+			t.Fatalf("P1-5 cancelled steer polluted EffectiveTarget: got %q, want api:t3-m3", eff)
+		}
+
+		// Normal accepted steer to m2 switches cleanly to m2!
+		started4 := make(chan struct{})
+		release4 := make(chan struct{})
+		env.gateMu.Lock()
+		env.gateStarted = started4
+		env.gateRelease = release4
+		env.gateMu.Unlock()
+		_, _ = env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "m3 before valid switch"})
+		<-started4
+		_, _ = env.bundle.Session.Steer(ctx, service.SendTurnReq{
+			SessionID:       sid,
+			ClientMessageID: "p15-ok-m2",
+			ModelID:         "api:t3-m2",
+			Text:            "valid switch to m2",
+		})
+		close(release4)
+		deadline4 := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline4) {
+			if len(getReqs(env, "/m2/v1/responses")) == 1 {
+				det4, dErr := env.bundle.Session.Open(ctx, sid)
+				if dErr == nil && det4.Catalog.RunState != "working" {
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if len(getReqs(env, "/m2/v1/responses")) != 1 {
+			t.Fatalf("P1-5 valid steer switch to m2 did not execute: m2=%d", len(getReqs(env, "/m2/v1/responses")))
+		}
+		if hdr4, _ := sObj.Header(); hdr4.ModelID != "api:t3-m2" {
+			t.Fatalf("P1-5 valid steer switch expected header=api:t3-m2, got %q", hdr4.ModelID)
+		}
+	})
+}
+
+// TestP41ThirdReviewBatch2_P11 encodes the baseline-failing P1-1 pure-text compaction-reassembly oversize counterexample
+// plus controls (exact L vs L+1, compactable short question, auto-compact disabled, and attachment straddling real RoleUser split).
+// TestP41ThirdReviewBatch2_P11 固化第 2 批 P1-1 纯文本压缩后开场重建超限反例与真实切点对照测试。
+func TestP41ThirdReviewBatch2_P11(t *testing.T) {
+	t.Setenv("WITTYCODE_OFFLINE", "1")
+	ctx := context.Background()
+
+	var mu sync.Mutex
+	var reqs []recordedHTTPReq
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		reqs = append(reqs, recordedHTTPReq{Path: r.URL.Path, Headers: r.Header.Clone(), Body: append([]byte(nil), body...)})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"delta\":\"ok summary\"}\n\n")
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}\n\n")
+	}))
+	defer srv.Close()
+
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dl.EnsureBaseDirs()
+	box, _ := provider.NewSecretBox(dl.AuthDir())
+	t.Cleanup(func() { box.Close() })
+	httpCli := provider.NewHTTPClient(provider.HTTPConfig{IdleTimeout: 10 * time.Second})
+	apiCli := api.New(api.Config{ModelsFile: dl.AuthModelsFile(), SidecarFile: dl.AuthProvidersFile(), HTTP: httpCli, SecretBox: box})
+	_ = apiCli.SaveModels(api.ModelsDocument{
+		CustomModels: []api.RawModelRecord{
+			{ID: "p11-32k", Model: "custom-32k", Provider: "openai", BaseURL: srv.URL + "/v1", APIKey: "sk-32", MaxContextLimit: 32_000},
+		},
+	})
+	sw := provider.NewSwitcher()
+	sw.RegisterStream("api", apiCli)
+	mgr, _ := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+	t.Cleanup(func() { _ = mgr.Close() })
+	bundle, _ := service.NewBundle(service.Deps{Local: dl, Sessions: mgr, Switcher: sw, SecretBox: box, Events: noopSink{}, Window: autoConfirmWindow{}})
+	t.Cleanup(func() { bundle.Close() })
+
+	reqCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(reqs)
+	}
+	waitTurn := func(sid string, want uint32) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			det, err := bundle.Session.Open(ctx, sid)
+			if err == nil && det.Catalog.TurnCount >= want && det.Catalog.RunState != "working" {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("session %s did not reach turn %d", sid, want)
+	}
+	setGlobal := func(rule string) {
+		prefs, _ := bundle.Settings.RuntimePrefs()
+		prefs.GlobalAgentsMd = rule
+		prefs.GlobalAgentsMdCleared = rule == ""
+		_, _ = bundle.Settings.UpdateRuntimePrefs(prefs)
+	}
+
+	// Exact P1-1 counterexample: 32k window, Turn 1 rule="short" + 12,000 "p", Turn 2 rule="GLOBAL_V2"+13,000 "x" + "hello",
+	// Turns 3..5 "next", Turn 6 pure text 16,900 "题" -> must ask BEFORE compacting (0 summary, 0 formal, CompactionUpTo=0).
+	t.Run("P1_1_PureTextPostCompactionOpeningOversize", func(t *testing.T) {
+		setGlobal("short")
+		sDTO, err := bundle.Session.Create(ctx, service.CreateSessionReq{Title: "P11", ModelID: "api:p11-32k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid := sDTO.Catalog.SessionID
+
+		if ack, err := bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: strings.Repeat("p", 12_000)}); err != nil || !ack.Accepted {
+			t.Fatalf("P1-1 T1: (%+v, %v)", ack, err)
+		}
+		waitTurn(sid, 1)
+
+		setGlobal("GLOBAL_V2\n" + strings.Repeat("x", 13_000))
+		if ack, err := bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "hello"}); err != nil || !ack.Accepted {
+			t.Fatalf("P1-1 T2: (%+v, %v)", ack, err)
+		}
+		waitTurn(sid, 2)
+
+		for i := 3; i <= 5; i++ {
+			if ack, err := bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "next"}); err != nil || !ack.Accepted {
+				t.Fatalf("P1-1 T%d: (%+v, %v)", i, ack, err)
+			}
+			waitTurn(sid, uint32(i))
+		}
+
+		sObj, _ := mgr.Open(ctx, core.SessionID(sid))
+		hdrBefore, _ := sObj.Header()
+		callsBefore := reqCount()
+
+		q16900 := strings.Repeat("题", 16_900)
+		ack, err := bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: q16900})
+		if err != nil {
+			t.Fatalf("P1-1 T6 precheck err: %v", err)
+		}
+		if ack.Accepted || !ack.NeedsOversizeConfirm || ack.OversizeReason != "tokens" || ack.LimitTokens != 27200 || ack.EstimatedTokens <= 27200 {
+			t.Fatalf("P1-1 T6 pure-text expected post-compaction oversize confirm (>27200), got %+v", ack)
+		}
+		if reqCount() != callsBefore {
+			t.Fatalf("P1-1 T6 precheck must make 0 summary and 0 formal calls, got +%d", reqCount()-callsBefore)
+		}
+		hdrAfterCheck, _ := sObj.Header()
+		if hdrAfterCheck.CompactionUpTo != hdrBefore.CompactionUpTo {
+			t.Fatalf("P1-1 T6 precheck mutated CompactionUpTo: %d -> %d", hdrBefore.CompactionUpTo, hdrAfterCheck.CompactionUpTo)
+		}
+
+		// Control: auto-compact disabled -> Turn 6 does NOT trigger compaction, current fixed+turn <= 27,200 -> accepted cleanly without confirm?
+		// Test on a cloned fork so we keep the main session pristine for ForceSend!
+		forkDTO, err := bundle.Session.Fork(ctx, service.ForkSessionReq{SessionID: sid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Note: Fork starts with clean PromptState, so test disabled auto-compact by sending with CompactAuto=false on main AFTER testing short compactable turn on fork.
+		compactOff := false
+		ackOff, err := bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: q16900, CompactAuto: &compactOff})
+		if err != nil || !ackOff.Accepted || ackOff.NeedsOversizeConfirm {
+			t.Fatalf("P1-1 control CompactAuto=false should accept without post-compaction confirm, got (%+v, %v)", ackOff, err)
+		}
+		waitTurn(sid, 6)
+		if reqCount() != callsBefore+1 {
+			t.Fatalf("P1-1 CompactAuto=false expected strictly 1 formal call, got +%d", reqCount()-callsBefore)
+		}
+
+		// Control: ForceSend=true on fresh P1-1 session -> strictly 1 formal call, 0 summary calls, CompactionUpTo=0.
+		setGlobal("short")
+		sForceDTO, _ := bundle.Session.Create(ctx, service.CreateSessionReq{Title: "P11Force", ModelID: "api:p11-32k"})
+		sidF := sForceDTO.Catalog.SessionID
+		_, _ = bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sidF, Text: strings.Repeat("p", 12_000)})
+		waitTurn(sidF, 1)
+		setGlobal("GLOBAL_V2\n" + strings.Repeat("x", 13_000))
+		_, _ = bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sidF, Text: "hello"})
+		waitTurn(sidF, 2)
+		for i := 3; i <= 5; i++ {
+			_, _ = bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sidF, Text: "next"})
+			waitTurn(sidF, uint32(i))
+		}
+		fCallsBefore := reqCount()
+		ackF, err := bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sidF, Text: q16900, ForceSend: true})
+		if err != nil || !ackF.Accepted {
+			t.Fatalf("P1-1 ForceSend: (%+v, %v)", ackF, err)
+		}
+		waitTurn(sidF, 6)
+		if reqCount() != fCallsBefore+1 {
+			t.Fatalf("P1-1 ForceSend expected strictly 1 formal call (0 summary), got +%d", reqCount()-fCallsBefore)
+		}
+		sFObj, _ := mgr.Open(ctx, core.SessionID(sidF))
+		if fHdr, _ := sFObj.Header(); fHdr.CompactionUpTo != 0 {
+			t.Fatalf("P1-1 ForceSend must keep CompactionUpTo=0, got %d", fHdr.CompactionUpTo)
+		}
+
+		// Control: Short question that fits after compaction still sends and compacts cleanly!
+		if ackShort, err := bundle.Session.Send(ctx, service.SendTurnReq{SessionID: forkDTO.Catalog.SessionID, Text: "short question"}); err != nil || !ackShort.Accepted {
+			t.Fatalf("P1-1 compactable short question should send cleanly, got (%+v, %v)", ackShort, err)
+		}
+		waitTurn(forkDTO.Catalog.SessionID, 6)
+	})
+}
+
+// TestP41ThirdReviewBatch3_P21_P14_P22 encodes baseline-failing tests for P2-1 (literal <file> user text on Retry),
+// P1-4 (strict UTF-8 cache SHA-256 verification before re-inlining), and P2-2 (partial doc NextFileID continuity across Retry).
+// TestP41ThirdReviewBatch3_P21_P14_P22 固化第 3 批 P2-1（用户示例标签透传）、P1-4（缓存字节验真防篡改）与 P2-2（部分文档重试编号连续）测试。
+func TestP41ThirdReviewBatch3_P21_P14_P22(t *testing.T) {
+	t.Setenv("WITTYCODE_OFFLINE", "1")
+	ctx := context.Background()
+
+	type respItem struct {
+		Role    string `json:"role"`
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	type respPayload struct {
+		Input []respItem `json:"input"`
+	}
+	itemText := func(it respItem) string {
+		var parts []string
+		for _, c := range it.Content {
+			parts = append(parts, c.Text)
+		}
+		return strings.Join(parts, "\n")
+	}
+
+	type b3Env struct {
+		dl           *core.DataLocal
+		mgr          *session.Manager
+		bundle       *service.Bundle
+		srv          *httptest.Server
+		mu           sync.Mutex
+		reqs         []recordedHTTPReq
+		failNextResp atomic.Bool
+	}
+	newB3Env := func(t *testing.T, existingRoot string) *b3Env {
+		t.Helper()
+		env := &b3Env{}
+		env.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			env.mu.Lock()
+			env.reqs = append(env.reqs, recordedHTTPReq{Path: r.URL.Path, Headers: r.Header.Clone(), Body: append([]byte(nil), body...)})
+			env.mu.Unlock()
+			if env.failNextResp.Swap(false) {
+				http.Error(w, `{"error":{"message":"injected 500"}}`, http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"delta\":\"ok\"}\n\n")
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}\n\n")
+		}))
+		t.Cleanup(env.srv.Close)
+
+		root := existingRoot
+		if root == "" {
+			root = t.TempDir()
+		}
+		dl, _ := core.NewDataLocal(root)
+		_ = dl.EnsureBaseDirs()
+		box, _ := provider.NewSecretBox(dl.AuthDir())
+		t.Cleanup(func() { box.Close() })
+		httpCli := provider.NewHTTPClient(provider.HTTPConfig{IdleTimeout: 10 * time.Second})
+		apiCli := api.New(api.Config{ModelsFile: dl.AuthModelsFile(), SidecarFile: dl.AuthProvidersFile(), HTTP: httpCli, SecretBox: box})
+		_ = apiCli.SaveModels(api.ModelsDocument{
+			CustomModels: []api.RawModelRecord{
+				{ID: "b3-128k", Model: "gpt-b3", Provider: "openai", BaseURL: env.srv.URL + "/v1", APIKey: "sk-b3", MaxContextLimit: 128_000},
+			},
+		})
+		sw := provider.NewSwitcher()
+		sw.RegisterStream("api", apiCli)
+		mgr, _ := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+		t.Cleanup(func() { _ = mgr.Close() })
+		bundle, _ := service.NewBundle(service.Deps{Local: dl, Sessions: mgr, Switcher: sw, SecretBox: box, Events: noopSink{}, Window: autoConfirmWindow{}})
+		t.Cleanup(func() { bundle.Close() })
+		env.dl = dl
+		env.mgr = mgr
+		env.bundle = bundle
+		return env
+	}
+	getReqs := func(env *b3Env) []recordedHTTPReq {
+		env.mu.Lock()
+		defer env.mu.Unlock()
+		return append([]recordedHTTPReq(nil), env.reqs...)
+	}
+	waitTurn := func(t *testing.T, bundle *service.Bundle, sid string, want uint32) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		var last service.SessionDetailDTO
+		for time.Now().Before(deadline) {
+			det, err := bundle.Session.Open(ctx, sid)
+			if err == nil {
+				last = det
+				if det.Catalog.TurnCount >= want && det.Catalog.RunState != "working" {
+					return
+				}
+				if det.Catalog.RunState == "error" && det.PendingTurn != nil {
+					t.Fatalf("session %s hit error waiting for turn %d: %q", sid, want, det.PendingTurn.Turn.ErrorText)
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("session %s did not reach turn %d (state=%q turns=%d)", sid, want, last.Catalog.RunState, last.Catalog.TurnCount)
+	}
+	waitError := func(t *testing.T, bundle *service.Bundle, sid string) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			det, err := bundle.Session.Open(ctx, sid)
+			if err == nil && det.Catalog.RunState == "error" && det.PendingTurn != nil {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("session %s did not enter error state", sid)
+	}
+
+	// P2-1: Plain user text starting with `<file name="demo.txt" /> ...` must retry verbatim without being treated as an attachment.
+	t.Run("P2_1_RetryLiteralFileTagUserTextNotAttachment", func(t *testing.T) {
+		env := newB3Env(t, "")
+		sDTO, _ := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "P21", ModelID: "api:b3-128k"})
+		sid := sDTO.Catalog.SessionID
+
+		literalQ := `<file name="demo.txt" /> 这个标签有什么用？`
+		env.failNextResp.Store(true)
+		if ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: literalQ}); err != nil || !ack.Accepted {
+			t.Fatalf("P2-1 T1: (%+v, %v)", ack, err)
+		}
+		waitError(t, env.bundle, sid)
+
+		if ack, err := env.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid}); err != nil || !ack.Accepted {
+			t.Fatalf("P2-1 Retry: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env.bundle, sid, 1)
+
+		reqs := getReqs(env)
+		var p respPayload
+		_ = json.Unmarshal(reqs[len(reqs)-1].Body, &p)
+		gotUser := itemText(p.Input[len(p.Input)-1])
+		if gotUser != literalQ {
+			t.Fatalf("P2-1 retried user text mutated: got %q, want %q", gotUser, literalQ)
+		}
+		sObj, _ := env.mgr.Open(ctx, core.SessionID(sid))
+		if hdr, _ := sObj.Header(); hdr.PromptState != nil && len(hdr.PromptState.SeenAttachments) != 0 {
+			t.Fatalf("P2-1 literal user text must not register attachments: %+v", hdr.PromptState.SeenAttachments)
+		}
+
+		// Control: standalone fake tag `<file name="demo.txt" />` + real attachment alongside literal example tag!
+		realBody := []byte("REAL_ATTACHMENT_BODY_P21")
+		env.failNextResp.Store(true)
+		_, _ = env.bundle.Session.Send(ctx, service.SendTurnReq{
+			SessionID: sid,
+			Text:      `<file name="fake.txt" />`,
+			Attachments: []service.AttachmentDTO{{
+				Name:      "real.txt",
+				RawBase64: base64.StdEncoding.EncodeToString(realBody),
+				OrigBytes: len(realBody),
+			}},
+		})
+		waitError(t, env.bundle, sid)
+		_, _ = env.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid})
+		waitTurn(t, env.bundle, sid, 2)
+		reqs2 := getReqs(env)
+		var p2 respPayload
+		_ = json.Unmarshal(reqs2[len(reqs2)-1].Body, &p2)
+		u2 := itemText(p2.Input[len(p2.Input)-1])
+		if !strings.Contains(u2, "REAL_ATTACHMENT_BODY_P21") || !strings.Contains(u2, `<file name="fake.txt" />`) {
+			t.Fatalf("P2-1 mixed real attachment + literal tag mismatch:\n%s", u2)
+		}
+	})
+
+	// P1-4: Tampered cache bytes (replaced with NEWER_WRONG_CACHE_BYTES) MUST be rejected on Retry before sending; restoring valid cache allows Retry; UTF-16/GB18030/CRLF verified via CacheSHA256!
+	t.Run("P1_4_RetryRejectsTamperedCacheBytesAndVerifiesGB18030CRLF", func(t *testing.T) {
+		env := newB3Env(t, "")
+		sDTO, _ := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "P14", ModelID: "api:b3-128k"})
+		sid := sDTO.Catalog.SessionID
+
+		// GB18030 + CRLF + indentation + trailing newline: raw SHA != UTF-8 cache SHA!
+		gbCRLF := append([]byte("    "), append([]byte{0xD6, 0xD0, 0xCE, 0xC4, 0xB1, 0xA8, 0xB8, 0xE6}, []byte("\r\n    ORIGINAL_TRUSTED_LINE\r\n")...)...)
+		attA := service.AttachmentDTO{
+			Name:      "report.txt",
+			RawBase64: base64.StdEncoding.EncodeToString(gbCRLF),
+			OrigBytes: len(gbCRLF),
+		}
+
+		_, _ = env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "p14 t1", Attachments: []service.AttachmentDTO{attA}})
+		waitTurn(t, env.bundle, sid, 1)
+		for i := 2; i <= 5; i++ {
+			_, _ = env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: fmt.Sprintf("p14 filler %d %s", i, strings.Repeat("k", 100))})
+			waitTurn(t, env.bundle, sid, uint32(i))
+		}
+
+		// Turn 6 re-attaches A and fails.
+		env.failNextResp.Store(true)
+		_, _ = env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "p14 t6 fail", Attachments: []service.AttachmentDTO{attA}})
+		waitError(t, env.bundle, sid)
+
+		// Manual compact evicts Turn 1.
+		if cRes, cErr := env.bundle.Session.Compact(ctx, service.CompactSessionReq{SessionID: sid}); cErr != nil || !cRes.Compacted {
+			t.Fatalf("P1-4 Compact: (%+v, %v)", cRes, cErr)
+		}
+
+		// Locate cache file and tamper its bytes with NEWER_WRONG_CACHE_BYTES!
+		sObj, _ := env.mgr.Open(ctx, core.SessionID(sid))
+		hdr, _ := sObj.Header()
+		var cachePath string
+		for _, sa := range hdr.PromptState.SeenAttachments {
+			cachePath = sa.Path
+		}
+		goodCacheBytes, err := os.ReadFile(cachePath)
+		if err != nil {
+			t.Fatalf("P1-4 read cache file %q: %v", cachePath, err)
+		}
+		if err := os.WriteFile(cachePath, []byte("NEWER_WRONG_CACHE_BYTES"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		callsBeforeTamperRetry := len(getReqs(env))
+		_, _ = env.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid})
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			det, dErr := env.bundle.Session.Open(ctx, sid)
+			if dErr == nil && det.Catalog.RunState == "error" {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if len(getReqs(env)) != callsBeforeTamperRetry {
+			t.Fatalf("P1-4 Retry with tampered cache MUST NOT send request! Sent +%d calls", len(getReqs(env))-callsBeforeTamperRetry)
+		}
+
+		// Restore valid cache bytes -> Retry MUST now succeed with id="1", preserved indentation, trailing newline, and decoded Chinese!
+		if err := os.WriteFile(cachePath, goodCacheBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if ack, err := env.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid}); err != nil || !ack.Accepted {
+			t.Fatalf("P1-4 Retry after cache restore: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env.bundle, sid, 6)
+		reqs := getReqs(env)
+		var pGood respPayload
+		_ = json.Unmarshal(reqs[len(reqs)-1].Body, &pGood)
+		uGood := itemText(pGood.Input[len(pGood.Input)-1])
+		if !strings.Contains(uGood, `id="1"`) || !strings.Contains(uGood, "    中文报告\n    ORIGINAL_TRUSTED_LINE\n\n</file>") {
+			t.Fatalf("P1-4 restored Retry missing verified GB18030 body/indent/newline:\n%q", uGood)
+		}
+		if strings.Contains(uGood, "NEWER_WRONG_CACHE_BYTES") {
+			t.Fatalf("P1-4 leaked tampered cache bytes")
+		}
+	})
+
+	// P2-2: Partial extracted doc failing on Turn 1 -> Retry succeeds -> NextFileID must advance to 2 so next b.txt gets id="2", while partial doc stays out of SeenAttachments.
+	t.Run("P2_2_PartialDocumentRetryAdvancesNextFileID", func(t *testing.T) {
+		env := newB3Env(t, "")
+		sDTO, _ := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "P22", ModelID: "api:b3-128k"})
+		sid := sDTO.Catalog.SessionID
+
+		env.failNextResp.Store(true)
+		if ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{
+			SessionID: sid,
+			Text:      "read partial pdf",
+			Attachments: []service.AttachmentDTO{{
+				Name:          "notes.pdf",
+				TextContent:   "first 160 streams content",
+				Partial:       true,
+				PartialReason: "PDF parser limit reached (160/170 streams)",
+			}},
+		}); err != nil || !ack.Accepted {
+			t.Fatalf("P2-2 T1: (%+v, %v)", ack, err)
+		}
+		waitError(t, env.bundle, sid)
+
+		// Restart before Retry!
+		root := env.dl.Root()
+		env.bundle.Close()
+		_ = env.mgr.Close()
+		env2 := newB3Env(t, root)
+
+		if ack, err := env2.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid}); err != nil || !ack.Accepted {
+			t.Fatalf("P2-2 Retry: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env2.bundle, sid, 1)
+
+		sObj, _ := env2.mgr.Open(ctx, core.SessionID(sid))
+		hdr1, _ := sObj.Header()
+		if hdr1.PromptState == nil || hdr1.PromptState.NextFileID != 2 || len(hdr1.PromptState.SeenAttachments) != 0 {
+			t.Fatalf("P2-2 after partial Retry expected NextFileID=2 len(Seen)=0, got %+v", hdr1.PromptState)
+		}
+
+		// Next full text attachment b.txt MUST get id="2" (not id="1")!
+		bBytes := []byte("FULL_DOC_B_BODY")
+		if ack, err := env2.bundle.Session.Send(ctx, service.SendTurnReq{
+			SessionID: sid,
+			Text:      "now read b.txt",
+			Attachments: []service.AttachmentDTO{{
+				Name:      "b.txt",
+				RawBase64: base64.StdEncoding.EncodeToString(bBytes),
+				OrigBytes: len(bBytes),
+			}},
+		}); err != nil || !ack.Accepted {
+			t.Fatalf("P2-2 T2 b.txt: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env2.bundle, sid, 2)
+		reqs2 := getReqs(env2)
+		var pB respPayload
+		_ = json.Unmarshal(reqs2[len(reqs2)-1].Body, &pB)
+		uB := itemText(pB.Input[len(pB.Input)-1])
+		if !strings.Contains(uB, `id="2"`) || strings.Contains(uB, `id="1"`) {
+			t.Fatalf("P2-2 b.txt after partial Retry expected id=2, got:\n%s", uB)
+		}
+	})
+}
+
+// TestP41ThirdReviewBatch4_Interface_P12_P13 encodes baseline-failing tests for the provider.Request 9-field neutral contract,
+// P1-2 (ACP same-turn two filenames sharing one body), and P1-3 (ACP dual-path conservative precheck for resume-fallback & same-profile switch).
+// TestP41ThirdReviewBatch4_Interface_P12_P13 固化第 4 批中立接口 9 字段契约、P1-2 同轮双文件名去重与 P1-3 ACP 双路径保守预检反例测试。
+func TestP41ThirdReviewBatch4_Interface_P12_P13(t *testing.T) {
+	t.Setenv("WITTYCODE_OFFLINE", "1")
+	ctx := context.Background()
+
+	// Interface contract: provider.Request must have the exact 9 baseline fields in order (no FreshFallback field).
+	t.Run("Interface_ProviderRequestExactNineFields", func(t *testing.T) {
+		rt := reflect.TypeOf(provider.Request{})
+		wantFields := []string{
+			"ModelID", "Instructions", "Messages", "Tools", "Effort",
+			"SessionID", "ServiceTier", "WorkingDir", "Shape",
+		}
+		if rt.NumField() != len(wantFields) {
+			var got []string
+			for i := 0; i < rt.NumField(); i++ {
+				got = append(got, rt.Field(i).Name)
+			}
+			t.Fatalf("provider.Request field count = %d (%v), want exact %d (%v)", rt.NumField(), got, len(wantFields), wantFields)
+		}
+		for i, want := range wantFields {
+			if got := rt.Field(i).Name; got != want {
+				t.Fatalf("provider.Request field[%d] = %q, want %q", i, got, want)
+			}
+		}
+	})
+
+	type b4Env struct {
+		dl             *core.DataLocal
+		mgr            *session.Manager
+		bundle         *service.Bundle
+		acpLogPath     string
+		failResumeOnce string
+	}
+	newB4Env := func(t *testing.T) *b4Env {
+		t.Helper()
+		dl, _ := core.NewDataLocal(t.TempDir())
+		_ = dl.EnsureBaseDirs()
+		box, _ := provider.NewSecretBox(dl.AuthDir())
+		t.Cleanup(func() { box.Close() })
+		acpDir := t.TempDir()
+		logPath := filepath.Join(acpDir, "acp_log.jsonl")
+		failResume := filepath.Join(acpDir, "fail_resume.flag")
+		acpHost := acp.New(acp.Config{
+			RemoteSessionFile: dl.CacheACPSessionsFile(),
+			Profiles: []acp.Profile{{
+				ID:           "fake",
+				Name:         "FakeACP",
+				ExplicitPath: os.Args[0],
+				Args:         []string{"-test.run=^TestP41ACPHelperProcess$"},
+				Env: []string{
+					"WITTY_P41_ACP_HELPER=1",
+					"WITTY_P41_ACP_LOG=" + logPath,
+					"WITTY_P41_ACP_FAIL_RESUME_ONCE=" + failResume,
+				},
+				ProtocolVersion: 1,
+			}},
+		})
+		sw := provider.NewSwitcher()
+		sw.RegisterAgent("acp", acpHost)
+		mgr, _ := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+		t.Cleanup(func() { _ = mgr.Close() })
+		bundle, _ := service.NewBundle(service.Deps{Local: dl, Sessions: mgr, Switcher: sw, SecretBox: box, Events: noopSink{}, Window: autoConfirmWindow{}})
+		t.Cleanup(func() { bundle.Close() })
+		return &b4Env{dl: dl, mgr: mgr, bundle: bundle, acpLogPath: logPath, failResumeOnce: failResume}
+	}
+	waitTurn := func(t *testing.T, bundle *service.Bundle, sid string, want uint32) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			det, err := bundle.Session.Open(ctx, sid)
+			if err == nil && det.Catalog.TurnCount >= want && det.Catalog.RunState != "working" {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("session %s did not reach turn %d", sid, want)
+	}
+	readACPPrompts := func(t *testing.T, logPath string) [][]string {
+		t.Helper()
+		raw, err := os.ReadFile(logPath)
+		if err != nil {
+			return nil
+		}
+		var out [][]string
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var row struct {
+				Method string   `json:"method"`
+				Failed bool     `json:"failed"`
+				Texts  []string `json:"texts"`
+			}
+			if json.Unmarshal([]byte(line), &row) == nil && row.Method == "session/prompt" && !row.Failed {
+				out = append(out, row.Texts)
+			}
+		}
+		return out
+	}
+	setGlobal := func(t *testing.T, bundle *service.Bundle, rule string) {
+		t.Helper()
+		prefs, _ := bundle.Settings.RuntimePrefs()
+		prefs.GlobalAgentsMd = rule
+		prefs.GlobalAgentsMdCleared = rule == ""
+		_, _ = bundle.Settings.UpdateRuntimePrefs(prefs)
+	}
+
+	// P1-2: ACP Turn 1 attaches notes.txt + file2.txt with identical 91,000-byte body -> strictly 1 body copy, both filenames preserved, id="1", second reused="true", accepted without false oversize!
+	t.Run("P1_2_ACPSameTurnTwoFilenamesSingleBody", func(t *testing.T) {
+		env := newB4Env(t)
+		setGlobal(t, env.bundle, "")
+		sDTO, err := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "P12", ModelID: "acp:fake"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid := sDTO.Catalog.SessionID
+
+		body91k := []byte("# P12 Header\n" + strings.Repeat("x", 45_000) + "\nP12_UNIQUE_MID_BODY\n" + strings.Repeat("y", 46_000) + "\nP12_TAIL")
+		b64 := base64.StdEncoding.EncodeToString(body91k)
+		ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{
+			SessionID: sid,
+			Text:      "compare notes and file2",
+			Attachments: []service.AttachmentDTO{
+				{Name: "notes.txt", RawBase64: b64, OrigBytes: len(body91k)},
+				{Name: "file2.txt", RawBase64: b64, OrigBytes: len(body91k)},
+			},
+		})
+		if err != nil || !ack.Accepted || ack.NeedsOversizeConfirm {
+			t.Fatalf("P1-2 deduplicated 91k+reuse must send cleanly without oversize confirm, got (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env.bundle, sid, 1)
+
+		prompts := readACPPrompts(t, env.acpLogPath)
+		if len(prompts) != 1 {
+			t.Fatalf("P1-2 expected 1 prompt, got %d", len(prompts))
+		}
+		joined := strings.Join(prompts[0], "\n")
+		if c := strings.Count(joined, "P12_UNIQUE_MID_BODY"); c != 1 {
+			t.Fatalf("P1-2 body appeared %d times in ACP prompt, want strictly 1 (total bytes=%d)", c, len(joined))
+		}
+		if !strings.Contains(joined, `name="notes.txt"`) || !strings.Contains(joined, `name="file2.txt"`) {
+			t.Fatalf("P1-2 missing one of the two filenames in ACP prompt")
+		}
+		idxNotes := strings.Index(joined, `name="notes.txt"`)
+		idxFile2 := strings.Index(joined, `name="file2.txt"`)
+		if idxNotes < 0 || idxFile2 <= idxNotes {
+			t.Fatalf("P1-2 filename ordering corrupted: notes=%d file2=%d", idxNotes, idxFile2)
+		}
+		if !strings.Contains(joined[idxFile2:], `reused="true"`) {
+			t.Fatalf("P1-2 file2.txt must be emitted with reused=true")
+		}
+		if len(joined) > 120_000 {
+			t.Fatalf("P1-2 total prompt bytes = %d (body was duplicated!)", len(joined))
+		}
+	})
+
+	// P1-3: ACP conservative precheck catches BOTH resume-failure fallback expansion AND same-profile switch with DeveloperUpdate!
+	t.Run("P1_3_ACPPrecheckDualPathResumeFallbackAndSameProfileSwitch", func(t *testing.T) {
+		// Branch A: Turn 1 File A (100,000 X + marker) -> Turn 2 70,000 z -> Turn 3 75,000 q + re-attach A -> precheck catches 175KB fallback BEFORE sending!
+		envA := newB4Env(t)
+		setGlobal(t, envA.bundle, "")
+		sA, _ := envA.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "P13A", ModelID: "acp:fake"})
+		sidA := sA.Catalog.SessionID
+
+		fileA := []byte("# File A\n" + strings.Repeat("X", 100_000) + "\nP13A_FILE_A_END")
+		attA := service.AttachmentDTO{Name: "a.txt", RawBase64: base64.StdEncoding.EncodeToString(fileA), OrigBytes: len(fileA)}
+		if ack, err := envA.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sidA, Text: "load A", Attachments: []service.AttachmentDTO{attA}}); err != nil || !ack.Accepted {
+			t.Fatalf("P1-3A T1: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, envA.bundle, sidA, 1)
+
+		if ack, err := envA.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sidA, Text: strings.Repeat("z", 70_000)}); err != nil || !ack.Accepted {
+			t.Fatalf("P1-3A T2: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, envA.bundle, sidA, 2)
+
+		promptsBeforeT3 := len(readACPPrompts(t, envA.acpLogPath))
+		ackA3, err := envA.bundle.Session.Send(ctx, service.SendTurnReq{
+			SessionID:   sidA,
+			Text:        strings.Repeat("q", 75_000),
+			Attachments: []service.AttachmentDTO{attA},
+		})
+		if err != nil {
+			t.Fatalf("P1-3A T3 precheck err: %v", err)
+		}
+		if ackA3.Accepted || !ackA3.NeedsOversizeConfirm || ackA3.OversizeReason != "bytes" || ackA3.LimitBytes != harness.ACPSafePromptBytes || ackA3.EstimatedBytes <= harness.ACPSafePromptBytes {
+			t.Fatalf("P1-3A T3 expected bytes oversize confirm (>163840) for resume-fallback path, got %+v", ackA3)
+		}
+		if len(readACPPrompts(t, envA.acpLogPath)) != promptsBeforeT3 {
+			t.Fatalf("P1-3A T3 precheck must emit 0 session/prompt calls")
+		}
+		// Confirm ForceSend=true + inject resume failure -> falls back to session/new with File A body once!
+		_ = os.WriteFile(envA.failResumeOnce, []byte("1"), 0o600)
+		if ackForce, err := envA.bundle.Session.Send(ctx, service.SendTurnReq{
+			SessionID:   sidA,
+			Text:        strings.Repeat("q", 75_000),
+			Attachments: []service.AttachmentDTO{attA},
+			ForceSend:   true,
+		}); err != nil || !ackForce.Accepted {
+			t.Fatalf("P1-3A T3 ForceSend: (%+v, %v)", ackForce, err)
+		}
+		waitTurn(t, envA.bundle, sidA, 3)
+		promptsA := readACPPrompts(t, envA.acpLogPath)
+		t3A := strings.Join(promptsA[len(promptsA)-1], "\n")
+		if strings.Count(t3A, "P13A_FILE_A_END") != 1 {
+			t.Fatalf("P1-3A ForceSend fallback expected File A body once, got %d", strings.Count(t3A, "P13A_FILE_A_END"))
+		}
+
+		// Branch B: Same-profile switch acp:fake -> acp:fake:second where session/resume SUCCEEDS with 26,000-byte DeveloperUpdate + 161,000 a!
+		envB := newB4Env(t)
+		setGlobal(t, envB.bundle, "")
+		sB, _ := envB.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "P13B", ModelID: "acp:fake"})
+		sidB := sB.Catalog.SessionID
+		if ack, err := envB.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sidB, Text: "b turn 1"}); err != nil || !ack.Accepted {
+			t.Fatalf("P1-3B T1: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, envB.bundle, sidB, 1)
+
+		setGlobal(t, envB.bundle, strings.Repeat("R", 26_000))
+		promptsBeforeB2 := len(readACPPrompts(t, envB.acpLogPath))
+		ackB2, err := envB.bundle.Session.Send(ctx, service.SendTurnReq{
+			SessionID: sidB,
+			ModelID:   "acp:fake:second",
+			Text:      strings.Repeat("a", 161_000),
+		})
+		if err != nil {
+			t.Fatalf("P1-3B T2 precheck err: %v", err)
+		}
+		if ackB2.Accepted || !ackB2.NeedsOversizeConfirm || ackB2.OversizeReason != "bytes" || ackB2.LimitBytes != harness.ACPSafePromptBytes || ackB2.EstimatedBytes <= harness.ACPSafePromptBytes {
+			t.Fatalf("P1-3B same-profile switch expected bytes oversize confirm (>163840), got %+v", ackB2)
+		}
+		if len(readACPPrompts(t, envB.acpLogPath)) != promptsBeforeB2 {
+			t.Fatalf("P1-3B precheck must emit 0 session/prompt calls")
+		}
+		// ForceSend=true succeeds via session/resume delivering the rule update once; Turn 3 does not repeat it.
+		if ackB2F, err := envB.bundle.Session.Send(ctx, service.SendTurnReq{
+			SessionID: sidB,
+			ModelID:   "acp:fake:second",
+			Text:      strings.Repeat("a", 161_000),
+			ForceSend: true,
+		}); err != nil || !ackB2F.Accepted {
+			t.Fatalf("P1-3B ForceSend: (%+v, %v)", ackB2F, err)
+		}
+		waitTurn(t, envB.bundle, sidB, 2)
+		if ackB3, err := envB.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sidB, Text: "b turn 3"}); err != nil || !ackB3.Accepted {
+			t.Fatalf("P1-3B T3: (%+v, %v)", ackB3, err)
+		}
+		waitTurn(t, envB.bundle, sidB, 3)
+		promptsB := readACPPrompts(t, envB.acpLogPath)
+		if !strings.Contains(strings.Join(promptsB[1], "\n"), "<prompt_update>") || strings.Contains(strings.Join(promptsB[2], "\n"), "<prompt_update>") {
+			t.Fatalf("P1-3B expected <prompt_update> on T2 only, not T3")
 		}
 	})
 }

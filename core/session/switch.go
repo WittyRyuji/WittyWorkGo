@@ -249,13 +249,14 @@ func (s *Session) SelectModel(target SwitchTarget) {
 	s.mu.Lock()
 	cp := target
 	s.pendingModel = &cp
+	s.pendingModelSeq++
 	s.mu.Unlock()
 }
 
-// EffectiveTarget returns the resolved SwitchTarget (pending model if queued, else active model, enriched with context window)
-// matching the exact precedence used by prepareModelBeforeSend so pre-send oversize checks stay 1:1 aligned.
-// EffectiveTarget 返回与发送前准备完全一致的目标模型与窗口信息（待切模型优先于活动模型），供桌面预检统一使用。
-func (s *Session) EffectiveTarget() SwitchTarget {
+// EffectiveTargetRaw returns the un-defaulted candidate SwitchTarget (pending model if queued, else active model,
+// carrying persisted SessionHeader.ContextWindow only for the same model and NEVER filling the 128k fallback).
+// EffectiveTargetRaw 返回不含 128k 兜底的原始候选目标，使服务层能区分旧会话缺省窗口并先查真实模型配置。
+func (s *Session) EffectiveTargetRaw() SwitchTarget {
 	s.mu.Lock()
 	target := s.activeModel
 	if s.pendingModel != nil && strings.TrimSpace(s.pendingModel.ModelID) != "" {
@@ -269,6 +270,14 @@ func (s *Session) EffectiveTarget() SwitchTarget {
 			}
 		}
 	}
+	return target
+}
+
+// EffectiveTarget returns the resolved SwitchTarget (pending model if queued, else active model, enriched with context window)
+// matching the exact precedence used by prepareModelBeforeSend so pre-send oversize checks stay 1:1 aligned.
+// EffectiveTarget 返回与发送前准备完全一致的目标模型与窗口信息（待切模型优先于活动模型），供桌面预检统一使用。
+func (s *Session) EffectiveTarget() SwitchTarget {
+	target := s.EffectiveTargetRaw()
 	if strings.TrimSpace(target.ModelID) != "" {
 		target = enrichSwitchTarget(target)
 	}
@@ -383,6 +392,8 @@ func (s *Session) prepareModelBeforeSend(
 	ctx context.Context,
 	customSum capsule.Summarizer,
 	bridge *StreamBridge,
+	reqTarget *SwitchTarget,
+	lookupModelCaps func(modelID string) (provider.Capabilities, bool),
 	instructions string,
 	developerUpdate string,
 	tools []provider.ToolDecl,
@@ -396,21 +407,36 @@ func (s *Session) prepareModelBeforeSend(
 	rejectOversizeUnconfirmed bool,
 	autoCompactPercent int,
 	isRetry bool,
+	hasAttachments bool,
 	stripAttachments bool,
 	pendingAttachments map[string]capsule.SeenAttachment,
 	pendingAttachmentRefs []PendingAttachmentRef,
 ) (SwitchOutcome, error) {
 	s.mu.Lock()
 	active := s.activeModel
-	pending := s.pendingModel
+	sharedPending := s.pendingModel
+	capturedPendingSeq := s.pendingModelSeq
 	s.mu.Unlock()
 
 	target := active
 	switching := false
+	usedSharedPending := false
+	hasCandidateSwitch := false
 	fromModel := active.ModelID
-	if pending != nil && pending.ModelID != "" {
-		target = *pending
-		if fromModel != "" && !strings.EqualFold(fromModel, "Fusion") && target.ModelID != fromModel {
+	if reqTarget != nil && strings.TrimSpace(reqTarget.ModelID) != "" {
+		target = *reqTarget
+		target.ModelID = strings.TrimSpace(target.ModelID)
+		target.SessionModelID = strings.TrimSpace(target.SessionModelID)
+		target.Origin = strings.TrimSpace(target.Origin)
+		hasCandidateSwitch = true
+		if fromModel != "" && !strings.EqualFold(fromModel, "Fusion") && !strings.EqualFold(target.ModelID, fromModel) {
+			switching = true
+		}
+	} else if sharedPending != nil && strings.TrimSpace(sharedPending.ModelID) != "" {
+		target = *sharedPending
+		usedSharedPending = true
+		hasCandidateSwitch = true
+		if fromModel != "" && !strings.EqualFold(fromModel, "Fusion") && !strings.EqualFold(target.ModelID, fromModel) {
 			switching = true
 		}
 	}
@@ -421,6 +447,17 @@ func (s *Session) prepareModelBeforeSend(
 	if target.ContextWindow <= 0 {
 		if curHdr, hErr := s.cap.Header(); hErr == nil && curHdr.ContextWindow > 0 && strings.EqualFold(strings.TrimSpace(curHdr.ModelID), strings.TrimSpace(target.ModelID)) {
 			target.ContextWindow = curHdr.ContextWindow
+		}
+	}
+	if lookupModelCaps != nil && (target.ContextWindow <= 0 || !target.CapsResolved) {
+		if caps, ok := lookupModelCaps(target.ModelID); ok {
+			if !target.CapsResolved {
+				target.Caps = caps
+				target.CapsResolved = true
+			}
+			if target.ContextWindow <= 0 && caps.ContextWindow > 0 {
+				target.ContextWindow = caps.ContextWindow
+			}
 		}
 	}
 	target = enrichSwitchTarget(target)
@@ -455,6 +492,7 @@ func (s *Session) prepareModelBeforeSend(
 			ActiveMessages:        sanitized,
 			HasTools:              len(tools) > 0,
 			IsRetry:               isRetry,
+			HasAttachments:        hasAttachments,
 			StripAttachments:      stripAttachments,
 			PendingUserParts:      cloneParts(incomingUserParts),
 			PendingAttachments:    cloneSeenAttachments(pendingAttachments),
@@ -555,7 +593,56 @@ func (s *Session) prepareModelBeforeSend(
 		s.mgr.cfg.Switcher != nil &&
 		s.mgr.cfg.Switcher.HasRemoteSession(string(s.sid), target.ModelID, workingDir, len(sanitized))
 
+	// P1-1: Run pre-compaction oversize protection BEFORE any history-mutating operation (Fold/Mask/Compact/Switch),
+	// using the exact shared RoleUser split boundary and propagating any preview resolution error honestly.
+	checkPostCompactionBudget := func(hist []provider.Message) error {
+		if !rejectOversizeUnconfirmed || skipCompaction || canResumeRemote || isACP || resolvePrompt == nil || usableBudget <= 0 {
+			return nil
+		}
+		if !(!autoCompactDisabled || switching) || len(hist) <= 1 {
+			return nil
+		}
+		keepRecent := capsule.ResolveCompactKeepRecent(len(hist), 4)
+		splitAt, canSplit := capsule.ComputeCompactSplitIndex(hist, keepRecent)
+		if !canSplit {
+			return nil
+		}
+		projectedTail := hist[splitAt:]
+		projRes := resolvePrompt(PromptResolveContext{
+			TargetModelID:         target.ModelID,
+			ContextWindow:         target.ContextWindow,
+			IsACP:                 false,
+			Switched:              switching,
+			Compacted:             true,
+			CompactionUpTo:        compactionUpTo + 1,
+			CurrentContextLen:     len(projectedTail) + 1,
+			ActiveMessages:        projectedTail,
+			HasTools:              len(tools) > 0,
+			IsRetry:               isRetry,
+			HasAttachments:        hasAttachments,
+			StripAttachments:      stripAttachments,
+			PendingUserParts:      cloneParts(incomingUserParts),
+			PendingAttachments:    cloneSeenAttachments(pendingAttachments),
+			PendingAttachmentRefs: append([]PendingAttachmentRef(nil), pendingAttachmentRefs...),
+			PriorPrompt:           capsule.ClonePromptState(priorPrompt),
+		})
+		if projRes.Err != nil {
+			return projRes.Err
+		}
+		projParts := incomingUserParts
+		if len(projRes.UserParts) > 0 {
+			projParts = projRes.UserParts
+		}
+		if postTok := estimateFixedAndTurn(projRes.Instructions, projRes.DeveloperUpdate, projParts); postTok > usableBudget {
+			return fmt.Errorf("%w: post-compaction %d tokens > %d", ErrTurnOversize, postTok, usableBudget)
+		}
+		return nil
+	}
+
 	if !canResumeRemote && !skipCompaction && usableBudget > 0 && estimated > usableBudget && len(sanitized) > 1 {
+		if err := checkPostCompactionBudget(sanitized); err != nil {
+			return SwitchOutcome{}, err
+		}
 		// Step 1a: Fold completed ACP tool loops and >4K-token tool outputs in milliseconds (heals legacy bloated sessions with zero LLM calls).
 		foldedAny := false
 		if foldRes, fErr := s.cap.FoldCompletedToolOutputs(); fErr == nil && foldRes.MaskedCount > 0 {
@@ -585,42 +672,10 @@ func (s *Session) prepareModelBeforeSend(
 	}
 
 	if !canResumeRemote && !skipCompaction && (!autoCompactDisabled || switching) && usableBudget > 0 && estimated > usableBudget && len(sanitized) > 1 {
-		// Adapt retained tail count when even a few large messages exceed target B's context window.
-		keepRecent := 4
-		if len(sanitized) <= keepRecent {
-			keepRecent = max(len(sanitized)/2, 1)
+		if err := checkPostCompactionBudget(sanitized); err != nil {
+			return SwitchOutcome{}, err
 		}
-		// Pre-compaction R1 guard: if unconfirmed turn would exceed usableBudget once compaction evicts earlier attachment bodies,
-		// abort BEFORE running compaction or touching history/model selection.
-		if rejectOversizeUnconfirmed && resolvePrompt != nil && !isACP {
-			projectedTail := sanitized[len(sanitized)-keepRecent:]
-			projRes := resolvePrompt(PromptResolveContext{
-				TargetModelID:         target.ModelID,
-				ContextWindow:         target.ContextWindow,
-				IsACP:                 false,
-				Switched:              switching,
-				Compacted:             true,
-				CompactionUpTo:        compactionUpTo + 1,
-				CurrentContextLen:     len(projectedTail) + 1,
-				ActiveMessages:        projectedTail,
-				HasTools:              len(tools) > 0,
-				IsRetry:               isRetry,
-				StripAttachments:      stripAttachments,
-				PendingUserParts:      cloneParts(incomingUserParts),
-				PendingAttachments:    cloneSeenAttachments(pendingAttachments),
-				PendingAttachmentRefs: append([]PendingAttachmentRef(nil), pendingAttachmentRefs...),
-				PriorPrompt:           capsule.ClonePromptState(priorPrompt),
-			})
-			if projRes.Err == nil {
-				projParts := incomingUserParts
-				if len(projRes.UserParts) > 0 {
-					projParts = projRes.UserParts
-				}
-				if postTok := estimateFixedAndTurn(projRes.Instructions, projRes.DeveloperUpdate, projParts); postTok > usableBudget {
-					return SwitchOutcome{}, fmt.Errorf("%w: post-compaction %d tokens > %d", ErrTurnOversize, postTok, usableBudget)
-				}
-			}
-		}
+		keepRecent := capsule.ResolveCompactKeepRecent(len(sanitized), 4)
 
 		s.setState(StateCompacting)
 		_ = bridge.EmitEvent(core.KindSessionState, StatePayload{State: StateCompacting})
@@ -709,9 +764,15 @@ func (s *Session) prepareModelBeforeSend(
 			return SwitchOutcome{}, sizeErr
 		}
 	}
+	if rejectOversizeUnconfirmed && !skipCompaction && !isACP && usableBudget > 0 {
+		if finalFixedTurnTok := estimateFixedAndTurn(instructions, developerUpdate, incomingUserParts); finalFixedTurnTok > usableBudget {
+			return SwitchOutcome{}, fmt.Errorf("%w: final %d tokens > %d", ErrTurnOversize, finalFixedTurnTok, usableBudget)
+		}
+	}
 
-	// Commit pending model switch into Capsule switch record FIRST, then mutate in-memory activeModel & pendingModel.
-	if pending != nil {
+	// Commit candidate model switch into Capsule switch record FIRST, then mutate in-memory activeModel
+	// and consume shared pendingModel ONLY if this turn actually used it and no newer SelectModel arrived concurrently (P1-5).
+	if hasCandidateSwitch {
 		headerModel := target.ModelID
 		if strings.TrimSpace(target.SessionModelID) != "" {
 			headerModel = strings.TrimSpace(target.SessionModelID)
@@ -735,7 +796,9 @@ func (s *Session) prepareModelBeforeSend(
 		}
 		s.mu.Lock()
 		s.activeModel = target
-		s.pendingModel = nil
+		if usedSharedPending && s.pendingModelSeq == capturedPendingSeq {
+			s.pendingModel = nil
+		}
 		s.mu.Unlock()
 		_ = s.cap.UpdateHeader(func(h *capsule.SessionHeader) {
 			modelChanged := !strings.EqualFold(strings.TrimSpace(h.ModelID), headerModel)

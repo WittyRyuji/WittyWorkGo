@@ -47,16 +47,18 @@ var ErrNoPendingTurn = errors.New("no pending failed or cancelled turn to retry"
 // so Retry can re-evaluate visibility against current history without duplicating raw file bytes into hot_cache.json.
 // PendingAttachmentRef 在 HotCache 中保存单个文本/文档附件的轻量元数据，使 Retry 能按最新可见历史重新决定复用或补发正文且不重复写入原文。
 type PendingAttachmentRef struct {
-	PartIndex  int    `json:"partIndex"`
-	ID         int    `json:"id"`
-	Name       string `json:"name"`
-	SHA256     string `json:"sha256"`
-	SourcePath string `json:"sourcePath,omitempty"`
-	CachePath  string `json:"cachePath,omitempty"`
-	IsCached   bool   `json:"isCached,omitempty"`
-	OrigBytes  int    `json:"origBytes,omitempty"`
-	Lines      int    `json:"lines,omitempty"`
-	Brief      string `json:"brief,omitempty"`
+	PartIndex   int    `json:"partIndex"`
+	ID          int    `json:"id"`
+	Name        string `json:"name"`
+	SHA256      string `json:"sha256"`
+	CacheSHA256 string `json:"cacheSha256,omitempty"`
+	SourcePath  string `json:"sourcePath,omitempty"`
+	CachePath   string `json:"cachePath,omitempty"`
+	IsCached    bool   `json:"isCached,omitempty"`
+	Partial     bool   `json:"partial,omitempty"`
+	OrigBytes   int    `json:"origBytes,omitempty"`
+	Lines       int    `json:"lines,omitempty"`
+	Brief       string `json:"brief,omitempty"`
 }
 
 // HotCache represents the sole uncommitted turn slot (in-flight, cancelled, or errored) held outside Capsule.
@@ -100,6 +102,8 @@ type PendingTurnView struct {
 // RetryOptions 配置原地重试当前未下沉失败/中断回合的参数（含去附件纯文本重试、模型覆盖与最新指令/压缩设置）。
 type RetryOptions struct {
 	StripAttachments    bool
+	Target              *SwitchTarget
+	LookupModelCaps     func(modelID string) (provider.Capabilities, bool)
 	ModelID             string
 	SessionModelID      string
 	Effort              provider.Effort

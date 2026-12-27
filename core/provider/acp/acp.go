@@ -975,6 +975,57 @@ func (h *Host) RunAgent(
 	emit provider.EmitFunc,
 	onInteract provider.InteractFunc,
 ) error {
+	return h.runAgentInternal(ctx, req, nil, emit, onInteract)
+}
+
+// RunAgentWithOptions executes one ACP turn with optional fresh-session fallback materials and pre-prompt budget guards.
+// RunAgentWithOptions 携带可选新建回退材料与发送前预算护栏执行单次 ACP 回合，保持标准 RunAgent 签名不变。
+func (h *Host) RunAgentWithOptions(
+	ctx context.Context,
+	req provider.Request,
+	opts provider.AgentTurnOptions,
+	emit provider.EmitFunc,
+	onInteract provider.InteractFunc,
+) error {
+	cp := opts
+	return h.runAgentInternal(ctx, req, &cp, emit, onInteract)
+}
+
+// EstimateAgentPayload computes side-effect-free new-turn byte counts and assembled turn parts across reachable
+// session/resume and session/new branches using the exact same assembly logic as runACPTurn (P1-2/P1-3).
+// EstimateAgentPayload 复用与执行阶段完全一致的组装逻辑，无副作用地估算可达恢复/新建分支的本轮新增字节与内容块。
+func (h *Host) EstimateAgentPayload(req provider.Request, opts provider.AgentTurnOptions) provider.AgentPayloadEstimate {
+	profileID, _ := parseACPModelID(req.ModelID)
+	canResume := false
+	if profile, ok := h.lookupProfile(profileID); ok {
+		cwd := normalizeACPCWD(req.WorkingDir)
+		priorCount := countPriorACPMessages(req.Messages)
+		_, canResume = h.lookupRemoteSession(req.SessionID, profile.ID, cwd, priorCount)
+	}
+	cp := opts
+	_, freshTurnBlocks, _ := assembleACPPromptBlocks(req, &cp, true)
+	est := provider.AgentPayloadEstimate{
+		CanResume:      canResume,
+		FreshNewBytes:  countACPBlocksUTF8Bytes(freshTurnBlocks),
+		FreshTurnParts: acpBlocksToProviderParts(freshTurnBlocks),
+	}
+	if canResume {
+		_, resumeTurnBlocks, _ := assembleACPPromptBlocks(req, &cp, false)
+		est.ResumeNewBytes = countACPBlocksUTF8Bytes(resumeTurnBlocks)
+		est.ResumeTurnParts = acpBlocksToProviderParts(resumeTurnBlocks)
+	}
+	return est
+}
+
+// runAgentInternal spawns the matching ACP CLI subprocess and drives one ACP turn with optional StatefulAgentBackend options.
+// runAgentInternal 内部统一启动 ACP 子进程并驱动单次 ACP 回合（可选携带新建回退材料）。
+func (h *Host) runAgentInternal(
+	ctx context.Context,
+	req provider.Request,
+	opts *provider.AgentTurnOptions,
+	emit provider.EmitFunc,
+	onInteract provider.InteractFunc,
+) error {
 	if emit == nil {
 		return &provider.Error{Kind: provider.ErrInvalidRequest, Provider: "acp", Message: "emit callback is required"}
 	}
@@ -1040,7 +1091,7 @@ func (h *Host) RunAgent(
 		releaseChildGuard(cmd, guard)
 	}()
 
-	turnErr := runACPTurn(ctx, h, profile, modelOverride, stdout, stdin, req, emit, onInteract)
+	turnErr := runACPTurnWithOptions(ctx, h, profile, modelOverride, stdout, stdin, req, opts, emit, onInteract)
 	if turnErr != nil {
 		if tail := stderrBuf.Tail(600); tail != "" && !strings.Contains(turnErr.Error(), tail) {
 			return fmt.Errorf("%w (stderr: %s)", turnErr, tail)
