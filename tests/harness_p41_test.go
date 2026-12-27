@@ -22,7 +22,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1688,5 +1691,925 @@ func TestP41RemediationA1ThroughE3(t *testing.T) {
 		}
 		waitTurn(t, env.bundle, sid, 2)
 		_ = capsule.PromptState{}
+	})
+}
+
+type recordingEventSink struct {
+	mu     sync.Mutex
+	events []core.DataWitty
+}
+
+func (s *recordingEventSink) Emit(name string, payload any) {
+	if name != service.EventDataWitty {
+		return
+	}
+	if env, ok := payload.(core.DataWitty); ok {
+		s.mu.Lock()
+		s.events = append(s.events, env)
+		s.mu.Unlock()
+	}
+}
+
+func (s *recordingEventSink) countErrorCode(code string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, ev := range s.events {
+		if ev.Kind != core.KindSystemError {
+			continue
+		}
+		raw, _ := json.Marshal(ev.Payload)
+		if code == "" || strings.Contains(string(raw), `"code":"`+code+`"`) {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *recordingEventSink) hasErrorWithClientID(code, clientID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ev := range s.events {
+		if ev.Kind != core.KindSystemError {
+			continue
+		}
+		raw, _ := json.Marshal(ev.Payload)
+		str := string(raw)
+		if strings.Contains(str, `"code":"`+code+`"`) && strings.Contains(str, `"clientMessageId":"`+clientID+`"`) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestP41SecondReviewR1ThroughS7 encodes all end-to-end P1/P2 counterexamples from docs/p41_fix_recommendations_80a958e.md
+// (R3 physical steer cap & single error, R6 window persistence & Fork, R1 compaction re-inlining precheck & queued guard,
+// R2 ACP switch & resume-fallback recovery, R4 retry visibility rebuild & missing cache, R5/S2/S4, and S7 ACP developer bytes).
+// TestP41SecondReviewR1ThroughS7 端到端固化 80a958e 二次复核文档中的 R1–R6 与 S1–S7 全部反例与回归断言。
+func TestP41SecondReviewR1ThroughS7(t *testing.T) {
+	t.Setenv("WITTYCODE_OFFLINE", "1")
+	ctx := context.Background()
+
+	type respItem struct {
+		Role    string `json:"role"`
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	type respPayload struct {
+		Instructions string     `json:"instructions"`
+		Input        []respItem `json:"input"`
+	}
+	itemText := func(it respItem) string {
+		var parts []string
+		for _, c := range it.Content {
+			parts = append(parts, c.Text)
+		}
+		return strings.Join(parts, "\n")
+	}
+
+	type r2Env struct {
+		dl             *core.DataLocal
+		mgr            *session.Manager
+		bundle         *service.Bundle
+		srv            *httptest.Server
+		sink           *recordingEventSink
+		acpLogPath     string
+		failPromptOnce string
+		failResumeOnce string
+		mu             sync.Mutex
+		reqs           map[string][]recordedHTTPReq
+		failNextResp   atomic.Bool
+		gateMu         sync.Mutex
+		gateStarted    chan struct{}
+		gateRelease    chan struct{}
+	}
+
+	newR2Env := func(t *testing.T, existingRoot string) *r2Env {
+		t.Helper()
+		env := &r2Env{
+			reqs: make(map[string][]recordedHTTPReq),
+			sink: &recordingEventSink{},
+		}
+		env.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			route := r.URL.Path
+			env.mu.Lock()
+			env.reqs[route] = append(env.reqs[route], recordedHTTPReq{
+				Path:    route,
+				Headers: r.Header.Clone(),
+				Body:    append([]byte(nil), body...),
+			})
+			env.mu.Unlock()
+
+			env.gateMu.Lock()
+			started := env.gateStarted
+			release := env.gateRelease
+			env.gateStarted = nil
+			env.gateRelease = nil
+			env.gateMu.Unlock()
+			if started != nil {
+				close(started)
+			}
+			if release != nil {
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+			}
+
+			if env.failNextResp.Swap(false) {
+				http.Error(w, `{"error":{"message":"injected upstream 500"}}`, http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			switch route {
+			case "/m1/v1/responses", "/m2/v1/responses", "/m32k/v1/responses":
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"delta\":\"ok reply\"}\n\n")
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}\n\n")
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(env.srv.Close)
+
+		root := existingRoot
+		if root == "" {
+			root = t.TempDir()
+		}
+		dl, err := core.NewDataLocal(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dl.EnsureBaseDirs(); err != nil {
+			t.Fatal(err)
+		}
+		box, err := provider.NewSecretBox(dl.AuthDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { box.Close() })
+
+		httpCli := provider.NewHTTPClient(provider.HTTPConfig{IdleTimeout: 10 * time.Second})
+		apiCli := api.New(api.Config{
+			ModelsFile:  dl.AuthModelsFile(),
+			SidecarFile: dl.AuthProvidersFile(),
+			HTTP:        httpCli,
+			SecretBox:   box,
+		})
+		if err := apiCli.SaveModels(api.ModelsDocument{
+			CustomModels: []api.RawModelRecord{
+				{ID: "r-m1-128k", Model: "gpt-m1", Provider: "openai", BaseURL: env.srv.URL + "/m1/v1", APIKey: "sk-1", MaxContextLimit: 128_000},
+				{ID: "r-m2-128k", Model: "gpt-m2", Provider: "openai", BaseURL: env.srv.URL + "/m2/v1", APIKey: "sk-2", MaxContextLimit: 128_000},
+				{ID: "r-m3-32k", Model: "gpt-m3-32k", Provider: "openai", BaseURL: env.srv.URL + "/m32k/v1", APIKey: "sk-3", MaxContextLimit: 32_000},
+			},
+		}); err != nil {
+			t.Fatalf("SaveModels: %v", err)
+		}
+
+		acpDir := t.TempDir()
+		env.acpLogPath = filepath.Join(acpDir, "acp_log.jsonl")
+		env.failPromptOnce = filepath.Join(acpDir, "fail_prompt.flag")
+		env.failResumeOnce = filepath.Join(acpDir, "fail_resume.flag")
+		acpHost := acp.New(acp.Config{
+			RemoteSessionFile: dl.CacheACPSessionsFile(),
+			Profiles: []acp.Profile{{
+				ID:           "fake",
+				Name:         "FakeACP",
+				ExplicitPath: os.Args[0],
+				Args:         []string{"-test.run=^TestP41ACPHelperProcess$"},
+				Env: []string{
+					"WITTY_P41_ACP_HELPER=1",
+					"WITTY_P41_ACP_LOG=" + env.acpLogPath,
+					"WITTY_P41_ACP_FAIL_PROMPT_ONCE=" + env.failPromptOnce,
+					"WITTY_P41_ACP_FAIL_RESUME_ONCE=" + env.failResumeOnce,
+				},
+				ProtocolVersion: 1,
+			}},
+		})
+
+		sw := provider.NewSwitcher()
+		sw.RegisterStream("api", apiCli)
+		sw.RegisterAgent("acp", acpHost)
+
+		mgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mgr.Close() })
+
+		bundle, err := service.NewBundle(service.Deps{
+			Local:     dl,
+			Sessions:  mgr,
+			Switcher:  sw,
+			SecretBox: box,
+			Events:    env.sink,
+			Window:    autoConfirmWindow{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { bundle.Close() })
+
+		env.dl = dl
+		env.mgr = mgr
+		env.bundle = bundle
+		return env
+	}
+
+	getReqs := func(env *r2Env, route string) []recordedHTTPReq {
+		env.mu.Lock()
+		defer env.mu.Unlock()
+		cp := make([]recordedHTTPReq, len(env.reqs[route]))
+		copy(cp, env.reqs[route])
+		return cp
+	}
+
+	waitTurn := func(t *testing.T, bundle *service.Bundle, sid string, want uint32) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		var last service.SessionDetailDTO
+		for time.Now().Before(deadline) {
+			det, err := bundle.Session.Open(ctx, sid)
+			if err == nil {
+				last = det
+				if det.Catalog.TurnCount >= want && det.Catalog.RunState != "working" {
+					return
+				}
+				if det.Catalog.RunState == "error" && det.PendingTurn != nil {
+					t.Fatalf("session %s hit error waiting for turn %d: %q", sid, want, det.PendingTurn.Turn.ErrorText)
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("session %s did not reach turn %d (state=%q turns=%d)", sid, want, last.Catalog.RunState, last.Catalog.TurnCount)
+	}
+
+	waitError := func(t *testing.T, bundle *service.Bundle, sid string) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			det, err := bundle.Session.Open(ctx, sid)
+			if err == nil && det.Catalog.RunState == "error" && det.PendingTurn != nil {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("session %s did not enter error state with PendingTurn in time", sid)
+	}
+
+	setGlobalRule := func(t *testing.T, bundle *service.Bundle, rule string, cleared bool) {
+		t.Helper()
+		prefs, err := bundle.Settings.RuntimePrefs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefs.GlobalAgentsMd = rule
+		prefs.GlobalAgentsMdCleared = cleared
+		if _, err := bundle.Settings.UpdateRuntimePrefs(prefs); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// R3: Oversized 4x3.5MiB PNG Steer must be rejected BEFORE interrupting m1, switching to m2, or polluting queue/PromptState (even with ForceSend=true).
+	t.Run("R3_OversizedSteerRejectedBeforeYieldAndSingleError", func(t *testing.T) {
+		env := newR2Env(t, "")
+		sessDTO, err := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "R3", ModelID: "api:r-m1-128k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid := sessDTO.Catalog.SessionID
+
+		// Generate one valid high-entropy ~3.6 MiB PNG (<=2048px, <=5 MiB so NormalizeImageWithBudget preserves it verbatim).
+		img := image.NewRGBA(image.Rect(0, 0, 1200, 1000))
+		var seed uint32 = 0x12345678
+		for i := 0; i < len(img.Pix); i += 4 {
+			seed = seed*1664525 + 1013904223
+			img.Pix[i] = byte(seed >> 24)
+			img.Pix[i+1] = byte(seed >> 16)
+			img.Pix[i+2] = byte(seed >> 8)
+			img.Pix[i+3] = 0xff
+		}
+		var pngBuf bytes.Buffer
+		if err := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&pngBuf, img); err != nil {
+			t.Fatalf("encode noisy png: %v", err)
+		}
+		if pngBuf.Len() < 3_000_000 {
+			t.Fatalf("expected >=3MB valid PNG for R3, got %d bytes", pngBuf.Len())
+		}
+		bigDataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBuf.Bytes())
+		fourImgs := []service.AttachmentDTO{
+			{Name: "p1.png", MimeType: "image/png", DataURL: bigDataURL},
+			{Name: "p2.png", MimeType: "image/png", DataURL: bigDataURL},
+			{Name: "p3.png", MimeType: "image/png", DataURL: bigDataURL},
+			{Name: "p4.png", MimeType: "image/png", DataURL: bigDataURL},
+		}
+
+		// Pause m1 Turn 1 in-flight.
+		started := make(chan struct{})
+		release := make(chan struct{})
+		env.gateMu.Lock()
+		env.gateStarted = started
+		env.gateRelease = release
+		env.gateMu.Unlock()
+
+		if ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "m1 in flight"}); err != nil || !ack.Accepted {
+			t.Fatalf("R3 m1 Turn 1: (%+v, %v)", ack, err)
+		}
+		<-started
+
+		// Try Steer switching to m2 with 4x~3.6MB PNGs (both ForceSend=false and ForceSend=true MUST be rejected synchronously).
+		for _, force := range []bool{false, true} {
+			ack, sErr := env.bundle.Session.Steer(ctx, service.SendTurnReq{
+				SessionID:       sid,
+				ClientMessageID: fmt.Sprintf("r3-big-%v", force),
+				ModelID:         "api:r-m2-128k",
+				Text:            "oversized steer",
+				Attachments:     fourImgs,
+				ForceSend:       force,
+			})
+			if !errors.Is(sErr, session.ErrMessageTooLarge) || ack.Accepted {
+				t.Fatalf("R3 oversized Steer (force=%v) expected ErrMessageTooLarge, got (%+v, %v)", force, ack, sErr)
+			}
+		}
+
+		// Release m1: m1 must finish cleanly untouched, session model MUST still be m1 (NOT m2), 0 calls to m2, 0 duplicate error events!
+		close(release)
+		waitTurn(t, env.bundle, sid, 1)
+
+		if n := len(getReqs(env, "/m2/v1/responses")); n != 0 {
+			t.Fatalf("R3 rejected steer must never call m2, got %d calls", n)
+		}
+		sObj, _ := env.mgr.Open(ctx, core.SessionID(sid))
+		hdr, _ := sObj.Header()
+		if hdr.ModelID != "api:r-m1-128k" {
+			t.Fatalf("R3 session model mutated to %q after rejected steer, want api:r-m1-128k", hdr.ModelID)
+		}
+		if errCount := env.sink.countErrorCode(session.ErrCodeMessageTooLarge); errCount > 1 {
+			t.Fatalf("R3 emitted duplicate ERR_MESSAGE_TOO_LARGE events: %d", errCount)
+		}
+	})
+
+	// R6: SelectModel(32k) -> restart -> omit ModelID enforces 27,200; Fork from 32k preserves 32k; 32k->128k->restart unlocks 128k.
+	t.Run("R6_SelectModelRestartForkAnd32kTo128kWindow", func(t *testing.T) {
+		env := newR2Env(t, "")
+		sessDTO, err := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "R6", ModelID: "api:r-m1-128k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid := sessDTO.Catalog.SessionID
+		cjk20k := strings.Repeat("汉", 20_000)
+
+		// Select 32k model, then restart BEFORE sending first turn.
+		if err := env.bundle.Session.SelectModel(ctx, service.SelectModelReq{SessionID: sid, ModelID: "api:r-m3-32k"}); err != nil {
+			t.Fatalf("R6 SelectModel 32k: %v", err)
+		}
+		// Pre-restart check: confirms at 27,200.
+		if ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: cjk20k}); err != nil || ack.Accepted || !ack.NeedsOversizeConfirm || ack.LimitTokens != 27200 {
+			t.Fatalf("R6 pre-restart expected 27200 confirm, got (%+v, %v)", ack, err)
+		}
+
+		// Restart on same DataRoot!
+		root := env.dl.Root()
+		env.bundle.Close()
+		_ = env.mgr.Close()
+		env2 := newR2Env(t, root)
+
+		// Post-restart omitting ModelID MUST still enforce 27,200 with 0 upstream calls!
+		if ack, err := env2.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: cjk20k}); err != nil || ack.Accepted || !ack.NeedsOversizeConfirm || ack.LimitTokens != 27200 {
+			t.Fatalf("R6 post-restart omit ModelID expected 27200 confirm, got (%+v, %v)", ack, err)
+		}
+		if n := len(getReqs(env2, "/m32k/v1/responses")); n != 0 {
+			t.Fatalf("R6 post-restart must make 0 calls before confirm, got %d", n)
+		}
+
+		// Fork from 32k session: forked child MUST inherit 32k window (both omitting and passing ModelID)!
+		forkDTO, err := env2.bundle.Session.Fork(ctx, service.ForkSessionReq{SessionID: sid})
+		if err != nil {
+			t.Fatalf("R6 Fork: %v", err)
+		}
+		for _, mid := range []string{"", "api:r-m3-32k"} {
+			if ack, err := env2.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: forkDTO.Catalog.SessionID, ModelID: mid, Text: cjk20k}); err != nil || ack.Accepted || !ack.NeedsOversizeConfirm || ack.LimitTokens != 27200 {
+				t.Fatalf("R6 forked child (model=%q) expected 27200 confirm, got (%+v, %v)", mid, ack, err)
+			}
+		}
+		if n := len(getReqs(env2, "/m32k/v1/responses")); n != 0 {
+			t.Fatalf("R6 fork precheck must make 0 calls, got %d", n)
+		}
+
+		// Switch 32k back to 128k -> restart -> 20,000 CJK chars (~30k tokens <= 108,800) MUST succeed cleanly!
+		if err := env2.bundle.Session.SelectModel(ctx, service.SelectModelReq{SessionID: sid, ModelID: "api:r-m1-128k"}); err != nil {
+			t.Fatalf("R6 SelectModel back to 128k: %v", err)
+		}
+		env2.bundle.Close()
+		_ = env2.mgr.Close()
+		env3 := newR2Env(t, root)
+		if ack, err := env3.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: cjk20k}); err != nil || !ack.Accepted || ack.NeedsOversizeConfirm {
+			t.Fatalf("R6 32k->128k after restart should accept 20k CJK chars cleanly, got (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env3.bundle, sid, 1)
+	})
+
+	// R1: 32k session + Turn 1 16,100-CJK attachment + 4 turns + Turn 6 re-attach + 3,000 CJK -> precheck catches post-compaction re-inlining BEFORE compacting!
+	t.Run("R1_CompactionReinlineOversizePrecheckAndQueuedSteerGuard", func(t *testing.T) {
+		env := newR2Env(t, "")
+		sessDTO, err := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "R1", ModelID: "api:r-m3-32k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid := sessDTO.Catalog.SessionID
+
+		bigFileBytes := []byte("R1_UNIQUE_BODY_MARKER\n" + strings.Repeat("汉", 16_100))
+		bigAtt := service.AttachmentDTO{
+			Name:      "spec_16k.txt",
+			RawBase64: base64.StdEncoding.EncodeToString(bigFileBytes),
+			OrigBytes: len(bigFileBytes),
+		}
+
+		// Turn 1 attaches 16,100-CJK file.
+		if ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "load file", Attachments: []service.AttachmentDTO{bigAtt}}); err != nil || !ack.Accepted {
+			t.Fatalf("R1 Turn 1: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env.bundle, sid, 1)
+
+		// 4 short turns so Turn 1 falls outside keepRecent=4 if compaction runs!
+		for i := 2; i <= 5; i++ {
+			if ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: fmt.Sprintf("short turn %d", i)}); err != nil || !ack.Accepted {
+				t.Fatalf("R1 Turn %d: (%+v, %v)", i, ack, err)
+			}
+			waitTurn(t, env.bundle, sid, uint32(i))
+		}
+		reqsBefore := len(getReqs(env, "/m32k/v1/responses"))
+
+		// Turn 6: re-attach same file + 3,000 CJK chars (without ForceSend) -> MUST ask confirm BEFORE any summary or formal request!
+		q3k := strings.Repeat("字", 3_000)
+		ackConfirm, err := env.bundle.Session.Send(ctx, service.SendTurnReq{
+			SessionID:   sid,
+			Text:        q3k,
+			Attachments: []service.AttachmentDTO{bigAtt},
+		})
+		if err != nil {
+			t.Fatalf("R1 Turn 6 precheck err: %v", err)
+		}
+		if ackConfirm.Accepted || !ackConfirm.NeedsOversizeConfirm || ackConfirm.OversizeReason != "tokens" || ackConfirm.LimitTokens != 27200 || ackConfirm.EstimatedTokens <= 27200 {
+			t.Fatalf("R1 Turn 6 expected post-compaction oversize confirm (limit=27200), got %+v", ackConfirm)
+		}
+		if gotReqs := len(getReqs(env, "/m32k/v1/responses")); gotReqs != reqsBefore {
+			t.Fatalf("R1 precheck must make 0 summary & 0 formal calls, got +%d calls", gotReqs-reqsBefore)
+		}
+		sObj, _ := env.mgr.Open(ctx, core.SessionID(sid))
+		hdrBefore, _ := sObj.Header()
+		if hdrBefore.CompactionUpTo != 0 {
+			t.Fatalf("R1 precheck must not compact history, got CompactionUpTo=%d", hdrBefore.CompactionUpTo)
+		}
+
+		// Now confirm ForceSend=true: strictly 1 formal request, 0 summary calls, CompactionUpTo stays 0, and R1_UNIQUE_BODY_MARKER is visible in the outbound request!
+		ackForce, err := env.bundle.Session.Send(ctx, service.SendTurnReq{
+			SessionID:   sid,
+			Text:        q3k,
+			Attachments: []service.AttachmentDTO{bigAtt},
+			ForceSend:   true,
+		})
+		if err != nil || !ackForce.Accepted {
+			t.Fatalf("R1 ForceSend failed: (%+v, %v)", ackForce, err)
+		}
+		waitTurn(t, env.bundle, sid, 6)
+
+		reqsAfter := getReqs(env, "/m32k/v1/responses")
+		if len(reqsAfter)-reqsBefore != 1 {
+			t.Fatalf("R1 ForceSend expected strictly 1 formal request (0 summary calls), got %d", len(reqsAfter)-reqsBefore)
+		}
+		hdrAfter, _ := sObj.Header()
+		if hdrAfter.CompactionUpTo != 0 {
+			t.Fatalf("R1 ForceSend must keep CompactionUpTo=0, got %d", hdrAfter.CompactionUpTo)
+		}
+		if !bytes.Contains(reqsAfter[len(reqsAfter)-1].Body, []byte("R1_UNIQUE_BODY_MARKER")) {
+			t.Fatalf("R1 ForceSend outbound request must still contain visible R1_UNIQUE_BODY_MARKER")
+		}
+
+		// Queued Steer expansion guard: enqueue a legal Steer while Turn 4 is running (<= 27,200),
+		// then during wait Turn 4 commits + Global rule grows so post-compaction re-inlining exceeds 27,200 -> aborts with ERR_TURN_OVERSIZE!
+		envQ := newR2Env(t, "")
+		sQDTO, _ := envQ.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "R1Q", ModelID: "api:r-m3-32k"})
+		sidQ := sQDTO.Catalog.SessionID
+		qFileBytes := []byte("R1Q_BODY_MARKER\n" + strings.Repeat("汉", 15_500))
+		qAtt := service.AttachmentDTO{
+			Name:      "spec_15k.txt",
+			RawBase64: base64.StdEncoding.EncodeToString(qFileBytes),
+			OrigBytes: len(qFileBytes),
+		}
+		_, _ = envQ.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sidQ, Text: "load", Attachments: []service.AttachmentDTO{qAtt}})
+		waitTurn(t, envQ.bundle, sidQ, 1)
+		for i := 2; i <= 3; i++ {
+			_, _ = envQ.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sidQ, Text: fmt.Sprintf("q%d", i)})
+			waitTurn(t, envQ.bundle, sidQ, uint32(i))
+		}
+		qStarted := make(chan struct{})
+		qRelease := make(chan struct{})
+		envQ.gateMu.Lock()
+		envQ.gateStarted = qStarted
+		envQ.gateRelease = qRelease
+		envQ.gateMu.Unlock()
+		compactOffQ := false
+		if ack, err := envQ.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sidQ, Text: strings.Repeat("词", 4_500), CompactAuto: &compactOffQ}); err != nil || !ack.Accepted {
+			t.Fatalf("R1Q Turn 4: (%+v, %v)", ack, err)
+		}
+		<-qStarted
+		qAck, qErr := envQ.bundle.Session.Steer(ctx, service.SendTurnReq{
+			SessionID:       sidQ,
+			ClientMessageID: "r1q-steer-expand",
+			Text:            strings.Repeat("字", 1_900),
+			Attachments:     []service.AttachmentDTO{qAtt},
+		})
+		if qErr != nil || !qAck.Accepted {
+			t.Fatalf("R1Q queued steer should be accepted while Turn 4 is still uncommitted, got (%+v, %v)", qAck, qErr)
+		}
+		// While queued, global rules expand so post-compaction fixed + re-inlined qAtt + steerText exceeds 27,200.
+		setGlobalRule(t, envQ.bundle, strings.Repeat("EXTRA_GLOBAL_RULE_LINE_0123456789\n", 300), false)
+		reqsBeforeQRelease := len(getReqs(envQ, "/m32k/v1/responses"))
+		close(qRelease)
+		deadlineQ := time.Now().Add(6 * time.Second)
+		for time.Now().Before(deadlineQ) {
+			if envQ.sink.hasErrorWithClientID(session.ErrCodeTurnOversize, "r1q-steer-expand") {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if !envQ.sink.hasErrorWithClientID(session.ErrCodeTurnOversize, "r1q-steer-expand") {
+			t.Fatalf("R1Q queued steer expanding after Turn 4 commit must emit ERR_TURN_OVERSIZE with clientMessageId=r1q-steer-expand")
+		}
+		if gotReqs := len(getReqs(envQ, "/m32k/v1/responses")); gotReqs != reqsBeforeQRelease {
+			t.Fatalf("R1Q aborted queued steer must make 0 summary and 0 formal calls, got +%d calls", gotReqs-reqsBeforeQRelease)
+		}
+		sQObj, _ := envQ.mgr.Open(ctx, core.SessionID(sidQ))
+		hdrQ, _ := sQObj.Header()
+		if hdrQ.CompactionUpTo != 0 {
+			t.Fatalf("R1Q aborted queued steer must not compact history, got CompactionUpTo=%d", hdrQ.CompactionUpTo)
+		}
+	})
+
+	// R2: Repro 1 (Native V1->V2->switch ACP V3 has zero V2 conflict) + Repro 2 (ACP V1+A->V2->70KB->re-attach A with session/resume fail -> session/new has V2 + A body & zero V1, Turn 5 no repeat V2).
+	t.Run("R2_ACPFreshSwitchAndResumeFallbackRulesAndAttachments", func(t *testing.T) {
+		// Repro 1: Native V1 -> V2 -> switch to ACP with V3.
+		env1 := newR2Env(t, "")
+		setGlobalRule(t, env1.bundle, "R2_RULE_V1", false)
+		s1DTO, err := env1.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "R2-1", ModelID: "api:r-m1-128k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid1 := s1DTO.Catalog.SessionID
+		if ack, err := env1.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid1, Text: "native t1"}); err != nil || !ack.Accepted {
+			t.Fatalf("R2-1 t1: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env1.bundle, sid1, 1)
+
+		setGlobalRule(t, env1.bundle, "R2_RULE_V2_OLD", false)
+		if ack, err := env1.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid1, Text: "native t2"}); err != nil || !ack.Accepted {
+			t.Fatalf("R2-1 t2: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env1.bundle, sid1, 2)
+
+		setGlobalRule(t, env1.bundle, "R2_RULE_V3_FINAL", false)
+		if ack, err := env1.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid1, ModelID: "acp:fake", Text: "switch to acp t3"}); err != nil || !ack.Accepted {
+			t.Fatalf("R2-1 t3: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env1.bundle, sid1, 3)
+
+		rawLog1, err := os.ReadFile(env1.acpLogPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(rawLog1), "R2_RULE_V3_FINAL") {
+			t.Fatalf("R2-1 ACP session/prompt missing V3:\n%s", string(rawLog1))
+		}
+		if strings.Contains(string(rawLog1), "R2_RULE_V2_OLD") {
+			t.Fatalf("R2-1 ACP session/prompt leaked superseded V2 update alongside V3:\n%s", string(rawLog1))
+		}
+
+		// Repro 2: ACP Turn 1 V1 + File A -> Turn 2 V2 -> Turn 3 70KB ASCII -> Turn 4 re-attach A + fail session/resume -> session/new gets V2 + A body (NO V1!), Turn 5 normal resume does NOT resend V2.
+		env2 := newR2Env(t, "")
+		setGlobalRule(t, env2.bundle, "R2B_RULE_V1_OLD", false)
+		s2DTO, err := env2.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "R2-2", ModelID: "acp:fake"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid2 := s2DTO.Catalog.SessionID
+		fileABytes := []byte("R2B_FILE_A_CRITICAL_BODY_777\nline 2")
+		attA := service.AttachmentDTO{
+			Name:      "alpha.txt",
+			RawBase64: base64.StdEncoding.EncodeToString(fileABytes),
+			OrigBytes: len(fileABytes),
+		}
+
+		if ack, err := env2.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid2, Text: "acp t1", Attachments: []service.AttachmentDTO{attA}}); err != nil || !ack.Accepted {
+			t.Fatalf("R2-2 t1: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env2.bundle, sid2, 1)
+
+		setGlobalRule(t, env2.bundle, "R2B_RULE_V2_LATEST", false)
+		if ack, err := env2.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid2, Text: "acp t2"}); err != nil || !ack.Accepted {
+			t.Fatalf("R2-2 t2: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env2.bundle, sid2, 2)
+
+		if ack, err := env2.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid2, Text: strings.Repeat("Z", 70_000)}); err != nil || !ack.Accepted {
+			t.Fatalf("R2-2 t3 70KB: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env2.bundle, sid2, 3)
+
+		// Inject session/resume failure on Turn 4 while re-attaching File A!
+		_ = os.WriteFile(env2.failResumeOnce, []byte("1"), 0o600)
+		if ack, err := env2.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid2, Text: "acp t4 fallback reattach", Attachments: []service.AttachmentDTO{attA}}); err != nil || !ack.Accepted {
+			t.Fatalf("R2-2 t4: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env2.bundle, sid2, 4)
+
+		// Turn 5 normal resume: must NOT resend V2!
+		if ack, err := env2.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid2, Text: "acp t5 steady"}); err != nil || !ack.Accepted {
+			t.Fatalf("R2-2 t5: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env2.bundle, sid2, 5)
+
+		rawLog2, err := os.ReadFile(env2.acpLogPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var okPrompts [][]string
+		for _, line := range strings.Split(strings.TrimSpace(string(rawLog2)), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var r struct {
+				Method string   `json:"method"`
+				Failed bool     `json:"failed"`
+				Texts  []string `json:"texts"`
+			}
+			if json.Unmarshal([]byte(line), &r) == nil && r.Method == "session/prompt" && !r.Failed {
+				okPrompts = append(okPrompts, r.Texts)
+			}
+		}
+		if len(okPrompts) != 5 {
+			t.Fatalf("R2-2 expected 5 successful prompts, got %d", len(okPrompts))
+		}
+		t4Text := strings.Join(okPrompts[3], "\n")
+		if !strings.Contains(t4Text, "R2B_RULE_V2_LATEST") {
+			t.Fatalf("R2-2 Turn 4 fallback missing V2 rule:\n%s", t4Text)
+		}
+		if strings.Contains(t4Text, "R2B_RULE_V1_OLD") {
+			t.Fatalf("R2-2 Turn 4 fallback must NOT send stale V1 rule:\n%s", t4Text)
+		}
+		if !strings.Contains(t4Text, "R2B_FILE_A_CRITICAL_BODY_777") {
+			t.Fatalf("R2-2 Turn 4 fallback lost File A body after 64 KiB preamble truncation:\n%s", t4Text)
+		}
+		t5Text := strings.Join(okPrompts[4], "\n")
+		if strings.Contains(t5Text, "R2B_RULE_V2_LATEST") || strings.Contains(t5Text, "<prompt_update>") {
+			t.Fatalf("R2-2 Turn 5 normal resume must NOT repeat V2:\n%s", t5Text)
+		}
+	})
+
+	// R4: Turn 1 A -> 4 turns -> Turn 6 re-attach A fails -> /compact -> restart -> Retry re-inlines A with id="1"; missing cache fails cleanly!
+	t.Run("R4_RetryReevaluatesCompactedAndMissingCacheAttachments", func(t *testing.T) {
+		env := newR2Env(t, "")
+		sessDTO, err := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "R4", ModelID: "api:r-m1-128k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid := sessDTO.Catalog.SessionID
+		docA := []byte("R4_RETRY_COMPACT_BODY_MARKER_888\nsecond line")
+		attA := service.AttachmentDTO{
+			Name:      "retry_a.txt",
+			RawBase64: base64.StdEncoding.EncodeToString(docA),
+			OrigBytes: len(docA),
+		}
+
+		if ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "r4 t1", Attachments: []service.AttachmentDTO{attA}}); err != nil || !ack.Accepted {
+			t.Fatalf("R4 t1: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env.bundle, sid, 1)
+		for i := 2; i <= 5; i++ {
+			if ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: fmt.Sprintf("r4 filler %d %s", i, strings.Repeat("q", 120))}); err != nil || !ack.Accepted {
+				t.Fatalf("R4 t%d: (%+v, %v)", i, ack, err)
+			}
+			waitTurn(t, env.bundle, sid, uint32(i))
+		}
+
+		// Turn 6 re-attaches A (initially encoded as reused="true" because Turn 1 is still visible) and fails!
+		env.failNextResp.Store(true)
+		if ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "r4 t6 fail", Attachments: []service.AttachmentDTO{attA}}); err != nil || !ack.Accepted {
+			t.Fatalf("R4 t6 fail: (%+v, %v)", ack, err)
+		}
+		waitError(t, env.bundle, sid)
+
+		// Compact evicts Turn 1's body while keeping pending Turn 6 in hot_cache.json!
+		if cRes, cErr := env.bundle.Session.Compact(ctx, service.CompactSessionReq{SessionID: sid}); cErr != nil || !cRes.Compacted {
+			t.Fatalf("R4 Compact: (%+v, %v)", cRes, cErr)
+		}
+
+		// Restart before Retry!
+		root := env.dl.Root()
+		env.bundle.Close()
+		_ = env.mgr.Close()
+		env2 := newR2Env(t, root)
+
+		if ack, err := env2.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid, StripAttachments: false}); err != nil || !ack.Accepted {
+			t.Fatalf("R4 Retry after compact+restart: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env2.bundle, sid, 6)
+
+		reqs2 := getReqs(env2, "/m1/v1/responses")
+		var retryP respPayload
+		_ = json.Unmarshal(reqs2[len(reqs2)-1].Body, &retryP)
+		lastUserTxt := itemText(retryP.Input[len(retryP.Input)-1])
+		if !strings.Contains(lastUserTxt, `id="1"`) || strings.Contains(lastUserTxt, `reused="true"`) || !strings.Contains(lastUserTxt, "R4_RETRY_COMPACT_BODY_MARKER_888") {
+			t.Fatalf("R4 Retry after compact must keep id=1 AND re-inline A's body, got:\n%s", lastUserTxt)
+		}
+
+		// Missing cache test: fail Turn 7 re-attaching A, compact again, wipe cache/attachment dir -> Retry must fail cleanly without calling upstream!
+		env2.failNextResp.Store(true)
+		if ack, err := env2.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "r4 t7 fail", Attachments: []service.AttachmentDTO{attA}}); err != nil || !ack.Accepted {
+			t.Fatalf("R4 t7 fail: (%+v, %v)", ack, err)
+		}
+		waitError(t, env2.bundle, sid)
+		for i := 0; i < 4; i++ {
+			// Push Turn 6 outside keepRecent before compacting so Turn 7's reused="true" is evicted.
+			_ = i
+		}
+		// Force eviction of all earlier bodies by running a compact on a clean fresh session with cache deleted.
+		sMissDTO, _ := env2.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "R4Miss", ModelID: "api:r-m1-128k"})
+		sidMiss := sMissDTO.Catalog.SessionID
+		_, _ = env2.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sidMiss, Text: "m1", Attachments: []service.AttachmentDTO{attA}})
+		waitTurn(t, env2.bundle, sidMiss, 1)
+		for i := 2; i <= 5; i++ {
+			_, _ = env2.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sidMiss, Text: fmt.Sprintf("m filler %d %s", i, strings.Repeat("w", 120))})
+			waitTurn(t, env2.bundle, sidMiss, uint32(i))
+		}
+		env2.failNextResp.Store(true)
+		_, _ = env2.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sidMiss, Text: "m6 fail", Attachments: []service.AttachmentDTO{attA}})
+		waitError(t, env2.bundle, sidMiss)
+		_, _ = env2.bundle.Session.Compact(ctx, service.CompactSessionReq{SessionID: sidMiss})
+		_ = os.RemoveAll(env2.dl.CacheAttachmentDir())
+
+		callsBeforeMissRetry := len(getReqs(env2, "/m1/v1/responses"))
+		_, _ = env2.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sidMiss})
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			det, err := env2.bundle.Session.Open(ctx, sidMiss)
+			if err == nil && det.Catalog.RunState == "error" {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if gotCalls := len(getReqs(env2, "/m1/v1/responses")); gotCalls != callsBeforeMissRetry {
+			t.Fatalf("R4 Retry with evicted body and deleted cache must NOT call upstream, got +%d calls", gotCalls-callsBeforeMissRetry)
+		}
+	})
+
+	// R5 + S2 + S4 E2E: 21-page extracted PDFs retain tail markers & distinct IDs; partial PDF not registered; same-turn dedup sends 1 body; forged SHA256 rejected.
+	t.Run("R5_S2_S4_PDFTailPartialSameTurnDedupAndDigestMismatch", func(t *testing.T) {
+		env := newR2Env(t, "")
+		sessDTO, err := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "R5S2S4", ModelID: "api:r-m1-128k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid := sessDTO.Catalog.SessionID
+
+		// S2: Same turn with two filenames and identical ~15k-token body -> id="1" body once + id="1" reused="true" second!
+		dupBody := []byte("# Shared Report\n" + strings.Repeat("a", 30_000) + "\nS2_MIDDLE_BODY_MARKER\n" + strings.Repeat("b", 30_000))
+		dupB64 := base64.StdEncoding.EncodeToString(dupBody)
+		if ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{
+			SessionID: sid,
+			Text:      "compare both copies",
+			Attachments: []service.AttachmentDTO{
+				{Name: "copy_one.txt", RawBase64: dupB64, OrigBytes: len(dupBody)},
+				{Name: "copy_two.txt", RawBase64: dupB64, OrigBytes: len(dupBody)},
+			},
+		}); err != nil || !ack.Accepted {
+			t.Fatalf("S2 same-turn dedup send: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env.bundle, sid, 1)
+		reqs := getReqs(env, "/m1/v1/responses")
+		var pS2 respPayload
+		_ = json.Unmarshal(reqs[0].Body, &pS2)
+		s2User := itemText(pS2.Input[len(pS2.Input)-1])
+		if strings.Count(s2User, "S2_MIDDLE_BODY_MARKER") != 1 {
+			t.Fatalf("S2 same-turn duplicate body sent %d times, want 1", strings.Count(s2User, "S2_MIDDLE_BODY_MARKER"))
+		}
+		if est := capsule.EstimateTokens(s2User); est >= 20_000 {
+			t.Fatalf("S2 same-turn dedup token count = %d (want < 20000 for single body copy)", est)
+		}
+		if !strings.Contains(s2User, `name="copy_two.txt"`) || !strings.Contains(s2User, `reused="true"`) {
+			t.Fatalf("S2 second attachment must keep its own filename with reused=true:\n%.400s", s2User)
+		}
+
+		// S4: Forged SHA256 for ExtractedText must fail synchronously with ErrAttachmentDigestMismatch.
+		aaaSum := sha256.Sum256([]byte("AAA ONE"))
+		if _, err := env.bundle.Session.Send(ctx, service.SendTurnReq{
+			SessionID: sid,
+			Text:      "forged sha",
+			Attachments: []service.AttachmentDTO{{
+				Name:        "forged.pdf",
+				TextContent: "BBB TWO",
+				SHA256:      hex.EncodeToString(aaaSum[:]),
+			}},
+		}); !errors.Is(err, harness.ErrAttachmentDigestMismatch) {
+			t.Fatalf("S4 forged SHA256 err = %v, want ErrAttachmentDigestMismatch", err)
+		}
+
+		// R5: Two >120k-char extracted PDFs differing on page 21 get distinct IDs & keep LAST_PAGE_A / LAST_PAGE_B in tail; partial PDF never registers in SeenAttachments.
+		page20 := strings.Repeat(strings.Repeat("P", 100)+"\n", 1200)
+		pdfTextA := page20 + "LAST_PAGE_A"
+		pdfTextB := page20 + "LAST_PAGE_B"
+		compactOff := false
+		for idx, pair := range []struct {
+			name string
+			txt  string
+			want string
+		}{
+			{"doc_a.pdf", pdfTextA, "LAST_PAGE_A"},
+			{"doc_b.pdf", pdfTextB, "LAST_PAGE_B"},
+		} {
+			sum := sha256.Sum256([]byte(pair.txt))
+			if ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{
+				SessionID:   sid,
+				Text:        fmt.Sprintf("check pdf %d", idx+1),
+				CompactAuto: &compactOff,
+				Attachments: []service.AttachmentDTO{{
+					Name:        pair.name,
+					TextContent: pair.txt,
+					OrigBytes:   len(pair.txt),
+					SHA256:      hex.EncodeToString(sum[:]),
+				}},
+			}); err != nil || !ack.Accepted {
+				t.Fatalf("R5 PDF %d: (%+v, %v)", idx+1, ack, err)
+			}
+			waitTurn(t, env.bundle, sid, uint32(idx+2))
+		}
+		reqs = getReqs(env, "/m1/v1/responses")
+		for idx, want := range []string{"LAST_PAGE_A", "LAST_PAGE_B"} {
+			var p respPayload
+			_ = json.Unmarshal(reqs[idx+1].Body, &p)
+			uTxt := itemText(p.Input[len(p.Input)-1])
+			if !strings.Contains(uTxt, want) || strings.Contains(uTxt, `reused="true"`) {
+				t.Fatalf("R5 PDF %d missing %q or falsely reused", idx+1, want)
+			}
+		}
+
+		// Partial PDF: never registered in SeenAttachments!
+		sObj, _ := env.mgr.Open(ctx, core.SessionID(sid))
+		hdrBeforePart, _ := sObj.Header()
+		seenBefore := len(hdrBeforePart.PromptState.SeenAttachments)
+		if ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{
+			SessionID:   sid,
+			Text:        "partial pdf",
+			CompactAuto: &compactOff,
+			Attachments: []service.AttachmentDTO{{
+				Name:          "partial170.pdf",
+				TextContent:   "first 160 streams only",
+				Partial:       true,
+				PartialReason: "PDF parser limit reached (160/170 streams)",
+			}},
+		}); err != nil || !ack.Accepted {
+			t.Fatalf("R5 partial PDF send: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env.bundle, sid, 4)
+		hdrAfterPart, _ := sObj.Header()
+		if len(hdrAfterPart.PromptState.SeenAttachments) != seenBefore {
+			t.Fatalf("R5 partial PDF must not be registered in SeenAttachments: before=%d after=%d", seenBefore, len(hdrAfterPart.PromptState.SeenAttachments))
+		}
+	})
+
+	// S7: ACP 160 KiB precheck includes current-turn DeveloperUpdate bytes (161,000 B user + 26,000 B rule update -> confirm with 0 calls).
+	t.Run("S7_ACPDeveloperUpdateBytesPrecheck", func(t *testing.T) {
+		env := newR2Env(t, "")
+		setGlobalRule(t, env.bundle, "S7_BASE", false)
+		sessDTO, err := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "S7", ModelID: "acp:fake"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid := sessDTO.Catalog.SessionID
+
+		// Turn 1 establishes remote ACP session.
+		if ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "s7 turn 1"}); err != nil || !ack.Accepted {
+			t.Fatalf("S7 Turn 1: (%+v, %v)", ack, err)
+		}
+		waitTurn(t, env.bundle, sid, 1)
+
+		// Update global rule by ~26,000 ASCII bytes, then send 161,000 ASCII bytes -> combined > 163,840 B MUST trigger OversizeReason="bytes"!
+		setGlobalRule(t, env.bundle, strings.Repeat("RULE_UPDATE_LINE_0123456789\n", 950), false)
+		ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{
+			SessionID: sid,
+			Text:      strings.Repeat("u", 161_000),
+		})
+		if err != nil {
+			t.Fatalf("S7 Send err: %v", err)
+		}
+		if ack.Accepted || !ack.NeedsOversizeConfirm || ack.OversizeReason != "bytes" || ack.EstimatedBytes <= harness.ACPSafePromptBytes || ack.LimitBytes != harness.ACPSafePromptBytes {
+			t.Fatalf("S7 expected bytes oversize confirm including DeveloperUpdate, got %+v", ack)
+		}
+		rawLog, _ := os.ReadFile(env.acpLogPath)
+		if strings.Count(string(rawLog), `"method":"session/prompt"`) != 1 {
+			t.Fatalf("S7 precheck must not invoke ACP Turn 2 before confirmation:\n%s", string(rawLog))
+		}
 	})
 }

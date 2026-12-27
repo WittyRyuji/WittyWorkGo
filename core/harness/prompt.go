@@ -414,8 +414,68 @@ func isPriorityHeading(heading string) bool {
 	return false
 }
 
-// trimSectionBody trims one section body cleanly to <= maxTokens and appends an omission notice stating omitted rune count.
-// trimSectionBody 将单节正文按行/字符边界缩减至 maxTokens 以内，并附带省略字符数与原文件可读提示。
+// scanUnclosedFence walks text line-by-line under CommonMark fenced code block rules (backticks and tildes)
+// and reports whether text ends inside an unclosed fence, along with its fence character, length, and opening line byte offset.
+// scanUnclosedFence 按 CommonMark 围栏规则扫描反引号与波浪号代码块，返回末尾是否存在未闭合围栏及其起止信息。
+func scanUnclosedFence(text string) (byte, int, int, bool) {
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+	openOffset := 0
+	offset := 0
+	for offset <= len(text) {
+		lineStart := offset
+		nl := strings.IndexByte(text[offset:], '\n')
+		var line string
+		if nl < 0 {
+			line = text[offset:]
+			offset = len(text) + 1
+		} else {
+			line = text[offset : offset+nl]
+			offset += nl + 1
+		}
+		trimmed := strings.TrimLeft(line, " ")
+		leadingSpaces := len(line) - len(trimmed)
+		if leadingSpaces > 3 || len(trimmed) < 3 {
+			continue
+		}
+		if !inFence {
+			if trimmed[0] == '`' || trimmed[0] == '~' {
+				ch := trimmed[0]
+				cnt := 0
+				for cnt < len(trimmed) && trimmed[cnt] == ch {
+					cnt++
+				}
+				if cnt >= 3 {
+					// Backtick info strings cannot contain backticks per CommonMark.
+					if ch == '`' && strings.IndexByte(trimmed[cnt:], '`') >= 0 {
+						continue
+					}
+					inFence = true
+					fenceChar = ch
+					fenceLen = cnt
+					openOffset = lineStart
+				}
+			}
+		} else if trimmed[0] == fenceChar {
+			cnt := 0
+			for cnt < len(trimmed) && trimmed[cnt] == fenceChar {
+				cnt++
+			}
+			if cnt >= fenceLen && strings.TrimSpace(trimmed[cnt:]) == "" {
+				inFence = false
+				fenceChar = 0
+				fenceLen = 0
+				openOffset = 0
+			}
+		}
+	}
+	return fenceChar, fenceLen, openOffset, inFence
+}
+
+// trimSectionBody trims one section body cleanly to <= maxTokens while preserving balanced Markdown code fences (S5)
+// and appending an omission notice stating omitted rune count.
+// trimSectionBody 将单节正文按行/字符边界缩减至 maxTokens 以内，预留闭合围栏（预算不足则整块省略代码块）确保后续规则永不落入未闭合代码块。
 func trimSectionBody(body string, maxTokens int, hasTools bool) string {
 	if estimateTextTokens(body) <= maxTokens {
 		return body
@@ -430,6 +490,37 @@ func trimSectionBody(body string, maxTokens int, hasTools bool) string {
 	if nl := strings.LastIndexByte(prefix, '\n'); nl > len(prefix)/2 {
 		prefix = strings.TrimRight(prefix[:nl], " \t\n")
 	}
+
+	// S5: Guarantee no unclosed backtick or tilde fenced code block leaks into subsequent sections (e.g. # Safety).
+	if fc, fn, openOffset, unclosed := scanUnclosedFence(prefix); unclosed {
+		closingFence := strings.Repeat(string(fc), fn)
+		closeReserve := estimateTextTokens("\n"+closingFence) + 2
+		if keepBudget > closeReserve+8 {
+			shrunk := trimRunesToTokens(body, keepBudget-closeReserve)
+			if nl := strings.LastIndexByte(shrunk, '\n'); nl > openOffset {
+				shrunk = strings.TrimRight(shrunk[:nl], " \t\n")
+			}
+			fc2, fn2, openOff2, unclosed2 := scanUnclosedFence(shrunk)
+			if unclosed2 && strings.IndexByte(shrunk[openOff2:], '\n') >= 0 {
+				closedPrefix := shrunk + "\n" + strings.Repeat(string(fc2), fn2)
+				omitted := totalRunes - utf8.RuneCountInString(shrunk)
+				if omitted <= 0 {
+					omitted = 1
+				}
+				cand := closedPrefix + "\n" + formatOmissionNotice(omitted, hasTools)
+				if estimateTextTokens(cand) <= maxTokens {
+					return cand
+				}
+			} else if !unclosed2 {
+				prefix = shrunk
+			}
+		}
+		// Budget too small to keep a balanced fenced block: omit the entire unclosed code block cleanly.
+		if _, _, openOff3, stillUnclosed := scanUnclosedFence(prefix); stillUnclosed {
+			prefix = strings.TrimRight(prefix[:openOff3], " \t\n")
+		}
+	}
+
 	omitted := totalRunes - utf8.RuneCountInString(prefix)
 	if omitted <= 0 {
 		return body
@@ -440,28 +531,63 @@ func trimSectionBody(body string, maxTokens int, hasTools bool) string {
 	return prefix + "\n" + formatOmissionNotice(omitted, hasTools)
 }
 
-// fitPlainHeadTail fits heading-less text by preserving 65% head and 35% tail with an explicit omission marker.
-// fitPlainHeadTail 对无标题纯文本保留 65% 开头与 35% 末尾并在中间插入省略字数说明。
+// fitPlainHeadTail fits heading-less text by preserving 65% head and 35% tail with balanced fences and an explicit omission marker.
+// fitPlainHeadTail 对无标题纯文本保留 65% 开头与 35% 末尾并在中间插入省略字数说明，同时确保头尾代码围栏保持闭合。
 func fitPlainHeadTail(text string, maxTokens int, hasTools bool) string {
 	if estimateTextTokens(text) <= maxTokens {
 		return text
 	}
 	runes := []rune(text)
 	total := len(runes)
-	noticeReserve := 24
+	noticeReserve := 28
 	avail := max(maxTokens-noticeReserve, 12)
 	headTok := (avail * 65) / 100
 	tailTok := avail - headTok
 
 	head := trimRunesToTokens(text, headTok)
+	if nl := strings.LastIndexByte(head, '\n'); nl > len(head)/2 {
+		head = strings.TrimRight(head[:nl], " \t\n")
+	}
 	tail := trimTailRunesToTokens(text, tailTok)
+	if nl := strings.IndexByte(tail, '\n'); nl >= 0 && nl < len(tail)/2 {
+		tail = strings.TrimLeft(tail[nl+1:], "\n")
+	}
+	// Close any unclosed fence opened in head, and close/omit stray fence inside tail.
+	if fc, fn, openOff, unclosed := scanUnclosedFence(head); unclosed {
+		closing := "\n" + strings.Repeat(string(fc), fn)
+		if strings.IndexByte(head[openOff:], '\n') >= 0 && estimateTextTokens(head+closing) <= headTok+4 {
+			head = head + closing
+		} else {
+			head = strings.TrimRight(head[:openOff], " \t\n")
+		}
+	}
+	if fc, fn, openOff, unclosed := scanUnclosedFence(tail); unclosed {
+		// If tail starts with a stray closing fence (interpreted as an opener), drop up through that line.
+		if openOff == 0 {
+			if nl := strings.IndexByte(tail, '\n'); nl >= 0 {
+				tail = strings.TrimLeft(tail[nl+1:], "\n")
+			} else {
+				tail = ""
+			}
+		} else {
+			tail = tail + "\n" + strings.Repeat(string(fc), fn)
+		}
+	}
 	omitted := total - utf8.RuneCountInString(head) - utf8.RuneCountInString(tail)
 	if omitted <= 0 {
-		return trimRunesToTokens(text, maxTokens)
+		return trimSectionBody(text, maxTokens, hasTools)
 	}
-	out := strings.TrimRight(head, "\n") + "\n" + formatOmissionNotice(omitted, hasTools) + "\n" + strings.TrimLeft(tail, "\n")
+	parts := make([]string, 0, 3)
+	if head != "" {
+		parts = append(parts, strings.TrimRight(head, "\n"))
+	}
+	parts = append(parts, formatOmissionNotice(omitted, hasTools))
+	if tail != "" {
+		parts = append(parts, strings.TrimLeft(tail, "\n"))
+	}
+	out := strings.Join(parts, "\n")
 	if estimateTextTokens(out) > maxTokens {
-		return trimRunesToTokens(out, maxTokens)
+		return trimSectionBody(text, maxTokens, hasTools)
 	}
 	return out
 }
@@ -1072,18 +1198,28 @@ func ResolveSessionPromptDetailed(
 			devUpd = wrapTag("prompt_update", "", "Current local date: "+today)
 		}
 		return SessionPromptResolution{
-			OpeningBlock:    assembled.OpeningBlock,
-			DeveloperUpdate: devUpd,
-			NextState:       next,
-			Notices:         assembled.Notices,
-			Reassembled:     true,
+			OpeningBlock:      assembled.OpeningBlock,
+			FreshOpeningBlock: assembled.OpeningBlock,
+			DeveloperUpdate:   devUpd,
+			NextState:         next,
+			Notices:           assembled.Notices,
+			Reassembled:       true,
 		}
 	}
 
-	isInitialized := prior != nil && (prior.Initialized ||
-		strings.TrimSpace(prior.OpeningBlock) != "" ||
-		len(prior.SegmentHashes) > 0 ||
-		strings.TrimSpace(prior.ModelID) != "")
+	var isInitialized bool
+	if prior != nil {
+		if in.IsACP {
+			isInitialized = prior.Initialized ||
+				strings.TrimSpace(prior.OpeningBlock) != "" ||
+				len(prior.SegmentHashes) > 0 ||
+				strings.TrimSpace(prior.ModelID) != ""
+		} else {
+			// S1: Legacy pre-Initialized native snapshots lack OpeningAbsorbedContextLen;
+			// force one clean reassembly (preserving SeenAttachments & NextFileID) so stale updates cannot resurface.
+			isInitialized = prior.Initialized
+		}
+	}
 
 	var mustReassemble bool
 	if !isInitialized || prior.OpeningIsACP != in.IsACP || compacted || compactionUpTo > prior.CompactionUpTo {
@@ -1186,9 +1322,10 @@ func ResolveSessionPromptDetailed(
 
 	if len(diffItems) == 0 {
 		return SessionPromptResolution{
-			OpeningBlock: prior.OpeningBlock,
-			NextState:    next,
-			Notices:      assembled.Notices,
+			OpeningBlock:      prior.OpeningBlock,
+			FreshOpeningBlock: assembled.OpeningBlock,
+			NextState:         next,
+			Notices:           assembled.Notices,
 		}
 	}
 
@@ -1203,10 +1340,11 @@ func ResolveSessionPromptDetailed(
 
 	next.UpdateTokens = prior.UpdateTokens + deltaTok
 	return SessionPromptResolution{
-		OpeningBlock:    prior.OpeningBlock,
-		DeveloperUpdate: devUpdate,
-		NextState:       next,
-		Notices:         assembled.Notices,
+		OpeningBlock:      prior.OpeningBlock,
+		FreshOpeningBlock: assembled.OpeningBlock,
+		DeveloperUpdate:   devUpdate,
+		NextState:         next,
+		Notices:           assembled.Notices,
 	}
 }
 
@@ -1407,7 +1545,13 @@ func PrepareTextAttachmentWithContext(
 			return PreparedAttachment{}, fmt.Errorf("%w: %s", ErrBinaryAttachment, name)
 		}
 		fullText = strings.ReplaceAll(dec.Content, "\r\n", "\n")
-		digestHex = sha256Hex(in.RawBytes)
+		actualDigest := sha256Hex(in.RawBytes)
+		if rawIn := strings.TrimSpace(in.SHA256); rawIn != "" {
+			if normalizeSHA256Hex(rawIn) != actualDigest {
+				return PreparedAttachment{}, fmt.Errorf("%w: %s", ErrAttachmentDigestMismatch, name)
+			}
+		}
+		digestHex = actualDigest
 		hasIncomingContent = true
 		if origBytes <= 0 {
 			origBytes = len(in.RawBytes)
@@ -1415,11 +1559,13 @@ func PrepareTextAttachmentWithContext(
 	} else if in.ExtractedText != "" {
 		fullText = strings.ReplaceAll(in.ExtractedText, "\r\n", "\n")
 		hasIncomingContent = true
-		if cand := normalizeSHA256Hex(in.SHA256); cand != "" {
-			digestHex = cand
-		} else {
-			digestHex = sha256Hex([]byte(fullText))
+		actualDigest := sha256Hex([]byte(fullText))
+		if rawIn := strings.TrimSpace(in.SHA256); rawIn != "" {
+			if normalizeSHA256Hex(rawIn) != actualDigest {
+				return PreparedAttachment{}, fmt.Errorf("%w: %s", ErrAttachmentDigestMismatch, name)
+			}
 		}
+		digestHex = actualDigest
 		if origBytes <= 0 {
 			origBytes = len(fullText)
 		}
@@ -1434,12 +1580,56 @@ func PrepareTextAttachmentWithContext(
 		lineCount = strings.Count(fullText, "\n") + 1
 	}
 
-	// Resolve verified local path (C1): verify SourcePath content hash when provided; otherwise materialize to current DataLocal cache.
+	// Partial document extraction (R5): never register as a reusable full-text document in SeenAttachments;
+	// emit an explicit partial="true" notice stating scope & reason.
+	if in.Partial {
+		reason := strings.TrimSpace(in.PartialReason)
+		if reason == "" {
+			reason = "document extraction exceeded parser limit; trailing content omitted"
+		}
+		brief := buildAttachmentBrief(name, fullText, lineCount)
+		if brief != "" {
+			brief = clampRunes(brief+" (partial: "+reason+")", MaxAttachmentBriefRunes)
+		} else {
+			brief = clampRunes("Partial extraction: "+reason, MaxAttachmentBriefRunes)
+		}
+		fileID := 1
+		if state != nil {
+			if state.NextFileID <= 0 {
+				state.NextFileID = 1
+			}
+			fileID = state.NextFileID
+			state.NextFileID++
+		}
+		sentText, sentRunes, truncated := sliceAttachmentBody(fullText, "")
+		sentText = fmt.Sprintf("[Partial extraction notice: %s]\n\n%s", reason, sentText)
+		attrs := formatFileTagAttrs(fileID, name, "", digestHex, origBytes, lineCount, brief, false) + ` partial="true"`
+		return PreparedAttachment{
+			FileID:    fileID,
+			Name:      name,
+			SHA256:    digestHex,
+			OrigBytes: origBytes,
+			Lines:     lineCount,
+			SentRunes: sentRunes,
+			Truncated: truncated || true,
+			Reused:    false,
+			Brief:     brief,
+			WireText:  wrapVerbatimTag("file", attrs, sentText),
+		}, nil
+	}
+
+	// Resolve verified local path (C1/S3): verify SourcePath raw SHA-256 when provided; otherwise materialize to current DataLocal cache.
 	localPath := ""
 	isCached := false
 	if src := strings.TrimSpace(in.SourcePath); src != "" && isReadableRegularFile(src) {
-		if len(in.RawBytes) == 0 || verifyFileSHA256(src, digestHex) {
-			localPath = filepath.Clean(src)
+		if len(in.RawBytes) > 0 {
+			if verifyFileSHA256(src, digestHex) {
+				localPath = filepath.Clean(src)
+			}
+		} else if !hasIncomingContent {
+			if verifyFileSHA256(src, digestHex) {
+				localPath = filepath.Clean(src)
+			}
 		}
 	}
 	if localPath == "" && local != nil && len(digestHex) >= 16 && hasIncomingContent {
@@ -1456,44 +1646,25 @@ func PrepareTextAttachmentWithContext(
 		brief = buildAttachmentBrief(name, fullText, lineCount)
 	}
 
-	// Format allowed model slice (80k head + 40k tail, preserving leading indentation & trailing newlines verbatim).
-	buildInlineSlice := func(targetPath string) (string, int, bool) {
-		runes := []rune(fullText)
-		sentText := fullText
-		truncated := false
-		sentRunes := len(runes)
-		if len(runes) > MaxAttachmentTextRunes {
-			truncated = true
-			omitted := len(runes) - AttachmentHeadRunes - AttachmentTailRunes
-			head := string(runes[:AttachmentHeadRunes])
-			tail := string(runes[len(runes)-AttachmentTailRunes:])
-			locNote := ""
-			if targetPath != "" {
-				locNote = "; full text saved at " + targetPath
-			}
-			sentText = fmt.Sprintf(
-				"%s\n\n... [truncated: omitted %d middle chars (sent first %d + last %d chars of %d total%s)] ...\n\n%s",
-				head, omitted, AttachmentHeadRunes, AttachmentTailRunes, len(runes), locNote, tail,
-			)
-			sentRunes = AttachmentHeadRunes + AttachmentTailRunes
-		}
-		return sentText, sentRunes, truncated
+	var expectedCacheBytes []byte
+	if hasIncomingContent {
+		expectedCacheBytes = []byte(fullText)
 	}
 
-	// Session SHA-256 deduplication with C1 DataRoot re-resolution & C2 4-state visibility/read-back policy.
+	// Session SHA-256 deduplication with C1/S3 path content verification & C2/S2 4-state visibility/read-back policy.
 	if state != nil && len(state.SeenAttachments) > 0 {
 		if seen, ok := state.SeenAttachments[digestHex]; ok {
-			resolvedPath := seen.Path
-			resolvedCached := seen.IsCached
-			if localPath != "" && (resolvedCached || !isReadableRegularFile(resolvedPath)) {
-				// Current DataRoot resolved/migrated path supersedes stale absolute path from an earlier DataRoot.
+			resolvedPath := ""
+			resolvedCached := false
+			if verifyRegisteredAttachmentPath(local, seen.Path, seen.IsCached, digestHex, expectedCacheBytes) {
+				resolvedPath = seen.Path
+				resolvedCached = seen.IsCached
+			} else if localPath != "" {
 				resolvedPath = localPath
 				resolvedCached = isCached
-			} else if local != nil && (resolvedCached || !isReadableRegularFile(resolvedPath)) && len(digestHex) >= 16 {
-				if migrated, okMig := lookupExistingAttachmentCache(local, digestHex); okMig {
-					resolvedPath = migrated
-					resolvedCached = true
-				}
+			} else if migrated, okMig := lookupVerifiedAttachmentCache(local, digestHex, expectedCacheBytes); okMig {
+				resolvedPath = migrated
+				resolvedCached = true
 			}
 
 			resolvedBrief := seen.Brief
@@ -1519,10 +1690,12 @@ func PrepareTextAttachmentWithContext(
 			}
 			state.SeenAttachments[digestHex] = updatedEntry
 
-			bodyVisible := hasVisibleFileBody(reuseCtx.ActiveMessages, seen.ID, digestHex)
-			canReadBack := reuseCtx.HasReadTool && !reuseCtx.IsACP && isReadableRegularFile(resolvedPath)
+			bodyVisible := (reuseCtx.VisibleDigests != nil && reuseCtx.VisibleDigests[digestHex]) ||
+				hasVisibleFileBody(reuseCtx.ActiveMessages, seen.ID, digestHex)
+			canReadBack := reuseCtx.HasReadTool && !reuseCtx.IsACP && resolvedPath != "" &&
+				verifyRegisteredAttachmentPath(local, resolvedPath, resolvedCached, digestHex, expectedCacheBytes)
 
-			// C2 Row 1 & Row 2: body is still visible in history OR model has read tool + verified readable local file.
+			// C2 Row 1 & Row 2: body is still visible in history/current turn OR model has read tool + verified readable local file.
 			if bodyVisible || canReadBack {
 				attrs := formatFileTagAttrs(seen.ID, name, resolvedPath, digestHex, resolvedBytes, resolvedLines, resolvedBrief, true)
 				return PreparedAttachment{
@@ -1541,7 +1714,7 @@ func PrepareTextAttachmentWithContext(
 
 			// C2 Row 3: body evicted from visible history and model cannot read back, but user re-supplied content -> reuse ID & re-send inline body.
 			if hasIncomingContent {
-				sentText, sentRunes, truncated := buildInlineSlice(resolvedPath)
+				sentText, sentRunes, truncated := sliceAttachmentBody(fullText, resolvedPath)
 				attrs := formatFileTagAttrs(seen.ID, name, resolvedPath, digestHex, resolvedBytes, resolvedLines, resolvedBrief, false)
 				return PreparedAttachment{
 					FileID:     seen.ID,
@@ -1574,7 +1747,7 @@ func PrepareTextAttachmentWithContext(
 		}
 	}
 
-	sentText, sentRunes, truncated := buildInlineSlice(localPath)
+	sentText, sentRunes, truncated := sliceAttachmentBody(fullText, localPath)
 
 	fileID := 1
 	entry := capsule.SeenAttachment{
@@ -1615,6 +1788,273 @@ func PrepareTextAttachmentWithContext(
 		WireText:   wireText,
 		AddedEntry: &entry,
 	}, nil
+}
+
+// sliceAttachmentBody derives the allowed model slice (80k head + 40k tail Unicode runes) from fullText without altering indentation or trailing newlines.
+// sliceAttachmentBody 从完整解码正文派生允许发给模型的片段（前 80k + 后 40k Unicode 字符），完整保留缩进与尾换行。
+func sliceAttachmentBody(fullText, targetPath string) (string, int, bool) {
+	runes := []rune(fullText)
+	sentText := fullText
+	truncated := false
+	sentRunes := len(runes)
+	if len(runes) > MaxAttachmentTextRunes {
+		truncated = true
+		omitted := len(runes) - AttachmentHeadRunes - AttachmentTailRunes
+		head := string(runes[:AttachmentHeadRunes])
+		tail := string(runes[len(runes)-AttachmentTailRunes:])
+		locNote := ""
+		if targetPath != "" {
+			locNote = "; full text saved at " + targetPath
+		}
+		sentText = fmt.Sprintf(
+			"%s\n\n... [truncated: omitted %d middle chars (sent first %d + last %d chars of %d total%s)] ...\n\n%s",
+			head, omitted, AttachmentHeadRunes, AttachmentTailRunes, len(runes), locNote, tail,
+		)
+		sentRunes = AttachmentHeadRunes + AttachmentTailRunes
+	}
+	return sentText, sentRunes, truncated
+}
+
+// RebuildRetryAttachmentPart re-evaluates one pending turn's attachment part against current visible history and tool capability (R4).
+// Preserves the original attachment ID, keeps reused="true" when body is still visible or readable, re-inlines verified cached/source
+// text when compaction evicted the body on a tool-less session, or returns ErrAttachmentUnavailable if no verified content exists.
+// RebuildRetryAttachmentPart 在 Retry 阶段按最新可见历史重新评估待重发附件：仍可见则保持复用，已被压缩且无读回能力则从已校验缓存或源文件恢复正文，缺失则明确报错。
+func RebuildRetryAttachmentPart(
+	local *core.DataLocal,
+	ref RetryAttachmentInput,
+	priorPartText string,
+	state *capsule.PromptState,
+	reuseCtx AttachmentReuseContext,
+) (PreparedAttachment, error) {
+	tr := strings.TrimSpace(priorPartText)
+	isSelfClosingReused := strings.HasPrefix(tr, "<file ") && strings.HasSuffix(tr, "/>") && strings.Contains(tr, `reused="true"`)
+
+	digestHex := normalizeSHA256Hex(ref.SHA256)
+	fileID := ref.ID
+	name := strings.TrimSpace(ref.Name)
+	origBytes := ref.OrigBytes
+	lines := ref.Lines
+	brief := ref.Brief
+	sourcePath := strings.TrimSpace(ref.SourcePath)
+	cachePath := strings.TrimSpace(ref.CachePath)
+	isCached := ref.IsCached
+
+	if state != nil && len(state.SeenAttachments) > 0 {
+		if digestHex != "" {
+			if seen, ok := state.SeenAttachments[digestHex]; ok {
+				if fileID <= 0 {
+					fileID = seen.ID
+				}
+				if name == "" {
+					name = seen.Name
+				}
+				if origBytes <= 0 {
+					origBytes = seen.Bytes
+				}
+				if lines <= 0 {
+					lines = seen.Lines
+				}
+				if brief == "" {
+					brief = seen.Brief
+				}
+				if sourcePath == "" && !seen.IsCached {
+					sourcePath = seen.Path
+				}
+				if cachePath == "" && seen.IsCached {
+					cachePath = seen.Path
+					isCached = true
+				}
+			}
+		} else if fileID > 0 {
+			for k, seen := range state.SeenAttachments {
+				if seen.ID == fileID {
+					digestHex = k
+					if name == "" {
+						name = seen.Name
+					}
+					if origBytes <= 0 {
+						origBytes = seen.Bytes
+					}
+					if lines <= 0 {
+						lines = seen.Lines
+					}
+					if brief == "" {
+						brief = seen.Brief
+					}
+					if sourcePath == "" && !seen.IsCached {
+						sourcePath = seen.Path
+					}
+					if cachePath == "" && seen.IsCached {
+						cachePath = seen.Path
+						isCached = true
+					}
+					break
+				}
+			}
+		}
+	}
+	if name == "" {
+		name = "attachment.txt"
+	}
+
+	// Resolve best currently verified local path (workspace raw SHA-256 check or current DataRoot cache).
+	resolvedPath := ""
+	resolvedCached := false
+	if sourcePath != "" && digestHex != "" && isReadableRegularFile(sourcePath) && verifyFileSHA256(sourcePath, digestHex) {
+		resolvedPath = filepath.Clean(sourcePath)
+		resolvedCached = false
+	} else if cachePath != "" && verifyRegisteredAttachmentPath(local, cachePath, true, digestHex, nil) {
+		resolvedPath = cachePath
+		resolvedCached = true
+	} else if isCached && sourcePath != "" && verifyRegisteredAttachmentPath(local, sourcePath, true, digestHex, nil) {
+		resolvedPath = sourcePath
+		resolvedCached = true
+	} else if local != nil && len(digestHex) >= 16 {
+		if migrated, ok := lookupExistingAttachmentCache(local, digestHex); ok {
+			resolvedPath = migrated
+			resolvedCached = true
+		}
+	}
+
+	bodyVisible := (reuseCtx.VisibleDigests != nil && digestHex != "" && reuseCtx.VisibleDigests[digestHex]) ||
+		hasVisibleFileBody(reuseCtx.ActiveMessages, fileID, digestHex)
+	canReadBack := reuseCtx.HasReadTool && !reuseCtx.IsACP && resolvedPath != ""
+
+	// Row 1 & Row 2: body is still visible in active history/current turn OR model can read back verified path.
+	if bodyVisible || canReadBack {
+		attrs := formatFileTagAttrs(fileID, name, resolvedPath, digestHex, origBytes, lines, brief, true)
+		return PreparedAttachment{
+			FileID:    fileID,
+			Name:      name,
+			LocalPath: resolvedPath,
+			SHA256:    digestHex,
+			OrigBytes: origBytes,
+			Lines:     lines,
+			Reused:    true,
+			Brief:     brief,
+			WireText:  "<file " + attrs + " />",
+		}, nil
+	}
+
+	// Row 3a: priorPartText already carried the full inline <file> body (non-reused) -> preserve it cleanly.
+	if !isSelfClosingReused && strings.HasPrefix(tr, "<file ") && strings.Contains(tr, "</file>") {
+		return PreparedAttachment{
+			FileID:    fileID,
+			Name:      name,
+			LocalPath: resolvedPath,
+			SHA256:    digestHex,
+			OrigBytes: origBytes,
+			Lines:     lines,
+			Reused:    false,
+			Brief:     brief,
+			WireText:  priorPartText,
+		}, nil
+	}
+
+	// Row 3b: priorPartText was a reused="true" self-closing tag, history evicted the body -> reload verified content from disk!
+	var fullText string
+	loaded := false
+	if resolvedPath != "" {
+		if !resolvedCached {
+			if raw, rErr := os.ReadFile(resolvedPath); rErr == nil && (digestHex == "" || sha256Hex(raw) == digestHex) {
+				dec := tool.DetectAndDecode(raw, name)
+				if !dec.IsBinary {
+					fullText = strings.ReplaceAll(dec.Content, "\r\n", "\n")
+					loaded = true
+				}
+			}
+		} else {
+			if raw, rErr := os.ReadFile(resolvedPath); rErr == nil {
+				fullText = strings.ReplaceAll(string(raw), "\r\n", "\n")
+				loaded = true
+			}
+		}
+	}
+	if loaded {
+		if lines <= 0 && fullText != "" {
+			lines = strings.Count(fullText, "\n") + 1
+		}
+		if brief == "" {
+			brief = buildAttachmentBrief(name, fullText, lines)
+		}
+		sentText, sentRunes, truncated := sliceAttachmentBody(fullText, resolvedPath)
+		attrs := formatFileTagAttrs(fileID, name, resolvedPath, digestHex, origBytes, lines, brief, false)
+		return PreparedAttachment{
+			FileID:    fileID,
+			Name:      name,
+			LocalPath: resolvedPath,
+			SHA256:    digestHex,
+			OrigBytes: origBytes,
+			Lines:     lines,
+			SentRunes: sentRunes,
+			Truncated: truncated,
+			Reused:    false,
+			Brief:     brief,
+			WireText:  wrapVerbatimTag("file", attrs, sentText),
+		}, nil
+	}
+
+	// Row 4: self-closing pointer only and no verified local source/cache remains -> refuse silently missing material.
+	return PreparedAttachment{
+		FileID:      fileID,
+		Name:        name,
+		SHA256:      digestHex,
+		Unavailable: true,
+	}, fmt.Errorf("%w: %s (id=%d)", ErrAttachmentUnavailable, name, fileID)
+}
+
+// verifyRegisteredAttachmentPath checks that a previously registered attachment path still exists and matches its content identity (S3).
+// Workspace source files are verified by raw SHA-256; cached files must live inside the active DataLocal cache directory and match expectedCacheBytes when supplied.
+// verifyRegisteredAttachmentPath 校验已登记附件路径内容是否仍与原摘要一致（工作区源文件校验原始字节 SHA-256，缓存文件校验位于当前 DataRoot 且内容未篡改）。
+func verifyRegisteredAttachmentPath(local *core.DataLocal, path string, isCached bool, digestHex string, expectedCacheBytes []byte) bool {
+	if !isReadableRegularFile(path) {
+		return false
+	}
+	if !isCached {
+		if digestHex == "" {
+			return false
+		}
+		return verifyFileSHA256(path, digestHex)
+	}
+	if local != nil && !isSubpathWithin(local.CacheAttachmentDir(), path) {
+		return false
+	}
+	if len(expectedCacheBytes) > 0 {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return false
+		}
+		return bytes.Equal(raw, expectedCacheBytes)
+	}
+	return true
+}
+
+// lookupVerifiedAttachmentCache checks the active DataLocal cache directory for a cache file matching digestHex and expectedCacheBytes (when provided).
+// lookupVerifiedAttachmentCache 在当前 DataLocal 缓存目录下查找并校验与摘要和规范化正文匹配的缓存文件。
+func lookupVerifiedAttachmentCache(local *core.DataLocal, digestHex string, expectedCacheBytes []byte) (string, bool) {
+	if local == nil {
+		return "", false
+	}
+	checkPath := func(p string) bool {
+		if !isReadableRegularFile(p) {
+			return false
+		}
+		if len(expectedCacheBytes) == 0 {
+			return true
+		}
+		raw, err := os.ReadFile(p)
+		return err == nil && bytes.Equal(raw, expectedCacheBytes)
+	}
+	if fullHex := normalizeSHA256Hex(digestHex); fullHex != "" {
+		fullPath := filepath.Join(local.CacheAttachmentDir(), fullHex+".txt")
+		if checkPath(fullPath) {
+			return fullPath, true
+		}
+	}
+	if primary, err := local.CacheAttachmentFile(digestHex); err == nil && checkPath(primary) {
+		return primary, true
+	}
+	return "", false
 }
 
 // normalizeSHA256Hex validates and lowercases a full 64-char SHA-256 hex digest (returning "" if invalid).
@@ -1844,6 +2284,19 @@ func buildAttachmentBrief(name, content string, lineCount int) string {
 		return string(r[:MaxAttachmentBriefRunes-1]) + "…"
 	}
 	return raw
+}
+
+// clampRunes truncates s to at most maxRunes Unicode code points, appending an ellipsis when truncated.
+// clampRunes 按 Unicode 码点将字符串截短至 maxRunes 以内，超长时追加省略号。
+func clampRunes(s string, maxRunes int) string {
+	r := []rune(s)
+	if maxRunes <= 0 || len(r) <= maxRunes {
+		return s
+	}
+	if maxRunes == 1 {
+		return "…"
+	}
+	return string(r[:maxRunes-1]) + "…"
 }
 
 // writeAttachmentCacheAtomic writes decoded text bytes atomically to dstPath via CreateTemp -> Sync -> Close -> Rename.

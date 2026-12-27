@@ -43,6 +43,22 @@ const (
 // ErrNoPendingTurn 表示调用 Retry 时当前会话不存在可原地重试的失败或中断热回合。
 var ErrNoPendingTurn = errors.New("no pending failed or cancelled turn to retry")
 
+// PendingAttachmentRef stores lightweight ordered metadata for one text/document attachment in HotCache
+// so Retry can re-evaluate visibility against current history without duplicating raw file bytes into hot_cache.json.
+// PendingAttachmentRef 在 HotCache 中保存单个文本/文档附件的轻量元数据，使 Retry 能按最新可见历史重新决定复用或补发正文且不重复写入原文。
+type PendingAttachmentRef struct {
+	PartIndex  int    `json:"partIndex"`
+	ID         int    `json:"id"`
+	Name       string `json:"name"`
+	SHA256     string `json:"sha256"`
+	SourcePath string `json:"sourcePath,omitempty"`
+	CachePath  string `json:"cachePath,omitempty"`
+	IsCached   bool   `json:"isCached,omitempty"`
+	OrigBytes  int    `json:"origBytes,omitempty"`
+	Lines      int    `json:"lines,omitempty"`
+	Brief      string `json:"brief,omitempty"`
+}
+
 // HotCache represents the sole uncommitted turn slot (in-flight, cancelled, or errored) held outside Capsule.
 // HotCache 表示独立于 Capsule 的单活未下沉回合槽位（流式进行中/中断/出错态），支持原地含附件或纯文本重试。
 type HotCache struct {
@@ -59,6 +75,7 @@ type HotCache struct {
 	DeveloperUpdate  string                            `json:"developerUpdate,omitempty"`
 	PromptState      *capsule.PromptState              `json:"promptState,omitempty"`
 	AddedAttachments map[string]capsule.SeenAttachment `json:"addedAttachments,omitempty"`
+	AttachmentRefs   []PendingAttachmentRef            `json:"attachmentRefs,omitempty"`
 	Tools            []provider.ToolDecl               `json:"tools,omitempty"`
 	WorkingDir       string                            `json:"workingDir,omitempty"`
 	ServiceTier      string                            `json:"serviceTier,omitempty"`
@@ -218,6 +235,9 @@ func cloneHotCache(src *HotCache) *HotCache {
 	}
 	if len(src.AddedAttachments) > 0 {
 		cp.AddedAttachments = cloneSeenAttachments(src.AddedAttachments)
+	}
+	if len(src.AttachmentRefs) > 0 {
+		cp.AttachmentRefs = append([]PendingAttachmentRef(nil), src.AttachmentRefs...)
 	}
 	if src.Assistant != nil {
 		msg := provider.Message{

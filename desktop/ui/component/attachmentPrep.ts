@@ -157,7 +157,135 @@ function detectUTF16BOM(sample: Uint8Array): "utf-16le" | "utf-16be" | null {
   return null;
 }
 
-// Strict BOM -> UTF-8 -> GB18030 -> Shift-JIS -> Windows-1252 text decoder matching backend DetectAndDecode for mojibake-free preview (C3).
+type LegacyEncodingName = "gb18030" | "shift_jis" | "big5" | "windows-1252";
+
+function normalizeDeclaredEncoding(raw: string): LegacyEncodingName | "utf-8" | null {
+  const norm = raw.trim().toLowerCase().replace(/_/g, "-");
+  if (norm === "utf-8" || norm === "utf8") return "utf-8";
+  if (norm === "gb18030" || norm === "gbk" || norm === "gb2312" || norm === "cp936" || norm === "x-gbk") {
+    return "gb18030";
+  }
+  if (norm === "shift-jis" || norm === "sjis" || norm === "cp932" || norm === "ms932" || norm === "windows-31j") {
+    return "shift_jis";
+  }
+  if (norm === "big5" || norm === "big5-hkscs" || norm === "cp950") {
+    return "big5";
+  }
+  if (norm === "windows-1252" || norm === "cp1252" || norm === "latin1" || norm === "iso-8859-1") {
+    return "windows-1252";
+  }
+  return null;
+}
+
+// Mirror core/tool/encoding.go header declaration sniffing (Python PEP 263, XML prolog, HTML meta charset) on non-UTF-8 byte streams (S6).
+function sniffDeclaredEncoding(rawBytes: Uint8Array): LegacyEncodingName | null {
+  const headLen = Math.min(rawBytes.length, 4096);
+  const latin = new TextDecoder("latin1").decode(rawBytes.subarray(0, headLen));
+  const lines = latin.split(/\r?\n/);
+  const firstTwo = lines.slice(0, 2).join("\n");
+  const pyMatch = /coding[:=]\s*([-\w.]+)/i.exec(firstTwo);
+  if (pyMatch?.[1]) {
+    const mapped = normalizeDeclaredEncoding(pyMatch[1]);
+    if (mapped && mapped !== "utf-8") return mapped;
+  }
+  const xmlMatch = /<\?xml[^>]*encoding\s*=\s*["']([^"']+)["']/i.exec(latin);
+  if (xmlMatch?.[1]) {
+    const mapped = normalizeDeclaredEncoding(xmlMatch[1]);
+    if (mapped && mapped !== "utf-8") return mapped;
+  }
+  const htmlMatch = /<meta[^>]*charset\s*=\s*["']?\s*([-\w.]+)/i.exec(latin);
+  if (htmlMatch?.[1]) {
+    const mapped = normalizeDeclaredEncoding(htmlMatch[1]);
+    if (mapped && mapped !== "utf-8") return mapped;
+  }
+  return null;
+}
+
+// Mirror core/tool/encoding.go evaluateDecodedScore so Shift-JIS, Big5, GB18030, and Windows-1252 previews match backend DetectAndDecode (S6).
+function evaluateLegacyDecodedScore(rawBytes: Uint8Array, text: string, enc: LegacyEncodingName): { score: number; ok: boolean } {
+  let total = 0;
+  let invalid = 0;
+  let ctrl = 0;
+  let nonASCII = 0;
+  let latinRun = 0;
+  let score = 0;
+
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    total++;
+    if (cp === 0xfffd) {
+      invalid++;
+      continue;
+    }
+    if (cp < 0x20 && cp !== 9 && cp !== 10 && cp !== 13 && cp !== 12) {
+      ctrl++;
+      score -= 12;
+      latinRun = 0;
+      continue;
+    }
+    if (cp >= 0x7f && cp <= 0x9f) {
+      ctrl++;
+      score -= 10;
+      latinRun = 0;
+      continue;
+    }
+    if (cp < 0x7f) {
+      score += 0.6;
+      latinRun = 0;
+      continue;
+    }
+    nonASCII++;
+    if (cp >= 0x4e00 && cp <= 0x9fff) {
+      score += 7.0;
+      latinRun = 0;
+    } else if (cp >= 0x3040 && cp <= 0x30ff) {
+      score += enc === "shift_jis" ? 10.0 : 3.0;
+      latinRun = 0;
+    } else if ((cp >= 0x3000 && cp <= 0x303f) || (cp >= 0xff01 && cp <= 0xff60)) {
+      score += 5.0;
+      latinRun = 0;
+    } else if (
+      (cp >= 0x00a0 && cp <= 0x024f) ||
+      cp === 0x20ac ||
+      cp === 0x2014 ||
+      cp === 0x2013 ||
+      cp === 0x201c ||
+      cp === 0x201d ||
+      cp === 0x2019
+    ) {
+      if (enc === "windows-1252") {
+        latinRun++;
+        score += latinRun >= 3 ? -3.5 : 1.6;
+      } else {
+        score += 0.4;
+        latinRun = 0;
+      }
+    } else {
+      score += 0.2;
+      latinRun = 0;
+    }
+  }
+
+  if (total === 0 || invalid > 0) return { score: -1e9, ok: false };
+  if (ctrl / total > 0.1) return { score: -1e9, ok: false };
+
+  if (enc === "gb18030" && rawBytes.length >= 2) {
+    let gbPairs = 0;
+    for (let i = 0; i + 1 < rawBytes.length; i++) {
+      if (rawBytes[i] >= 0xb0 && rawBytes[i] <= 0xd7 && rawBytes[i + 1] >= 0xa1 && rawBytes[i + 1] <= 0xfe) {
+        gbPairs++;
+        i++;
+      }
+    }
+    score += gbPairs * 2.5;
+  }
+  if (enc === "windows-1252" && nonASCII > 0) {
+    score -= 0.5;
+  }
+  return { score: score / Math.max(1, rawBytes.length), ok: true };
+}
+
+// Strict BOM -> UTF-8 -> header declaration -> multi-encoding byte scorer matching core/tool/encoding.go DetectAndDecode (C3/S6).
 export function decodeTextBytesForPreview(rawBytes: Uint8Array): { text: string; encoding: string } {
   if (rawBytes.length === 0) return { text: "", encoding: "utf-8" };
   if (rawBytes.length >= 3 && rawBytes[0] === 0xef && rawBytes[1] === 0xbb && rawBytes[2] === 0xbf) {
@@ -174,14 +302,66 @@ export function decodeTextBytesForPreview(rawBytes: Uint8Array): { text: string;
   try {
     return { text: new TextDecoder("utf-8", { fatal: true }).decode(rawBytes), encoding: "utf-8" };
   } catch {
-    // Non-UTF-8 legacy encoding; probe strict CJK/legacy decoders supported natively by Chromium & Node ICU.
+    // Non-UTF-8 legacy encoding; check explicit header declarations before byte scoring.
   }
-  for (const enc of ["gb18030", "shift_jis", "big5", "windows-1252"] as const) {
+
+  const declared = sniffDeclaredEncoding(rawBytes);
+  if (declared) {
     try {
-      const decoded = new TextDecoder(enc, { fatal: true }).decode(rawBytes);
-      return { text: decoded, encoding: enc };
+      const decoded = new TextDecoder(declared, { fatal: true }).decode(rawBytes);
+      if (!decoded.includes("\ufffd")) {
+        return { text: decoded, encoding: declared };
+      }
     } catch {
-      // Try next encoding.
+      // Fall through to multi-encoding byte scorer.
+    }
+  }
+
+  const maxSample = 256 * 1024;
+  let sample = rawBytes;
+  if (rawBytes.length > maxSample) {
+    let cut = maxSample;
+    const minCut = Math.max(cut - 64, 0);
+    while (cut > minCut && rawBytes[cut - 1] >= 0x80) cut--;
+    sample = rawBytes.subarray(0, cut);
+  }
+
+  const candidates: LegacyEncodingName[] = ["gb18030", "shift_jis", "big5", "windows-1252"];
+  const scored: Array<{ enc: LegacyEncodingName; text: string; score: number }> = [];
+  for (const enc of candidates) {
+    try {
+      let decoded = new TextDecoder(enc, { fatal: true }).decode(sample);
+      if (sample.length < rawBytes.length && decoded.endsWith("\ufffd")) {
+        decoded = decoded.slice(0, -1);
+      }
+      const { score, ok } = evaluateLegacyDecodedScore(sample, decoded, enc);
+      if (ok) {
+        scored.push({ enc, text: decoded, score });
+      }
+    } catch {
+      // Invalid byte sequence for this candidate.
+    }
+  }
+
+  if (scored.length > 0) {
+    scored.sort((a, b) => b.score - a.score);
+    if (sample.length === rawBytes.length) {
+      return { text: scored[0].text, encoding: scored[0].enc };
+    }
+    let bestFull: { text: string; enc: LegacyEncodingName; score: number } | null = null;
+    for (const cand of scored) {
+      try {
+        const fullText = new TextDecoder(cand.enc, { fatal: true }).decode(rawBytes);
+        const { score, ok } = evaluateLegacyDecodedScore(rawBytes, fullText, cand.enc);
+        if (ok && (!bestFull || score > bestFull.score)) {
+          bestFull = { text: fullText, enc: cand.enc, score };
+        }
+      } catch {
+        // Ignore candidate that fails on tail bytes.
+      }
+    }
+    if (bestFull) {
+      return { text: bestFull.text, encoding: bestFull.enc };
     }
   }
   return { text: new TextDecoder("utf-8", { fatal: false }).decode(rawBytes), encoding: "utf-8" };
@@ -278,7 +458,15 @@ async function extractDocxText(bytes: Uint8Array): Promise<string> {
   return lines.join("\n");
 }
 
-async function extractPptxText(bytes: Uint8Array): Promise<string> {
+interface ExtractedDocResult {
+  text: string;
+  partial: boolean;
+  partialKind?: "pdf" | "pptx";
+  processed?: number;
+  total?: number;
+}
+
+async function extractPptxText(bytes: Uint8Array): Promise<ExtractedDocResult> {
   const { default: JSZip } = await import("jszip");
   const zip = await JSZip.loadAsync(bytes);
   const slidePaths = Object.keys(zip.files)
@@ -290,12 +478,18 @@ async function extractPptxText(bytes: Uint8Array): Promise<string> {
     });
   const out: string[] = [];
   let totalXmlBytes = 0;
+  let processed = 0;
+  let partial = false;
   for (let i = 0; i < slidePaths.length; i++) {
     const entry = zip.file(slidePaths[i]);
     if (!entry) continue;
     const rawSlide = await entry.async("uint8array");
     totalXmlBytes += rawSlide.byteLength;
-    if (totalXmlBytes > MAX_OFFICE_XML_BYTES) break;
+    if (totalXmlBytes > MAX_OFFICE_XML_BYTES) {
+      partial = true;
+      break;
+    }
+    processed++;
     const xml = new TextDecoder("utf-8", { fatal: false }).decode(rawSlide);
     const doc = new DOMParser().parseFromString(xml, "application/xml");
     const texts = Array.from(doc.getElementsByTagNameNS("*", "t"))
@@ -305,7 +499,13 @@ async function extractPptxText(bytes: Uint8Array): Promise<string> {
       out.push(`--- Slide ${i + 1} ---\n${texts.join(" ")}`);
     }
   }
-  return out.join("\n\n");
+  return {
+    text: out.join("\n\n"),
+    partial,
+    partialKind: partial ? "pptx" : undefined,
+    processed,
+    total: slidePaths.length,
+  };
 }
 
 async function extractXlsxText(bytes: Uint8Array): Promise<string> {
@@ -396,16 +596,29 @@ function decodePdfLiteralStrings(content: string): string[] {
   return parts;
 }
 
-async function extractPdfText(bytes: Uint8Array): Promise<string> {
+const MAX_PDF_STREAMS = 160;
+
+// Extract all PDF text streams up to the resource stream ceiling (never stopping at the 120k model-slice cap so trailing pages participate in full SHA-256 identity and tail slices — R5).
+async function extractPdfText(bytes: Uint8Array): Promise<ExtractedDocResult> {
   const latin = new TextDecoder("latin1").decode(bytes);
   const extracted: string[] = [];
   const streamRe = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
   let match: RegExpExecArray | null;
-  let streamCount = 0;
-  while ((match = streamRe.exec(latin)) !== null && streamCount < 160) {
-    streamCount++;
+  let totalStreams = 0;
+  let processedStreams = 0;
+  let skippedOversize = 0;
+  while ((match = streamRe.exec(latin)) !== null) {
+    totalStreams++;
+    if (processedStreams >= MAX_PDF_STREAMS) {
+      continue;
+    }
     const rawSlice = match[1];
-    if (!rawSlice || rawSlice.length > 2 * 1024 * 1024) continue;
+    if (!rawSlice) continue;
+    if (rawSlice.length > 2 * 1024 * 1024) {
+      skippedOversize++;
+      continue;
+    }
+    processedStreams++;
     const rawBytes = new Uint8Array(rawSlice.length);
     for (let i = 0; i < rawSlice.length; i++) rawBytes[i] = rawSlice.charCodeAt(i) & 0xff;
     let textChunk = "";
@@ -419,9 +632,15 @@ async function extractPdfText(bytes: Uint8Array): Promise<string> {
       const lines = decodePdfLiteralStrings(textChunk);
       if (lines.length > 0) extracted.push(lines.join(" "));
     }
-    if (extracted.join("\n").length >= MAX_TEXT_CHARS) break;
   }
-  return extracted.join("\n").trim();
+  const partial = totalStreams > MAX_PDF_STREAMS || skippedOversize > 0;
+  return {
+    text: extracted.join("\n").trim(),
+    partial,
+    partialKind: partial ? "pdf" : undefined,
+    processed: processedStreams,
+    total: totalStreams,
+  };
 }
 
 function sniffLooksText(sample: Uint8Array): boolean {
@@ -695,13 +914,13 @@ export async function prepareComposerAttachments(
       }
       try {
         const bytes = new Uint8Array(await f.arrayBuffer());
-        let extracted = "";
-        if (lower.endsWith(".docx")) extracted = await extractDocxText(bytes);
-        else if (lower.endsWith(".xlsx") || lower.endsWith(".xls")) extracted = await extractXlsxText(bytes);
-        else if (lower.endsWith(".pptx")) extracted = await extractPptxText(bytes);
-        else if (lower.endsWith(".pdf")) extracted = await extractPdfText(bytes);
+        let docRes: ExtractedDocResult = { text: "", partial: false };
+        if (lower.endsWith(".docx")) docRes = { text: await extractDocxText(bytes), partial: false };
+        else if (lower.endsWith(".xlsx") || lower.endsWith(".xls")) docRes = { text: await extractXlsxText(bytes), partial: false };
+        else if (lower.endsWith(".pptx")) docRes = await extractPptxText(bytes);
+        else if (lower.endsWith(".pdf")) docRes = await extractPdfText(bytes);
 
-        if (!extracted.trim()) {
+        if (!docRes.text.trim()) {
           rejected.push({
             name,
             reason:
@@ -715,20 +934,33 @@ export async function prepareComposerAttachments(
           });
           continue;
         }
-        const fullExtracted = extracted.replace(/\r\n/g, "\n");
+        const fullExtracted = docRes.text.replace(/\r\n/g, "\n");
         const digestHex = await sha256HexBytes(new TextEncoder().encode(fullExtracted));
         const bounded = clampExtractedText(fullExtracted, f.size);
         const sentK = Math.max(1, Math.round((bounded.truncated ? MAX_TEXT_CHARS : bounded.totalChars) / 1000));
+        let partialReason: string | undefined;
+        if (docRes.partial) {
+          const key = docRes.partialKind === "pptx" ? "chat.attach.partial_pptx" : "chat.attach.partial_pdf";
+          partialReason = t(lang, key, {
+            processed: docRes.processed ?? 0,
+            total: docRes.total ?? 0,
+          });
+        }
+        const sizeLabel = docRes.partial
+          ? t(lang, "chat.attach.partial_badge", { size: formatBytesShort(f.size) })
+          : bounded.truncated
+            ? t(lang, "chat.attach.truncated_chars", { size: formatBytesShort(f.size), chars: sentK })
+            : `${formatBytesShort(f.size)} · ${sentK}K chars`;
         accepted.push({
           name,
-          sizeLabel: bounded.truncated
-            ? t(lang, "chat.attach.truncated_chars", { size: formatBytesShort(f.size), chars: sentK })
-            : `${formatBytesShort(f.size)} · ${sentK}K chars`,
+          sizeLabel,
           mimeType: f.type || "application/octet-stream",
           origBytes: f.size,
           sha256: digestHex,
           rawBase64: bytes.byteLength <= MAX_PREVIEW_BIN_BYTES ? bytesToBase64(bytes) : undefined,
           textContent: fullExtracted,
+          partial: docRes.partial || undefined,
+          partialReason,
         });
       } catch {
         rejected.push({

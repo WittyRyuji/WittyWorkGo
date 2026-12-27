@@ -83,8 +83,9 @@ type CompactPayload struct {
 // ErrorPayload carries a non-sensitive diagnostic error string and optional stable machine code on KindSystemError.
 // ErrorPayload 在 KindSystemError 事件上携带错误摘要文本及可选的稳定机器错误码。
 type ErrorPayload struct {
-	Code    string `json:"code,omitempty"`
-	Message string `json:"message"`
+	Code            string `json:"code,omitempty"`
+	Message         string `json:"message"`
+	ClientMessageID string `json:"clientMessageId,omitempty"`
 }
 
 // NoticePayload carries a non-fatal informational notice on KindSystemNotice without altering session runState.

@@ -423,6 +423,12 @@ func (m *Manager) Fork(ctx context.Context, srcSID core.SessionID, uptoTurnSeq u
 		}
 	}
 
+	forkCtxWindow := srcHdr.ContextWindow
+	if forkCtxWindow <= 0 && !strings.EqualFold(strings.TrimSpace(srcHdr.ModelID), "Fusion") {
+		if eff := src.EffectiveTarget(); eff.ContextWindow > 0 && strings.EqualFold(strings.TrimSpace(eff.ModelID), strings.TrimSpace(srcHdr.ModelID)) {
+			forkCtxWindow = eff.ContextWindow
+		}
+	}
 	dst, err := m.Create(ctx, CreateOptions{
 		Title:          title,
 		WorkspaceID:    srcHdr.WorkspaceID,
@@ -431,6 +437,7 @@ func (m *Manager) Fork(ctx context.Context, srcSID core.SessionID, uptoTurnSeq u
 		ModelID:        srcHdr.ModelID,
 		Effort:         srcHdr.Effort,
 		PermissionMode: srcHdr.PermissionMode,
+		ContextWindow:  forkCtxWindow,
 	})
 	if err != nil {
 		return nil, err

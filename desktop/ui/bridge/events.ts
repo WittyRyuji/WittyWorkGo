@@ -496,6 +496,8 @@ export interface SendAttachmentDTO {
   dataUrl?: string;
   frames?: Array<{ label: string; dataUrl: string }>;
   textContent?: string;
+  partial?: boolean;
+  partialReason?: string;
 }
 
 export interface SendAckDTO {

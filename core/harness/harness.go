@@ -70,6 +70,14 @@ var ErrBinaryAttachment = errors.New("attachment is binary and cannot be sent as
 // ErrAttachmentCacheWrite 表示解码后的附件全文无法写入本地缓存目录，严禁静默伪报可读路径。
 var ErrAttachmentCacheWrite = errors.New("failed to write attachment cache")
 
+// ErrAttachmentDigestMismatch indicates a caller-supplied SHA-256 digest does not match the actual attachment content.
+// ErrAttachmentDigestMismatch 表示调用方传入的 SHA-256 摘要与实际附件内容不符，禁止复用或写入缓存。
+var ErrAttachmentDigestMismatch = errors.New("attachment sha256 digest does not match content")
+
+// ErrAttachmentUnavailable indicates an evicted attachment cannot be read back locally and requires user re-attachment.
+// ErrAttachmentUnavailable 表示已被压缩移出可见历史且本地来源不可读的附件无法安全重试，需提示用户重新提供文件。
+var ErrAttachmentUnavailable = errors.New("attachment content is no longer in visible context and cannot be read back locally")
+
 //endregion -----------------------------------------------------------------
 // region Prompt & Attachment Contracts -------------------------------------
 
@@ -178,10 +186,11 @@ type AssembledPrompt struct {
 	EstimatedTokens int
 }
 
-// AttachmentReuseContext describes the current turn's visible history and file-read capability for safe attachment deduplication.
-// AttachmentReuseContext 描述本轮模型实际可见历史与 read 工具能力，用于决定同哈希附件发复用标签还是重发正文。
+// AttachmentReuseContext describes the current turn's visible history, in-turn sent digests, and file-read capability for safe attachment deduplication.
+// AttachmentReuseContext 描述本轮模型实际可见历史、同轮已发摘要集合与 read 工具能力，用于决定同哈希附件发复用标签还是重发正文。
 type AttachmentReuseContext struct {
 	ActiveMessages []provider.Message
+	VisibleDigests map[string]bool
 	HasReadTool    bool
 	IsACP          bool
 }
@@ -189,11 +198,12 @@ type AttachmentReuseContext struct {
 // SessionPromptResolution holds the full output of ResolveSessionPromptDetailed including non-chat notices and reassembly flag.
 // SessionPromptResolution 承载单轮提示词解析的完整结果，含开场块、中途更新块、新状态、非对话缩减提示与是否触发重组标志。
 type SessionPromptResolution struct {
-	OpeningBlock    string
-	DeveloperUpdate string
-	NextState       *capsule.PromptState
-	Notices         []string
-	Reassembled     bool
+	OpeningBlock      string
+	FreshOpeningBlock string
+	DeveloperUpdate   string
+	NextState         *capsule.PromptState
+	Notices           []string
+	Reassembled       bool
 }
 
 // AttachmentInput carries one user-attached text/code/document payload for backend decoding, caching, and tag formatting.
@@ -205,6 +215,23 @@ type AttachmentInput struct {
 	ExtractedText string
 	OrigBytes     int
 	SHA256        string
+	Partial       bool
+	PartialReason string
+}
+
+// RetryAttachmentInput carries lightweight metadata recorded on a pending turn so Retry can re-evaluate
+// visibility against current history and re-inline verified content from disk when compaction evicted it.
+// RetryAttachmentInput 保存待重试回合的轻量附件元数据，供 Retry 按最新可见历史重新判断复用或从已校验缓存补发正文。
+type RetryAttachmentInput struct {
+	ID         int
+	Name       string
+	SHA256     string
+	SourcePath string
+	CachePath  string
+	IsCached   bool
+	OrigBytes  int
+	Lines      int
+	Brief      string
 }
 
 // PreparedAttachment holds the formatted <file> payload, local readable path, ultra-short brief, truncation stats, and reuse flag.

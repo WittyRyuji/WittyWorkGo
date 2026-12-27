@@ -624,6 +624,8 @@ export function useTurnExecution({
             dataUrl: a.dataUrl,
             frames: a.frames,
             textContent: a.textContent,
+            partial: a.partial,
+            partialReason: a.partialReason,
           }))
         : undefined;
     const wireChips = cleanChips?.map((c) => ({
@@ -717,42 +719,47 @@ export function useTurnExecution({
           revokeAttachmentBlobs();
         })
         .catch((err) => {
-          revokeAttachmentBlobs();
           const msgText = err instanceof Error ? err.message : String(err);
+          const curSess = sessionsRef.current.find((s) => s.id === sid);
+          const stillWorking = curSess?.runState === "working";
           setSessions((prev) =>
-            prev.map((s) =>
-              s.id === sid
-                ? {
-                    ...s,
-                    runState: "error",
-                    messages: [
-                      ...s.messages.map((m) =>
-                        m.id === userMsgId
-                          ? { ...m, deliveryState: "failed" as const, steeringPending: false }
-                          : m,
-                      ),
-                      {
-                        id: `err-steer-${Date.now()}`,
-                        role: "assistant",
-                        authorName: agents[0]?.name || "Iris",
-                        modelName: s.model,
-                        avatarUrl: agents[0].pack.avatarUrl,
-                        timestamp: new Date().toTimeString().slice(0, 5),
-                        deliveryState: "failed",
-                        failed: true,
-                        content: "",
-                        specialCard: {
-                          kind: "error",
-                          code: "ERR_STEER_FAILED",
-                          title: "Could Not Steer Turn",
-                          body: msgText,
-                        },
-                      },
-                    ],
-                  }
-                : s,
-            ),
+            prev.map((s) => {
+              if (s.id !== sid) return s;
+              const withoutRejected = s.messages.filter((m) => m.id !== userMsgId);
+              if (stillWorking) {
+                // Keep active turn running untouched (R3): return rejected steer to draft and surface error once.
+                return { ...s, messages: withoutRejected };
+              }
+              return {
+                ...s,
+                runState: "error",
+                messages: [
+                  ...withoutRejected,
+                  {
+                    id: `err-steer-${Date.now()}`,
+                    role: "assistant",
+                    authorName: agents[0]?.name || "Iris",
+                    modelName: s.model,
+                    avatarUrl: agents[0].pack.avatarUrl,
+                    timestamp: new Date().toTimeString().slice(0, 5),
+                    deliveryState: "failed",
+                    failed: true,
+                    content: "",
+                    specialCard: {
+                      kind: "error",
+                      code: "ERR_STEER_FAILED",
+                      title: "Could Not Steer Turn",
+                      body: msgText,
+                    },
+                  },
+                ],
+              };
+            }),
           );
+          onReturnSteersToDraft?.(sid, [userMsg]);
+          if (stillWorking) {
+            onPromptNotices?.([msgText]);
+          }
         });
     };
     dispatchSteer(false);
@@ -1114,6 +1121,8 @@ export function useTurnExecution({
                   dataUrl: a.dataUrl,
                   frames: a.frames,
                   textContent: a.textContent,
+                  partial: a.partial,
+                  partialReason: a.partialReason,
                 }))
               : undefined;
           const wireChips = cleanChips?.map((c) => ({

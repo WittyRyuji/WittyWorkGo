@@ -618,7 +618,7 @@ export function TranscriptSpecialCard({
                       </div>
                     )}
 
-                    {sc.kind === "error" && (sc.pendingTurn !== false || sc.code === "ERR_COMPACT_FAILED") && sc.code !== "ERR_MESSAGE_TOO_LARGE" && (
+                    {sc.kind === "error" && (sc.pendingTurn !== false || sc.code === "ERR_COMPACT_FAILED") && sc.code !== "ERR_MESSAGE_TOO_LARGE" && sc.code !== "ERR_TURN_OVERSIZE" && (
                       <div className="flex flex-wrap items-center gap-2 pt-0.5">
                         <button
                           type="button"

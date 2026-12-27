@@ -2939,5 +2939,101 @@ describe("bridge/activitySteps (grouped collapsible Steps UI)", () => {
       t("zh-CN", "chat.oversize.body_bytes", { estimated: "165,000", limit: "163,840" }).includes("163,840"),
       true,
     );
+
+    // R5: Two 21-page PDFs (20 pages x 60 lines x 100 ASCII chars + page 21 LAST_PAGE_A vs LAST_PAGE_B) must NOT stop at 120k chars.
+    const buildTestPdf = (pageCount, lastPageMarker) => {
+      const chunks = ["%PDF-1.4\n"];
+      const line100 = "X".repeat(100);
+      const body60 = Array.from({ length: 60 }, () => `(${line100}) Tj`).join("\n");
+      for (let p = 1; p <= pageCount; p++) {
+        const content = p === pageCount ? `(${lastPageMarker}) Tj` : body60;
+        chunks.push(`${p} 0 obj\n<< /Length ${content.length} >>\nstream\n${content}\nendstream\nendobj\n`);
+      }
+      chunks.push("%%EOF\n");
+      return new TextEncoder().encode(chunks.join(""));
+    };
+    const pdf21A = new File([buildTestPdf(21, "LAST_PAGE_A")], "report_a.pdf", { type: "application/pdf" });
+    const pdf21B = new File([buildTestPdf(21, "LAST_PAGE_B")], "report_b.pdf", { type: "application/pdf" });
+    const pdf21Res = await prepareComposerAttachments([pdf21A, pdf21B], "en-US", 0, 2048, 20);
+    assert.equal(pdf21Res.accepted.length, 2);
+    assert.equal(pdf21Res.accepted[0].partial, undefined);
+    assert.equal(pdf21Res.accepted[1].partial, undefined);
+    assert.equal(pdf21Res.accepted[0].textContent?.includes("LAST_PAGE_A"), true, "21-page PDF A must retain trailing page");
+    assert.equal(pdf21Res.accepted[1].textContent?.includes("LAST_PAGE_B"), true, "21-page PDF B must retain trailing page");
+    assert.notEqual(pdf21Res.accepted[0].sha256, pdf21Res.accepted[1].sha256, "21-page PDFs differing on page 21 must have distinct SHA-256");
+
+    // R5 control: 3-page PDFs remain distinguishable, and >160-stream PDF reports partial extraction with localized scope.
+    const pdf3A = new File([buildTestPdf(3, "P3_A")], "p3a.pdf", { type: "application/pdf" });
+    const pdf3B = new File([buildTestPdf(3, "P3_B")], "p3b.pdf", { type: "application/pdf" });
+    const pdf3Res = await prepareComposerAttachments([pdf3A, pdf3B], "en-US", 0, 2048, 20);
+    assert.equal(pdf3Res.accepted.length, 2);
+    assert.notEqual(pdf3Res.accepted[0].sha256, pdf3Res.accepted[1].sha256);
+
+    const pdf170 = new File([buildTestPdf(170, "PAGE_170_OMITTED")], "huge170.pdf", { type: "application/pdf" });
+    const pdf170Res = await prepareComposerAttachments([pdf170], "zh-CN", 0, 2048, 20);
+    assert.equal(pdf170Res.accepted.length, 1);
+    assert.equal(pdf170Res.accepted[0].partial, true, ">160-stream PDF must be marked partial");
+    assert.equal(pdf170Res.accepted[0].partialReason?.includes("160/170"), true);
+    assert.equal(pdf170Res.accepted[0].sizeLabel.includes("部分提取"), true);
+
+    // S6: Shift-JIS Japanese & XML-declared Big5 bytes (matching core/tool/tool_test.go) must decode identically to backend DetectAndDecode.
+    // Shift_JIS bytes for "これは日本語のShift_JISテストファイルです。かなと漢字を含みます。"
+    const sjisBytes = new Uint8Array([
+      0x82, 0xb1, 0x82, 0xea, 0x82, 0xcd, 0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea, 0x82, 0xcc,
+      0x53, 0x68, 0x69, 0x66, 0x74, 0x5f, 0x4a, 0x49, 0x53,
+      0x83, 0x65, 0x83, 0x58, 0x83, 0x67, 0x83, 0x74, 0x83, 0x40, 0x83, 0x43, 0x83, 0x8b,
+      0x82, 0xc5, 0x82, 0xb7, 0x81, 0x42, 0x82, 0xa9, 0x82, 0xc8, 0x82, 0xc6, 0x8a, 0xbf,
+      0x8e, 0x9a, 0x82, 0xf0, 0x8a, 0xdc, 0x82, 0xdd, 0x82, 0xdc, 0x82, 0xb7, 0x81, 0x42,
+    ]);
+    const sjisDec = decodeTextBytesForPreview(sjisBytes);
+    assert.equal(sjisDec.encoding, "shift_jis");
+    assert.equal(sjisDec.text, "これは日本語のShift_JISテストファイルです。かなと漢字を含みます。");
+
+    // Big5 bytes for '<?xml version="1.0" encoding="big5"?>\n<root>繁體中文測試內容</root>\n'
+    const big5Prefix = new TextEncoder().encode('<?xml version="1.0" encoding="big5"?>\n<root>');
+    const big5Body = new Uint8Array([
+      0xc1, 0x63, 0xc5, 0xe9, 0xa4, 0xa4, 0xa4, 0xe5, 0xb4, 0xfa, 0xb8, 0xd5, 0xa4, 0xba, 0xae, 0x65,
+    ]);
+    const big5Suffix = new TextEncoder().encode("</root>\n");
+    const big5Bytes = new Uint8Array(big5Prefix.length + big5Body.length + big5Suffix.length);
+    big5Bytes.set(big5Prefix, 0);
+    big5Bytes.set(big5Body, big5Prefix.length);
+    big5Bytes.set(big5Suffix, big5Prefix.length + big5Body.length);
+    const big5Dec = decodeTextBytesForPreview(big5Bytes);
+    assert.equal(big5Dec.encoding, "big5");
+    assert.equal(big5Dec.text, '<?xml version="1.0" encoding="big5"?>\n<root>繁體中文測試內容</root>\n');
+
+    // R3/R1 reducer: ERR_MESSAGE_TOO_LARGE / ERR_TURN_OVERSIZE with clientMessageId removes the rejected queued steer bubble & disables PendingRetry.
+    const r3Sess = {
+      id: "s-r3",
+      title: "R3 Session",
+      model: "api:m1",
+      effort: "medium",
+      permissionMode: "ask",
+      runState: "working",
+      updatedAgo: "now",
+      contextPercent: 10,
+      contextUsedTokens: 1000,
+      contextWindowTokens: 128000,
+      usage: { input: 0, output: 0, byModel: {} },
+      messages: [
+        { id: "u1", role: "user", authorName: "You", timestamp: "12:00", content: "hi" },
+        { id: "u-steer-big", role: "user", authorName: "You", timestamp: "12:01", content: "too big", steeringPending: true, deliveryState: "sending" },
+      ],
+    };
+    const r3After = applyDataWittyFrame(
+      [r3Sess],
+      {
+        kind: WITTY_KIND.SYSTEM_ERROR,
+        sid: "s-r3",
+        seq: 99,
+        ts: Date.now(),
+        payload: { code: "ERR_TURN_OVERSIZE", message: "oversize after wait", clientMessageId: "u-steer-big" },
+      },
+      "./avatar.png",
+    )[0];
+    assert.equal(r3After.messages.some((m) => m.id === "u-steer-big"), false, "rejected queued steer bubble must be removed");
+    const r3ErrCard = r3After.messages.find((m) => m.specialCard?.kind === "error");
+    assert.equal(r3ErrCard?.specialCard?.pendingTurn, false);
   });
 });

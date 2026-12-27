@@ -808,10 +808,19 @@ func buildACPPromptBlocks(req provider.Request, includeHistory bool) []acpConten
 	}
 
 	var blocks []acpContentBlock
+	preamble := ""
+	skipTurnAppUpdates := false
 	if includeHistory {
 		history := req.Messages[:turnStartIdx]
-		if preamble := formatACPHistoryPreamble(req.Instructions, history); preamble != "" {
-			blocks = append(blocks, acpContentBlock{Type: "text", Text: preamble})
+		inst := req.Instructions
+		if req.FreshFallback != nil {
+			inst = req.FreshFallback.Instructions
+			history = filterACPAbsorbedPromptUpdates(history, req.FreshFallback.AbsorbedHistoryCount)
+			skipTurnAppUpdates = true
+		}
+		if p := formatACPHistoryPreamble(inst, history); p != "" {
+			preamble = p
+			blocks = append(blocks, acpContentBlock{Type: "text", Text: p})
 		}
 		if histImages := extractRecentACPHistoryImageBlocks(history); len(histImages) > 0 {
 			blocks = append(blocks, acpContentBlock{
@@ -823,6 +832,9 @@ func buildACPPromptBlocks(req provider.Request, includeHistory bool) []acpConten
 	}
 
 	for i := turnStartIdx; i < lastUserIdx; i++ {
+		if skipTurnAppUpdates && isACPAppPromptUpdateMessage(req.Messages[i]) {
+			continue
+		}
 		for _, p := range req.Messages[i].Parts {
 			if p.Kind == provider.PartText && strings.TrimSpace(p.Text) != "" {
 				blocks = append(blocks, acpContentBlock{Type: "text", Text: p.Text})
@@ -830,7 +842,24 @@ func buildACPPromptBlocks(req provider.Request, includeHistory bool) []acpConten
 		}
 	}
 
-	for _, p := range req.Messages[lastUserIdx].Parts {
+	userParts := req.Messages[lastUserIdx].Parts
+	var freshParts []provider.Part
+	if includeHistory && req.FreshFallback != nil && len(req.FreshFallback.UserParts) > 0 {
+		freshParts = req.FreshFallback.UserParts
+	}
+	inlinedInTurn := make(map[string]bool)
+	for pi, p := range userParts {
+		if len(freshParts) > 0 && p.Kind == provider.PartText {
+			if fileID, shaPrefix, isReused := parseReusedFileTag(p.Text); isReused {
+				dedupKey := fileID + "|" + shaPrefix
+				if !inlinedInTurn[dedupKey] && !acpPreambleContainsFileBody(preamble, fileID, shaPrefix) {
+					if repl, ok := matchFreshUserPart(freshParts, pi, fileID, shaPrefix); ok {
+						p = repl
+						inlinedInTurn[dedupKey] = true
+					}
+				}
+			}
+		}
 		switch p.Kind {
 		case provider.PartText:
 			if p.Text != "" {
@@ -843,6 +872,123 @@ func buildACPPromptBlocks(req provider.Request, includeHistory bool) []acpConten
 		}
 	}
 	return blocks
+}
+
+// isACPAppPromptUpdateMessage reports whether msg is a harness-emitted RoleDeveloper <prompt_update> message.
+// isACPAppPromptUpdateMessage 判断消息是否为应用层发出的 RoleDeveloper <prompt_update> 更新块（绝不误伤用户正文或无关开发者消息）。
+func isACPAppPromptUpdateMessage(msg provider.Message) bool {
+	if msg.Role != provider.RoleDeveloper {
+		return false
+	}
+	for _, p := range msg.Parts {
+		if p.Kind == provider.PartText {
+			tr := strings.TrimSpace(p.Text)
+			if strings.HasPrefix(tr, "<prompt_update>") && strings.HasSuffix(tr, "</prompt_update>") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// filterACPAbsorbedPromptUpdates drops superseded app <prompt_update> messages before absorbedLen when opening a fresh session/new.
+// filterACPAbsorbedPromptUpdates 在 ACP 新建会话（session/new）使用最新完整开场块时，过滤已被吸收的旧应用更新块，避免新旧规则冲突。
+func filterACPAbsorbedPromptUpdates(history []provider.Message, absorbedLen int) []provider.Message {
+	if absorbedLen <= 0 || len(history) == 0 {
+		return history
+	}
+	out := make([]provider.Message, 0, len(history))
+	for i, m := range history {
+		if i < absorbedLen && isACPAppPromptUpdateMessage(m) {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// parseReusedFileTag checks whether text is a self-closing <file id="..." ... reused="true" /> tag and extracts id and sha256 attribute values.
+// parseReusedFileTag 识别自闭合附件复用标签并提取其中的 id 与 sha256 属性。
+func parseReusedFileTag(text string) (string, string, bool) {
+	tr := strings.TrimSpace(text)
+	if !strings.HasPrefix(tr, "<file ") || !strings.HasSuffix(tr, "/>") || !strings.Contains(tr, `reused="true"`) {
+		return "", "", false
+	}
+	return extractTagAttr(tr, "id"), extractTagAttr(tr, "sha256"), true
+}
+
+// extractTagAttr reads the value of attr="..." from an XML-like opening tag string.
+// extractTagAttr 从类 XML 开标签文本中提取指定双引号属性值。
+func extractTagAttr(tag, attr string) string {
+	needle := attr + `="`
+	idx := strings.Index(tag, needle)
+	if idx < 0 {
+		return ""
+	}
+	rest := tag[idx+len(needle):]
+	end := strings.IndexByte(rest, '"')
+	if end < 0 {
+		return ""
+	}
+	return rest[:end]
+}
+
+// acpPreambleContainsFileBody reports whether the rendered 64 KiB ACP preamble still carries a non-reused inline <file> body for fileID/shaPrefix.
+// acpPreambleContainsFileBody 检查 64 KiB 裁剪后的 ACP 历史前言中是否仍实际保留指定附件的内联正文（而非自闭合复用标签）。
+func acpPreambleContainsFileBody(preamble, fileID, shaPrefix string) bool {
+	if preamble == "" {
+		return false
+	}
+	search := preamble
+	for {
+		idx := strings.Index(search, "<file ")
+		if idx < 0 {
+			return false
+		}
+		rest := search[idx:]
+		end := strings.IndexByte(rest, '>')
+		if end < 0 {
+			return false
+		}
+		openTag := rest[:end+1]
+		search = rest[end+1:]
+		if strings.HasSuffix(openTag, "/>") || strings.Contains(openTag, `reused="true"`) {
+			continue
+		}
+		if (fileID != "" && strings.Contains(openTag, `id="`+fileID+`"`)) ||
+			(shaPrefix != "" && strings.Contains(openTag, `sha256="`+shaPrefix+`"`)) {
+			// Verify the closing </file> tag or substantial body also survived preamble truncation.
+			return strings.Contains(search, "</file>")
+		}
+	}
+}
+
+// matchFreshUserPart finds the inline-expanded fallback part corresponding to a reused <file> tag at partIndex.
+// matchFreshUserPart 按附件 ID/SHA 或原始槽位从 FreshFallback.UserParts 中定位需补发的内联附件正文块。
+func matchFreshUserPart(freshParts []provider.Part, partIndex int, fileID, shaPrefix string) (provider.Part, bool) {
+	if partIndex >= 0 && partIndex < len(freshParts) && freshParts[partIndex].Kind == provider.PartText {
+		txt := freshParts[partIndex].Text
+		if strings.HasPrefix(strings.TrimSpace(txt), "<file ") && !strings.Contains(txt, `reused="true"`) {
+			if (fileID == "" || strings.Contains(txt, `id="`+fileID+`"`)) &&
+				(shaPrefix == "" || strings.Contains(txt, `sha256="`+shaPrefix+`"`)) {
+				return freshParts[partIndex], true
+			}
+		}
+	}
+	for _, fp := range freshParts {
+		if fp.Kind != provider.PartText {
+			continue
+		}
+		txt := fp.Text
+		if !strings.HasPrefix(strings.TrimSpace(txt), "<file ") || strings.Contains(txt, `reused="true"`) {
+			continue
+		}
+		if (fileID != "" && strings.Contains(txt, `id="`+fileID+`"`)) ||
+			(shaPrefix != "" && strings.Contains(txt, `sha256="`+shaPrefix+`"`)) {
+			return fp, true
+		}
+	}
+	return provider.Part{}, false
 }
 
 // encodeACPImageBlock converts one provider.ImagePart into an ACP base64 image content block.

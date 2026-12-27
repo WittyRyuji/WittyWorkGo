@@ -54,6 +54,10 @@ const (
 	// ErrCodeMessageTooLarge 标识在调用模型前因超出单记录上限被拦截的超大用户消息错误码。
 	ErrCodeMessageTooLarge = "ERR_MESSAGE_TOO_LARGE"
 
+	// ErrCodeTurnOversize identifies a queued turn whose re-materialized payload exceeded the unconfirmed model window limit.
+	// ErrCodeTurnOversize 标识排队回合在执行期重装后超出未确认模型窗口水位而被拦截的错误码。
+	ErrCodeTurnOversize = "ERR_TURN_OVERSIZE"
+
 	// NoticeCodeRecordDegraded identifies a non-fatal notice emitted when sinking an oversized turn required degradation.
 	// NoticeCodeRecordDegraded 标识下沉超限回合触发降级（省略图片或截断文本）时的系统通知码。
 	NoticeCodeRecordDegraded = "NOTICE_RECORD_DEGRADED"
@@ -83,6 +87,10 @@ var (
 	// ErrMessageTooLarge indicates a user message exceeds the maximum encoded size allowed for a single shard record.
 	// ErrMessageTooLarge 表示单条用户消息序列化后超过单分片记录允许的最大发送上限。
 	ErrMessageTooLarge = errors.New("message exceeds single-record storage size limit")
+
+	// ErrTurnOversize indicates an unconfirmed execution-time payload exceeded the target model's safe context or byte ceiling.
+	// ErrTurnOversize 表示未获强制确认的回合在执行期重装后超出了目标模型安全水位或字节上限。
+	ErrTurnOversize = errors.New("turn exceeds target model oversize threshold without confirmation")
 
 	// ErrNoModelSelected indicates Send was invoked without an active or pending model ID.
 	// ErrNoModelSelected 表示发送消息时尚未选择有效模型 ID。
@@ -159,31 +167,36 @@ type CreateOptions struct {
 // PromptResolveContext supplies resolved target model, window size, visible history, retry metadata, and compaction status to a PromptResolver callback.
 // PromptResolveContext 向 PromptResolver 回调提供目标模型、窗口大小、当前可见历史、重试附件增量及压缩状态。
 type PromptResolveContext struct {
-	TargetModelID      string
-	ContextWindow      int
-	IsACP              bool
-	Switched           bool
-	Compacted          bool
-	CompactionUpTo     uint32
-	CurrentContextLen  int
-	ActiveMessages     []provider.Message
-	HasTools           bool
-	IsRetry            bool
-	StripAttachments   bool
-	PendingAttachments map[string]capsule.SeenAttachment
-	PriorPrompt        *capsule.PromptState
+	TargetModelID         string
+	ContextWindow         int
+	IsACP                 bool
+	Switched              bool
+	Compacted             bool
+	CompactionUpTo        uint32
+	CurrentContextLen     int
+	ActiveMessages        []provider.Message
+	HasTools              bool
+	IsRetry               bool
+	StripAttachments      bool
+	PendingUserParts      []provider.Part
+	PendingAttachments    map[string]capsule.SeenAttachment
+	PendingAttachmentRefs []PendingAttachmentRef
+	PriorPrompt           *capsule.PromptState
 }
 
 // PromptResolution carries the resolved opening block, optional developer update, optional execution-time user parts,
-// per-turn added attachment delta, next PromptState to commit, and optional resolution error.
-// PromptResolution 承载本轮开场块、可选更新块、执行期装配的用户内容块、本轮新增附件表、待落盘 PromptState 及可能错误。
+// per-turn added attachment delta, lightweight retry refs, next PromptState to commit, and optional resolution error.
+// PromptResolution 承载本轮开场块、可选更新块、执行期装配的用户内容块、本轮新增附件表、重试轻量附件引用、待落盘 PromptState 及可能错误。
 type PromptResolution struct {
-	Instructions     string
-	DeveloperUpdate  string
-	UserParts        []provider.Part
-	AddedAttachments map[string]capsule.SeenAttachment
-	NextState        *capsule.PromptState
-	Err              error
+	Instructions      string
+	FreshInstructions string
+	DeveloperUpdate   string
+	UserParts         []provider.Part
+	FreshUserParts    []provider.Part
+	AddedAttachments  map[string]capsule.SeenAttachment
+	AttachmentRefs    []PendingAttachmentRef
+	NextState         *capsule.PromptState
+	Err               error
 }
 
 // PromptResolver computes session prompt instructions and updates once target model and compaction state are known,
@@ -194,24 +207,26 @@ type PromptResolver func(ctx PromptResolveContext) PromptResolution
 // SendRequest carries one user turn input and optional runtime callbacks for Session.Send.
 // SendRequest 承载单次用户发送的输入内容、系统指令、可用工具及可选交互/摘要/提示词解析回调。
 type SendRequest struct {
-	Text                string
-	Parts               []provider.Part
-	HasAttachments      bool
-	ClientMessageID     string
-	Instructions        string
-	DeveloperUpdate     string
-	NextPromptState     *capsule.PromptState
-	AddedAttachments    map[string]capsule.SeenAttachment
-	ResolvePrompt       PromptResolver
-	Tools               []provider.ToolDecl
-	WorkingDir          string
-	ServiceTier         string
-	Shape               provider.Shape
-	AutoCompactDisabled bool
-	SkipCompaction      bool
-	AutoCompactPercent  int
-	OnInteract          provider.InteractFunc
-	Summarizer          capsule.Summarizer
+	Text                      string
+	Parts                     []provider.Part
+	HasAttachments            bool
+	ClientMessageID           string
+	Instructions              string
+	DeveloperUpdate           string
+	NextPromptState           *capsule.PromptState
+	AddedAttachments          map[string]capsule.SeenAttachment
+	AttachmentRefs            []PendingAttachmentRef
+	ResolvePrompt             PromptResolver
+	Tools                     []provider.ToolDecl
+	WorkingDir                string
+	ServiceTier               string
+	Shape                     provider.Shape
+	AutoCompactDisabled       bool
+	SkipCompaction            bool
+	RejectOversizeUnconfirmed bool
+	AutoCompactPercent        int
+	OnInteract                provider.InteractFunc
+	Summarizer                capsule.Summarizer
 }
 
 // openCall coordinates in-flight Manager.Open calls per SessionID so concurrent callers never race SQLite open locks.

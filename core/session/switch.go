@@ -222,16 +222,19 @@ func (s *Session) CompactNow(ctx context.Context, opts CompactOptions, emitter c
 // SwitchOutcome reports the resolved target model, sanitized active history, resolved prompt state, and whether switching/compaction ran.
 // SwitchOutcome 汇报发送前解析出的目标模型、清洗后的活跃历史、最终提示词、执行期用户内容块与新增附件增量以及是否实际执行了切换或压缩。
 type SwitchOutcome struct {
-	Target                   SwitchTarget
-	Switched                 bool
-	FromModel                string
-	Compacted                bool
-	SanitizedMessages        []provider.Message
-	ResolvedInstructions     string
-	ResolvedDeveloperUpdate  string
-	ResolvedUserParts        []provider.Part
-	ResolvedAddedAttachments map[string]capsule.SeenAttachment
-	ResolvedPromptState      *capsule.PromptState
+	Target                    SwitchTarget
+	Switched                  bool
+	FromModel                 string
+	Compacted                 bool
+	SanitizedMessages         []provider.Message
+	ResolvedInstructions      string
+	ResolvedFreshInstructions string
+	ResolvedDeveloperUpdate   string
+	ResolvedUserParts         []provider.Part
+	ResolvedFreshUserParts    []provider.Part
+	ResolvedAddedAttachments  map[string]capsule.SeenAttachment
+	ResolvedAttachmentRefs    []PendingAttachmentRef
+	ResolvedPromptState       *capsule.PromptState
 }
 
 //endregion -----------------------------------------------------------------
@@ -261,7 +264,9 @@ func (s *Session) EffectiveTarget() SwitchTarget {
 	s.mu.Unlock()
 	if target.ContextWindow <= 0 && s.cap != nil {
 		if hdr, err := s.cap.Header(); err == nil && hdr.ContextWindow > 0 {
-			target.ContextWindow = hdr.ContextWindow
+			if strings.TrimSpace(target.ModelID) == "" || strings.EqualFold(strings.TrimSpace(hdr.ModelID), strings.TrimSpace(target.ModelID)) {
+				target.ContextWindow = hdr.ContextWindow
+			}
 		}
 	}
 	if strings.TrimSpace(target.ModelID) != "" {
@@ -270,16 +275,54 @@ func (s *Session) EffectiveTarget() SwitchTarget {
 	return target
 }
 
+// WillSwitchModel reports whether dispatching with explicitModelID (or an already queued pending model) will trigger an A->B switch in prepareModelBeforeSend.
+// WillSwitchModel 判断按 explicitModelID（或已排队的 pendingModel）发送时是否会触发 A->B 切模型，确保桌面预检与执行阶段判定完全一致。
+func (s *Session) WillSwitchModel(explicitModelID string) bool {
+	s.mu.Lock()
+	activeID := strings.TrimSpace(s.activeModel.ModelID)
+	pendingID := ""
+	if s.pendingModel != nil {
+		pendingID = strings.TrimSpace(s.pendingModel.ModelID)
+	}
+	s.mu.Unlock()
+	if activeID == "" || strings.EqualFold(activeID, "Fusion") {
+		return false
+	}
+	targetID := strings.TrimSpace(explicitModelID)
+	if targetID == "" {
+		targetID = pendingID
+	}
+	if targetID == "" {
+		return false
+	}
+	return !strings.EqualFold(targetID, activeID)
+}
+
 // SetHeaderModel persists the user-selected session mode/model (such as "Fusion" or a concrete model ID) and effort to session.json and session/index.db without triggering compaction.
 // SetHeaderModel 立即将会话选型（如 "Fusion" 或具体模型 ID）与思考档位落盘至 session.json 与 session/index.db，确保重启后不回弹且不触发上下文压缩。
 func (s *Session) SetHeaderModel(ctx context.Context, modelID string, effort provider.Effort) error {
+	return s.SetHeaderModelWithWindow(ctx, modelID, effort, 0)
+}
+
+// SetHeaderModelWithWindow persists model selection, effort, and effective context window atomically to session.json and session/index.db.
+// Changing to a different model clears any stale prior window unless a positive contextWindow is provided; changing effort alone preserves the current model's window.
+// SetHeaderModelWithWindow 原子持久化会话模型、思考档位与有效上下文窗口；换模型时绝不继承旧模型窗口，仅改 Effort 时保留当前模型窗口。
+func (s *Session) SetHeaderModelWithWindow(ctx context.Context, modelID string, effort provider.Effort, contextWindow int) error {
 	cleanModel := strings.TrimSpace(modelID)
-	if cleanModel == "" && effort == "" {
+	if cleanModel == "" && effort == "" && contextWindow <= 0 {
 		return nil
 	}
 	if err := s.cap.UpdateHeader(func(h *capsule.SessionHeader) {
 		if cleanModel != "" {
+			modelChanged := !strings.EqualFold(strings.TrimSpace(h.ModelID), cleanModel)
 			h.ModelID = cleanModel
+			if contextWindow > 0 {
+				h.ContextWindow = contextWindow
+			} else if modelChanged {
+				h.ContextWindow = 0
+			}
+		} else if contextWindow > 0 {
+			h.ContextWindow = contextWindow
 		}
 		if effort != "" {
 			h.Effort = effort
@@ -350,10 +393,12 @@ func (s *Session) prepareModelBeforeSend(
 	incomingUserParts []provider.Part,
 	autoCompactDisabled bool,
 	skipCompaction bool,
+	rejectOversizeUnconfirmed bool,
 	autoCompactPercent int,
 	isRetry bool,
 	stripAttachments bool,
 	pendingAttachments map[string]capsule.SeenAttachment,
+	pendingAttachmentRefs []PendingAttachmentRef,
 ) (SwitchOutcome, error) {
 	s.mu.Lock()
 	active := s.activeModel
@@ -393,35 +438,50 @@ func (s *Session) prepareModelBeforeSend(
 	sanitized := provider.SanitizeHistory(rawMsgs, target.Origin, target.Caps)
 
 	var nextPromptState *capsule.PromptState
+	var resolvedFreshInstructions string
 	var resolvedUserParts []provider.Part
+	var resolvedFreshUserParts []provider.Part
 	var resolvedAddedAttachments map[string]capsule.SeenAttachment
+	var resolvedAttachmentRefs []PendingAttachmentRef
 	if resolvePrompt != nil {
 		resolved := resolvePrompt(PromptResolveContext{
-			TargetModelID:      target.ModelID,
-			ContextWindow:      target.ContextWindow,
-			IsACP:              isACP,
-			Switched:           switching,
-			Compacted:          false,
-			CompactionUpTo:     compactionUpTo,
-			CurrentContextLen:  len(sanitized),
-			ActiveMessages:     sanitized,
-			HasTools:           len(tools) > 0,
-			IsRetry:            isRetry,
-			StripAttachments:   stripAttachments,
-			PendingAttachments: cloneSeenAttachments(pendingAttachments),
-			PriorPrompt:        capsule.ClonePromptState(priorPrompt),
+			TargetModelID:         target.ModelID,
+			ContextWindow:         target.ContextWindow,
+			IsACP:                 isACP,
+			Switched:              switching,
+			Compacted:             false,
+			CompactionUpTo:        compactionUpTo,
+			CurrentContextLen:     len(sanitized),
+			ActiveMessages:        sanitized,
+			HasTools:              len(tools) > 0,
+			IsRetry:               isRetry,
+			StripAttachments:      stripAttachments,
+			PendingUserParts:      cloneParts(incomingUserParts),
+			PendingAttachments:    cloneSeenAttachments(pendingAttachments),
+			PendingAttachmentRefs: append([]PendingAttachmentRef(nil), pendingAttachmentRefs...),
+			PriorPrompt:           capsule.ClonePromptState(priorPrompt),
 		})
 		if resolved.Err != nil {
 			return SwitchOutcome{}, resolved.Err
 		}
 		instructions = resolved.Instructions
+		resolvedFreshInstructions = resolved.FreshInstructions
 		developerUpdate = resolved.DeveloperUpdate
 		nextPromptState = resolved.NextState
 		if len(resolved.UserParts) > 0 {
 			resolvedUserParts = cloneParts(resolved.UserParts)
 			incomingUserParts = resolvedUserParts
 		}
+		if len(resolved.FreshUserParts) > 0 {
+			resolvedFreshUserParts = cloneParts(resolved.FreshUserParts)
+		}
 		resolvedAddedAttachments = cloneSeenAttachments(resolved.AddedAttachments)
+		resolvedAttachmentRefs = append([]PendingAttachmentRef(nil), resolved.AttachmentRefs...)
+	}
+	if len(incomingUserParts) > 0 {
+		if _, sizeErr := s.validateUserMessageSize(incomingUserParts); sizeErr != nil {
+			return SwitchOutcome{}, sizeErr
+		}
 	}
 
 	compactPct := usableWindowNumerator
@@ -429,14 +489,10 @@ func (s *Session) prepareModelBeforeSend(
 		compactPct = autoCompactPercent
 	}
 	usableBudget := (target.ContextWindow * compactPct) / usableWindowDenominator
-	estimatePromptBudget := func(hist []provider.Message, inst, devUpd string, nextSt *capsule.PromptState) int {
-		effHist := hist
-		if !isACP && nextSt != nil && nextSt.OpeningAbsorbedContextLen > 0 {
-			effHist = filterAbsorbedPromptUpdates(hist, nextSt.OpeningAbsorbedContextLen)
-		}
-		est := capsule.EstimateMessagesTokens(effHist) + estimateToolsTokens(tools)
-		if len(incomingUserParts) > 0 {
-			est += capsule.EstimateMessagesTokens([]provider.Message{{Role: provider.RoleUser, Parts: incomingUserParts}})
+	estimateFixedAndTurn := func(inst, devUpd string, parts []provider.Part) int {
+		est := estimateToolsTokens(tools)
+		if len(parts) > 0 {
+			est += capsule.EstimateMessagesTokens([]provider.Message{{Role: provider.RoleUser, Parts: parts}})
 		}
 		if strings.TrimSpace(inst) != "" {
 			est += capsule.EstimateMessagesTokens([]provider.Message{{
@@ -452,8 +508,39 @@ func (s *Session) prepareModelBeforeSend(
 		}
 		return est
 	}
+	estimatePromptBudget := func(hist []provider.Message, inst, devUpd string, nextSt *capsule.PromptState) int {
+		effHist := hist
+		if !isACP && nextSt != nil && nextSt.OpeningAbsorbedContextLen > 0 {
+			effHist = filterAbsorbedPromptUpdates(hist, nextSt.OpeningAbsorbedContextLen)
+		}
+		return capsule.EstimateMessagesTokens(effHist) + estimateFixedAndTurn(inst, devUpd, incomingUserParts)
+	}
 	estimated := estimatePromptBudget(sanitized, instructions, developerUpdate, nextPromptState)
 	compacted := false
+
+	// Execution-time oversize guard for unconfirmed queued steers whose payload expanded while waiting (R1/S7).
+	if rejectOversizeUnconfirmed && !skipCompaction && usableBudget > 0 {
+		if isACP {
+			turnTok := capsule.EstimateMessagesTokens([]provider.Message{{Role: provider.RoleUser, Parts: incomingUserParts}})
+			if turnTok > usableBudget {
+				return SwitchOutcome{}, fmt.Errorf("%w: %d tokens > %d", ErrTurnOversize, turnTok, usableBudget)
+			}
+			const acpSafeBytes = 160 * 1024
+			newBytes := len(developerUpdate)
+			for _, p := range incomingUserParts {
+				if p.Kind == provider.PartText {
+					newBytes += len(p.Text)
+				}
+			}
+			if newBytes > acpSafeBytes {
+				return SwitchOutcome{}, fmt.Errorf("%w: %d UTF-8 bytes > %d", ErrTurnOversize, newBytes, acpSafeBytes)
+			}
+		} else {
+			if fixedTurnTok := estimateFixedAndTurn(instructions, developerUpdate, incomingUserParts); fixedTurnTok > usableBudget {
+				return SwitchOutcome{}, fmt.Errorf("%w: %d tokens > %d", ErrTurnOversize, fixedTurnTok, usableBudget)
+			}
+		}
+	}
 
 	if switching {
 		s.setState(StateSwitching)
@@ -498,6 +585,43 @@ func (s *Session) prepareModelBeforeSend(
 	}
 
 	if !canResumeRemote && !skipCompaction && (!autoCompactDisabled || switching) && usableBudget > 0 && estimated > usableBudget && len(sanitized) > 1 {
+		// Adapt retained tail count when even a few large messages exceed target B's context window.
+		keepRecent := 4
+		if len(sanitized) <= keepRecent {
+			keepRecent = max(len(sanitized)/2, 1)
+		}
+		// Pre-compaction R1 guard: if unconfirmed turn would exceed usableBudget once compaction evicts earlier attachment bodies,
+		// abort BEFORE running compaction or touching history/model selection.
+		if rejectOversizeUnconfirmed && resolvePrompt != nil && !isACP {
+			projectedTail := sanitized[len(sanitized)-keepRecent:]
+			projRes := resolvePrompt(PromptResolveContext{
+				TargetModelID:         target.ModelID,
+				ContextWindow:         target.ContextWindow,
+				IsACP:                 false,
+				Switched:              switching,
+				Compacted:             true,
+				CompactionUpTo:        compactionUpTo + 1,
+				CurrentContextLen:     len(projectedTail) + 1,
+				ActiveMessages:        projectedTail,
+				HasTools:              len(tools) > 0,
+				IsRetry:               isRetry,
+				StripAttachments:      stripAttachments,
+				PendingUserParts:      cloneParts(incomingUserParts),
+				PendingAttachments:    cloneSeenAttachments(pendingAttachments),
+				PendingAttachmentRefs: append([]PendingAttachmentRef(nil), pendingAttachmentRefs...),
+				PriorPrompt:           capsule.ClonePromptState(priorPrompt),
+			})
+			if projRes.Err == nil {
+				projParts := incomingUserParts
+				if len(projRes.UserParts) > 0 {
+					projParts = projRes.UserParts
+				}
+				if postTok := estimateFixedAndTurn(projRes.Instructions, projRes.DeveloperUpdate, projParts); postTok > usableBudget {
+					return SwitchOutcome{}, fmt.Errorf("%w: post-compaction %d tokens > %d", ErrTurnOversize, postTok, usableBudget)
+				}
+			}
+		}
+
 		s.setState(StateCompacting)
 		_ = bridge.EmitEvent(core.KindSessionState, StatePayload{State: StateCompacting})
 
@@ -513,11 +637,6 @@ func (s *Session) prepareModelBeforeSend(
 			sum = newTargetModelSummarizer(s.mgr.cfg.Switcher, target, compactEffort)
 		}
 
-		// Adapt retained tail count when even a few large messages exceed target B's context window.
-		keepRecent := 4
-		if len(sanitized) <= keepRecent {
-			keepRecent = max(len(sanitized)/2, 1)
-		}
 		compRes, cErr := s.cap.Compact(ctx, capsule.CompactRequest{
 			ModelID:            target.ModelID,
 			Effort:             compactEffort,
@@ -549,32 +668,45 @@ func (s *Session) prepareModelBeforeSend(
 					newUpTo = freshHdr.CompactionUpTo
 				}
 				resolvedAfter := resolvePrompt(PromptResolveContext{
-					TargetModelID:      target.ModelID,
-					ContextWindow:      target.ContextWindow,
-					IsACP:              isACP,
-					Switched:           switching,
-					Compacted:          true,
-					CompactionUpTo:     newUpTo,
-					CurrentContextLen:  len(sanitized),
-					ActiveMessages:     sanitized,
-					HasTools:           len(tools) > 0,
-					IsRetry:            isRetry,
-					StripAttachments:   stripAttachments,
-					PendingAttachments: cloneSeenAttachments(pendingAttachments),
-					PriorPrompt:        capsule.ClonePromptState(priorPrompt),
+					TargetModelID:         target.ModelID,
+					ContextWindow:         target.ContextWindow,
+					IsACP:                 isACP,
+					Switched:              switching,
+					Compacted:             true,
+					CompactionUpTo:        newUpTo,
+					CurrentContextLen:     len(sanitized),
+					ActiveMessages:        sanitized,
+					HasTools:              len(tools) > 0,
+					IsRetry:               isRetry,
+					StripAttachments:      stripAttachments,
+					PendingUserParts:      cloneParts(incomingUserParts),
+					PendingAttachments:    cloneSeenAttachments(pendingAttachments),
+					PendingAttachmentRefs: append([]PendingAttachmentRef(nil), pendingAttachmentRefs...),
+					PriorPrompt:           capsule.ClonePromptState(priorPrompt),
 				})
 				if resolvedAfter.Err != nil {
 					return SwitchOutcome{}, resolvedAfter.Err
 				}
 				instructions = resolvedAfter.Instructions
+				resolvedFreshInstructions = resolvedAfter.FreshInstructions
 				developerUpdate = resolvedAfter.DeveloperUpdate
 				nextPromptState = resolvedAfter.NextState
 				if len(resolvedAfter.UserParts) > 0 {
 					resolvedUserParts = cloneParts(resolvedAfter.UserParts)
 					incomingUserParts = resolvedUserParts
 				}
+				if len(resolvedAfter.FreshUserParts) > 0 {
+					resolvedFreshUserParts = cloneParts(resolvedAfter.FreshUserParts)
+				}
 				resolvedAddedAttachments = cloneSeenAttachments(resolvedAfter.AddedAttachments)
+				resolvedAttachmentRefs = append([]PendingAttachmentRef(nil), resolvedAfter.AttachmentRefs...)
 			}
+		}
+	}
+
+	if len(incomingUserParts) > 0 {
+		if _, sizeErr := s.validateUserMessageSize(incomingUserParts); sizeErr != nil {
+			return SwitchOutcome{}, sizeErr
 		}
 	}
 
@@ -606,25 +738,33 @@ func (s *Session) prepareModelBeforeSend(
 		s.pendingModel = nil
 		s.mu.Unlock()
 		_ = s.cap.UpdateHeader(func(h *capsule.SessionHeader) {
+			modelChanged := !strings.EqualFold(strings.TrimSpace(h.ModelID), headerModel)
 			h.ModelID = headerModel
 			h.Effort = target.Effort
-			if target.ContextWindow > 0 {
+			if strings.EqualFold(headerModel, "Fusion") {
+				h.ContextWindow = 0
+			} else if target.ContextWindow > 0 {
 				h.ContextWindow = target.ContextWindow
+			} else if modelChanged {
+				h.ContextWindow = 0
 			}
 		})
 	}
 
 	return SwitchOutcome{
-		Target:                   target,
-		Switched:                 switching,
-		FromModel:                fromModel,
-		Compacted:                compacted,
-		SanitizedMessages:        sanitized,
-		ResolvedInstructions:     instructions,
-		ResolvedDeveloperUpdate:  developerUpdate,
-		ResolvedUserParts:        resolvedUserParts,
-		ResolvedAddedAttachments: resolvedAddedAttachments,
-		ResolvedPromptState:      nextPromptState,
+		Target:                    target,
+		Switched:                  switching,
+		FromModel:                 fromModel,
+		Compacted:                 compacted,
+		SanitizedMessages:         sanitized,
+		ResolvedInstructions:      instructions,
+		ResolvedFreshInstructions: resolvedFreshInstructions,
+		ResolvedDeveloperUpdate:   developerUpdate,
+		ResolvedUserParts:         resolvedUserParts,
+		ResolvedFreshUserParts:    resolvedFreshUserParts,
+		ResolvedAddedAttachments:  resolvedAddedAttachments,
+		ResolvedAttachmentRefs:    resolvedAttachmentRefs,
+		ResolvedPromptState:       nextPromptState,
 	}, nil
 }
 

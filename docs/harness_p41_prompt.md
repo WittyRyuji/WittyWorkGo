@@ -420,10 +420,10 @@ and the user's current message overrides all of them.</base>
 | 类型 | 处理 |
 |---|---|
 | 代码、纯文本 | 前端先检测 UTF-16LE/BE BOM 再做二进制嗅探（不误杀 UTF-16），传原始字节至后端经 `core/tool.DetectAndDecode` 无损解码；单个正文上限 12 万字符，超长时保留**前 8 万字符 + 省略字数与本地路径说明 + 尾 4 万字符**（保留日志尾部报错堆栈） |
-| Word、PPT、Excel、PDF | 前端提取纯文本后同后端 12 万字符（头 8 万 + 尾 4 万）规范；扫描版 PDF 提示改用截图 |
+| Word、PPT、Excel、PDF | 前端完整提取纯文本（不以 12 万字发送上限截停提取）后计算完整 SHA-256 并交后端缓存与 12 万字（头 8 万 + 尾 4 万）切片；超解析流/XML 上限时标明 `partial` 与缺失范围且不登记为可完整复用全文；扫描版 PDF 提示改用截图 |
 | 图片 / GIF / 视频 | 沿用现有 `core/tool/media.go` 缩放、GIF 3 帧、视频最多 8 帧链路 |
 | 音频、压缩包、可执行文件 | 拒收并明确提示 |
-| 本地可读路径与极短简介 | 具工作区原路径的保留 `path`；其余（拖拽流/提取文档）按内容寻址写入 `<DataRoot>/cache/attachment/<sha256[:16]>.txt`（37 字符相对路径，免私有区拦截、可随临时缓存清理）。入库同步生成 ≤120 字确定性 `brief`（文件类型 + 行数 + 首标题或尾报错特征），首次发 `<file ...>正文</file>`，同会话同 `sha256` 再附发 `<file ... reused="true" />` |
+| 本地可读路径与极短简介 | 具工作区原路径且内容摘要验真通过的保留 `path`；其余（拖拽流/提取文档/源文件已改动）按内容寻址原子写入 `<DataRoot>/cache/attachment/<sha256[:16]>.txt`（冲突回退 64 位名，写盘失败诚实报错）。入库同步生成 ≤120 字确定性 `brief`，复用严格遵循 §3.6 四态策略：仅当同内容正文仍在本轮可见历史/同轮内，或当前模型具备 `read` 权限且经摘要校验本地可读时发 `<file ... reused="true" />`；无工具且已被压缩移出历史时沿用原 ID 重发允许正文 |
 | 引用片段 | 围栏反引号数 = `max(3, 片段内最长连续反引号 + 1)` |
 | 界面气泡投影 | `current_window.jsonl` 将 `<file ...>...</file>` 投影为紧凑附件头 `[Attached file: name · bytes]`，跳过 `RoleDeveloper` 更新块；冷分片与 `current_context.jsonl` 保持 100% 原文 |
 
@@ -456,7 +456,7 @@ and the user's current message overrides all of them.</base>
 5. 无 `.git` 的项目不读上级 `AGENTS.md`；仅含 `CLAUDE.md` 时不载入；worktree `.git` 文件、GB18030 文件、仓库外软链与 `defa-ult0` 未绑会话均按 5.2 正确处理。
 6. 正文含 `</repository_rules>` 或 `</file>` 经转义不逃逸分段；含三重反引号的引用片段自动升至四重围栏。
 7. L2 假上游字节审计：中途改规则后，Responses 顶层 `instructions` 为空且前序 `input` 逐字节一致；Grok 带恒定 `x-grok-conv-id`；Gemini `systemInstruction` 与 Chat `messages[0] (system)` 一字未改；ACP 不断 `session/resume` 且仅在下一轮补发一次。
-8. UTF-16 / GB18030 附件无乱码解码；300 KB 日志保留末行；同 `sha256` 二次发送只发自闭合标签并保留 `path + brief`；超 $L$ 消息弹窗时历史零压缩且草稿完好。
+8. UTF-16 / GB18030 / Shift-JIS / Big5 附件预览与发送均无乱码解码；300 KB 日志与 21 页 PDF 保留末行/末页；同 `sha256` 仅在正文仍可见或模型具备已验真读回权限时发自闭合标签并保留 `path + brief`（P4.1 无工具会话在压缩移出后按原 ID 重发正文）；超 $L$（含预判自动压缩触发附件正文回弹）及 ACP 160 KiB（含本轮规则更新）弹窗时历史零压缩且草稿完好。
 
 ## 8. 依据和未验证的部分
 

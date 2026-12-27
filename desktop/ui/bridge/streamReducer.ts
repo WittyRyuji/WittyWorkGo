@@ -1292,6 +1292,7 @@ export function applyDataWittyFrame(
       liveTurnTelemetryMap.delete(sid);
       const msgText = String(payload.message ?? payload.Message ?? "Provider error");
       const rawCode = String(payload.code ?? payload.Code ?? "").trim();
+      const errClientMsgId = String(payload.clientMessageId ?? payload.ClientMessageID ?? "").trim();
       // Skip queued steeringPending bubbles so attachment & text flags always belong to the failed turn, not a pending steer.
       const lastUser = [...s.messages]
         .reverse()
@@ -1304,9 +1305,15 @@ export function applyDataWittyFrame(
           msgText.trim(),
         );
       const errCode = rawCode || (isCancelled ? "ERR_TURN_CANCELLED" : "ERR_SESSION_RUNTIME");
-      const allowPendingRetry = errCode !== "ERR_MESSAGE_TOO_LARGE";
+      const isUnexecutableTurnErr =
+        errCode === "ERR_MESSAGE_TOO_LARGE" || errCode === "ERR_TURN_OVERSIZE";
+      const allowPendingRetry = !isUnexecutableTurnErr;
+      const baseMsgs =
+        isUnexecutableTurnErr && errClientMsgId
+          ? s.messages.filter((m) => m.id !== errClientMsgId)
+          : s.messages;
       const updatedMsgs = markLatestSendingUserMessage(
-        s.messages.map((m) => {
+        baseMsgs.map((m) => {
           if (m.streaming) {
             const term = isCancelled ? "cancelled" : "error";
             return {

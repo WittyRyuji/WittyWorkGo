@@ -825,6 +825,8 @@ export function App() {
     settingsRef,
     prefsRef,
     providersRef,
+    sessionsRef,
+    onReturnSteersToDraft: handleReturnSteersToDraft,
     liveSessionIdsRef,
     sessionOpenSeqRef,
     projectNameByIdRef,

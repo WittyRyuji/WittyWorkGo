@@ -27,6 +27,7 @@ import {
   resolvePreferredEffortForModel,
 } from "../../bridge/mappers";
 import type {
+  ChatMessage,
   InterfaceSettings,
   PermissionMode,
   ProviderSummary,
@@ -73,6 +74,8 @@ export interface UseLiveBootstrapParams {
   refreshLiveProviders: (forceProbe?: boolean) => Promise<void>;
   refreshLiveProjects: (preferredWorkspaceId?: string, preferredFilePath?: string) => Promise<void>;
   refreshLocalExtensions: () => Promise<number>;
+  sessionsRef?: MutableRefObject<SessionRecord[]>;
+  onReturnSteersToDraft?: (sid: string, returned: ChatMessage[]) => void;
 }
 
 export function useLiveBootstrap({
@@ -106,6 +109,8 @@ export function useLiveBootstrap({
   refreshLiveProviders,
   refreshLiveProjects,
   refreshLocalExtensions,
+  sessionsRef,
+  onReturnSteersToDraft,
 }: UseLiveBootstrapParams) {
   // Persist lightweight non-sensitive boot cache so subsequent native launches paint sessions & theme in 0ms.
   // Skip writing mid-stream and debounce 800ms so localStorage never stalls streaming or rapid startup updates.
@@ -401,6 +406,19 @@ export function useLiveBootstrap({
             playNotificationSound("complete", prefsRef.current.soundComplete);
           } else if (env.kind === WITTY_KIND.SYSTEM_ERROR) {
             playNotificationSound("error", prefsRef.current.soundError);
+          }
+        }
+        if (env.kind === WITTY_KIND.SYSTEM_ERROR && onReturnSteersToDraft && sessionsRef && env.sid) {
+          const errSid = env.sid;
+          const p = (env.payload ?? {}) as Record<string, unknown>;
+          const code = String(p.code ?? p.Code ?? "").trim();
+          const clientMsgId = String(p.clientMessageId ?? p.ClientMessageID ?? "").trim();
+          if ((code === "ERR_MESSAGE_TOO_LARGE" || code === "ERR_TURN_OVERSIZE") && clientMsgId) {
+            const targetSess = sessionsRef.current.find((s) => s.id === errSid);
+            const failedMsg = targetSess?.messages.find((m) => m.id === clientMsgId);
+            if (failedMsg) {
+              onReturnSteersToDraft(errSid, [failedMsg]);
+            }
           }
         }
         setSessions((prev) => applyDataWittyFrame(prev, env, defaultAvatar));

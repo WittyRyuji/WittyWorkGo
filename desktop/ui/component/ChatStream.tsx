@@ -1120,11 +1120,14 @@ export function ChatStream({
         if (sessionIdRef.current !== targetSid) {
           return;
         }
-        if (rejected.length > 0) {
-          const msg = rejected
-            .map((r) => `${r.name}: ${r.reason}`)
-            .join(lang === "zh-CN" ? "；" : "; ");
-          setAttachmentNotice(msg);
+        const noticeItems: string[] = [
+          ...rejected.map((r) => `${r.name}: ${r.reason}`),
+          ...accepted
+            .filter((a) => a.partial && a.partialReason)
+            .map((a) => `${a.name}: ${a.partialReason}`),
+        ];
+        if (noticeItems.length > 0) {
+          setAttachmentNotice(noticeItems.join(lang === "zh-CN" ? "；" : "; "));
         }
         // Re-anchor WebView2 / Windows TSF IME focus after attachment strip layout shift.
         requestAnimationFrame(() => {

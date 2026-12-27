@@ -26,6 +26,7 @@ import (
 	"wittycode/core/harness"
 	"wittycode/core/locale"
 	"wittycode/core/provider"
+	"wittycode/core/session"
 	"wittycode/core/tool"
 )
 
@@ -82,6 +83,7 @@ type preparedTurnUserParts struct {
 	largestTokens     int
 	attachmentState   *capsule.PromptState
 	addedAttachments  map[string]capsule.SeenAttachment
+	attachmentRefs    []session.PendingAttachmentRef
 }
 
 // isExtractedDocumentExt reports whether filename uses browser-side text extraction (Office/PDF) rather than raw text decoding.
@@ -120,6 +122,16 @@ func buildSendTurnPartsForHarness(
 	if len(attachments) == 0 && len(chips) == 0 {
 		return res, nil
 	}
+
+	// S2: Track digests whose inline body has already been added during this turn so duplicate attachments
+	// within the same message share the same ID and emit a reused tag instead of sending the body twice.
+	inTurnVisible := make(map[string]bool, len(attachments))
+	for k, v := range reuseCtx.VisibleDigests {
+		if v {
+			inTurnVisible[k] = true
+		}
+	}
+	reuseCtx.VisibleDigests = inTurnVisible
 
 	targetSide, maxBytes := tool.ResolveImageBudget(maxImageSide)
 	var parts []provider.Part
@@ -245,9 +257,13 @@ func buildSendTurnPartsForHarness(
 				ExtractedText: att.TextContent,
 				OrigBytes:     att.OrigBytes,
 				SHA256:        strings.TrimSpace(att.SHA256),
+				Partial:       att.Partial,
+				PartialReason: strings.TrimSpace(att.PartialReason),
 			}, res.attachmentState, reuseCtx)
 			if err != nil {
-				if errors.Is(err, harness.ErrAttachmentCacheWrite) {
+				if errors.Is(err, harness.ErrAttachmentCacheWrite) ||
+					errors.Is(err, harness.ErrAttachmentDigestMismatch) ||
+					errors.Is(err, harness.ErrAttachmentUnavailable) {
 					return preparedTurnUserParts{}, err
 				}
 				parts = append(parts, provider.Part{
@@ -256,16 +272,49 @@ func buildSendTurnPartsForHarness(
 				})
 				continue
 			}
+			if !prep.Reused && !prep.Unavailable && prep.SHA256 != "" && !att.Partial {
+				inTurnVisible[prep.SHA256] = true
+			}
 			if prep.AddedEntry != nil {
 				if res.addedAttachments == nil {
 					res.addedAttachments = make(map[string]capsule.SeenAttachment, 2)
 				}
 				res.addedAttachments[prep.SHA256] = *prep.AddedEntry
 			}
+			partIdx := len(parts)
 			parts = append(parts, provider.Part{
 				Kind: provider.PartText,
 				Text: prep.WireText,
 			})
+			if !att.Partial && prep.FileID > 0 {
+				isCached := false
+				if prep.AddedEntry != nil {
+					isCached = prep.AddedEntry.IsCached
+				} else if res.attachmentState != nil && prep.SHA256 != "" {
+					if seen, ok := res.attachmentState.SeenAttachments[prep.SHA256]; ok {
+						isCached = seen.IsCached
+					}
+				}
+				cachePath := ""
+				srcPath := strings.TrimSpace(att.SourcePath)
+				if isCached {
+					cachePath = prep.LocalPath
+				} else if srcPath == "" {
+					srcPath = prep.LocalPath
+				}
+				res.attachmentRefs = append(res.attachmentRefs, session.PendingAttachmentRef{
+					PartIndex:  partIdx,
+					ID:         prep.FileID,
+					Name:       cleanName,
+					SHA256:     prep.SHA256,
+					SourcePath: srcPath,
+					CachePath:  cachePath,
+					IsCached:   isCached,
+					OrigBytes:  prep.OrigBytes,
+					Lines:      prep.Lines,
+					Brief:      prep.Brief,
+				})
+			}
 			recordAttachment(cleanName, capsule.EstimateTokens(prep.WireText))
 		}
 	}

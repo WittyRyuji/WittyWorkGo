@@ -221,6 +221,7 @@ func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.Dat
 		DeveloperUpdate:     devUpdate,
 		NextPromptState:     nextPromptState,
 		AddedAttachments:    pendingAtts,
+		AttachmentRefs:      append([]PendingAttachmentRef(nil), hot.AttachmentRefs...),
 		ResolvePrompt:       opts.ResolvePrompt,
 		Tools:               append([]provider.ToolDecl(nil), hot.Tools...),
 		WorkingDir:          workDir,
@@ -244,6 +245,7 @@ func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.Dat
 		req.Parts = []provider.Part{{Kind: provider.PartText, Text: plain}}
 		req.HasAttachments = false
 		req.AddedAttachments = nil
+		req.AttachmentRefs = nil
 	}
 	return s.executeTurn(ctx, req, emitter, true, false, opts.StripAttachments)
 }
@@ -304,6 +306,12 @@ func (s *Session) maxUserMessageBytes() int64 {
 		limit = 64 * 1024
 	}
 	return limit
+}
+
+// ValidateUserMessageSize checks that encoding userParts as a RoleUser message fits within maxUserMessageBytes.
+// ValidateUserMessageSize 暴露给上层预检单条用户消息 JSON 编码长度不超过单记录物理上限，确保 Send/Steer 在让位和切模型前统一拦截。
+func (s *Session) ValidateUserMessageSize(userParts []provider.Part) (int, error) {
+	return s.validateUserMessageSize(userParts)
 }
 
 // validateUserMessageSize checks that encoding userParts as a RoleUser message fits within maxUserMessageBytes.
@@ -753,30 +761,32 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		userParts,
 		req.AutoCompactDisabled,
 		req.SkipCompaction,
+		req.RejectOversizeUnconfirmed,
 		req.AutoCompactPercent,
 		isRetry,
 		stripAttachments,
 		req.AddedAttachments,
+		req.AttachmentRefs,
 	)
 	if err != nil {
-		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: err.Error()})
+		if !errors.Is(err, ErrMessageTooLarge) && !errors.Is(err, ErrTurnOversize) && !errors.Is(err, ErrEmptyInput) && !errors.Is(err, ErrInvalidConfig) {
+			_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: err.Error(), ClientMessageID: clientMsgID})
+		}
 		return err
 	}
 	if swOutcome.Target.ModelID == "" {
-		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: ErrNoModelSelected.Error()})
+		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: ErrNoModelSelected.Error(), ClientMessageID: clientMsgID})
 		return ErrNoModelSelected
 	}
 	if len(swOutcome.ResolvedUserParts) > 0 {
 		userParts = swOutcome.ResolvedUserParts
 	}
 	if len(userParts) == 0 {
-		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: ErrEmptyInput.Error()})
 		return ErrEmptyInput
 	}
 	var sizeErr error
 	userEncodedBytes, sizeErr = s.validateUserMessageSize(userParts)
 	if sizeErr != nil {
-		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Code: ErrCodeMessageTooLarge, Message: sizeErr.Error()})
 		return sizeErr
 	}
 	// Restore StateRunning cleanly if prepareModelBeforeSend transitioned through StateSwitching or StateCompacting.
@@ -786,11 +796,15 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 	effectiveDevUpdate := swOutcome.ResolvedDeveloperUpdate
 	effectiveNextPrompt := swOutcome.ResolvedPromptState
 	effectiveAddedAtts := swOutcome.ResolvedAddedAttachments
+	effectiveAttRefs := swOutcome.ResolvedAttachmentRefs
 	if req.ResolvePrompt == nil {
 		effectiveInstructions = req.Instructions
 		effectiveDevUpdate = req.DeveloperUpdate
 		effectiveNextPrompt = capsule.ClonePromptState(req.NextPromptState)
 		effectiveAddedAtts = cloneSeenAttachments(req.AddedAttachments)
+		effectiveAttRefs = append([]PendingAttachmentRef(nil), req.AttachmentRefs...)
+	} else if len(effectiveAttRefs) == 0 && !stripAttachments && len(req.AttachmentRefs) > 0 {
+		effectiveAttRefs = append([]PendingAttachmentRef(nil), req.AttachmentRefs...)
 	}
 
 	hdr, err := s.cap.Header()
@@ -820,6 +834,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		DeveloperUpdate:  effectiveDevUpdate,
 		PromptState:      capsule.ClonePromptState(effectiveNextPrompt),
 		AddedAttachments: cloneSeenAttachments(effectiveAddedAtts),
+		AttachmentRefs:   append([]PendingAttachmentRef(nil), effectiveAttRefs...),
 		Tools:            append([]provider.ToolDecl(nil), req.Tools...),
 		WorkingDir:       req.WorkingDir,
 		ServiceTier:      req.ServiceTier,
@@ -877,16 +892,26 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 	}
 	outboundMsgs = append(outboundMsgs, userMsg)
 
+	var freshFallback *provider.FreshSessionFallback
+	if isAgentTarget && req.ResolvePrompt != nil {
+		freshFallback = &provider.FreshSessionFallback{
+			Instructions:         swOutcome.ResolvedFreshInstructions,
+			UserParts:            cloneParts(swOutcome.ResolvedFreshUserParts),
+			AbsorbedHistoryCount: len(outboundHistory),
+		}
+	}
+
 	provReq := provider.Request{
-		ModelID:      swOutcome.Target.ModelID,
-		Instructions: effectiveInstructions,
-		Messages:     outboundMsgs,
-		Tools:        req.Tools,
-		Effort:       swOutcome.Target.Effort,
-		SessionID:    string(s.sid),
-		ServiceTier:  req.ServiceTier,
-		WorkingDir:   req.WorkingDir,
-		Shape:        req.Shape,
+		ModelID:       swOutcome.Target.ModelID,
+		Instructions:  effectiveInstructions,
+		Messages:      outboundMsgs,
+		Tools:         req.Tools,
+		Effort:        swOutcome.Target.Effort,
+		SessionID:     string(s.sid),
+		ServiceTier:   req.ServiceTier,
+		WorkingDir:    req.WorkingDir,
+		Shape:         req.Shape,
+		FreshFallback: freshFallback,
 	}
 
 	// 3. Stream from Switcher with strict JSON-encoded byte budget to prevent OOM and ErrRecordTooLarge deadlocks.

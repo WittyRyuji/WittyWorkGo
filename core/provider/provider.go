@@ -213,18 +213,28 @@ type ModelData struct {
 	Finish       *FinishInfo
 }
 
+// FreshSessionFallback supplies up-to-date full instructions, absorbed history boundary, and expanded user parts
+// for stateful agent backends when a remote session cannot be resumed and must start fresh (session/new).
+// FreshSessionFallback 为有状态代理后端在远端恢复失败退回新建会话时提供最新完整开场指令、已吸收历史边界与可补发的附件正文。
+type FreshSessionFallback struct {
+	Instructions         string
+	UserParts            []Part
+	AbsorbedHistoryCount int
+}
+
 // Request is the strongly-typed vendor-neutral inference or agent turn envelope.
 // Request 是强类型、厂商中立的单次模型推理或代理回合请求信封。
 type Request struct {
-	ModelID      string
-	Instructions string
-	Messages     []Message
-	Tools        []ToolDecl
-	Effort       Effort
-	SessionID    string
-	ServiceTier  string
-	WorkingDir   string
-	Shape        Shape
+	ModelID       string
+	Instructions  string
+	Messages      []Message
+	Tools         []ToolDecl
+	Effort        Effort
+	SessionID     string
+	ServiceTier   string
+	WorkingDir    string
+	Shape         Shape
+	FreshFallback *FreshSessionFallback
 }
 
 // Shape captures optional wire-level request shaping knobs.

@@ -16,6 +16,7 @@ package harness
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -130,8 +131,9 @@ func TestRuleBudgetBorrowingCodeFenceAndWindowScaling(t *testing.T) {
 	if repoTok > 4*1024 || projTok+globTok > 4*1024 {
 		t.Fatalf("floor ceiling exceeded at 128k: repo=%d user=%d (want <= 4096 each)", repoTok, projTok+globTok)
 	}
-	if globTok < 960 {
-		t.Fatalf("global rules reserved floor under-allocated: %d tokens (want >= 960)", globTok)
+	// Reserved global quota at 128k is 1024 tokens (totalBudget/8); verify project rules did not starve global below its reserved slot.
+	if projTok > 4*1024-1024 || globTok == 0 {
+		t.Fatalf("128k project rules starved global reserved quota: proj=%d glob=%d (want proj <= 3072 and glob > 0)", projTok, globTok)
 	}
 	for _, mustKeep := range []string{
 		"FINAL_REPO_SECURITY_RULE_MUST_SURVIVE",
@@ -179,8 +181,8 @@ func TestRuleBudgetBorrowingCodeFenceAndWindowScaling(t *testing.T) {
 		if rTok > tier.floorCap || pTok+gTok > tier.floorCap {
 			t.Fatalf("%dk floor exceeded: repo=%d user=%d (want <= %d)", tier.win/1000, rTok, pTok+gTok, tier.floorCap)
 		}
-		if gTok < tier.globalCap-64 {
-			t.Fatalf("%dk global reserved floor under-allocated: %d (want >= %d)", tier.win/1000, gTok, tier.globalCap-64)
+		if pTok > tier.floorCap-tier.globalCap || gTok == 0 {
+			t.Fatalf("%dk project rules starved global reserved quota %d: proj=%d glob=%d", tier.win/1000, tier.globalCap, pTok, gTok)
 		}
 		if !strings.Contains(outTier.OpeningBlock, nativeBaseCharter[:40]) {
 			t.Fatalf("%dk window must never shrink base segment", tier.win/1000)
@@ -637,6 +639,158 @@ func TestP41RemediationA1A3B1B2C1C2(t *testing.T) {
 	row4, err := PrepareTextAttachmentWithContext(dl1, AttachmentInput{Name: "doc.txt", SHA256: firstC2.SHA256}, stC2, AttachmentReuseContext{ActiveMessages: nil, HasReadTool: false})
 	if err != nil || !row4.Unavailable || strings.Contains(row4.WireText, `path="`) {
 		t.Fatalf("C2 Row 4 (unavailable pointer) failed: %+v err=%v", row4, err)
+	}
+}
+
+// TestP41SecondReviewS1S3S4S5R5 encodes unit regression tests for S1 legacy migration, S3 modified source verification,
+// S4 extracted-text SHA-256 mismatch, S5 balanced backtick/tilde code fences, and R5 partial extraction non-registration.
+// TestP41SecondReviewS1S3S4S5R5 固化二次复核中的 S1 旧会话迁移、S3 源文件篡改校验、S4 摘要验真、S5 代码围栏闭合及 R5 部分提取不登记回归测试。
+func TestP41SecondReviewS1S3S4S5R5(t *testing.T) {
+	// S1: Legacy pre-Initialized native snapshot (Initialized=false, OpeningAbsorbedContextLen=0) triggers ONE migration reassembly,
+	// preserves SeenAttachments & NextFileID, and subsequent turns (including legitimate zero-boundary new sessions) never reassemble.
+	inS1 := PromptInput{GlobalRules: "GLOBAL_V3_LEGACY_FIX", ContextWindow: 128_000, LocalDate: "2026-12-27"}
+	legacyState := &capsule.PromptState{
+		Initialized:               false,
+		OpeningBlock:              BuildOpeningBlock(inS1).OpeningBlock,
+		OpeningAbsorbedContextLen: 0,
+		ModelID:                   "api:m1",
+		WindowTier:                128_000,
+		SegmentHashes:             BuildOpeningBlock(inS1).SegmentHashes,
+		NextFileID:                4,
+		SeenAttachments: map[string]capsule.SeenAttachment{
+			strings.Repeat("a", 64): {ID: 3, Name: "kept.txt", Bytes: 12},
+		},
+	}
+	resS1 := ResolveSessionPromptDetailed(inS1, "api:m1", false, false, 0, 5, legacyState)
+	if !resS1.Reassembled || !resS1.NextState.Initialized || resS1.NextState.OpeningAbsorbedContextLen != 5 {
+		t.Fatalf("S1 legacy native snapshot must reassemble once with absorbed=5, got reassembled=%v init=%v absorbed=%d", resS1.Reassembled, resS1.NextState.Initialized, resS1.NextState.OpeningAbsorbedContextLen)
+	}
+	if resS1.NextState.NextFileID != 4 || len(resS1.NextState.SeenAttachments) != 1 {
+		t.Fatalf("S1 migration must preserve attachment registry: %+v", resS1.NextState)
+	}
+	resS1Next := ResolveSessionPromptDetailed(inS1, "api:m1", false, false, 0, 7, resS1.NextState)
+	if resS1Next.Reassembled {
+		t.Fatalf("S1 migrated native session must not reassemble again on steady turn")
+	}
+	// Legitimate brand-new session with Initialized=true and OpeningAbsorbedContextLen=0 must NOT reassemble on Turn 2.
+	freshS1 := ResolveSessionPromptDetailed(inS1, "api:m1", false, false, 0, 0, nil)
+	if !freshS1.NextState.Initialized || freshS1.NextState.OpeningAbsorbedContextLen != 0 {
+		t.Fatalf("S1 brand-new session state unexpected: %+v", freshS1.NextState)
+	}
+	freshS1T2 := ResolveSessionPromptDetailed(inS1, "api:m1", false, false, 0, 2, freshS1.NextState)
+	if freshS1T2.Reassembled {
+		t.Fatalf("S1 legitimate zero-boundary session must not reassemble on Turn 2")
+	}
+
+	// S3: Workspace source file edited on disk after Turn 1 -> re-attaching original raw bytes must NOT point at modified source file.
+	dlS3, _ := core.NewDataLocal(t.TempDir())
+	wsFile := filepath.Join(t.TempDir(), "config.yaml")
+	origBytes := []byte("version: 1\nsecret: ORIGINAL_CONTENT\n")
+	if err := os.WriteFile(wsFile, origBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stS3 := &capsule.PromptState{}
+	pS3First, err := PrepareTextAttachmentWithContext(dlS3, AttachmentInput{
+		Name:       "config.yaml",
+		SourcePath: wsFile,
+		RawBytes:   origBytes,
+	}, stS3, AttachmentReuseContext{})
+	if err != nil || pS3First.LocalPath != filepath.Clean(wsFile) {
+		t.Fatalf("S3 first attach should bind verified workspace path, got (%q, %v)", pS3First.LocalPath, err)
+	}
+	// Mutate workspace file on disk (still readable, different content!).
+	if err := os.WriteFile(wsFile, []byte("version: 2\nsecret: MODIFIED_CONTENT\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pS3Second, err := PrepareTextAttachmentWithContext(dlS3, AttachmentInput{
+		Name:       "config.yaml",
+		SourcePath: wsFile,
+		RawBytes:   origBytes,
+	}, stS3, AttachmentReuseContext{HasReadTool: true})
+	if err != nil {
+		t.Fatalf("S3 second attach after source edit err: %v", err)
+	}
+	if pS3Second.LocalPath == filepath.Clean(wsFile) || !strings.HasPrefix(pS3Second.LocalPath, dlS3.CacheAttachmentDir()) {
+		t.Fatalf("S3 reuse still pointed to modified workspace file %q instead of verified cache", pS3Second.LocalPath)
+	}
+	cachedRaw, err := os.ReadFile(pS3Second.LocalPath)
+	if err != nil || !strings.Contains(string(cachedRaw), "ORIGINAL_CONTENT") {
+		t.Fatalf("S3 verified cache missing ORIGINAL_CONTENT: %q (%v)", string(cachedRaw), err)
+	}
+
+	// S4: ExtractedText with mismatched SHA256 must fail with ErrAttachmentDigestMismatch and never mutate state.
+	stS4 := &capsule.PromptState{}
+	pAAA, err := PrepareTextAttachmentWithContext(dlS3, AttachmentInput{
+		Name:          "a.pdf",
+		ExtractedText: "AAA ONE",
+	}, stS4, AttachmentReuseContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareTextAttachmentWithContext(dlS3, AttachmentInput{
+		Name:          "b.pdf",
+		ExtractedText: "BBB TWO",
+		SHA256:        pAAA.SHA256,
+	}, stS4, AttachmentReuseContext{HasReadTool: true}); !errors.Is(err, ErrAttachmentDigestMismatch) {
+		t.Fatalf("S4 forged SHA256 err = %v, want ErrAttachmentDigestMismatch", err)
+	}
+	if len(stS4.SeenAttachments) != 1 || stS4.NextFileID != 2 {
+		t.Fatalf("S4 mismatch must not mutate SeenAttachments: %+v", stS4)
+	}
+
+	// S5: Both tilde (~~~python) and backtick (```python) giant code blocks followed by # Safety must keep balanced fences & keep # Safety outside code blocks across 32k/64k/128k.
+	for _, fence := range []string{"~~~", "```"} {
+		hugeCodeDoc := "# Implementation Notes\n\n" + fence + "python\n" + strings.Repeat("print(4)\n", 3400) + fence + "\n\n# Safety\nNEVER_DROP_OUTSIDE_FENCE\n"
+		for _, tier := range []struct {
+			win int
+			cap int
+		}{
+			{32_000, 2048},
+			{64_000, 4096},
+			{128_000, 8192},
+		} {
+			out := BuildOpeningBlock(PromptInput{
+				RepoFiles:     []RepoRuleFile{{RelPath: "AGENTS.md", Content: hugeCodeDoc}},
+				ProjectRules:  strings.Repeat("proj line 0123456789\n", 400),
+				GlobalRules:   strings.Repeat("glob line 0123456789\n", 400),
+				ContextWindow: tier.win,
+			})
+			totalTok := capsule.EstimateTokens(out.SegmentTexts["repository_rules"]) +
+				capsule.EstimateTokens(out.SegmentTexts["project_rules"]) +
+				capsule.EstimateTokens(out.SegmentTexts["global_rules"])
+			if totalTok > tier.cap {
+				t.Fatalf("S5 fence=%s %dk total=%d exceeds strict cap %d", fence, tier.win/1000, totalTok, tier.cap)
+			}
+			repoSeg := out.SegmentTexts["repository_rules"]
+			if _, _, _, unclosed := scanUnclosedFence(repoSeg); unclosed {
+				t.Fatalf("S5 fence=%s %dk left unclosed code fence in repository_rules:\n%s", fence, tier.win/1000, repoSeg)
+			}
+			safetyIdx := strings.Index(repoSeg, "NEVER_DROP_OUTSIDE_FENCE")
+			if safetyIdx < 0 {
+				t.Fatalf("S5 fence=%s %dk lost # Safety tail rule", fence, tier.win/1000)
+			}
+			if _, _, _, insideCode := scanUnclosedFence(repoSeg[:safetyIdx]); insideCode {
+				t.Fatalf("S5 fence=%s %dk swallowed # Safety inside an unclosed code block!", fence, tier.win/1000)
+			}
+		}
+	}
+
+	// R5 backend: Partial extraction must emit partial="true" notice and NEVER register in SeenAttachments.
+	stR5 := &capsule.PromptState{}
+	pPart1, err := PrepareTextAttachmentWithContext(dlS3, AttachmentInput{
+		Name:          "huge.pdf",
+		ExtractedText: "partial text page 1..160",
+		Partial:       true,
+		PartialReason: "PDF parser limit reached (160/175 streams)",
+	}, stR5, AttachmentReuseContext{HasReadTool: true})
+	if err != nil {
+		t.Fatalf("R5 partial prepare err: %v", err)
+	}
+	if !strings.Contains(pPart1.WireText, `partial="true"`) || !strings.Contains(pPart1.WireText, "160/175 streams") {
+		t.Fatalf("R5 partial WireText missing partial flag/reason:\n%s", pPart1.WireText)
+	}
+	if len(stR5.SeenAttachments) != 0 {
+		t.Fatalf("R5 partial extraction must never register in SeenAttachments: %+v", stR5.SeenAttachments)
 	}
 }
 

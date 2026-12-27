@@ -126,6 +126,8 @@ export interface ChatAttachment {
   sourcePath?: string;
   sha256?: string;
   textContent?: string;
+  partial?: boolean;
+  partialReason?: string;
 }
 
 export interface QueuedMessage {
