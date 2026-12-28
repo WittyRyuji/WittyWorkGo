@@ -108,6 +108,16 @@ func TestP41ACPHelperProcess(t *testing.T) {
 		if err := json.Unmarshal(line, &req); err != nil {
 			continue
 		}
+		sessionInfo := func() map[string]any {
+			info := map[string]any{"sessionId": activeSessID}
+			if _, err := os.Stat(logPath + ".efforts"); err == nil {
+				info["configOptions"] = []map[string]any{
+					{"id": "model", "currentValue": "fake", "options": []map[string]string{{"value": "fake"}}},
+					{"id": "thought_level", "currentValue": "medium", "options": []map[string]string{{"value": "low"}, {"value": "high"}}},
+				}
+			}
+			return info
+		}
 		switch req.Method {
 		case "initialize":
 			writeMsg(map[string]any{
@@ -130,7 +140,7 @@ func TestP41ACPHelperProcess(t *testing.T) {
 			writeMsg(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
-				"result":  map[string]any{"sessionId": activeSessID},
+				"result":  sessionInfo(),
 			})
 		case "session/resume":
 			if consumeTrigger(failResumeOnce) {
@@ -146,10 +156,10 @@ func TestP41ACPHelperProcess(t *testing.T) {
 			writeMsg(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
-				"result":  map[string]any{"sessionId": activeSessID},
+				"result":  sessionInfo(),
 			})
 		case "session/set_model", "session/set_config_option":
-			appendLog(map[string]any{"method": req.Method})
+			appendLog(map[string]any{"method": req.Method, "params": req.Params})
 			writeMsg(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
@@ -167,6 +177,15 @@ func TestP41ACPHelperProcess(t *testing.T) {
 			for _, blk := range p.Prompt {
 				if blk.Text != "" {
 					texts = append(texts, blk.Text)
+				}
+			}
+			if len(texts) > 0 && texts[len(texts)-1] == "P41_HOLD_STEER" {
+				_ = os.WriteFile(logPath+".entered", []byte("ready"), 0600)
+				for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); {
+					if _, err := os.Stat(logPath + ".release"); err == nil {
+						break
+					}
+					time.Sleep(10 * time.Millisecond)
 				}
 			}
 			if consumeTrigger(failPromptOnce) {
@@ -1123,7 +1142,10 @@ func TestP41RemediationA1ThroughE3(t *testing.T) {
 			t.Fatalf("B2 Turn 5 initial: (%+v, %v)", ack, err)
 		}
 		waitError(t, env.bundle, sid)
-		if ack, err := env.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid}); err != nil || !ack.Accepted {
+		if ack, err := env.bundle.Session.Retry(ctx, service.RetryTurnReq{
+			PendingTurnID: pendingID(t, env.bundle, sid),
+			SessionID:     sid,
+		}); err != nil || !ack.Accepted {
 			t.Fatalf("B2 Turn 5 retry: (%+v, %v)", ack, err)
 		}
 		waitTurn(t, env.bundle, sid, 5)
@@ -1506,7 +1528,11 @@ func TestP41RemediationA1ThroughE3(t *testing.T) {
 		_ = env.mgr.Close()
 		env2 := newEnv(t, root)
 
-		if ack, err := env2.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid, StripAttachments: false}); err != nil || !ack.Accepted {
+		if ack, err := env2.bundle.Session.Retry(ctx, service.RetryTurnReq{
+			PendingTurnID:    pendingID(t, env2.bundle, sid),
+			SessionID:        sid,
+			StripAttachments: false,
+		}); err != nil || !ack.Accepted {
 			t.Fatalf("D2 Retry after restart: (%+v, %v)", ack, err)
 		}
 		waitTurn(t, env2.bundle, sid, 1)
@@ -1540,7 +1566,11 @@ func TestP41RemediationA1ThroughE3(t *testing.T) {
 			t.Fatalf("D2 Turn 3: (%+v, %v)", ack, err)
 		}
 		waitError(t, env2.bundle, sid)
-		if ack, err := env2.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid, StripAttachments: true}); err != nil || !ack.Accepted {
+		if ack, err := env2.bundle.Session.Retry(ctx, service.RetryTurnReq{
+			PendingTurnID:    pendingID(t, env2.bundle, sid),
+			SessionID:        sid,
+			StripAttachments: true,
+		}); err != nil || !ack.Accepted {
 			t.Fatalf("D2 Retry StripAttachments: (%+v, %v)", ack, err)
 		}
 		waitTurn(t, env2.bundle, sid, 3)
@@ -2420,7 +2450,11 @@ func TestP41SecondReviewR1ThroughS7(t *testing.T) {
 		_ = env.mgr.Close()
 		env2 := newR2Env(t, root)
 
-		if ack, err := env2.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid, StripAttachments: false}); err != nil || !ack.Accepted {
+		if ack, err := env2.bundle.Session.Retry(ctx, service.RetryTurnReq{
+			PendingTurnID:    pendingID(t, env2.bundle, sid),
+			SessionID:        sid,
+			StripAttachments: false,
+		}); err != nil || !ack.Accepted {
 			t.Fatalf("R4 Retry after compact+restart: (%+v, %v)", ack, err)
 		}
 		waitTurn(t, env2.bundle, sid, 6)
@@ -2459,7 +2493,7 @@ func TestP41SecondReviewR1ThroughS7(t *testing.T) {
 		_ = os.RemoveAll(env2.dl.CacheAttachmentDir())
 
 		callsBeforeMissRetry := len(getReqs(env2, "/m1/v1/responses"))
-		_, _ = env2.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sidMiss})
+		_, _ = env2.bundle.Session.Retry(ctx, service.RetryTurnReq{PendingTurnID: pendingID(t, env2.bundle, sidMiss), SessionID: sidMiss})
 		deadline := time.Now().Add(4 * time.Second)
 		for time.Now().Before(deadline) {
 			det, err := env2.bundle.Session.Open(ctx, sidMiss)
@@ -3528,7 +3562,7 @@ func TestP41ThirdReviewBatch3_P21_P14_P22(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rq := service.RetryTurnReq{SessionID: sid, ModelID: "api:b3-32k", StripAttachments: true}
+		rq := service.RetryTurnReq{PendingTurnID: pendingID(t, env.bundle, sid), SessionID: sid, ModelID: "api:b3-32k", StripAttachments: true}
 		ack, err = env.bundle.Session.Retry(ctx, rq)
 		if err != nil || ack.Accepted || !ack.NeedsOversizeConfirm || ack.LimitTokens != 27200 || ack.EstimatedTokens <= 27200 {
 			t.Fatalf("expected synchronous retry confirmation, got %+v %v", ack, err)
@@ -3552,6 +3586,7 @@ func TestP41ThirdReviewBatch3_P21_P14_P22(t *testing.T) {
 		if err != nil || d.PendingTurn == nil || !d.PendingTurn.HasAttachments {
 			t.Fatal("cancelled text-only retry lost attachments after restart", err)
 		}
+		rq.PendingTurnID = pendingID(t, env.bundle, sid)
 		rq.StripAttachments = false
 		ack, err = env.bundle.Session.Retry(ctx, rq)
 		if err != nil || !ack.NeedsOversizeConfirm || ack.LargestAttachment != "keep.txt" {
@@ -3571,6 +3606,7 @@ func TestP41ThirdReviewBatch3_P21_P14_P22(t *testing.T) {
 		if ack, err := env.bundle.Session.Retry(ctx, rq); !errors.Is(err, session.ErrNoPendingTurn) || ack.Accepted {
 			t.Fatalf("stale confirmation accepted: %+v %v", ack, err)
 		}
+		rq.PendingTurnID = pendingID(t, env.bundle, sid)
 		rq.RetryVersion = ""
 		rq.ForceSend = false
 		rq.StripAttachments = true
@@ -3618,7 +3654,7 @@ func TestP41ThirdReviewBatch3_P21_P14_P22(t *testing.T) {
 		waitError(t, env.bundle, sid)
 		s, _ := env.mgr.Open(ctx, core.SessionID(sid))
 		hdr, _ := s.Header()
-		rq := service.RetryTurnReq{SessionID: sid, ModelID: "api:b3-32k"}
+		rq := service.RetryTurnReq{PendingTurnID: pendingID(t, env.bundle, sid), SessionID: sid, ModelID: "api:b3-32k"}
 		ack, err := env.bundle.Session.Retry(ctx, rq)
 		after, _ := s.Header()
 		if err != nil || !ack.NeedsOversizeConfirm || ack.LargestAttachment != "body.txt" ||
@@ -3683,7 +3719,11 @@ func TestP41ThirdReviewBatch3_P21_P14_P22(t *testing.T) {
 				t.Fatal(err)
 			}
 			env2 := newB3Env(t, root)
-			ack, err = env2.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid, StripAttachments: strip})
+			ack, err = env2.bundle.Session.Retry(ctx, service.RetryTurnReq{
+				PendingTurnID:    pendingID(t, env2.bundle, sid),
+				SessionID:        sid,
+				StripAttachments: strip,
+			})
 			if err != nil || !ack.Accepted {
 				t.Fatal(ack, err)
 			}
@@ -3723,7 +3763,10 @@ func TestP41ThirdReviewBatch3_P21_P14_P22(t *testing.T) {
 		}
 		waitError(t, env.bundle, sid)
 
-		if ack, err := env.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid}); err != nil || !ack.Accepted {
+		if ack, err := env.bundle.Session.Retry(ctx, service.RetryTurnReq{
+			PendingTurnID: pendingID(t, env.bundle, sid),
+			SessionID:     sid,
+		}); err != nil || !ack.Accepted {
 			t.Fatalf("P2-1 Retry: (%+v, %v)", ack, err)
 		}
 		waitTurn(t, env.bundle, sid, 1)
@@ -3753,7 +3796,7 @@ func TestP41ThirdReviewBatch3_P21_P14_P22(t *testing.T) {
 			}},
 		})
 		waitError(t, env.bundle, sid)
-		_, _ = env.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid})
+		_, _ = env.bundle.Session.Retry(ctx, service.RetryTurnReq{PendingTurnID: pendingID(t, env.bundle, sid), SessionID: sid})
 		waitTurn(t, env.bundle, sid, 2)
 		reqs2 := getReqs(env)
 		var p2 respPayload
@@ -3811,7 +3854,11 @@ func TestP41ThirdReviewBatch3_P21_P14_P22(t *testing.T) {
 		}
 
 		callsBeforeTamperRetry := len(getReqs(env))
-		if ack, err := env.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid, ForceSend: true}); err == nil || ack.Accepted {
+		if ack, err := env.bundle.Session.Retry(ctx, service.RetryTurnReq{
+			PendingTurnID: pendingID(t, env.bundle, sid),
+			SessionID:     sid,
+			ForceSend:     true,
+		}); err == nil || ack.Accepted {
 			t.Fatal("force must not bypass tamper checks", ack)
 		}
 		deadline := time.Now().Add(4 * time.Second)
@@ -3830,7 +3877,10 @@ func TestP41ThirdReviewBatch3_P21_P14_P22(t *testing.T) {
 		if err := os.WriteFile(cachePath, goodCacheBytes, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if ack, err := env.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid}); err != nil || !ack.Accepted {
+		if ack, err := env.bundle.Session.Retry(ctx, service.RetryTurnReq{
+			PendingTurnID: pendingID(t, env.bundle, sid),
+			SessionID:     sid,
+		}); err != nil || !ack.Accepted {
 			t.Fatalf("P1-4 Retry after cache restore: (%+v, %v)", ack, err)
 		}
 		waitTurn(t, env.bundle, sid, 6)
@@ -3873,7 +3923,10 @@ func TestP41ThirdReviewBatch3_P21_P14_P22(t *testing.T) {
 		_ = env.mgr.Close()
 		env2 := newB3Env(t, root)
 
-		if ack, err := env2.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid}); err != nil || !ack.Accepted {
+		if ack, err := env2.bundle.Session.Retry(ctx, service.RetryTurnReq{
+			PendingTurnID: pendingID(t, env2.bundle, sid),
+			SessionID:     sid,
+		}); err != nil || !ack.Accepted {
 			t.Fatalf("P2-2 Retry: (%+v, %v)", ack, err)
 		}
 		waitTurn(t, env2.bundle, sid, 1)
@@ -4043,6 +4096,182 @@ func TestP41ThirdReviewBatch4_Interface_P12_P13(t *testing.T) {
 		sendACP(t, env, sid, 2, strings.Repeat("x", 70000))
 		return sid, att
 	}
+	t.Run("ACPEffortCache", func(t *testing.T) {
+		env := newB4Env(t)
+		if err := os.WriteFile(env.acpLogPath+".efforts", []byte("yes"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		dto, err := env.bundle.Session.Create(ctx, service.CreateSessionReq{ModelID: "acp:fake", Title: "Efforts", Effort: "low"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid := dto.Catalog.SessionID
+		att := service.AttachmentDTO{Name: "rule.txt", TextContent: strings.Repeat("x", 280) + "BODY_ONLY_ONCE"}
+		for i, effort := range []string{"low", "high", "low"} {
+			if i > 0 {
+				req := service.SelectModelReq{SessionID: sid, Effort: effort}
+				if i == 2 {
+					req.ModelID = "acp:fake"
+				}
+				if err := env.bundle.Session.SelectModel(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sendACP(t, env, sid, uint32(i+1), "read", att)
+		}
+		raw, err := os.ReadFile(env.acpLogPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var levels []string
+		for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte("\n")) {
+			var rec struct {
+				Method string
+				Params struct {
+					ConfigID string
+					Value    string
+				}
+			}
+			if err := json.Unmarshal(line, &rec); err != nil {
+				t.Fatal(err)
+			}
+			if rec.Params.ConfigID == "thought_level" {
+				levels = append(levels, rec.Params.Value)
+			}
+		}
+		if strings.Join(levels, ",") != "low,high,low" || bytes.Count(raw, []byte("session/new")) != 1 ||
+			bytes.Count(raw, []byte("session/resume")) != 2 || bytes.Count(raw, []byte("BODY_ONLY_ONCE")) != 1 ||
+			bytes.Contains(raw, []byte("prompt_update")) {
+			t.Fatalf("unstable ACP effort or resume: %v %.620s", levels, raw)
+		}
+	})
+	t.Run("ACPCompactionProjection", func(t *testing.T) {
+		for _, kind := range []string{"new", "switch", "steer", "retry", "large", "disabled"} {
+			t.Run(kind, func(t *testing.T) {
+				env := newB4Env(t)
+				setGlobal(t, env.bundle, "")
+				dto, err := env.bundle.Session.Create(ctx, service.CreateSessionReq{Title: "Projection", ModelID: "acp:fake"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				sid := dto.Catalog.SessionID
+				att := service.AttachmentDTO{Name: "a.txt", TextContent: strings.Repeat("x", 24000) + "RETAIN_FILE_A"}
+				sendACP(t, env, sid, 1, "read A", att)
+				sendACP(t, env, sid, 2, "next")
+				model := "acp:fake"
+				if kind == "switch" || kind == "steer" {
+					model = "acp:fake:second"
+				}
+				win, nt := 32000, 95000
+				if kind == "large" {
+					win = 48000
+					nt = 150000
+				}
+				req := service.SendTurnReq{SessionID: sid, ModelID: model, Text: strings.Repeat("z", nt), Attachments: []service.AttachmentDTO{att}}
+				if kind == "steer" {
+					a, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "P41_HOLD_STEER"})
+					if err != nil || !a.Accepted {
+						t.Fatal(err, a)
+					}
+					defer os.WriteFile(env.acpLogPath+".release", []byte("go"), 0600)
+					for dl := time.Now().Add(5 * time.Second); ; {
+						if _, err := os.Stat(env.acpLogPath + ".entered"); err == nil {
+							break
+						}
+						if time.Now().After(dl) {
+							t.Fatal("steer gate timed out")
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+					req.ClientMessageID = "over-steer"
+				}
+				if kind == "retry" {
+					if err := os.WriteFile(env.failPromptOnce, []byte("1"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					a, err := env.bundle.Session.Send(ctx, req)
+					if err != nil || !a.Accepted {
+						t.Fatal(err, a)
+					}
+					for dl := time.Now().Add(5 * time.Second); ; {
+						d, _ := env.bundle.Session.Open(ctx, sid)
+						if d.Catalog.RunState == "error" && d.PendingTurn != nil {
+							break
+						}
+						if time.Now().After(dl) {
+							t.Fatal("failed turn never appeared")
+						}
+						time.Sleep(15 * time.Millisecond)
+					}
+				}
+				if model == "acp:fake" {
+					env.sw.ClearRemoteSession(sid)
+				}
+				if err := env.bundle.Session.SelectModel(ctx, service.SelectModelReq{SessionID: sid, ModelID: model, ContextWindow: win}); err != nil {
+					t.Fatal(err)
+				}
+				obj, err := env.mgr.Open(ctx, core.SessionID(sid))
+				if err != nil {
+					t.Fatal(err)
+				}
+				before, _ := obj.Header()
+				events, _ := os.ReadFile(env.acpLogPath)
+				var ack service.SendAckDTO
+				switch kind {
+				case "steer":
+					ack, err = env.bundle.Session.Steer(ctx, req)
+				case "retry":
+					ack, err = env.bundle.Session.Retry(ctx, service.RetryTurnReq{
+						SessionID:     sid,
+						PendingTurnID: pendingID(t, env.bundle, sid),
+						ModelID:       model,
+					})
+				case "disabled":
+					disabled := false
+					req.CompactAuto = &disabled
+					ack, err = env.bundle.Session.Send(ctx, req)
+					if err != nil || !ack.Accepted {
+						t.Fatal(err, ack)
+					}
+					waitTurn(t, env.bundle, sid, 3)
+					h, _ := obj.Header()
+					if h.CompactionUpTo != 0 || len(readACPPrompts(t, env.acpLogPath)) != 3 {
+						t.Fatal("spurious compaction")
+					}
+					return
+				default:
+					ack, err = env.bundle.Session.Send(ctx, req)
+				}
+				if err != nil || ack.Accepted || !ack.NeedsOversizeConfirm || ack.EstimatedTokens <= ack.LimitTokens || ack.LargestAttachment != "a.txt" {
+					t.Fatalf("must ask before automatic compaction: %+v %v", ack, err)
+				}
+				after, _ := obj.Header()
+				more, _ := os.ReadFile(env.acpLogPath)
+				if !bytes.Equal(events, more) || before.CompactionUpTo != after.CompactionUpTo || !reflect.DeepEqual(before.PromptState, after.PromptState) {
+					t.Fatal("preflight mutated history or contacted ACP")
+				}
+				if kind == "steer" {
+					if obj.State() != session.StateRunning {
+						t.Fatal("unconfirmed steer interrupted original")
+					}
+					_ = os.WriteFile(env.acpLogPath+".release", []byte("go"), 0600)
+					waitTurn(t, env.bundle, sid, 3)
+				}
+				if kind == "new" {
+					req.ForceSend = true
+					if a, err := env.bundle.Session.Send(ctx, req); err != nil || !a.Accepted {
+						t.Fatal(err, a)
+					}
+					waitTurn(t, env.bundle, sid, 3)
+					prompts := readACPPrompts(t, env.acpLogPath)
+					h, _ := obj.Header()
+					if len(prompts) != 3 || h.CompactionUpTo != 0 || strings.Count(strings.Join(prompts[2], ""), "RETAIN_FILE_A") != 1 {
+						t.Fatal("forced send changed history or duplicated body")
+					}
+				}
+			})
+		}
+	})
 	t.Run("RegressionResumeAfterNewNeedsBody", func(t *testing.T) {
 		env := newB4Env(t)
 		sid, att := setupHistory(t, env)
@@ -4138,7 +4367,7 @@ func TestP41ThirdReviewBatch4_Interface_P12_P13(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				rq := service.RetryTurnReq{SessionID: sid}
+				rq := service.RetryTurnReq{PendingTurnID: pendingID(t, env.bundle, sid), SessionID: sid}
 				ack, err = env.bundle.Session.Retry(ctx, rq)
 				if err != nil || ack.Accepted || !ack.NeedsOversizeConfirm || ack.OversizeReason != "bytes" || ack.EstimatedBytes <= 163840 || ack.LimitBytes != 163840 {
 					t.Fatalf("expected ACP byte confirmation: %+v %v", ack, err)
@@ -4214,7 +4443,7 @@ func TestP41ThirdReviewBatch4_Interface_P12_P13(t *testing.T) {
 		}
 		retry := func() {
 			t.Helper()
-			ack, err := env.bundle.Session.Retry(ctx, service.RetryTurnReq{SessionID: sid})
+			ack, err := env.bundle.Session.Retry(ctx, service.RetryTurnReq{PendingTurnID: pendingID(t, env.bundle, sid), SessionID: sid})
 			if err != nil || !ack.Accepted {
 				t.Fatal(ack, err)
 			}
@@ -4381,4 +4610,13 @@ func TestP41ThirdReviewBatch4_Interface_P12_P13(t *testing.T) {
 			t.Fatalf("P1-3B expected <prompt_update> on T2 only, not T3")
 		}
 	})
+}
+
+func pendingID(t *testing.T, b *service.Bundle, sid string) string {
+	t.Helper()
+	d, err := b.Session.Open(context.Background(), sid)
+	if err != nil || d.PendingTurn == nil || d.PendingTurn.PendingTurnID == "" {
+		t.Fatalf("expected a pending turn in %s, err=%v", sid, err)
+	}
+	return d.PendingTurn.PendingTurnID
 }

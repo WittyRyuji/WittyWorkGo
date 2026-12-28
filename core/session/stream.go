@@ -35,6 +35,8 @@ type StatePayload struct {
 // TurnStartPayload marks the start of one turn on KindSessionTurnStart, carrying optional clientMessageId for exact frontend ack matching.
 // TurnStartPayload 在 KindSessionTurnStart 事件上携带回合序号、目标模型、推理档位与前端消息匹配 ID。
 type TurnStartPayload struct {
+	PendingTurnID    string          `json:"pendingTurnId,omitempty"`
+	RetryText        string          `json:"retryText,omitempty"`
 	TurnSeq          uint32          `json:"turnSeq"`
 	ModelID          string          `json:"modelId"`
 	Effort           provider.Effort `json:"effort,omitempty"`
@@ -85,6 +87,7 @@ type CompactPayload struct {
 // ErrorPayload carries a non-sensitive diagnostic error string and optional stable machine code on KindSystemError.
 // ErrorPayload 在 KindSystemError 事件上携带错误摘要文本及可选的稳定机器错误码。
 type ErrorPayload struct {
+	PendingTurnID   string `json:"pendingTurnId,omitempty"`
 	Code            string `json:"code,omitempty"`
 	Message         string `json:"message"`
 	ClientMessageID string `json:"clientMessageId,omitempty"`

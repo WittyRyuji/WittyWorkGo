@@ -96,6 +96,7 @@ export interface SpecialMessageCard {
   hasAttachments?: boolean;
   canRetryText?: boolean;
   pendingTurn?: boolean;
+  pendingTurnId?: string;
 }
 
 export interface ComposerContextChip {
@@ -176,6 +177,7 @@ export type ChatMessageBlock =
     };
 
 export interface ChatMessage {
+  pendingTurnId?: string;
   id: string;
   turnSeq?: number;
   role: "user" | "assistant";

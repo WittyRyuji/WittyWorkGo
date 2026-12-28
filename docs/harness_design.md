@@ -1,7 +1,7 @@
 # Phase 4 架构与实施计划：`core/harness` + `core/tool` 基础工具
 
-> 状态：**草案，待批注（Drafted 2026-12-22，代码基线 `baa1314`）**。第 2 至 14 节是讨论中已确认的决定和由它们导出的规则；第 15 节是尚未确认的数值提案和待定项；第 17 节是没有实测证据的结论。  
-> 依赖基线：[docs/layout_spec.md](layout_spec.md) · [docs/go_style_guide.md](go_style_guide.md) · [docs/guideline.md](guideline.md) · [docs/session_design.md](session_design.md) · [docs/provider_design.md](provider_design.md)  
+> **历史设计 v1**　本文保留 2026-12-22 基于 `baa1314` 的方案、编号和测量依据。阶段边界见 [Harness 总图 v2](harness_design_v2.md)，已交付的装配、重试和预算契约以 [P4.1 规范](harness_p41_prompt.md) 为准。
+> 依赖基线：[docs/layout_spec.md](layout_spec.md) · [docs/go_style_guide.md](go_style_guide.md) · [docs/guideline.md](guideline.md) · [docs/session_design.md](session_design.md) · [docs/provider_design.md](provider_design.md)
 > 约束：`CGO_ENABLED=0`；不新增第三方依赖；`core/harness` 只用标准库；`core/tool` 的第三方依赖仅限 `golang.org/x/text`；`core/session` 不 import `core/harness`。
 
 ---

@@ -64,6 +64,7 @@ type PendingAttachmentRef struct {
 // HotCache represents the sole uncommitted turn slot (in-flight, cancelled, or errored) held outside Capsule.
 // HotCache 表示独立于 Capsule 的单活未下沉回合槽位（流式进行中/中断/出错态），支持原地含附件或纯文本重试。
 type HotCache struct {
+	pendingID        string                            // Process-local identity, never persisted or derived from the turn number.
 	TurnSeq          uint32                            `json:"turnSeq"`
 	Status           string                            `json:"status"`
 	ErrorText        string                            `json:"errorText,omitempty"`
@@ -93,6 +94,7 @@ type HotCache struct {
 // PendingTurnView projects an uncommitted HotCache into a UI-ready WindowTurn plus retry capability flags.
 // PendingTurnView 将未下沉的 HotCache 投影为前端可直接渲染的 WindowTurn 及双模式重试能力标识。
 type PendingTurnView struct {
+	PendingTurnID  string             `json:"pendingTurnId"`
 	Turn           capsule.WindowTurn `json:"turn"`
 	HasAttachments bool               `json:"hasAttachments"`
 	CanRetryText   bool               `json:"canRetryText"`
@@ -101,7 +103,9 @@ type PendingTurnView struct {
 // RetryOptions configures an in-place Retry of the session's current pending HotCache.
 // RetryOptions 配置原地重试当前未下沉失败/中断回合的参数（含去附件纯文本重试、模型覆盖与最新指令/压缩设置）。
 type RetryOptions struct {
-	ExpectedVersion     string // only the pending turn seen at preflight may run
+	PendingTurnID       string
+	PermissionMode      string
+	ExpectedVersion     string // one-use authorization for this oversize request
 	StripAttachments    bool
 	Target              *SwitchTarget
 	LookupModelCaps     func(modelID string) (provider.Capabilities, bool)

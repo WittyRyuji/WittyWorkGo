@@ -67,6 +67,7 @@ export interface UseTurnExecutionParams {
   setSessionRightModules: Dispatch<SetStateAction<Record<string, import("../../bridge/types").RightPaneModule[]>>>;
   setSessionRightActiveTab: Dispatch<SetStateAction<Record<string, string>>>;
   rememberLastSession: (sid: string) => void;
+  onRejectedMessage?: (sid: string, msg: ChatMessage) => void;
   onReturnSteersToDraft?: (sid: string, returned: ChatMessage[]) => void;
   onPromptNotices?: (notices: string[]) => void;
 }
@@ -92,6 +93,7 @@ export function useTurnExecution({
   setSessionRightModules,
   setSessionRightActiveTab,
   rememberLastSession,
+  onRejectedMessage,
   onReturnSteersToDraft,
   onPromptNotices,
 }: UseTurnExecutionParams) {
@@ -162,6 +164,7 @@ export function useTurnExecution({
         handleSendMessage("/compact", undefined, undefined, sess.id);
         return;
       }
+      if (liveBackend && !liveSessionIdsRef.current.has(sess.id)) return;
       const stripAttachments = optionId === "__retry_text_only__";
       const lastUserIdx = (() => {
         for (let i = sess.messages.length - 1; i >= 0; i--) {
@@ -172,6 +175,8 @@ export function useTurnExecution({
       const lastUser = lastUserIdx >= 0 ? sess.messages[lastUserIdx] : undefined;
 
       if (liveBackend && liveSessionIdsRef.current.has(sess.id)) {
+        const pendingTurnId = card.pendingTurnId;
+        if (!pendingTurnId || !card.pendingTurn) return;
         let retryModelId = sess.model;
         let retryEffort = sess.effort;
         if (sess.model === "Fusion") {
@@ -193,6 +198,7 @@ export function useTurnExecution({
         // Keep the failed turn intact until SESSION_TURN_START, even if events beat the RPC reply.
         const options = {
           sid: sess.id,
+          pendingTurnId,
           stripAttachments,
           modelId: retryModelId || undefined,
           sessionModelId: sess.model === "Fusion" ? "Fusion" : undefined,
@@ -205,7 +211,7 @@ export function useTurnExecution({
         const isPending = () => {
           const current = sessionsRef.current.find((s) => s.id === sess.id);
           return current?.messages.some(
-            (m) => m.id === msgId && m.specialCard?.kind === "error" && m.specialCard.pendingTurn !== false,
+            (m) => m.id === msgId && m.specialCard?.kind === "error" && m.specialCard.pendingTurn && m.specialCard.pendingTurnId === pendingTurnId,
           );
         };
         const submitRetry = async (retryVersion?: string) => {
@@ -249,7 +255,7 @@ export function useTurnExecution({
             setSessions((prev) => prev.map((s) => s.id !== sess.id ? s : {
               ...s,
               messages: s.messages.map((m) =>
-                m.id === msgId && m.specialCard?.kind === "error" && m.specialCard.pendingTurn !== false
+                m.id === msgId && m.specialCard?.kind === "error" && m.specialCard.pendingTurn && m.specialCard.pendingTurnId === pendingTurnId
                   ? { ...m, specialCard: { ...m.specialCard, code: "ERR_RETRY_FAILED", body } }
                   : m,
               ),
@@ -696,7 +702,7 @@ export function useTurnExecution({
               largestTokens: ack.largestTokens,
               onEdit: () => {
                 setOversizePrompt(null);
-                onReturnSteersToDraft?.(sid, [userMsg]);
+                onRejectedMessage?.(sid, userMsg);
               },
               onSendAnyway: () => {
                 setOversizePrompt(null);
@@ -719,46 +725,11 @@ export function useTurnExecution({
         })
         .catch((err) => {
           const msgText = err instanceof Error ? err.message : String(err);
-          const curSess = sessionsRef.current.find((s) => s.id === sid);
-          const stillWorking = curSess?.runState === "working";
-          setSessions((prev) =>
-            prev.map((s) => {
-              if (s.id !== sid) return s;
-              const withoutRejected = s.messages.filter((m) => m.id !== userMsgId);
-              if (stillWorking) {
-                // Keep active turn running untouched (R3): return rejected steer to draft and surface error once.
-                return { ...s, messages: withoutRejected };
-              }
-              return {
-                ...s,
-                runState: "error",
-                messages: [
-                  ...withoutRejected,
-                  {
-                    id: `err-steer-${Date.now()}`,
-                    role: "assistant",
-                    authorName: agents[0]?.name || "Iris",
-                    modelName: s.model,
-                    avatarUrl: agents[0].pack.avatarUrl,
-                    timestamp: new Date().toTimeString().slice(0, 5),
-                    deliveryState: "failed",
-                    failed: true,
-                    content: "",
-                    specialCard: {
-                      kind: "error",
-                      code: "ERR_STEER_FAILED",
-                      title: "Could Not Steer Turn",
-                      body: msgText,
-                    },
-                  },
-                ],
-              };
-            }),
-          );
-          onReturnSteersToDraft?.(sid, [userMsg]);
-          if (stillWorking) {
-            onPromptNotices?.([msgText]);
-          }
+          setSessions((prev) => prev.map((s) => s.id === sid
+            ? { ...s, messages: s.messages.filter((m) => m.id !== userMsgId) }
+            : s));
+          onRejectedMessage?.(sid, userMsg);
+          onPromptNotices?.([msgText]);
         });
     };
     dispatchSteer(false);
@@ -818,7 +789,7 @@ export function useTurnExecution({
         ? { activeGoal: { text: goalParsed.goalText, updatedAt: now } }
         : {};
 
-    const userMsgId = `u-${Date.now()}`;
+    const userMsgId = `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const userMsg: ChatMessage = {
       id: userMsgId,
       role: "user",
@@ -992,6 +963,16 @@ export function useTurnExecution({
         (target.project
           ? prefsRef.current.projects.find((p) => p.name === target.project)
           : undefined);
+      const rejectSend = (sid: string, err: unknown) => {
+        setSessions((prev) => prev.map((s) => s.id !== sid ? s : {
+          ...s,
+          activeGoal: goalParsed.isGoal ? null : s.activeGoal,
+          messages: s.messages.filter((m) => m.id !== userMsgId),
+        }));
+        onRejectedMessage?.(sid, userMsg);
+        onPromptNotices?.([err instanceof Error ? err.message : String(err)]);
+      };
+
       const runLiveSend = async () => {
         let sid = target.id;
         if (!liveSessionIdsRef.current.has(sid)) {
@@ -1054,38 +1035,8 @@ export function useTurnExecution({
             rememberLastSession(sid);
           } catch (createErr) {
             drainingQueueSidRef.current.delete(target.id);
-            const msgText = createErr instanceof Error ? createErr.message : String(createErr);
-            setSessions((prev) =>
-              prev.map((s) =>
-                s.id === target.id
-                  ? {
-                      ...s,
-                      runState: "error",
-                      messages: [
-                        ...s.messages,
-                        { ...userMsg, deliveryState: "failed" as const },
-                        {
-                          id: `err-create-${Date.now()}`,
-                          role: "assistant",
-                          authorName: agents[0]?.name || "Iris",
-                          modelName: s.model,
-                          avatarUrl: agents[0].pack.avatarUrl,
-                          timestamp: new Date().toTimeString().slice(0, 5),
-                          deliveryState: "failed",
-                          failed: true,
-                          content: "",
-                          specialCard: {
-                            kind: "error",
-                            code: "ERR_SESSION_CREATE",
-                            title: "Could Not Create Session",
-                            body: msgText,
-                          },
-                        },
-                      ],
-                    }
-                  : s,
-              ),
-            );
+            onRejectedMessage?.(target.id, userMsg);
+            onPromptNotices?.([createErr instanceof Error ? createErr.message : String(createErr)]);
             return;
           } finally {
             creatingDraftRef.current = false;
@@ -1175,7 +1126,7 @@ export function useTurnExecution({
               largestTokens: ack.largestTokens,
               onEdit: () => {
                 setOversizePrompt(null);
-                onReturnSteersToDraft?.(sid, [userMsg]);
+                onRejectedMessage?.(sid, userMsg);
               },
               onSendAnyway: () => {
                 setOversizePrompt(null);
@@ -1201,44 +1152,7 @@ export function useTurnExecution({
                       throw new Error("Backend did not confirm delivery of this turn.");
                     }
                   })
-                  .catch((forceErr) => {
-                    const msgText = forceErr instanceof Error ? forceErr.message : String(forceErr);
-                    setSessions((prev) =>
-                      prev.map((s) =>
-                        s.id === sid
-                          ? {
-                              ...s,
-                              runState: "error",
-                              activeGoal: null,
-                              messages: [
-                                ...s.messages.map((m) =>
-                                  m.id === userMsgId
-                                    ? { ...m, deliveryState: "failed" as const }
-                                    : m,
-                                ),
-                                {
-                                  id: `err-send-${Date.now()}`,
-                                  role: "assistant",
-                                  authorName: agents[0]?.name || "Iris",
-                                  modelName: s.model,
-                                  avatarUrl: agents[0].pack.avatarUrl,
-                                  timestamp: new Date().toTimeString().slice(0, 5),
-                                  deliveryState: "failed",
-                                  failed: true,
-                                  content: "",
-                                  specialCard: {
-                                    kind: "error",
-                                    code: "ERR_SEND_FAILED",
-                                    title: "Could Not Send Turn",
-                                    body: msgText,
-                                  },
-                                },
-                              ],
-                            }
-                          : s,
-                      ),
-                    );
-                  });
+                  .catch((forceErr) => rejectSend(sid, forceErr));
               },
             });
             return;
@@ -1248,46 +1162,7 @@ export function useTurnExecution({
           }
           // Wait for remote provider DataStarted (MODEL_STARTED) frame before marking delivered & entering Working.
         } catch (err) {
-          const msgText = err instanceof Error ? err.message : String(err);
-          setSessions((prev) =>
-            prev.map((s) =>
-              s.id === sid
-                ? {
-                    ...s,
-                    runState: "error",
-                    activeGoal: null,
-                    messages: [
-                      ...s.messages.map((m) =>
-                        m.id === userMsgId
-                          ? {
-                              ...m,
-                              deliveryState: "failed" as const,
-                              goalState: m.goalMode ? ("failed" as const) : m.goalState,
-                            }
-                          : m,
-                      ),
-                      {
-                        id: `err-send-${Date.now()}`,
-                        role: "assistant",
-                        authorName: agents[0]?.name || "Iris",
-                        modelName: s.model,
-                        avatarUrl: agents[0].pack.avatarUrl,
-                        timestamp: new Date().toTimeString().slice(0, 5),
-                        deliveryState: "failed",
-                        failed: true,
-                        content: "",
-                        specialCard: {
-                          kind: "error",
-                          code: "ERR_SEND_FAILED",
-                          title: "Could Not Send Turn",
-                          body: msgText,
-                        },
-                      },
-                    ],
-                  }
-                : s,
-            ),
-          );
+          rejectSend(sid, err);
         }
       };
       void runLiveSend();

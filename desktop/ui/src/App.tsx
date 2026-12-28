@@ -19,6 +19,7 @@ import {
 } from "../bridge/client";
 import {
   getFirstReachableModel,
+  createRejectedDrafts,
   getSessionDraftEntry,
   hydrateInterfaceFromGo,
   mapDefaultPermissionToMode,
@@ -421,6 +422,29 @@ export function App() {
     }, 7000);
   }, []);
 
+  const [rejectedDrafts] = useState(createRejectedDrafts);
+  useEffect(() => {
+    rejectedDrafts.prune(new Set(sessions.map((s) => s.id)));
+  }, [rejectedDrafts, sessions]);
+
+  const syncReturnedInput = useCallback((sid: string) => {
+    if (sid !== activeSessionIdRef.current) return;
+    setPendingContextChips(getSessionDraftEntry(sid).contextChips);
+    setDraftSyncTick((n) => n + 1);
+  }, []);
+
+  const handleRejectedMessage = useCallback((sid: string, msg: ChatMessage) => {
+    rejectedDrafts.reject(sid, msg);
+    syncReturnedInput(sid);
+  }, [rejectedDrafts, syncReturnedInput]);
+
+  const recoverRejectedMessage = (sid: string, id: string) => {
+    if (sid === activeSessionIdRef.current && rejectedDrafts.recover(sid, id)) {
+      syncReturnedInput(sid);
+      setFocusComposerTick((n) => n + 1);
+    }
+  };
+
   const handleReturnSteersToDraft = useCallback((targetSid: string, returned: ChatMessage[]) => {
     const merged = returnSteersToSessionDraftCache(targetSid, returned);
     if (targetSid === activeSessionIdRef.current) {
@@ -810,6 +834,7 @@ export function App() {
     setSessionRightModules,
     setSessionRightActiveTab,
     rememberLastSession,
+    onRejectedMessage: handleRejectedMessage,
     onReturnSteersToDraft: handleReturnSteersToDraft,
     onPromptNotices: handlePromptNotices,
   });
@@ -826,7 +851,7 @@ export function App() {
     prefsRef,
     providersRef,
     sessionsRef,
-    onReturnSteersToDraft: handleReturnSteersToDraft,
+    onRejectedMessage: handleRejectedMessage,
     liveSessionIdsRef,
     sessionOpenSeqRef,
     projectNameByIdRef,
@@ -1525,6 +1550,8 @@ export function App() {
                 fullAccessUnlocked={fullAccessUnlocked}
                 clearComposerTick={clearComposerTick}
                 draftSyncTick={draftSyncTick}
+                rejectedDrafts={rejectedDrafts.list(activeSession.id)}
+                onRecoverRejected={recoverRejectedMessage}
                 composerSeed={composerSeed}
                 onClearComposerSeed={() => setComposerSeed("")}
                 pendingContextChips={pendingContextChips}
@@ -1682,6 +1709,8 @@ export function App() {
                 fullAccessUnlocked={fullAccessUnlocked}
                 clearComposerTick={clearComposerTick}
                 draftSyncTick={draftSyncTick}
+                rejectedDrafts={rejectedDrafts.list(activeSession.id)}
+                onRecoverRejected={recoverRejectedMessage}
                 composerSeed={composerSeed}
                 onClearComposerSeed={() => setComposerSeed("")}
                 pendingContextChips={pendingContextChips}

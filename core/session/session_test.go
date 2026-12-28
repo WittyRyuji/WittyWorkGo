@@ -839,7 +839,7 @@ func TestHotCacheRecoveryDualRetryCloseSyncAndCap(t *testing.T) {
 	}
 
 	// 2. In-place Retry (StripAttachments=true) sends ONLY plain text, succeeds, deletes hot_cache.json, and commits 1 turn.
-	if err := reopened.Retry(ctx, RetryOptions{
+	if err := reopened.Retry(ctx, RetryOptions{PendingTurnID: reopened.PendingTurn().PendingTurnID,
 		StripAttachments: true,
 		ModelID:          "gpt:gpt-5",
 	}, nil); err != nil {
@@ -902,7 +902,7 @@ func TestHotCacheRecoveryDualRetryCloseSyncAndCap(t *testing.T) {
 	if pvErr := reopened.PendingTurn(); pvErr == nil || pvErr.Turn.Status != TurnStatusError || !pvErr.HasAttachments {
 		t.Fatalf("expected error PendingTurn with attachments, got %+v", pvErr)
 	}
-	if err := reopened.Retry(ctx, RetryOptions{StripAttachments: false}, nil); err != nil {
+	if err := reopened.Retry(ctx, RetryOptions{PendingTurnID: reopened.PendingTurn().PendingTurnID, StripAttachments: false}, nil); err != nil {
 		t.Fatalf("Retry(StripAttachments=false): %v", err)
 	}
 	retryReq := flakyBe.requests[len(flakyBe.requests)-1]
@@ -1884,6 +1884,7 @@ func TestRetryPreviewLimits(t *testing.T) {
 	} {
 		opts := RetryOptions{Target: &SwitchTarget{ModelID: tc.model, ContextWindow: tc.window}}
 		sess.hotCache = &HotCache{Status: "failed", Text: strings.Repeat("x", tc.length)}
+		opts.PendingTurnID = sess.PendingTurn().PendingTurnID
 		p, err := sess.PreviewRetry(ctx, opts)
 		if err != nil || p.Reason != "" {
 			t.Fatalf("at %s limit: %+v %v", tc.reason, p, err)
@@ -1898,7 +1899,10 @@ func TestRetryPreviewLimits(t *testing.T) {
 		}
 	}
 	sess.hotCache = &HotCache{Status: "failed", Text: strings.Repeat("x", int(sess.maxUserMessageBytes())+1)}
-	if err := sess.Retry(ctx, RetryOptions{SkipCompaction: true}, nil); !errors.Is(err, ErrMessageTooLarge) {
+	if err := sess.Retry(ctx, RetryOptions{
+		PendingTurnID:  sess.PendingTurn().PendingTurnID,
+		SkipCompaction: true,
+	}, nil); !errors.Is(err, ErrMessageTooLarge) {
 		t.Fatal("forced retry bypassed physical limit", err)
 	}
 	if sess.hotCache == nil || fb.count() != 0 {
@@ -2136,7 +2140,7 @@ func TestOversizedMessagePreservesPriorFailedTurn(t *testing.T) {
 	}
 
 	// 3. Retry must still rerun the original failed turn cleanly.
-	if err := sess.Retry(context.Background(), RetryOptions{}, nil); err != nil {
+	if err := sess.Retry(context.Background(), RetryOptions{PendingTurnID: sess.PendingTurn().PendingTurnID}, nil); err != nil {
 		t.Fatalf("Retry after rejected oversized Send: %v", err)
 	}
 	if got := fb.count(); got != 2 {
@@ -2204,7 +2208,7 @@ func TestIntegrityPrematureEOFAndIncompleteReasonPersistence(t *testing.T) {
 	if win, err := sess.LoadWindow(); err != nil || len(win.Turns) != 0 {
 		t.Fatalf("failed cut stream must not commit to shard, turns=%d err=%v", len(win.Turns), err)
 	}
-	if err := sess.Retry(ctx, RetryOptions{}, nil); err != nil {
+	if err := sess.Retry(ctx, RetryOptions{PendingTurnID: sess.PendingTurn().PendingTurnID}, nil); err != nil {
 		t.Fatalf("Retry after cut stream: %v", err)
 	}
 	if win, err := sess.LoadWindow(); err != nil || len(win.Turns) != 1 || win.Turns[0].IncompleteReason != "" {
@@ -2402,7 +2406,7 @@ func TestPromptResolverAndAttachmentFirstTitle(t *testing.T) {
 	}
 
 	// Retry Turn 2 -> succeeds and sends RoleDeveloper <prompt_update> right before RoleUser.
-	if err := sess.Retry(ctx, RetryOptions{ResolvePrompt: makeResolver("r2")}, nil); err != nil {
+	if err := sess.Retry(ctx, RetryOptions{PendingTurnID: sess.PendingTurn().PendingTurnID, ResolvePrompt: makeResolver("r2")}, nil); err != nil {
 		t.Fatalf("Turn 2 Retry: %v", err)
 	}
 	if len(captured) != 3 {
@@ -2422,3 +2426,147 @@ func TestPromptResolverAndAttachmentFirstTitle(t *testing.T) {
 }
 
 //endregion -----------------------------------------------------------------
+
+func TestRetryRequiresExplicitPendingID(t *testing.T) {
+	ctx := context.Background()
+	fb := &fakeStreamBackend{}
+	_, s := newIntegritySession(t, fb)
+	s.hotCache = &HotCache{Status: "failed", Text: "A", TurnSeq: 1}
+	if err := s.Retry(ctx, RetryOptions{}, nil); !errors.Is(err, ErrNoPendingTurn) || fb.count() != 0 {
+		t.Fatalf("unbound retry must not send A, err=%v requests=%d", err, fb.count())
+	}
+}
+
+func TestBoundModelThenEffortOnlySelection(t *testing.T) {
+	ctx := context.Background()
+	fb := &fakeStreamBackend{}
+	_, s := newIntegritySession(t, fb)
+	queued := s.BindRequestTarget(SwitchTarget{ModelID: "gpt:other", Effort: provider.EffortLow, ContextWindow: 64000})
+	if err := s.SelectAndPersistModel(ctx, SwitchTarget{Effort: provider.EffortHigh}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Send(ctx, SendRequest{Text: "queued", Target: &queued}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if r := fb.requests[0]; r.ModelID != "gpt:other" || r.Effort != provider.EffortLow {
+		t.Fatal("bound request changed", r)
+	}
+	for _, step := range []string{"before", "after"} {
+		if step == "after" {
+			mgr, sid := s.mgr, s.ID()
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reloaded, err := mgr.Open(ctx, sid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s = reloaded
+		}
+		h, _ := s.Header()
+		next := s.EffectiveTargetRaw()
+		if h.ModelID != "gpt:gpt-5" || next.ModelID != h.ModelID || next.Effort != provider.EffortHigh || h.Effort != next.Effort {
+			t.Fatalf("%s reopen: header %s/%s next %s/%s", step, h.ModelID, h.Effort, next.ModelID, next.Effort)
+		}
+		if err := s.Send(ctx, SendRequest{Text: "implicit"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if r := fb.requests[len(fb.requests)-1]; r.ModelID != h.ModelID || r.Effort != h.Effort {
+			t.Fatal("implicit request", r)
+		}
+	}
+}
+
+func TestRetryPermitIdentityAndRace(t *testing.T) {
+	ctx := context.Background()
+	fb := &fakeStreamBackend{}
+	_, s := newIntegritySession(t, fb)
+	_, other := newIntegritySession(t, fb)
+	s.hotCache = &HotCache{Status: "error", TurnSeq: 1, Text: strings.Repeat("x", 115000)}
+	other.hotCache = cloneHotCache(s.hotCache)
+	id := s.PendingTurn().PendingTurnID
+	opts := RetryOptions{PendingTurnID: id, Target: &SwitchTarget{ModelID: "gpt:gpt-5", ContextWindow: 32000, Effort: provider.EffortLow}}
+	if _, err := other.PreviewRetry(ctx, opts); !errors.Is(err, ErrNoPendingTurn) {
+		t.Fatalf("cross-session ID: %v", err)
+	}
+	if err := other.Retry(ctx, opts, nil); !errors.Is(err, ErrNoPendingTurn) {
+		t.Fatalf("cross-session retry: %v", err)
+	}
+	ask, err := s.PreviewRetry(ctx, opts)
+	if err != nil || ask.Version == "" || ask.Reason != "tokens" {
+		t.Fatal(ask, err)
+	}
+	opts.SkipCompaction = true
+	opts.ExpectedVersion = ask.Version
+	for _, change := range []string{"effort", "model", "window", "instructions", "permission", "version", "compactAt", "strip"} {
+		changed := opts
+		target := *opts.Target
+		changed.Target = &target
+		switch change {
+		case "effort":
+			target.Effort = provider.EffortHigh
+		case "model":
+			target.ModelID = "gpt:different"
+		case "window":
+			target.ContextWindow = 128000
+		case "instructions":
+			changed.HasInstructions = true
+			changed.Instructions = "revised"
+		case "permission":
+			changed.PermissionMode = "ask"
+		case "version":
+			changed.ExpectedVersion = ""
+		case "compactAt":
+			changed.AutoCompactPercent = 75
+		case "strip":
+			changed.StripAttachments = true
+		}
+		if err := s.Retry(ctx, changed, nil); !errors.Is(err, ErrRetryConfirmation) || fb.count() != 0 {
+			t.Fatalf("%s changed but err=%v requests=%d", change, err, fb.count())
+		}
+	}
+	if err := s.SelectAndPersistModel(ctx, SwitchTarget{Effort: provider.EffortHigh}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Retry(ctx, opts, nil); !errors.Is(err, ErrRetryConfirmation) {
+		t.Fatalf("old approval after selection: %v", err)
+	}
+	opts.Target.Effort = provider.EffortHigh
+	opts.SkipCompaction = false
+	opts.ExpectedVersion = ""
+	ask, err = s.PreviewRetry(ctx, opts)
+	if err != nil || ask.Version == "" {
+		t.Fatal(ask, err)
+	}
+	opts.SkipCompaction = true
+	opts.ExpectedVersion = ask.Version
+	// Start two competing retries against the same one-use approval.
+	// 两个重试携带同一个确认版本，竞争唯一的执行槽。
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { <-start; results <- s.Retry(ctx, opts, nil) }()
+	}
+	close(start)
+	a, b := <-results, <-results
+	if (a == nil) == (b == nil) || fb.count() != 1 || s.PendingTurn() != nil {
+		t.Fatalf("duplicate confirmation: %v %v, streams=%d", a, b, fb.count())
+	}
+}
+
+func TestRetryRejectsReferenceOnlyPlainText(t *testing.T) {
+	ctx := context.Background()
+	fb := &fakeStreamBackend{}
+	_, s := newIntegritySession(t, fb)
+	s.hotCache = &HotCache{Status: "error", HasAttachments: true, UserParts: []provider.Part{
+		{Kind: provider.PartText, Text: "[Ref a.go] referenced text"},
+	}}
+	pending := s.PendingTurn()
+	if pending.CanRetryText {
+		t.Fatal("reference-only input must have no plain retry action")
+	}
+	opts := RetryOptions{PendingTurnID: pending.PendingTurnID, StripAttachments: true}
+	if err := s.Retry(ctx, opts, nil); !errors.Is(err, ErrEmptyInput) || fb.count() != 0 {
+		t.Fatal(err)
+	}
+}

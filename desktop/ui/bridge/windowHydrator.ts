@@ -465,7 +465,7 @@ export function mapGoSessionDetail(
     const isCancelled = (pt.turn.status || "").toLowerCase() === "cancelled";
     for (const pm of ptHydrated.messages) {
       if (pm.role === "user") {
-        messages.push({ ...pm, deliveryState: "failed", backendConfirmed: false });
+        messages.push({ ...pm, pendingTurnId: pt.pendingTurnId, deliveryState: "failed", backendConfirmed: false });
       } else {
         messages.push({ ...pm, deliveryState: "failed", failed: true, backendConfirmed: false });
       }
@@ -491,7 +491,8 @@ export function mapGoSessionDetail(
             : "This turn failed before completion. Retry in place below."),
         hasAttachments: pt.hasAttachments,
         canRetryText: pt.canRetryText,
-        pendingTurn: true,
+        pendingTurn: Boolean(pt.pendingTurnId),
+        pendingTurnId: pt.pendingTurnId,
       },
     });
   } else {

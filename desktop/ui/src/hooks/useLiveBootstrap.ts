@@ -75,7 +75,7 @@ export interface UseLiveBootstrapParams {
   refreshLiveProjects: (preferredWorkspaceId?: string, preferredFilePath?: string) => Promise<void>;
   refreshLocalExtensions: () => Promise<number>;
   sessionsRef?: MutableRefObject<SessionRecord[]>;
-  onReturnSteersToDraft?: (sid: string, returned: ChatMessage[]) => void;
+  onRejectedMessage?: (sid: string, msg: ChatMessage) => void;
 }
 
 export function useLiveBootstrap({
@@ -110,7 +110,7 @@ export function useLiveBootstrap({
   refreshLiveProjects,
   refreshLocalExtensions,
   sessionsRef,
-  onReturnSteersToDraft,
+  onRejectedMessage,
 }: UseLiveBootstrapParams) {
   // Persist lightweight non-sensitive boot cache so subsequent native launches paint sessions & theme in 0ms.
   // Skip writing mid-stream and debounce 800ms so localStorage never stalls streaming or rapid startup updates.
@@ -408,16 +408,15 @@ export function useLiveBootstrap({
             playNotificationSound("error", prefsRef.current.soundError);
           }
         }
-        if (env.kind === WITTY_KIND.SYSTEM_ERROR && onReturnSteersToDraft && sessionsRef && env.sid) {
+        if (env.kind === WITTY_KIND.SYSTEM_ERROR && onRejectedMessage && sessionsRef && env.sid) {
           const errSid = env.sid;
           const p = (env.payload ?? {}) as Record<string, unknown>;
-          const code = String(p.code ?? p.Code ?? "").trim();
           const clientMsgId = String(p.clientMessageId ?? p.ClientMessageID ?? "").trim();
-          if (!(p.pendingRetry ?? p.PendingRetry) && clientMsgId && (code === "ERR_MESSAGE_TOO_LARGE" || code === "ERR_TURN_OVERSIZE")) {
+          if (!p.pendingTurnId && !p.PendingTurnID && !(p.pendingRetry ?? p.PendingRetry) && clientMsgId) {
             const targetSess = sessionsRef.current.find((s) => s.id === errSid);
             const failedMsg = targetSess?.messages.find((m) => m.id === clientMsgId);
             if (failedMsg) {
-              onReturnSteersToDraft(errSid, [failedMsg]);
+              onRejectedMessage(errSid, failedMsg);
             }
           }
         }

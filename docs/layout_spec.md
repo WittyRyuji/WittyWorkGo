@@ -1,6 +1,6 @@
 # WittyWorkGo — Locked Directory, `package core` & Storage Specification
 
-> Status: **LOCKED** (Updated 2026-12-23)  
+> **Locked storage layout · P4.1 update · 2026-12-28**
 > Scope: Complete **Local UserData (`core.DataLocal`)** on-disk layout, **`package core` API contract**, **Tier 0–2 Cloud Sync model**, and **Go Repository (`WittyWorkGo/`)** package layout across Phases 1–8.  
 > Hard Scope Rule: **Phases 1–8 contain ZERO experimental feature implementations.** Any experimental ideas (including PGV-dependent $Q/K/\text{Warm}$ dynamic scoring, Weekly Dreaming procedural skills, `HyperMemory`, and `WittyFabric`) are parked strictly in the Appendix outside the 8-phase roadmap.
 
@@ -34,8 +34,8 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 ├── cache/                              # [LOCAL ONLY — NEVER SYNC] Local caches (NOTE: wallpaper/, avatar/, skill/ are PERMANENTLY EXEMPT from StorageAutoclean)
 │   ├── model_spec.json                 # 24h TTL public OpenRouter model specs cache (lazy-fetched on demand in Personal mode; disabled in Strict/Offline mode)
 │   ├── provider_models.json            # <1ms cold-start discovered provider/ACP model catalog snapshot
-│   ├── acp_sessions.json               # Local-only v2 ACP cache: remote sessionId mapping + optional per-session visibleBodies (SHA-256 digests of delivered bodies). Legacy entries without evidence resend verified content. Sidecar transcript offsets and cumulative subagent seat baselines retain their 512-entry bounds.
-│   ├── attachment/                     # [Phase 4.1] Content-addressed (<sha256[:16]>.txt, 37-char relative path) decoded text attachment cache for post-compaction read-back (reclaimable by CleanTempCache)
+│   ├── acp_sessions.json               # Local v2 remote bindings, optional visibleBodies, sidecar offsets and seat totals
+│   ├── attachment/                     # Decoded text under <sha256[:16]>.txt, with <sha256>.txt as a collision fallback
 │   ├── wallpaper/                      # User-imported custom desktop wallpapers (protected from auto-clean)
 │   ├── avatar/                         # User-imported custom agent avatars (protected from auto-clean)
 │   ├── skill/                          # Locally installed / cached market SKILL.md packages (protected from auto-clean)
@@ -43,11 +43,11 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 ├── session/                            # [Phase 2] Self-contained session storage (NO separate output/ folder!)
 │   ├── index.db                        # [Tier 0 SYNC metadata] Global sidebar catalog index (sid, title, wid, pid, meta_id, model_id, effort, permission_mode, updated_at, last_opened_at, pinned; rebuilt from session/*/session.json)
 │   └── <sid>/                          # SessionID: 12-char lowercase Base36 (xxxx-xxxx-xxxx, Windows NTFS case-safe)
-│       ├── session.json                # [Tier 0 SYNC — SOLE TRUTH] Human-readable session basic metadata (title, wid, pid, metaId, modelId/Fusion, effort, permissionMode, turnCount, pinned, archived, revision, usage ledger, createdAt/updatedAt/lastOpenedAt)
+│       ├── session.json                # Authoritative selection (modelId, effort, contextWindow), promptState, usage and metadata
 │       ├── session_self.db             # Disposable per-session Context index SQLite (modernc.org/sqlite): context_state shard cursors + shard/offset pointers + FTS5 trigram (100% rebuildable from context.*.jsonl)
 │       ├── current_context.jsonl       # [Tier 1 SYNC] Fixed-name active/compacted LLM context snapshot (neutral provider.Message)
 │       ├── current_window.jsonl        # [Tier 1 SYNC] Structured UI render cache of latest 3 turns (instant open on new machine)
-│       ├── hot_cache.json              # [Phase 3.5 — LOCAL ONLY, NEVER SYNC] Single-slot failed/cancelled/exit turn recovery snapshot; deleted upon Capsule sink
+│       ├── hot_cache.json              # One recoverable failed or interrupted turn with trusted attachment references. Local only
 │       ├── hot_cache_oversize.json     # [Phase 3.5 — LOCAL ONLY, NEVER SYNC] Preserved raw backup created only when an oversized legacy hot_cache.json user text must be degraded to avoid deadlock
 │       └── context.0000.jsonl          # [Tier 2 LAZY SYNC] 0-based verbatim turns + >4K tool outputs (8MB/90% roll, 15.9MB cap, 16MB gate)
 ├── project/                            # [Phase 2 / 8] Physical per-project metadata (ProjectID: 8-char lowercase Base36 xxxx-xxxx)
@@ -72,12 +72,12 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 | Path | Sync Tier | Sync Mechanism & QoS Policy |
 | :--- | :---: | :--- |
 | `auth/` | **Never Sync** | Machine-bound `master.key`, sealed secrets, OS-specific CLI paths, local `permissions.json` (allow rules + Full unlock flag) & `mcp.json` |
-| `cache/` | **Never Sync** | Local caches (`wallpaper/`, `avatar/`, `skill/` protected from local auto-clean; `model_spec.json` & `sync_cursor.db` rebuildable) |
+| `cache/` | **Never Sync** | Local model data, ACP bindings, delivered-body digests and decoded `attachment/` files. Wallpaper, avatar and skill directories retain their existing cleanup exclusions |
 | `log/` | **Never Sync** | Machine diagnostics only |
 | `workspace/` | **Never Sync** | Built-in default project (`workspace/default/`, reserved ID `defa-ult0`) for unbound sessions; user files stay local and are never auto-cleaned |
-| `session/<sid>/hot_cache.json`, `hot_cache_oversize.json` | **Never Sync** | Transient local interrupted/failed single-turn recovery state and oversized legacy backup |
+| `session/<sid>/hot_cache.json` and `hot_cache_oversize.json` | **Never Sync** | Interrupted input and legacy backup. The pending identity and confirmation version have no on-disk fields |
 | `settings.json`, `workspace.json`, `project/<pid>/meta.json` | **Tier 0** | Lightweight config & `MetaId` / fingerprint (local disk paths stripped) |
-| `session/<sid>/session.json` + `session/index.db` *(logical catalog metadata)* | **Tier 0 (Highest)** | `session.json` is the human-readable single source of truth per session; `session/index.db` mirrors sidebar rows for `<1ms` startup and rebuilds from `session/*/session.json` (synced via Cloud PGV metadata table or append-only manifest — never raw SQLite WAL overwrite) |
+| `session/<sid>/session.json` and `session/index.db` (logical catalog metadata) | **Tier 0 (Highest)** | The session header owns the model and effort. The sidebar index is derived. Future sync must respect the local-only cache boundary and avoid copying raw SQLite WAL files |
 | `session/<sid>/current_context.jsonl` + `current_window.jsonl` | **Tier 1 (Instant Open)** | Tiny (`~10–40 KB` compressed/session); opening a session on a new machine pulls both in `3–5s` for immediate 3-turn UI rendering + instant continuation |
 | `session/<sid>/context.0000.jsonl`.. | **Tier 2 (Reverse Lazy + Priority)** | Background trickle downloads shards in **reverse order** (newest first) while a session is open. On explicit user scroll or model `recall`, background trickle suspends immediately so the requested shard downloads with elevated priority. Immutable completed shards never re-upload. |
 | `memory/` (`index.db`, `journal.jsonl`, `YYMMDD/`) | **Tier 0/1** | L0 index + remote PGV sync + self-contained daily L1 `.md` & `asset/` |
@@ -90,9 +90,11 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 ### 1.4 Context Sharding, Instant Window, Inline Tool Outputs, SQLite Concurrency & Model Switching Rules
 
 1. **Clean Separation: `session.json` (Metadata Truth) + `session_self.db` (Context Index) + `session/index.db` (Sidebar Catalog Index)**:
-   - `session/<sid>/session.json` is the sole human-readable source of truth for session basic metadata (`sid, title, wid, pid, metaId, modelId, effort, permissionMode, turnCount, pinned, archived, revision, usage, createdAt, updatedAt, lastOpenedAt, deletedAt`).
-   - `session/index.db` caches sidebar catalog rows so startup never scans every session directory; corrupt or missing `index.db` rebuilds directly from `session/*/session.json` (or Tier 0 remote catalog).
+   - `session/<sid>/session.json` owns the current selection (`modelId`, `effort`, `contextWindow`), permission mode, usage ledger and optional `promptState`. The latter holds the opening block, segment fingerprints, absorbed-update boundary, update budget, attachment metadata and next file ID. A local path in an attachment entry is not evidence that another device can read it.
+   - `session/index.db` mirrors catalog entries. A validated model change is published before inference, even if the upstream request later fails. Rebuilds preserve a saved selection, including its default effort. Historical execution records supply a fallback only for missing legacy selections.
    - `session/<sid>/session_self.db` is strictly a disposable Context index storing `context_state` (`active_shard, last_turn_seq, compaction_upto`), single-format shard byte-offset pointers `(shard_no, byte_offset, byte_len)`, and FTS5 `trigram` index ONLY — **never** session basic metadata, verbatim transcripts, or large tool outputs; deleting it triggers 100% lossless rebuild from `context.*.jsonl`.
+   - `hot_cache.json` holds one recoverable turn. `pendingTurnId` is an in-memory identity of that failure. `retryVersion` is a separate one-use approval for a particular oversize preview. Neither belongs in a shard, sync record or provider request. Reopening the session instance restores the input and issues a fresh identity.
+   - `cache/acp_sessions.json` stores the optional `visibleBodies` set for each remote binding. A digest is added only for trusted text actually retained by the remote session. Rebuild the set from retained content on a fresh session. Clear an obsolete binding after compaction changes the context. The 512-entry bounds apply to sidecar offsets and seat totals, not this set.
 2. **Unified Shard Storage for `> 4K token` Tool Outputs (Zero `output/` Small-File Explosion)**:
    - Tool outputs `<= 4K tokens` stay inline in `current_context.jsonl` and `context.XXXX.jsonl`.
    - Tool outputs `> 4K tokens` are capped at a realistic **4 MB** hard safety ceiling in `core/tool` (head/tail truncated with `[truncated]` notice if a runaway command emits more) and appended directly into `context.XXXX.jsonl` as a `tool_output` JSONL record, recording `(shard, offset, len)` in `session_self.db`. (`7.2 MB + 4 MB = 11.2 MB < 15.9 MB` hard cap.)
@@ -106,11 +108,10 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 4. **Instant Window Rendering (`current_window.jsonl`) & 3-Turn Lazy Pagination**:
    - `session/<sid>/current_window.jsonl` caches the latest **3 rendered turns** in structured JSONL (preserving user blocks, thinking blocks, tool cards, assistant Markdown, and stats) for 1-read instant UI hydration locally and on new machines (Tier 1 sync).
    - Scrolling up past the latest 3 turns seeks **3 additional turns** per page via `session_self.db` byte offsets into `context.XXXX.jsonl`.
-5. **Same-Session Cross-Model Switching (`A → B`)**:
-   - Switching the model dropdown triggers lazily on Send (not on dropdown select).
-   - Read neutral `current_context.jsonl` + `provider.SanitizeHistory`.
-   - Fits **Model B**'s context window → send directly to **B** (zero compaction, never call **A**).
-   - Exceeds **B**'s window → run compaction using **Model B** at its **normal quality reasoning level** (never force `EffortOff`, never call dead/quota-exhausted Model **A**), update `current_context.jsonl`, then answer.
+5. **Selection and admission** ([session contract](session_design.md#p41-retry))
+   - Selecting B persists the choice immediately. Execution switches lazily. A bound request keeps its original target, while a later selection governs subsequent requests. Usage follows the model that executed.
+   - Before Send, Steer or Retry starts, sanitize the history for the effective target. If compaction would evict a reusable body, include its projected replacement in the input check. ACP checks the possible resume and fresh branches separately.
+   - If the new input alone exceeds the threshold, ask before handing off or compacting. A confirmed oversized attempt skips unnecessary compaction. When only history needs to shrink, use B at normal reasoning quality. A change of effort alone does not force a new opening or an ACP reset.
 6. **Memory L0 → L1 Self-Containment (Phase 6 Simplified Deterministic Scope)**:
    - **`memory/index.db`** stores the **L0 minimal core memory summary** + `day` (`YYMMDD`) + `mid` (4-char lowercase Base36, $36^4 = 1,679,616$/day) + `source_sid` (provenance pointer to session shards) + deterministic scope/tags + PGV-compatible `content_hash` / `revision` / `deleted_at` + FTS5 `trigram`. Fast retrieval scans L0 first without reading files.
    - Drilling into a hit resolves **`memory/<YYMMDD>/mem.<mid>.md`** (L1 full detail) deterministically from `day + mid`.
@@ -124,9 +125,9 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 
 ### 1.5 Windows / UNC `MAX_PATH` (260-Char) Budget
 
-- Longest internal relative path across `DataRoot` (excluding arbitrary user files inside `workspace/default/`): `session\a7k2-m9p4-x3q8\hot_cache_oversize.json` (**46 chars**; steady-state `current_context.jsonl` is **44 chars**; `hot_cache.json` is **37 chars**).
-- Standard Windows AppData (`C:\Users\alice\AppData\Roaming\WittyCode`, 39 chars): worst-case **84 / 260 (32%)**.
-- Deep Enterprise UNC (`\\nas-01.example.local\homes\alice\AppData\Roaming\WittyCode`, 68 chars): worst-case **113 / 260 (43%)**.
+- For a 14-character session ID such as `a7k2-m9p4-x3q8`, `session/<sid>/current_context.jsonl` uses 44 characters and `session/<sid>/hot_cache_oversize.json` uses 46.
+- `cache/attachment/<16 hex digits>.txt` uses 37 characters. A conflicting short name can require the 85-character full-digest path. Existing paths are verified before reuse.
+- Count the actual root, separator, relative name and any temporary file suffix when checking path limits. User-selected repository paths and UNC roots vary.
 
 ---
 
@@ -154,9 +155,12 @@ WittyWorkGo/
 │   ├── go_style_guide.md               # Go style, no-stutter snake_case.go & New<Type>/<Type><Action> naming rules
 │   ├── layout_spec.md                  # This locked DataLocal + package core + Repository layout spec
 │   ├── HANDOFF.md                      # Cross-machine status & next phase handoff
-│   ├── provider_design.md              # Phase 1 design spec
-│   ├── session_design.md               # Phase 2 design spec
-│   ├── desktop_design.md               # Phase 3 & 3.5 design spec
+│   ├── provider_design.md              # Wire formats, ACP, cache routing and effective reasoning effort
+│   ├── session_design.md               # Session lifecycle, retry identity and model selection
+│   ├── desktop_design.md               # Native and loopback service contracts
+│   ├── harness_design_v2.md            # Phase 4 roadmap and stage ownership
+│   ├── harness_p41_prompt.md           # P4.1 prompt, budget and attachment specification
+│   ├── p41_final_fix_report.md         # P4.1 offline acceptance and residual limits
 │   ├── fusion_discussion.md            # Phase 7 core/fusion pending discussion draft (to be locked as fusion_design.md)
 │   └── ...                             # One <phase>_design.md per phase
 ├── core/                               # Domain kernel & packages (NO internal/, all single lowercase singular words)
@@ -172,10 +176,10 @@ WittyWorkGo/
 │   │   ├── api/                        # BYOK API backend & encrypted key store
 │   │   ├── gpt/                        # ChatGPT Plan OAuth PKCE multi-account backend
 │   │   ├── grok/                       # xAI Grok Build device-code OAuth backend
-│   │   └── acp/                        # ACP CLI host (acp.go, protocol.go, probe.go, stream_decode.go, subagent_log.go, locate_*.go); P3.5 sidecar telemetry; P4 binary fingerprint; P5 stateless remoteSessionID move to SessionHeader
+│   │   └── acp/                        # CLI process lifecycle, local resume evidence, branch estimation and sidecar telemetry
 │   ├── capsule/                        # [Phase 2/3.5 — DONE] Context engineering (capsule.go, index.go w/ session.json truth + immutable=1 legacy read, shard.go, window.go, history.go)
-│   ├── session/                        # [Phase 2/3.5 — DONE] Session runtime, HotCache, Steer, TokenLedger (incl. Sub* conservation), sidebar catalog & sync state machine
-│   ├── harness/                        # [Phase 4] Single-model Agent Engine (harness.go, prompt.go, router.go [state machine], loop.go, ask.go, fallback.go, toolset.go, plan.go)
+│   ├── session/                        # Layer 2 execution, preflight, HotCache, Steer, ledger, catalog and sync hooks
+│   ├── harness/                        # Layer 2 P4.1 harness.go and prompt.go. Router, loop and tools follow in later stages
 │   ├── safety/                         # [Phase 3.5 baseline DONE — safety.go; Phase 5 expansion] Shell tokenizer & Ask/Auto/Full boundary (P3.5); egress gate, Argon2id passphrase, scrubber, Layer-1 permissions store & SHA-256 pinning (P5)
 │   ├── sandbox/                        # [Phase 5 — Planned] Standalone OS-level sandbox isolation, <DataRoot>/auth/ read-block & System Memory Safe guards
 │   ├── tool/                           # [Phase 3.5 DONE — encoding.go, media.go, proc_*.go; Phase 4–5] Lossless text codec, media budget/GIF/ffmpeg & console guards (P3.5); stateless incremental edit & WriteScope (P4), PermissionRouter, IO/Shell (4MB cap)
@@ -204,7 +208,7 @@ WittyWorkGo/
 │       └── src/                        # React application root (App.tsx, main.tsx)
 ├── scripts/                            # Automated verification & auto-clean build scripts (verify_gates.ps1, build_desktop.ps1, audit_repo.go)
 ├── temp/                               # [Phase 1–7 TEMPORARY, frozen after Phase 1] Electron/Python Strangler-Fig fallback (DELETE ENTIRELY at end of Phase 7)
-└── tests/                              # [On-Demand] Cross-package E2E / eval suites (only *_test.go, non-library)
+└── tests/                              # Cross-package tests including harness_p41_test.go and harness_native_test.go
 ```
 
 > **Why `core/cloud` + `DomainCloud = 8`**: Verified against Go 1.27.5 `go list std` (zero `cloud` packages in stdlib; avoids Go stdlib `sync` collision), maintains pure single-word package naming across every `core/*` package, and aligns package name 1:1 with `DomainCloud = 8`.
@@ -226,7 +230,7 @@ Naming convention across `package core` (and future value-type helpers):
 ### 2.3 Strict Unidirectional Dependency DAG & Dual-Branch Entry Dispatch (Zero Import Cycles)
 
 - **Dual-Branch Turn Dispatch** at host entry (`main.go` / `desktop/`):
-  - **Single-Model branch**: routes **directly into `core/harness`** (independent since Phase 4; zero dependency on `core/fusion`).
+  - **Single-model path in P4.1.** The desktop injects a prompt resolver into `core/session`. It calls `core/harness` for assembly. The agent loop and `TurnRunner` integration are planned for P4.4.
   - **Multi-Model branch**: routes into **`core/fusion`** (Phase 7), which **depends downward on `core/harness`** to drive multiple coordinated agent seats.
   - `core/harness` **never** imports `core/fusion`.
 - **Dependency Inversion for Layer 0 `core/provider` ↔ Layer 1 `core/safety`**:
@@ -239,7 +243,7 @@ Naming convention across `package core` (and future value-type helpers):
 | :---: | :--- | :--- |
 | **Layer 0** | `core`, `core/locale`, `core/provider` (`wire`, `api`, `gpt`, `grok`, `acp`) | Go stdlib only (`core`: none; `core/locale`: `core`; `core/provider`: `core`, `core/locale`) |
 | **Layer 1** | **`core/safety`**, `core/capsule`, `core/sandbox`, `core/tool` (`browser`, `screen`), `core/memory`, **`core/cloud`** | `core`, `core/locale` (+ `core/provider` for `capsule` neutral `Message` & `safety` `SecretBox` only; `core/tool` imports only `core`, `core/locale`, `core/tool/*` per `scripts/audit_repo.go`; **`cloud` has ZERO dependency on `provider`, `safety`, `memory`, or `fusion`**; `capsule` never imports `memory`) |
-| **Layer 2** | `core/session`, `core/harness` | Layer 0–1 (`session` runtime state machine invokes `cloud`, never imports `harness` or `memory`; `harness` may import `session`, `tool`, `safety`) |
+| **Layer 2** | `core/session`, `core/harness` | Session uses lower layers and a resolver callback. It never imports `harness` or `memory`. Harness may use `session`, `tool` and `safety`. Neither depends on `fusion` |
 | **Layer 3** | `core/fusion` | Layer 0–2 (`fusion` depends on `harness` + `session`; neither `harness` nor `cloud` imports `fusion`) |
 | **Layer 4** | `main.go`, `desktop/` (`aaf/`, `devapi/`, `service/`, `ui/`), `temp/` | Layer 0–3 (Mode Dispatch branches directly to `harness` for single-model OR `fusion` for multi-model) |
 

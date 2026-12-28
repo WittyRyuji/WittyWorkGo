@@ -6,6 +6,7 @@ import {
   applyDataWittyFrame,
   applyInteractionEvent,
   canRetryErrorCard,
+  createRejectedDrafts,
   clearSessionDraftEntry,
   getSessionDraftEntry,
   mergeReturnedSteersIntoDraft,
@@ -159,6 +160,7 @@ describe("bridge/mappers", () => {
         window: { turns: [], hasMore: false, oldestTurnSeq: 0 },
         usage: { totalInput: 0, totalOutput: 0, totalCached: 0, totalCacheWrite: 0 },
         pendingTurn: {
+          pendingTurnId: "from-disk",
           turn: {
             turnSeq: 1,
             modelId: "gpt:gpt-5",
@@ -177,6 +179,8 @@ describe("bridge/mappers", () => {
     );
     const errMsg = sess.messages.find((m) => m.specialCard?.kind === "error");
     assert.ok(errMsg, "pendingTurn must hydrate an error card");
+    assert.equal(errMsg.specialCard.pendingTurnId, "from-disk");
+    assert.equal(sess.messages[0].pendingTurnId, "from-disk");
     assert.equal(errMsg.specialCard?.hasAttachments, true);
     assert.equal(errMsg.specialCard?.canRetryText, true);
     assert.equal(errMsg.specialCard?.pendingTurn, true);
@@ -437,7 +441,7 @@ describe("bridge/mappers", () => {
       },
     ];
 
-    apply(WITTY_KIND.SYSTEM_ERROR, 4, { message: "connection reset" });
+    apply(WITTY_KIND.SYSTEM_ERROR, 4, { message: "connection reset", pendingTurnId: "p1" });
     const afterError = sessions[0].messages;
     assert.equal(afterError.length, 4);
     assert.equal(afterError[2].specialCard?.kind, "error", "error card must sit above the queued steer");
@@ -3081,26 +3085,27 @@ describe("bridge/activitySteps (grouped collapsible Steps UI)", () => {
     assert.equal(canRetryErrorCard(r3ErrCard.specialCard), false);
     assert.equal(canRetryErrorCard({ kind: "error", code: "ERR_TURN_OVERSIZE" }), false);
     assert.equal(canRetryErrorCard({ kind: "error", code: "ERR_COMPACT_FAILED", pendingTurn: false }), true);
-    assert.equal(canRetryErrorCard({ kind: "error", code: "ERR_MESSAGE_TOO_LARGE", pendingTurn: true }), true);
+    assert.equal(canRetryErrorCard({ kind: "error", code: "ERR_MESSAGE_TOO_LARGE", pendingTurn: true }), false);
+    assert.equal(canRetryErrorCard({ kind: "error", code: "ERR_MESSAGE_TOO_LARGE", pendingTurn: true, pendingTurnId: "p" }), true);
     // Retry leaves the old turn untouched until turn_start. Even a late ACP rejection restores the full input.
     const pending = {
       ...r3Sess,
       runState: "error",
       speed: { tokensPerSecond: 0 },
       messages: [
-        { ...r3Sess.messages[0], attachments: [{ name: "a.txt" }], contextChips: [{ path: "refs" }] },
-        { id: "err-1", role: "assistant", failed: true, specialCard: { kind: "error", pendingTurn: true } },
+        { ...r3Sess.messages[0], pendingTurnId: "p", attachments: [{ name: "a.txt" }], contextChips: [{ path: "refs" }] },
+        { id: "err-1", role: "assistant", failed: true, specialCard: { kind: "error", pendingTurn: true, pendingTurnId: "p" } },
         r3Sess.messages[1],
       ],
     };
     const frame = (s, kind, payload) => applyDataWittyFrame(
       [s], { kind, sid: s.id, seq: 100, ts: Date.now(), payload }, "./avatar.png",
     )[0];
-    const limit = { code: "ERR_TURN_OVERSIZE", message: "current branch too large", pendingRetry: true };
+    const limit = { code: "ERR_TURN_OVERSIZE", message: "current branch too large", pendingRetry: true, pendingTurnId: "p" };
     for (const afterStart of [false, true]) {
       let view = pending;
       if (afterStart) {
-        view = frame(view, WITTY_KIND.SESSION_TURN_START, { retry: true, stripAttachments: true });
+        view = frame(view, WITTY_KIND.SESSION_TURN_START, { retry: true, pendingTurnId: "p", stripAttachments: true, retryText: "hi" });
         assert.deepEqual(view.messages.map((m) => m.id), ["u1", "u-steer-big"]);
         assert.equal(view.messages[0].attachments, undefined);
         view = frame(view, WITTY_KIND.MODEL_STARTED, {});
@@ -3112,20 +3117,20 @@ describe("bridge/activitySteps (grouped collapsible Steps UI)", () => {
       assert.equal(canRetryErrorCard(view.messages[1].specialCard), true);
       assert.equal(view.messages[1].specialCard.hasAttachments, true);
       assert.equal(view.messages[2].steeringPending, true);
-      view = frame(view, WITTY_KIND.SESSION_TURN_START, { retry: true });
+      view = frame(view, WITTY_KIND.SESSION_TURN_START, { retry: true, pendingTurnId: "p" });
       assert.deepEqual(view.messages[0].attachments, pending.messages[0].attachments);
       assert.equal(view.messages[0].deliveryState, "sending");
       frame(view, WITTY_KIND.SESSION_TURN_DONE, {});
     const hydrated = {
       ...pending,
       messages: [
-        { id: "label", role: "user", content: "[Attached file: keep.txt]" },
+        { id: "label", role: "user", pendingTurnId: "p", content: "[Attached file: keep.txt]" },
         { id: "retry", role: "assistant", specialCard: {
-          kind: "error", pendingTurn: true, hasAttachments: true, canRetryText: false,
+          kind: "error", pendingTurn: true, pendingTurnId: "p", hasAttachments: true, canRetryText: false,
         } },
       ],
     };
-    const reloaded = frame(hydrated, WITTY_KIND.SESSION_TURN_START, { retry: true });
+    const reloaded = frame(hydrated, WITTY_KIND.SESSION_TURN_START, { retry: true, pendingTurnId: "p" });
     const retained = frame(reloaded, WITTY_KIND.SYSTEM_ERROR, limit).messages[1].specialCard;
     assert.equal(retained.hasAttachments, true);
     assert.equal(retained.canRetryText, false);
@@ -3252,5 +3257,99 @@ describe("bridge/activitySteps (grouped collapsible Steps UI)", () => {
     );
     assert.equal(lzwRes.accepted.length, 1);
     assert.equal(lzwRes.accepted[0].partial, true, "P1-6 unsupported /LZWDecode stream must be marked partial");
+  });
+});
+
+describe("Pending turn identity", () => {
+  it("restores unsent input once, never replaces text, attachments or references in another draft", () => {
+    const empty = { draft: "", attachments: [], contextChips: [] };
+    const sid = "recover";
+    for (const other of [null, {draft:"C"}, {attachments:[{name:"C.txt"}]}, {contextChips:[{id:"C"}]}]) {
+      const store = createRejectedDrafts();
+      const current = { ...empty, ...other };
+      const msg = { id:"b", content:"B", attachments:[{name:"B.txt"}], contextChips:[{id:"B"}] };
+      setSessionDraftEntry(sid, current);
+      store.reject(sid, msg);
+      store.reject(sid, { ...msg });
+      assert.equal(store.list(sid).length, other ? 1 : 0);
+      if (other) {
+        assert.equal(store.recover("elsewhere", msg.id), false);
+        assert.equal(store.recover(sid, msg.id), false);
+        assert.deepEqual(getSessionDraftEntry(sid), current);
+        clearSessionDraftEntry(sid);
+        assert.equal(store.recover(sid, msg.id), true);
+      }
+      assert.deepEqual(getSessionDraftEntry(sid), {draft:"B",attachments:msg.attachments,contextChips:msg.contextChips});
+      assert.equal(store.recover(sid, msg.id), false);
+      clearSessionDraftEntry(sid);
+      store.reject(sid, { ...msg });
+      assert.deepEqual(getSessionDraftEntry(sid), empty);
+      store.reject("other", { ...msg });
+      assert.equal(getSessionDraftEntry("other").draft, "B");
+      clearSessionDraftEntry("other");
+    }
+  });
+
+  it("routes a retry to A even when B is the last bubble, and strips hydrated labels and chips", () => {
+    const sid = "ab";
+    const a = { id:"A", role:"user", content:"[Attached file: a.txt] TEXT", contextChips:[{id:"a"}], pendingTurnId:"id-A" };
+    const b = { id:"B", role:"user", content:"unsent", deliveryState:"failed" };
+    const error = { kind:"error", pendingTurn:true, pendingTurnId:"id-A" };
+    const rejected = { kind:"error", code:"ERR_SEND_FAILED" };
+    assert.equal(canRetryErrorCard(rejected),false);
+    const base = {id:sid, speed:{tokensPerSecond:0}, messages:[a, {id:"cardA",role:"assistant",specialCard:error}, b,
+      {id:"cardB",role:"assistant",specialCard:rejected}]};
+    let seq = 0;
+    const frame = (s,kind,payload) => applyDataWittyFrame([s],{sid,kind,payload,ts:Date.now(),seq:++seq},"")[0];
+    const start = {retry:true, stripAttachments:true, retryText:"TEXT"};
+    assert.deepEqual(frame(base,WITTY_KIND.SESSION_TURN_START,{...start,pendingTurnId:"wrong"}).messages,base.messages);
+    let s = frame(base,WITTY_KIND.SESSION_TURN_START,{...start,pendingTurnId:"id-A"});
+    s = frame(s,WITTY_KIND.MODEL_STARTED,{});
+    s = frame(s,WITTY_KIND.SESSION_TURN_DONE,{});
+    assert.equal(s.messages[0].content, "TEXT");
+    assert.equal(s.messages[0].contextChips, undefined);
+    assert.equal(s.messages[0].deliveryState,"delivered");
+    assert.deepEqual(s.messages.find(m=>m.id==="B"),b);
+    assert.ok(!s.messages.find(m=>m.id==="cardA"));
+    assert.ok(s.messages.find(m=>m.id==="cardB"));
+  });
+});
+
+describe("PDF text-showing operators", () => {
+  it("extracts quote-only, mixed and last-stream text and excludes numeric spacing operands", async () => {
+    const { deflateSync } = await import("node:zlib");
+    const pdf = (texts, compressed) => {
+      const blocks = ["%PDF-1.4\n"];
+      for (const [index,content] of texts.entries()) {
+        const input = Buffer.from("BT " + content + " ET", "latin1");
+        const data = compressed ? deflateSync(input) : input;
+        blocks.push((index+1) + " 0 obj\n<< " + (compressed ? "/Filter /FlateDecode " : "") +
+          "/Length " + data.length + " >>\nstream\n", data, "\nendstream\nendobj\n");
+      }
+      return new File([...blocks, "%%EOF"], "quotes.pdf", {type:"application/pdf"});
+    };
+    for (const compressed of [false,true]) {
+      const parse = async (...texts) => {
+        const result = await prepareComposerAttachments([pdf(texts, compressed)], "en-US", 0, 2048, 20);
+        assert.equal(result.accepted.length,1,JSON.stringify(result.rejected));
+        return result.accepted[0];
+      };
+      for (const op of [`(TAIL_A) '`, `-1.5 +.3 (TAIL_A) "`]) {
+        const a = await parse("(FIRST) Tj", op);
+        const b = await parse("(FIRST) Tj", op.replace("A)", "B)"));
+        assert.equal(a.textContent, "FIRST\nTAIL_A");
+        assert.notEqual(a.sha256,b.sha256);
+        assert.ok(!a.partial && !b.partial);
+        assert.equal((await parse(op)).textContent,"TAIL_A");
+      }
+      const mixed = await parse(`(a ' ") Tj % (ignored) '\n[(b)] TJ (c)' 0 0 <64>"`);
+      assert.equal(mixed.textContent,`a ' " b c d`);
+      assert.ok(!mixed.partial);
+      for (const bad of [`0 (oops) "`,`(\\000) '`,`0 0 <ff> "`]) {
+        const p = await parse("(first) Tj "+bad+" (last) Tj");
+        assert.equal(p.partial,true);
+        assert.equal(p.textContent,"first last");
+      }
+    }
   });
 });

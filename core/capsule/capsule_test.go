@@ -610,7 +610,7 @@ func TestSessionJSONSplitAndLosslessIndexRebuild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Header after db delete: %v", err)
 	}
-	if hdr.ModelID != "Fusion" || hdr.PermissionMode != "full" || !hdr.Pinned || hdr.TurnCount != 1 || hdr.LastTurnSeq != 1 {
+	if hdr.ModelID != "Fusion" || hdr.Effort != provider.EffortHigh || hdr.PermissionMode != "full" || !hdr.Pinned || hdr.TurnCount != 1 || hdr.LastTurnSeq != 1 {
 		t.Fatalf("rebuilt header lost metadata or cursors: %+v", hdr)
 	}
 	res, err := reopened.SearchHistory(ctx, HistoryQuery{Query: "needle-rebuild-query", MaxHits: 3})

@@ -1,8 +1,8 @@
-# WittyWorkGo Phase 3 & 3.5 — Wails v3 Windows Native Shell & Interface Contract (`desktop/`)
+# WittyWorkGo desktop shell and service contracts through P4.1
 
-> Status: **IMPLEMENTED & VERIFIED (Phase 3 + Phase 3.5 DONE — Wails v3.1.0 Windows `CGO_ENABLED=0` + Live Go Bridge + Full-Repo 6D Audit & 5-Item P0 Integrity Closure)**  
-> Date: 2026-12-25  
-> Target Platform: **Windows x64 Native (`CGO_ENABLED=0`, Go `1.27.5`, Wails v3 + WebView2 COM)** — macOS/Linux desktop webviews deferred until Windows stabilizes.  
+> **Windows desktop · P4.1 offline acceptance complete · 2026-12-28**
+> The native build targets Windows amd64 with Go 1.27, `CGO_ENABLED=0`, Wails v3.1.0 and WebView2. Other desktop platforms remain future work.
+> See [the acceptance report](p41_final_fix_report.md) for tested configurations and limitations.
 > Frozen Boundary: `package temp` stays **strictly frozen** (kept only as `--legacy` fallback until deleted cleanly at the end of Phase 7).
 
 ---
@@ -63,9 +63,9 @@ WittyWorkGo/
     │   ├── provider.go               # service.Provider: 4-backend BFF aggregator (api/gpt/grok/acp), BYOK CRUD, SecretBox redaction
     │   ├── provider_auth.go          # OAuth PKCE/Device sign-in orchestration and auth/acp.json custom binary path persistence
     │   ├── provider_probe.go         # Cold-start disk model cache, bounded background probe retries, and capability lookup
-    │   ├── session.go                # service.Session: core/session facade, 24ms DataWitty delta coalescing, lazy A->B switch
+    │   ├── session.go                # Send/Steer/Retry admission, prompt resolution, model choices and DataWitty events
     │   ├── permission_store.go       # Interaction approval gateway, core/safety adapter, and SecretBox-sealed auth/permissions.json persistence
-    │   ├── attachment_prep.go        # Composer AttachmentDTO adapter delegating image/GIF/video prep to Layer 1 core/tool/media.go
+    │   ├── attachment_prep.go        # Decode text, validate document bodies, prepare media and attach trusted part references
     │   ├── workspace.go              # service.Workspace: workspace.json & project catalog CRUD, picked-path auth, Git branch cache
     │   ├── workspace_file.go         # EvalSymlinks-confined file tree, lossless core/tool encoding read/write, chat-link preview & go/format
     │   └── service_test.go           # Consolidated white-box tests covering all 5 services (CGO_ENABLED=0 WITTYCODE_OFFLINE=1)
@@ -128,7 +128,7 @@ Owns `<DataRoot>/settings.json["desktop"]` atomic IO, `core/locale` (`SurfaceDes
 | `Bootstrap()` | — | `BootstrapDTO` | Single cold-start RPC returning `{ interface, prefs, locale, availableLanguages, dataLocalDir, version }` |
 | `LocaleBundle(lang string)` | `lang` (`"en-US"`, `"zh-CN"`, ...) | `LocaleBundleDTO { language, baseLanguage, entries[] }` | Served directly from embedded `core/locale` (`SurfaceDesktop`) |
 | `Interface()` / `UpdateInterface(patch)` / `ResetInterface()` / `ResetCorruptSettings()` | Partial `InterfacePatchDTO` | `DesktopInterfaceDTO` | Clamps `panelDensity ∈ [0.90, 1.00]`, `backgroundOpacity ∈ [0, 1.00]`, `backgroundBlur ∈ [0, 24]`, `rightWidth ∈ [340, 2400]`; `ResetCorruptSettings` backs up corrupt JSON and resets cleanly |
-| `RuntimePrefs()` / `UpdateRuntimePrefs(next)` | `DesktopPrefsDTO` (startupBehavior, lastActiveSessionId, followUpMode, fusion pools/groups/identities, AAF, storage, shortcuts) | `DesktopPrefsDTO` | Persists cleanly in `settings.json["desktop"]`; triggers `onAAFConfig` strictly when AAF fields change |
+| `RuntimePrefs()` / `UpdateRuntimePrefs(next)` | `DesktopPrefsDTO` | `DesktopPrefsDTO` | `personaMd`, `projectAgentsMd`, `globalAgentsMd` and `globalAgentsMdCleared` feed the server-side prompt resolver. Explicitly clearing global rules keeps them empty across restart. |
 | `ImportWallpaper(sourcePath)` / `ClearWallpaper()` | Local image (`png/jpg/webp/gif`, `<= 16 MiB`) | `WallpaperDTO { url: "/wallpaper/<file>", bytes }` | Copies into `DataLocal.CacheWallpaperDir()`, served zero-copy via `AssetHandler` |
 | `ImportAvatar(sourcePath)` | Local image/GIF (`<= 16 MiB`) | `WallpaperDTO { url: "/avatar/<file>", bytes }` | Copies into `DataLocal.CacheAvatarDir()`, updates `defaultAgentAvatar` |
 | `CheckForUpdates()` | — | `UpdateStatusDTO` | Reserved online updater snapshot (`currentVersion`, `latestVersion`, `releaseUrl`) |
@@ -158,21 +158,71 @@ Thin, stateless facade over Phase 1 `core/provider` (`Switcher`, `api`, `gpt`, `
 
 ### 3.4 `service.Session` (`desktop/service/session.go`)
 
-Thin facade over Phase 2 `core/session.Manager` & `core/capsule`.
+The desktop delegates turn ownership to `core/session`. The Wails and loopback development bridges call the same service methods. [The TypeScript facade](../desktop/ui/bridge/events.ts) supplies user content and preferences. The service resolves the project directory and builds prompts in Go. The three frontend turn requests omit `instructions`. Go callers retain the existing instruction fields.
 
 | Method | Request DTO | Response DTO | Notes |
 | :--- | :--- | :--- | :--- |
-| `ListCatalog(filter ListCatalogReq)` | `{ workspaceId?, projectId?, includeArchived?, limit? }` | `[]SessionCatalogDTO` | `<1ms` read from `session/index.db`, merged with live `runState` and `selectedModels` overlay |
+| `ListCatalog(filter ListCatalogReq)` | `{ workspaceId?, projectId?, includeArchived?, limit? }` | `[]SessionCatalogDTO` | Reads the persisted catalog with live run state and permission overrides. The committed model and effort are authoritative. |
 | `Create(req CreateSessionReq)` | `{ title?, workspaceId?, projectId?, modelId, effort?, contextWindow? }` | `SessionDetailDTO` | Allocates `core.SessionID`, opens Capsule, returns initial hydrated session |
-| `Open(sid string)` | `sid` | `SessionDetailDTO` | Calls `Manager.Open` + `Session.LoadWindow()` (latest 3 turns) + cumulative `TokenLedger` |
+| `Open(sid string)` | `sid` | `SessionDetailDTO` | Returns the catalog, window, usage, optional active turn and optional `pendingTurn` with its current identity and retry capabilities. |
 | `LoadPageBefore(req LoadPageReq)` | `{ sid, beforeTurnSeq, pageSize }` | `capsule.WindowPage` | Lazy 3-turn upward scroll pagination via `session_self.db` byte offsets |
 | `Rename(sid, title)` / `SetPinned(sid, pinned)` / `SetArchived(sid, archived)` / `SetProject(sid, pid)` / `Fork(sid)` / `Delete(sid)` | `sid` + value | `void` / `SessionDetailDTO` | Persists across `session.json` & `session/index.db` (tombstone delete, branch fork, and project binding) |
-| `SelectModel(req SelectModelReq)` | `{ sid, modelId, origin?, effort?, contextWindow? }` | `void` | Registers **lazy** `A → B` switch target + UI authority overlay (zero compaction until Send) |
-| `Send(req SendTurnReq)` / `Steer(req SendTurnReq)` / `Retry(req RetryTurnReq)` | `{ sid, text, clientMessageId?, attachments?, workingDir?, modelId?, effort? }` | `SendAckDTO { sid, accepted: true }` | Atomically reserves single slot, supports sub-step safe-point `Steer` handoff & `HotCache` in-place retry, streams 24ms coalesced `DataWitty` frames, mirrors to `CompanionNotifier` |
+| `SelectModel(req)` | `{ sid, modelId?, origin?, effort?, contextWindow?, permissionMode? }` | `void` | Persists the selection immediately. An effort-only call preserves the selected model and window. Execution switches lazily. |
+| `Send(req)` / `Steer(req)` | `SendTurnReq` with `sid`, `text`, optional `clientMessageId`, `attachments`, `contextChips` and turn options | `SendAckDTO` | Checks the projected input before reserving a slot or requesting a yield. A Steer may be queued. |
+| `Retry(req)` | `RetryTurnReq` with `sid`, `pendingTurnId`, optional `stripAttachments`, `retryVersion` and turn options | `SendAckDTO` | Reconstructs the identified pending input in place. The caller cannot supply replacement text, files or references. |
 | `Compact(req CompactSessionReq)` | `{ sid, modelId?, effort? }` | `CompactResultDTO` | Folds bulky tool outputs, runs target-model summary compaction into `[compacted_context]`, and resets stale remote ACP bindings |
-| `Cancel(sid string, pendingClientIDs []string)` | `sid`, `pendingClientIDs?` | `[]string` | Calls `Session.Cancel(pendingClientIDs...)` and returns ordered unsent steer `ClientMessageID`s so the UI restores them into the original session's composer draft |
+| `Cancel(sid, pendingClientIDs)` | `sid`, `pendingClientIDs?` | `CancelResultDTO { sid, unsentSteerIds }` | Returns the IDs of unsent steers in order. Only these queue entries are eligible for the existing cancel-and-return flow. |
 | `ResolveInteraction(req ResolveInteractionReq)` | `{ sid, callId, action, optionId?, scope?, answers? }` | `void` | Wakes blocked ACP `provider.InteractFunc` channel and seals cross-project allow rules into `<DataRoot>/auth/permissions.json` |
 | `IsFullAccessUnlocked()` / `UnlockFullAccess()` | — | `bool` / `void` | Queries or persists the one-time SecretBox-sealed `fullAccessUnlocked` authorization flag in `<DataRoot>/auth/permissions.json` required across all 6 Full-mode entry gates |
+
+#### Retry client migration
+
+**Breaking change.** A session ID alone no longer authorizes a retry. The error card must refer to the failure the user selected. Never obtain a new ID behind an old card and resubmit it automatically.
+
+| Field | Source | Use |
+|---|---|---|
+| `clientMessageId` | Composer | Ties a Send or Steer to its optimistic bubble and any return to the composer. |
+| `pendingTurnId` | `witty:data` error payload or `Open(sid).pendingTurn` | Identifies a recoverable failed or cancelled attempt. Keep the ID on both the user bubble and its error card. |
+| `retryVersion` | An oversized retry preview | Confirms one specific preview. Keep the same pending ID, model, effort, attachment choice and other options. |
+
+The initial call for a text-only retry carries the pending ID and the intended options. Values in angle brackets below are placeholders.
+
+```json
+{
+  "sid": "<session-id>",
+  "pendingTurnId": "<id-from-the-selected-failure>",
+  "stripAttachments": true
+}
+```
+
+If the reply has `accepted=false` and `needsOversizeConfirm=true`, show `oversizeReason`, token or byte estimates and limits, and the largest attachment when available. Only after the user confirms, repeat the original call with the additional `forceSend` and `retryVersion` fields.
+
+```json
+{
+  "sid": "<session-id>",
+  "pendingTurnId": "<id-from-the-selected-failure>",
+  "stripAttachments": true,
+  "forceSend": true,
+  "retryVersion": "<version-from-this-preview>"
+}
+```
+
+- `accepted=true` acknowledges admission or queueing. Use the event stream to learn whether the model started and whether the turn completed. Do not remove the error card on the RPC reply alone.
+- An absent or stale pending ID requires refreshing the session view. A stale confirmation requires a new ordinary preview. A retry that fails again creates a new pending identity. Never persist either identifier in a draft or derive one from `turnSeq`.
+- Shared options include `modelId`, `sessionModelId`, `effort`, `permissionMode`, `compactAuto`, `compactAt`, `maxImageSide` and `forceSend`. Send and Steer use the existing confirmation flow without a retry version. The storage limit, access checks and attachment validation still apply.
+- Check [session admission](session_design.md#p41-retry) and [input budgets](harness_p41_prompt.md#54-一条消息太大时同步预检询问) for the corresponding Go rules.
+
+#### Recovery in the composer
+
+| Situation | Expected action |
+|---|---|
+| A fails after starting | Only A has a retryable card. Bind it to A by `pendingTurnId`. |
+| B is rejected before it starts | Remove B’s optimistic bubble. Restore B and its attachments and references when the composer is empty. Preserve A. |
+| The user already entered C | Keep C intact, even if it contains only an attachment or reference. Keep B separately in the same session until the user clears the composer and selects **Restore to composer**. Restoring B sends nothing. |
+| Retry confirmation is cancelled with Back, Close or Esc | Preserve the original card, all attachments, references and draft, including after a text-only choice. |
+| Text-only retry starts | Use the server’s `retryText` and remove attachment and reference presentation. If execution rejects the attempt while the original is still pending, restore that original input. |
+
+[Draft recovery](../desktop/ui/bridge/composerDraftStore.ts) deduplicates rejected submissions by session and message ID in memory. The independent recovery control is local to the running UI. The persisted failed turn can be recovered after restart. A failed manual `/compact` retains its separate action.
 
 ### 3.5 `service.Workspace` (`desktop/service/workspace.go`)
 
@@ -191,10 +241,9 @@ Confined workspace, project, and lightweight PRO editor IO (`workspace.json` + `
 
 ### 3.6 `aaf.Bridge` (`desktop/aaf/aaf.go`)
 
-Native bridge to the external **Agent Avatar Framework (AAF)** desktop companion — directly verified against Ryuji's live AAF installation (`%LOCALAPPDATA%\AAF\runtime.json`).
+The native bridge reads the companion endpoint from the **Agent Avatar Framework (AAF)** runtime file (`%LOCALAPPDATA%\AAF\runtime.json`).
 
 ```json
-// Live verified %LOCALAPPDATA%\AAF\runtime.json (protocolVersion 1.0)
 {
   "protocolVersion": "1.0",
   "addr": "127.0.0.1:63473",
@@ -226,7 +275,11 @@ Instead of inventing a second event protocol, Phase 3 directly forwards Phase 2'
 | `witty:browser` | `BrowserEventDTO { tabId, url?, title?, loading, progress }` | Go → Frontend | Mirrors docked `WS_CHILD` WebView2 navigation state back into the Right Panel embedded browser address bar |
 | `witty:window-state` | `{ maximized: boolean }` | Go → Frontend | Synchronizes native Win32 maximize/restore state with the frameless Titlebar controls |
 
----
+### Turn events used by the desktop
+
+- `KindSystemError` may carry `pendingTurnId`. The UI offers ordinary retry only for a recoverable card with a matching identity. `pendingRetry=true` signals that the attempted retry was rejected and the original pending turn remains available.
+- `KindSessionTurnStart` distinguishes retries via `retry` and `pendingTurnId`. For `stripAttachments=true` the payload includes `retryText`. [The reducer](../desktop/ui/bridge/streamReducer.ts) updates the matching message even when another bubble follows it.
+- [Window hydration](../desktop/ui/bridge/windowHydrator.ts) restores the ID onto the failed user message and the card. The outer `DataWitty` envelope and event numbers remain unchanged.
 
 ## 5. Minimal Extensions to `core` (Zero Desktop Leakage)
 
@@ -234,13 +287,13 @@ Instead of inventing a second event protocol, Phase 3 directly forwards Phase 2'
    - Keeps `core.Settings` strictly lean (`language`, `theme`, `fontFamily`, `monoFontFamily`, `fontSize`, `zoom`, `proxy`, `defaults`).
    - Adds generic atomic `LoadSettingsSection(path, key, dst)` and `SaveSettingsSection(path, key, value)` so `desktop/service/settings.go` stores all desktop-only appearance (`panelDensity ∈ [0.90, 1.00]`, `backgroundOpacity ∈ [0, 1.00]`, `backgroundBlur ∈ [0, 24]`, `rightWidth ∈ [340, 2400]`) and `DesktopPrefsDTO` cleanly inside `settings.json["desktop"]` without polluting `package core`.
 2. **`core/data_local.go`**:
-   - Adds centralized local-only cache resolvers strictly beneath the locked `<DataRoot>/cache/` singular directory: `CacheWallpaperDir()`, `CacheAvatarDir()`, `CacheSkillDir()`, and `CacheProviderModelsFile()`.
+   - Adds centralized local-only cache resolvers strictly beneath the locked `<DataRoot>/cache/` singular directory: `CacheWallpaperDir()`, `CacheAvatarDir()`, `CacheSkillDir()`, `CacheProviderModelsFile()`, `CacheACPSessionsFile()`, `CacheAttachmentDir()` and `CacheAttachmentFile()`.
 3. **`desktop/ui/locale/{en-US,zh-CN}.md` (Zero Desktop UI Copy in `core/`)**:
    - All Desktop UI & service catalogs live under `desktop/ui/locale/` (bundled directly into Vite via `?raw` and mounted into `core/locale.Router` via `desktop.NewLocaleRouter`), validated by `go test ./core/locale/... ./desktop/...`, `bridge.test.mjs`, and `scripts/audit_repo.go`.
 
 ---
 
-## 6. Phase 3 & 3.5 Incremental Implementation Milestones (ALL DONE)
+## 6. Desktop milestones
 
 | Milestone | Deliverable | Verification Gate |
 | :--- | :--- | :--- |
@@ -248,6 +301,7 @@ Instead of inventing a second event protocol, Phase 3 directly forwards Phase 2'
 | **M3.2 · Wails v3 Windows `CGO_ENABLED=0` Shell** | Add `github.com/wailsapp/wails/v3` to `go.mod`; implement `desktop/launch_windows.go` (`//go:build windows && desktop`), `desktop/launch_stub.go` (headless stub), `desktop/devapi/` (`--desktop-api` loopback server), and `main.go` mode dispatch | `CGO_ENABLED=0 go build -tags desktop` produces standalone Windows `.exe` launching native frameless WebView2 window; headless CI build (`without -tags desktop`) stays green |
 | **M3.3 · Frontend Bridge Cutover (`desktop/ui/bridge/`)** | Wire `desktop/ui/bridge/{client,events,streamReducer,windowHydrator,modelCatalog,personaCatalog}.ts` to live Wails v3 bindings (with graceful dev/mock fallback): real `Settings`, real project tree + PRO edit/save, real `DataWitty` streaming chat + lazy `A → B` model switching | End-to-end live native Windows smoke test: launch `.exe` → configure/verify provider → create session → stream real reply → switch model → edit & save file in PRO → verify real AAF `runtime.json` green service dot |
 | **M3.4 · Phase 3.5 Stabilization, 6D Audit & P0 Integrity Closure** | `HotCache`, `session.json` truth separation, Layer 1 `core/tool` & `core/safety`, ACP sidecar sub-agent model/token telemetry, `TokenLedger` `Sub*` conservation, modularization & `React.lazy`, 5-item P0 integrity/security remediation (`docs/p35_integrity_fix.md`: 4-stage oversize degrade, FIFO steer + Stop draft return, `workspace/default/` default project & `FullAccessUnlockModal`, ACP real command approval, strict SSE EOF + incomplete badges), full docs sync | All 7 strict gates (`scripts/verify_gates.ps1`), `go vet -tags desktop ./desktop/...`, 38/38 frontend tests, 18/18 pure-Go packages, 6-OS cross-compile & trimmed Windows `.exe` green |
+| **P4.1 · Prompt assembly and recovery** | Backend prompt resolver, persona and clearable rules, attachment extraction, oversize confirmation and identified retry | [Offline acceptance](p41_final_fix_report.md) |
 
 ---
 

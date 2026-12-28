@@ -1,8 +1,6 @@
 # P4.1 修复计划与验收边界 · `015ec9f`
 
-> **暂缓 P4.1 验收。** 本轮处理 6 项 P1、4 项 P2，另有 1 项中立接口偏离。P1 全部通过后才具备解除主要阻塞的条件。P2 和接口偏离须逐项核销，未解决项不得计为已通过。
->
-> **计划待实施。** 基线为 `dev` 上的 `80a958e → 015ec9f`。行号、反例和数值均指 `015ec9f`。本文只规定后续补丁的范围和验证方法。复选框均留给实际验收。
+> **历史修复计划 · `80a958e` → `015ec9f`**。本计划针对当时的 6 项 P1、4 项 P2 和 1 项接口偏离，保留原行号和反例。后续验收见 [b63a045 复核](p41_fix_report_b63a045.md)及[四批收尾报告](p41_final_fix_report.md)。当前重试接口见[调用迁移](desktop_design.md#retry-client-migration)。
 
 依据为[仓库 P4 总图](harness_design_v2.md#L164)、[P4.1 正式设计](harness_p41_prompt.md#L119)、[阶段状态](HANDOFF.md#L149)及仓库外 `p4_harness_plan.md` v2.1 §3.1.2、§5。沿用[首轮 A1–E3](p41_fix_recommendations.md)与[次轮 R1–R6、S1–S7](p41_fix_recommendations_80a958e.md)作为回归索引。上一轮样本的通过结果保留，本轮专门补足尚未覆盖的组合路径。
 

@@ -149,3 +149,48 @@ export function returnSteersToSessionDraftCache(
   setSessionDraftEntry(targetSid, merged);
   return merged;
 }
+
+// Rejected submissions are separate from cancelled queued steers. Never merge them into newer input.
+export function createRejectedDrafts() {
+  const waiting = new Map<string, ChatMessage[]>();
+  const returned = new Map<string, Set<string>>();
+
+  const restore = (sid: string, msg: ChatMessage) => {
+    const current = getSessionDraftEntry(sid);
+    if (current.draft || current.attachments.length || current.contextChips.length) return false;
+    const entry = mergeReturnedSteersIntoDraft([msg], current);
+    if (!msg.goalMode) entry.draft = msg.content;
+    setSessionDraftEntry(sid, entry);
+    return true;
+  };
+
+  return {
+    list: (sid: string) => waiting.get(sid) ?? [],
+    reject(sid: string, msg: ChatMessage) {
+      // RPC rejection and the event stream can deliver different objects for the same message.
+      const ids = returned.get(sid) ?? new Set<string>();
+      if (ids.has(msg.id)) return;
+      ids.add(msg.id);
+      returned.set(sid, ids);
+      if (restore(sid, msg)) return;
+      const queue = waiting.get(sid) ?? [];
+      waiting.set(sid, [...queue, msg]);
+    },
+    recover(sid: string, id: string) {
+      const queue = waiting.get(sid);
+      const msg = queue?.find((m) => m.id === id);
+      if (!msg || !queue || !restore(sid, msg)) return false;
+      if (queue.length === 1) waiting.delete(sid);
+      else waiting.set(sid, queue.filter((m) => m.id !== id));
+      return true;
+    },
+    prune(active: Set<string>) {
+      for (const sid of returned.keys()) {
+        if (!active.has(sid)) {
+          waiting.delete(sid);
+          returned.delete(sid);
+        }
+      }
+    },
+  };
+}

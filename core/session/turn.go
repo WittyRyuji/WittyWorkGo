@@ -15,6 +15,8 @@ package session
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -90,6 +92,10 @@ func (s *Session) PendingTurn() *PendingTurnView {
 		s.mu.Unlock()
 		return nil
 	}
+	if s.hotCache.pendingID == "" {
+		s.hotCache.pendingID = rand.Text()
+	}
+	id := s.hotCache.pendingID
 	unloaded := s.hotCacheUnloaded
 	snap := cloneHotCache(s.hotCache)
 	s.mu.Unlock()
@@ -97,7 +103,8 @@ func (s *Session) PendingTurn() *PendingTurnView {
 	if unloaded {
 		if diskHot, err := loadHotCacheFromDisk(s.mgr.cfg.Local, s.sid); err == nil && diskHot != nil {
 			s.mu.Lock()
-			if s.state != StateRunning && s.hotCache != nil {
+			if s.state != StateRunning && s.hotCache != nil && s.hotCache.pendingID == id {
+				diskHot.pendingID = id
 				s.hotCache = diskHot
 				s.hotCachePersisted = true
 				s.hotCacheUnloaded = false
@@ -110,16 +117,9 @@ func (s *Session) PendingTurn() *PendingTurnView {
 		return nil
 	}
 	hasAtt := snap.HasAttachments || detectHasAttachments(snap.UserParts, snap.Text)
-	canRetryText := strings.TrimSpace(snap.Text) != ""
-	if !canRetryText {
-		for _, p := range snap.UserParts {
-			if p.Kind == provider.PartText && strings.TrimSpace(p.Text) != "" && !isAttachmentPartText(p.Text) {
-				canRetryText = true
-				break
-			}
-		}
-	}
+	canRetryText := plainRetryText(snap) != ""
 	return &PendingTurnView{
+		PendingTurnID:  id,
 		Turn:           hotCacheToWindowTurn(snap),
 		HasAttachments: hasAtt,
 		CanRetryText:   canRetryText,
@@ -148,24 +148,59 @@ func (s *Session) Send(ctx context.Context, req SendRequest, emitter core.DataEm
 // Retry re-executes the current pending failed/cancelled HotCache in place (optionally stripping attachments) without duplicating history.
 // Retry 原地重跑当前未下沉的失败/中断热回合（支持去附件纯文本重试），替换同一槽位且绝不在 Capsule 中留下重复记录。
 func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.DataEmitter) error {
-	req, _, err := s.retryRequest(opts)
+	req, err := s.retryRequest(opts)
 	if err != nil {
 		return err
+	}
+	if opts.SkipCompaction || opts.ExpectedVersion != "" {
+		preview, err := s.previewRetry(ctx, req, opts.StripAttachments)
+		if err != nil {
+			return err
+		}
+		req.retry.binding = preview.binding
 	}
 	return s.executeTurn(ctx, req, emitter, true, false, opts.StripAttachments)
 }
 
-// PreviewRetry uses the same reconstruction and compaction projection as Retry without occupying the turn slot.
-// PreviewRetry 复用重试的内容重建与压缩预估，不占用执行槽。
-func (s *Session) PreviewRetry(
-	ctx context.Context,
-	opts RetryOptions,
-) (RetryPreview, error) {
-	opts.SkipCompaction = false
-	req, version, err := s.retryRequest(opts)
+// ErrRetryConfirmation rejects a missing, expired or changed oversize approval.
+// ErrRetryConfirmation 表示缺少超限授权，或用户确认的回合、内容与当前请求不符。
+var ErrRetryConfirmation = errors.New("retry confirmation is missing or stale, preview this turn again")
+
+// retryPermit binds one server-issued confirmation to a fully resolved request.
+// retryPermit 将单次确认绑定到已解析的实际请求，不写入磁盘。
+type retryPermit struct {
+	version string
+	binding [sha256.Size]byte
+}
+
+// retryAttempt identifies the pending message and the snapshot examined before admission.
+// retryAttempt 保留失败回合和占槽前预检的快照标识。
+type retryAttempt struct {
+	retryPermit
+	id         string
+	permission string
+	epoch      uint64
+}
+
+// PreviewRetry validates the actual pending input without occupying the execution slot.
+// PreviewRetry 预检实际待重试输入，不占用执行槽。
+func (s *Session) PreviewRetry(ctx context.Context, opts RetryOptions) (RetryPreview, error) {
+	req, err := s.retryRequest(opts)
 	if err != nil {
 		return RetryPreview{}, err
 	}
+	return s.previewRetry(ctx, req, opts.StripAttachments)
+}
+
+// PreviewSend follows the same projection as execution before Send or Steer can claim a slot.
+// PreviewSend 在发送和引导占槽前按执行期相同的模型、历史和附件规则预判。
+func (s *Session) PreviewSend(ctx context.Context, req SendRequest) (RetryPreview, error) {
+	return s.previewTurn(ctx, req, false, false)
+}
+
+// previewTurn stops before switching, masking, contacting a provider or committing any state.
+// previewTurn 在切换、遮蔽、上游请求和状态提交前结束。
+func (s *Session) previewTurn(ctx context.Context, req SendRequest, retry, strip bool) (RetryPreview, error) {
 	hdr, err := s.cap.Header()
 	if err != nil {
 		return RetryPreview{}, err
@@ -174,30 +209,78 @@ func (s *Session) PreviewRetry(
 	if _, err := s.validateUserMessageSize(parts); err != nil {
 		return RetryPreview{}, err
 	}
-	preview := RetryPreview{Version: version}
-	out, err := s.prepareModelBeforeSend(ctx, req, nil, hdr, parts, true, opts.StripAttachments, &preview)
-	if errors.Is(err, ErrTurnOversize) && preview.Reason != "" {
-		return preview, nil
-	}
-	if err != nil {
+	req.SkipCompaction = false
+	req.RejectOversizeUnconfirmed = true
+	var preview RetryPreview
+	out, err := s.prepareModelBeforeSend(ctx, req, nil, hdr, parts, retry, strip, &preview)
+	if err != nil && !(errors.Is(err, ErrTurnOversize) && preview.Reason != "") {
 		return RetryPreview{}, err
 	}
-	if out.Target.ModelID == "" {
+	if retry && err == nil && out.Target.ModelID == "" {
 		return RetryPreview{}, ErrNoModelSelected
 	}
 	return preview, nil
 }
 
+// previewRetry issues an approval only for a regular oversize preview. A forced request cannot mint its own approval.
+// previewRetry 仅为普通超限预检签发确认，强制请求不能给自己签发确认。
+func (s *Session) previewRetry(ctx context.Context, req SendRequest, strip bool) (RetryPreview, error) {
+	forced := req.SkipCompaction
+	preview, err := s.previewTurn(ctx, req, true, strip)
+	if err != nil {
+		return RetryPreview{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.matchesRetryLocked(req.retry) {
+		return RetryPreview{}, ErrNoPendingTurn
+	}
+	if forced || req.retry.version != "" {
+		if !forced || preview.Reason == "" || req.retry.version == "" ||
+			req.retry.version != s.retryPermit.version || preview.binding != s.retryPermit.binding {
+			return RetryPreview{}, ErrRetryConfirmation
+		}
+		preview.Version = req.retry.version
+		return preview, nil
+	}
+	s.retryPermit = retryPermit{}
+	if preview.Reason != "" {
+		preview.Version = rand.Text()
+		s.retryPermit = retryPermit{version: preview.Version, binding: preview.binding}
+	}
+	return preview, nil
+}
+
+// retryBinding compares resolved model, history, rules and verified inputs without storing the prompt.
+// retryBinding 比较实际模型、可见历史、规则和验真后的输入，不保留额外正文。
+func retryBinding(
+	req SendRequest, target SwitchTarget, strip bool,
+	history []provider.Message, prompt PromptResolution,
+) ([sha256.Size]byte, error) {
+	var sum [sha256.Size]byte
+	h := sha256.New()
+	err := json.NewEncoder(h).Encode([]any{
+		req.retry.id, req.retry.permission, strip, target, req.WorkingDir,
+		req.AutoCompactDisabled, req.AutoCompactPercent, req.ServiceTier, req.Tools,
+		history, prompt.Instructions, prompt.DeveloperUpdate, prompt.FreshInstructions,
+		prompt.UserParts, prompt.FreshUserParts, prompt.AttachmentRefs,
+	})
+	copy(sum[:], h.Sum(nil))
+	return sum, err
+}
+
+// matchesRetryLocked requires the same live record, even if an earlier attempt reused the turn number.
+// matchesRetryLocked 在锁内核对当前失败记录，拒绝复用同一轮次编号的旧请求。
+func (s *Session) matchesRetryLocked(a retryAttempt) bool {
+	return a.id != "" && s.hotCache != nil && s.hotCache.pendingID == a.id && a.epoch == s.retryEpoch
+}
+
 // retryRequest builds a detached input, bound to this particular pending attempt.
 // retryRequest 为当前待重试回合构造独立输入，拒绝使用已失效的确认。
-func (s *Session) retryRequest(opts RetryOptions) (SendRequest, string, error) {
-	hot, epoch, err := s.loadFullPendingHotCache()
+func (s *Session) retryRequest(opts RetryOptions) (SendRequest, error) {
+	hot, epoch, err := s.loadFullPendingHotCache(opts.PendingTurnID)
 	if err != nil {
-		return SendRequest{}, "", err
-	}
-	version := fmt.Sprintf("%s/%d/%d", s.sid, hot.TurnSeq, epoch)
-	if opts.ExpectedVersion != "" && opts.ExpectedVersion != version {
-		return SendRequest{}, "", ErrNoPendingTurn
+		return SendRequest{}, err
 	}
 	var retryTarget *SwitchTarget
 	if opts.Target != nil && strings.TrimSpace(opts.Target.ModelID) != "" {
@@ -283,18 +366,20 @@ func (s *Session) retryRequest(opts RetryOptions) (SendRequest, string, error) {
 		AutoCompactDisabled:       opts.AutoCompactDisabled,
 		SkipCompaction:            opts.SkipCompaction,
 		RejectOversizeUnconfirmed: !opts.SkipCompaction,
-		retryEpoch:                epoch,
-		AutoCompactPercent:        opts.AutoCompactPercent,
-		OnInteract:                opts.OnInteract,
-		Summarizer:                opts.Summarizer,
+		retry: retryAttempt{
+			id:          opts.PendingTurnID,
+			epoch:       epoch,
+			permission:  opts.PermissionMode,
+			retryPermit: retryPermit{version: opts.ExpectedVersion},
+		},
+		AutoCompactPercent: opts.AutoCompactPercent,
+		OnInteract:         opts.OnInteract,
+		Summarizer:         opts.Summarizer,
 	}
 	if opts.StripAttachments {
-		plain := strings.TrimSpace(hot.Text)
+		plain := plainRetryText(hot)
 		if plain == "" {
-			plain = extractPlainUserText(hot.UserParts)
-		}
-		if plain == "" {
-			return SendRequest{}, "", ErrEmptyInput
+			return SendRequest{}, ErrEmptyInput
 		}
 		req.Text = plain
 		req.Parts = []provider.Part{{Kind: provider.PartText, Text: plain}}
@@ -302,12 +387,12 @@ func (s *Session) retryRequest(opts RetryOptions) (SendRequest, string, error) {
 		req.AddedAttachments = nil
 		req.AttachmentRefs = nil
 	}
-	return req, version, nil
+	return req, nil
 }
 
 // loadFullPendingHotCache returns a deep copy of the session's current pending HotCache, reloading from disk when unloaded.
 // loadFullPendingHotCache 获取当前待重试热回合的完整深拷贝（大附件已卸载时从 hot_cache.json 重新加载）。
-func (s *Session) loadFullPendingHotCache() (*HotCache, uint64, error) {
+func (s *Session) loadFullPendingHotCache(id string) (*HotCache, uint64, error) {
 	s.mu.Lock()
 	if s.state == StateClosed {
 		s.mu.Unlock()
@@ -317,12 +402,16 @@ func (s *Session) loadFullPendingHotCache() (*HotCache, uint64, error) {
 		s.mu.Unlock()
 		return nil, 0, ErrSessionBusy
 	}
+	if id == "" || s.hotCache == nil || s.hotCache.pendingID != id {
+		s.mu.Unlock()
+		return nil, 0, ErrNoPendingTurn
+	}
 	epoch := s.retryEpoch
 	cur := cloneHotCache(s.hotCache)
 	unloaded := s.hotCacheUnloaded
 	s.mu.Unlock()
 
-	if cur == nil || unloaded {
+	if unloaded {
 		diskHot, err := loadHotCacheFromDisk(s.mgr.cfg.Local, s.sid)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, 0, err
@@ -333,6 +422,15 @@ func (s *Session) loadFullPendingHotCache() (*HotCache, uint64, error) {
 		return nil, 0, ErrNoPendingTurn
 	}
 	return cur, epoch, nil
+}
+
+// plainRetryText never treats an attachment or a reference-only prompt as authored text.
+// plainRetryText 在附件消息缺少独立原文时不把引用或附件标签当作用户正文。
+func plainRetryText(hot *HotCache) string {
+	if text := strings.TrimSpace(hot.Text); text != "" || hot.HasAttachments {
+		return text
+	}
+	return extractPlainUserText(hot.UserParts)
 }
 
 // extractPlainUserText extracts non-attachment user text from parts as fallback when HotCache.Text was empty.
@@ -738,11 +836,17 @@ func (s *Session) executeTurn(
 		cancel()
 		return ErrSessionBusy
 	}
-	if isRetry && req.retryEpoch != s.retryEpoch {
+	if isRetry && !s.matchesRetryLocked(req.retry) {
 		s.mu.Unlock()
 		cancel()
 		return ErrNoPendingTurn
 	}
+	if isRetry && req.SkipCompaction && (req.retry.version == "" || req.retry.retryPermit != s.retryPermit) {
+		s.mu.Unlock()
+		cancel()
+		return ErrRetryConfirmation
+	}
+	s.retryPermit = retryPermit{}
 	s.retryEpoch++
 	turnDone := make(chan struct{})
 	s.state = StateRunning
@@ -823,11 +927,13 @@ func (s *Session) executeTurn(
 		turnCtx, req, bridge, hdrBefore, userParts, isRetry, stripAttachments, nil,
 	)
 	if err != nil {
-		if !errors.Is(err, ErrMessageTooLarge) && !errors.Is(err, ErrTurnOversize) && !errors.Is(err, ErrEmptyInput) && !errors.Is(err, ErrInvalidConfig) {
+		if !errors.Is(err, ErrMessageTooLarge) && !errors.Is(err, ErrTurnOversize) &&
+			!errors.Is(err, ErrEmptyInput) && !errors.Is(err, ErrInvalidConfig) && !errors.Is(err, ErrRetryConfirmation) {
 			_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{
 				Message:         err.Error(),
 				ClientMessageID: clientMsgID,
 				PendingRetry:    isRetry,
+				PendingTurnID:   req.retry.id,
 			})
 		}
 		return err
@@ -879,7 +985,7 @@ func (s *Session) executeTurn(
 	nowUnix := time.Now().Unix()
 
 	plainText := strings.TrimSpace(req.Text)
-	if plainText == "" {
+	if plainText == "" && !req.HasAttachments {
 		plainText = extractPlainUserText(userParts)
 	}
 	hasAtt := req.HasAttachments || detectHasAttachments(userParts, plainText)
@@ -916,7 +1022,13 @@ func (s *Session) executeTurn(
 	s.mu.Unlock()
 
 	_ = bridge.EmitEvent(core.KindSessionState, StatePayload{State: StateRunning})
+	retryText := ""
+	if stripAttachments {
+		retryText = plainText
+	}
 	_ = bridge.EmitEvent(core.KindSessionTurnStart, TurnStartPayload{
+		PendingTurnID:    req.retry.id,
+		RetryText:        retryText,
 		TurnSeq:          turnSeq,
 		ModelID:          swOutcome.Target.ModelID,
 		Effort:           swOutcome.Target.Effort,
@@ -1388,6 +1500,7 @@ func (s *Session) executeTurn(
 		// upgrade hot_cache.json with the full completed assistant response unless the session was deleted.
 		shouldPersist := !s.deleted && (!s.hotCachePersisted || len(assistantParts) > 0)
 		if shouldPersist {
+			finalHot.pendingID = rand.Text()
 			s.hotCache = finalHot
 			s.hotCachePersisted = true
 			s.hotCacheUnloaded = false
@@ -1397,7 +1510,11 @@ func (s *Session) executeTurn(
 			_ = s.persistHotCacheAtomic(finalHot)
 		}
 
-		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: streamErr.Error()})
+		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{
+			Message:         streamErr.Error(),
+			ClientMessageID: clientMsgID,
+			PendingTurnID:   finalHot.pendingID,
+		})
 		return streamErr
 	}
 
@@ -1462,6 +1579,7 @@ func (s *Session) executeTurn(
 		// upgrade hot_cache.json with the full completed assistant response unless the session was deleted.
 		shouldPersist := !s.deleted && (!s.hotCachePersisted || len(assistantParts) > 0)
 		if shouldPersist {
+			finalHot.pendingID = rand.Text()
 			s.hotCache = finalHot
 			s.hotCachePersisted = true
 			s.hotCacheUnloaded = false
@@ -1470,7 +1588,11 @@ func (s *Session) executeTurn(
 		if shouldPersist {
 			_ = s.persistHotCacheAtomic(finalHot)
 		}
-		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: commitErr.Error()})
+		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{
+			Message:         commitErr.Error(),
+			ClientMessageID: clientMsgID,
+			PendingTurnID:   finalHot.pendingID,
+		})
 		return commitErr
 	}
 	if rolled {

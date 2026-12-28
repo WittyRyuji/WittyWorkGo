@@ -807,8 +807,6 @@ func (c *Capsule) RebuildIndex(ctx context.Context) (int, error) {
 					turnCount++
 					if rec.Turn.ModelID != "" {
 						lastModelID = rec.Turn.ModelID
-					}
-					if rec.Turn.Effort != "" {
 						lastEffort = rec.Turn.Effort
 					}
 					latestTurns = append(latestTurns, turnToWindowTurn(*rec.Turn))
@@ -842,10 +840,12 @@ func (c *Capsule) RebuildIndex(ctx context.Context) (int, error) {
 	hdr.LastTurnSeq = lastTurnSeq
 	hdr.CompactionUpTo = compactUpTo
 	if lastModelID != "" && strings.TrimSpace(hdr.ModelID) == "" {
+		// History only fills missing legacy selections. An existing model owns its effort, including default.
+		// 仅用历史补全缺失的旧会话选型，已有模型的档位（含默认值）以会话头为准。
 		hdr.ModelID = lastModelID
-	}
-	if lastEffort != "" {
-		hdr.Effort = lastEffort
+		if hdr.Effort == "" {
+			hdr.Effort = lastEffort
+		}
 	}
 	if lastUpdated > 0 {
 		hdr.UpdatedAt = lastUpdated

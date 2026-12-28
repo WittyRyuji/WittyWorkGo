@@ -253,6 +253,7 @@ func (s *Session) SelectModel(target SwitchTarget) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pendingModelSeq++
+	s.retryPermit = retryPermit{}
 	s.effortOnlySelection = target.ModelID == ""
 	switch {
 	case s.effortOnlySelection && s.pendingModel != nil:
@@ -315,12 +316,14 @@ func (s *Session) commitRequestTarget(target SwitchTarget, seq uint64) error {
 	s.mu.Lock()
 	current := s.pendingModelSeq == seq
 	s.mu.Unlock()
+	changed := false
 	if current {
 		model := strings.TrimSpace(target.SessionModelID)
 		if model == "" {
 			model = target.ModelID
 		}
 		if err := s.cap.UpdateHeader(func(h *capsule.SessionHeader) {
+			changed = h.ModelID != model || h.Effort != target.Effort
 			h.ModelID = model
 			h.Effort = target.Effort
 			h.ContextWindow = target.ContextWindow
@@ -331,16 +334,30 @@ func (s *Session) commitRequestTarget(target SwitchTarget, seq uint64) error {
 			return err
 		}
 	}
+	hdr, err := s.cap.Header()
+	if err != nil {
+		return err
+	}
 	s.mu.Lock()
 	if s.pendingModelSeq == seq {
 		s.pendingModel = nil
 	} else if s.effortOnlySelection && s.pendingModel == nil {
-		// This request keeps its captured effort. Only the next implicit turn uses the newer one.
-		// 本次仍用原档位，保留新档位供下次省略模型的请求使用。
-		target.Effort = s.activeModel.Effort
+		// Keep the concrete selection as the next target while recording what really ran.
+		// 旧请求仍是本轮执行模型，单改档位时已选定的模型用于下一轮。
+		selected := s.activeModel
+		if selected.ModelID != "" && strings.EqualFold(selected.ModelID, hdr.ModelID) && !strings.EqualFold(hdr.ModelID, "Fusion") {
+			s.pendingModel = &selected
+		} else {
+			target.Effort = selected.Effort
+		}
 	}
 	s.activeModel = target
 	s.mu.Unlock()
+	// Publish the committed selection before contacting the provider, even if it later fails.
+	// 选型一经提交即发布，后续上游报错不应令目录滞后。
+	if changed {
+		return s.mgr.catalog.upsert(catalogEntryFromHeader(hdr))
+	}
 	return nil
 }
 
@@ -574,6 +591,8 @@ func measureAgentBranches(est provider.AgentPayloadEstimate) (int, int, error) {
 // RetryPreview describes the actual pending input before admission, without committing a turn.
 // RetryPreview 表示占槽前按实际待重试内容计算的预算，不提交回合状态。
 type RetryPreview struct {
+	Notices           []string
+	binding           [32]byte
 	Version           string
 	Reason            string
 	Tokens            int
@@ -734,6 +753,9 @@ func (s *Session) prepareModelBeforeSend(
 		if resolved.Err != nil {
 			return SwitchOutcome{}, resolved.Err
 		}
+		if preview != nil {
+			preview.Notices = resolved.Notices
+		}
 		instructions = resolved.Instructions
 		resolvedFreshInstructions = resolved.FreshInstructions
 		developerUpdate = resolved.DeveloperUpdate
@@ -798,6 +820,17 @@ func (s *Session) prepareModelBeforeSend(
 			AttachmentRefs:    resolvedAttachmentRefs,
 		}
 	}
+	if isRetry && (preview != nil || skipCompaction) {
+		binding, bErr := retryBinding(req, target, stripAttachments, sanitized, currentAgentPrompt())
+		if bErr != nil {
+			return SwitchOutcome{}, bErr
+		}
+		if preview != nil {
+			preview.binding = binding
+		} else if binding != req.retry.binding {
+			return SwitchOutcome{}, ErrRetryConfirmation
+		}
+	}
 	checkAgentBudget := func(sid string, hist []provider.Message, prompt PromptResolution) error {
 		turnTok, newBytes, err := EstimateAgentTurn(
 			s.mgr.cfg.Switcher, sid, target, workingDir, hist, prompt,
@@ -843,7 +876,7 @@ func (s *Session) prepareModelBeforeSend(
 	// P1-1: Run pre-compaction oversize protection BEFORE any history-mutating operation (Fold/Mask/Compact/Switch),
 	// using the exact shared RoleUser split boundary and propagating any preview resolution error honestly.
 	checkPostCompactionBudget := func(hist []provider.Message) error {
-		if !rejectOversizeUnconfirmed || skipCompaction || canResumeRemote || (isACP && !isRetry) || resolvePrompt == nil || usableBudget <= 0 {
+		if !rejectOversizeUnconfirmed || skipCompaction || canResumeRemote || resolvePrompt == nil || usableBudget <= 0 {
 			return nil
 		}
 		if !(!autoCompactDisabled || switching) || len(hist) <= 1 {

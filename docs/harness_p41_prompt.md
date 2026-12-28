@@ -1,9 +1,9 @@
 # P4.1 提示词装配：结构、预算、文件处理
 
 
-> 状态：**正式定稿 v1.0（已拍板）**（2026-12-27，对齐 P3.5 `3abff50` 后基线）。
+> **v1.1 · 2026-12-28 · 已通过 P4.1 离线验收**。覆盖 `4463ab5` 后的四批收尾。[验收结果与证据边界](p41_final_fix_report.md)
 > 上级文档：[Harness 总图 v2](harness_design_v2.md) 的 P4.1 卡片。
-> 本稿定：三层结构与跨线路前缀缓存兼容（中立结构固定，重排下沉至 `core/provider`）、开场块八段、预算和压缩后的空间分配、规则文件与附件编码/本地路径/极短简介处理及 P4.1 归属验收。
+> 本文约定提示词装配、输入预算、重试身份和附件完整性。第 2 节保留改造前的测量，第 4.5–4.7 节的分段摘要与上下文投影归 P4.2。
 
 **版本记录**
 
@@ -14,6 +14,7 @@
 | 第三稿 | 2026-12-23 | 改为正序八段（1 最高）；新增人设、目录、项目地图三段和用户数据的规划；开场块从顶层 `instructions` 挪到 `input` 开头的 developer 消息；压缩实测与修法；第 5、7 节暂缓，原文移到附录 A、B |
 | 第四稿 | 2026-12-23 | 四项拍板落稿：规则优先级改为仓库 > 项目 > 全局、检测到冲突时指出并询问；人设来源、附件标签、T 公式确认；待确认表清空，只剩「中途改规则」的追加更新块待点头；补回规则超出时的缩减规则（4.2） |
 | 正式定稿 v1.0 | 2026-12-27 | 拍板「中途改规则/人设改用追加 `<prompt_update>` 更新块（累计 >4k 重组）」；明确 `core.DataWitty`/`provider.Message`/`current_context.jsonl` 保持中立固定，全线路前缀缓存重排下沉至 `core/provider` 兼容层（含 Grok `x-grok-conv-id`）；附件遮蔽/压缩保留「极短简介 + 本地路径（`cache/attachment/<sha256[:16]>.txt`）」；修正 3.4 标签示例顺序并定稿第 5、7 节 |
+| v1.1 | 2026-12-28 | 三入口统一预检，严格校验失败回合及确认版本，补齐草稿恢复、改档缓存和旧 PDF 校验 |
 
 **已确认的决定**（全部拍板）
 
@@ -22,22 +23,23 @@
 | 固定部分的上限 | 24k token，其中规则 8k（64k 窗 16k/4k，32k 窗 12k/2k） | 4.1、4.2、4.4 |
 | 规则文件名 | 只认 `AGENTS.md`（未绑定项目的 `workspace/default/` `defa-ult0` 不自动读） | 5.2 |
 | 一条消息大到压缩全部历史也放不下 | 占槽与压缩前同步询问。发送和引导保留草稿，重试保留原错误卡及附件 | 3.6、5.4 |
-| 会话中途改了规则文件或人设 | **已拍板**：下一条消息前追加 `<prompt_update>` 更新块（中立存为前导 `RoleDeveloper`，各线路在 `core/provider` 兼容层保前缀缓存编码）；累计超过 4k token 时重组开场块 | 3.1、3.5 |
+| 规则文件或人设变化 | 下一条消息前追加 `<prompt_update>`。原生线路更新累计超过 4k token 时重组，ACP 续接只发送当前增量 | 3.1、3.5 |
 | 三份规则的优先级 | 仓库 > 项目 > 全局；检测到冲突时指出并询问用户，不悄悄选边 | 3.2 |
 | 人设的来源 | 设置里新增独立一栏，上限 1k token，不占规则的 8k，清空不回填 | 3.3 |
-| 附件的复用与压缩留存 | 正文进历史一次且不改动；同 `sha256` 再附只发自闭合标签；非工作区/提取类文本落 `<DataRoot>/cache/attachment/<sha256[:16]>.txt`；遮蔽或压缩后保留「极短简介 + 本地路径」供 `read` 回读 | 3.6、5.3 |
-| 压缩后的目标大小 | T = max(10%W, min(40%W, 32k)) | 4.4、4.5 |
+| 附件复用 | 摘要相同且正文仍可见，或读回权限与内容均已验证时才可复用。否则补发允许的正文或明确拒绝 | 3.6、5.3 |
+| 压缩后的目标大小（P4.2） | T = max(10%W, min(40%W, 32k)) | 4.4、4.5 |
 | 中立契约与缓存重排分层 | `DataWitty`、`ModelData`、`Message`、`Request`、`current_context.jsonl` 100% 保持固定中立；各厂商前缀缓存重排全部在 `core/provider` 兼容层完成 | 3.1 |
+| 普通重试与强制确认 | 普通重试必须指定 `pendingTurnId`。超限确认另需匹配的 `retryVersion`，只能使用一次 | 5.4、5.5 |
 
 ---
 
 ## 1. 结论
 
 1. 请求分三层：**工具声明**、**开场块**、**对话**。前两层合称固定部分，上限 **24k token**（其中规则 8k），平时约 5k。窗口更大不放宽；更小时缩规则、目录、地图和预留（4.4）。
-2. 开场块在新建会话时组装一次，之后**逐字不变**；压缩、换模型后重组；中途变化追加「更新块」。原生线路做不到字面上只发一次，等价做法是内容稳定加前缀缓存（命中部分约 0.1 倍计价）；ACP 是真的只发一次（3.1）。
+2. 原生线路复用开场块，规则变化时按时间追加更新。ACP 在新建远端会话时带最新前言，续接成功时只补本轮增量。重组条件见第 3.1 节。
 3. 开场块分八段，**编号 = 顺序 = 优先级，1 最高**（第二稿是倒序，已改为 1 至 N 正序）。用户当前这句话排在对话末尾，优先级仅次于第 1 段。
-4. 顶层 `instructions` 字段不能放开场块：GPT-6.2 起它追加在 `input` 之后，每次全价、不进缓存。开场块放 `input` 开头的 developer 消息（3.1）。
-5. 用户发送的数据：正文进历史一次且不改动，同文件再附只发标签，遮蔽或压缩后留标签、本地可读回（3.6）。缓存只省价钱，不省窗口。
+4. Responses 线路在启用 `CacheDeveloperInstructions` 时把开场块放在 `input[0]` 的 developer 消息中，顶层 `instructions` 留空。
+5. 附件正文按可见性和读回能力决定是否补发。本地摘要用于识别内容，远端缓存命中与费用须另行实测。
 6. 压缩后的空间按固定顺序给：回答预留、固定部分、用户本回合原话、摘要、重建提示、最近原文（4.5）。「768K 压到 32K」的两种读法都给了分配（4.5）。
 7. 任何内容放不下，都要让用户和模型知道少了什么，不允许悄悄截断。
 
@@ -45,9 +47,11 @@
 
 ---
 
-## 2. 现状
+## 2. P4.1 改造前的基线与测量
 
-### 2.1 现在发出去的有什么
+本节保留历史问题、样本和原代码行号，便于复核改动原因。现行行为从第 3 节开始。
+
+### 2.1 改造前的请求内容
 
 | 内容 | 位置 | 现有上限 |
 |---|---|---|
@@ -120,17 +124,17 @@
 
 **中立结构固定不变**：`core.DataWitty`、`provider.ModelData`、`provider.Message`、`provider.Request` 与 `current_context.jsonl` 保持 100% 厂商中立，不往 `current_context.jsonl` 首行硬塞开场块。开场块快照、各段指纹、累计更新块 token、上次自然日与已发附件表作为轻量强类型 `PromptState` 保存在 `session.json` 中，每轮通过 `provider.Request.Instructions` 传给底层；中途规则/人设/环境变更仅作为标准 `RoleDeveloper`（`<prompt_update>`）消息按时间顺序追加在本轮 `RoleUser` 之前。
 
-**各线路前缀缓存重排 100% 下沉至 `core/provider` 兼容层**：原生三条 HTTP 线路无状态，依赖「请求头部字节稳定 + 前缀 KV 缓存」降本提速；ACP 远端会话有状态，指令随 `session/new` 前言只发一次。各协议适配器按下表消化同一份中立 `provider.Request`：
+[Provider 兼容层](provider_design.md)把同一份中立请求编码到三种原生 HTTP 协议和 ACP。原生请求按线路保持已有提示词前缀，ACP 新建会话使用前言，续接会话发送增量。
 
 | `core/provider` 兼容层 | 头部开场块（`req.Instructions`）编码 | 中途 `RoleDeveloper` 更新块编码 | 额外保缓存机制 |
 |---|---|---|---|
-| `wire/responses.go`（OpenAI BYOK、ChatGPT `gpt`、Grok Responses） | 启用 `Shape.CacheDeveloperInstructions = true`：自动前置编为 `input[0]` 的 `developer` 消息，顶层 `instructions` 留空（避开 GPT-6.2+ 顶层 `instructions` 置后全价不缓存） | 按原时间位置就地编码为尾部 `developer` 项 | 传 `prompt_cache_key = SessionID`；软停用 `tool_choice: "none"` 保留 `tools` |
-| `grok/grok.go` & `api/api.go`（`api.x.ai`） | 同 Responses / Chat | 同 Responses / Chat | 传输层自动附加 `x-grok-conv-id: <SessionID>` 粘性路由头钉死热缓存节点；注：`grok` OAuth 代理按兼容要求剥离 `prompt_cache_key` 请求体字段，BYOK 直连按标准 Responses 规则保留 |
-| `wire/chat.go`（DeepSeek、Qwen、OpenRouter 等） | 仅将 `req.Instructions` 及对话开始前的前导系统消息放入 `messages[0]`（`system`） | **不提至 `messages[0]`**；就地并入紧随其后的尾部 `user` 消息开头（兼防严格端报 HTTP 400） | 历史带 `tool_calls` 的 `assistant` 保留 `reasoning_content` |
-| `wire/gemini.go`（Gemini 2.5/3/4 隐式缓存） | 仅将 `req.Instructions` 及首部系统消息放入 `systemInstruction` | **不提至 `systemInstruction`**；就地转为 `contents` 对应轮次尾部 `"user"` 前导块 | 序列化序 `thinkingConfig → tools → systemInstruction → contents`；软停走 `toolConfig.mode="NONE"` 不删 `tools` |
-| `acp/protocol.go`（Antigravity / Devin / Factory） | `session/new` 前言发一次（和历史共用 64 KiB 额度） | `countPriorACPMessages` 锚定在本轮前导 `RoleDeveloper` 之前不断 `session/resume`，提交后按 `len(req.Messages)+1` 更新游标；`buildACPPromptBlocks` 在当次 `session/prompt` 开头补发一次 | 不重建远端会话 |
+| OpenAI Responses 与 ChatGPT Plan | `Shape.CacheDeveloperInstructions=true` 时将开场块编码为 `input[0]` 的 developer 消息，顶层 `instructions` 留空 | 更新块按原时间位置编码 | 启用缓存键时沿用 `SessionID` |
+| Grok OAuth 与直连 xAI 的 BYOK | 按实际 Responses 或 Chat 线路编码 | 沿用对应线路规则 | 传递 `x-grok-conv-id`。Grok OAuth 去掉请求体的 `prompt_cache_key`，BYOK 遵循所选线路 |
+| Chat Completions | 将开场块和头部系统消息放在 `messages[0]` | 中途更新并到紧接的 user 消息开头 | 不把后续更新提升到 system |
+| Gemini | 将开场块和头部系统消息放在 `systemInstruction` | 中途更新编入对应轮次的 `contents` | 档位映射到 `generationConfig.thinkingConfig`，不依赖 JSON 对象键顺序判断命中 |
+| ACP | 新建时发送最新开场与受限历史前言，历史预算以 64 KiB 为基准 | 以本轮前导更新之前的消息数检查远端绑定。续接只发送本轮增量，新建过滤已吸收的更新 | 复用有效的远端会话与正文证据，失败时按实际新建分支重新组装 |
 
-**组装放后端**：通过 `session.PromptResolver` 回调由 `core/harness` 组装（`core/session` 不 import `core/harness`）；前端不再拼指令，只传偏好。`Send`、`Steer`、`Retry` 共用同一份。
+`desktop/service` 注入 `session.PromptResolver` 并调用 `core/harness`。`core/session` 负责预检、执行、回合归属与提交，通过回调取得装配结果，避免直接导入 `core/harness`。前端的 Send、Steer、Retry 均不拼装或传入 `instructions`。详见[桌面调用契约](desktop_design.md#retry-client-migration)。
 
 **重组时机**（重组 = 按同样输入重拼，逐字节相同，同时重置 `UpdateTokens = 0`）：
 
@@ -138,20 +142,17 @@
 |---|---|
 | 新建会话 / 首次 P4.1 回合 | 第一次组装开场块 |
 | 压缩后 | 自动压缩或手动 `/compact`（`CompactionUpTo` 推进）后重组 |
-| 换模型 / 切窗口档位 / 原生↔ACP 切换 | 新模型冷缓存或通道变化，按目标窗口重组 |
+| 原生换模型或变更窗口分档、原生与 ACP 互换、ACP 换档案 | 按实际目标与窗口重组。同档案 ACP 换模型需单独判断是否仍可续接 |
 | 原生会话更新块累计超过 4k token | 改成一次整体重组，免得对话里堆满变更 |
 
 ### 3.2 开场块的八段
 
 | 顺序 | 段 | 内容 | 来源 | 原生 | ACP |
 |---:|---|---|---|:---:|:---:|
-
 | 1 | 基础 | 身份一句话；先看再改、改动最小、改完验证、不编结果；不写入密钥；怎么汇报；**优先级规则，含「用户当前这句话压过除本段外的一切」和「不同来源的规则冲突时指出并询问，不悄悄选边」** | 应用，固定英文 | 有 | 无 |
 | 2 | 环境和语言 | 回答语言、思考语言；工作目录、系统、shell。日期不进开场块（3.5） | 应用 | 有 | 只有语言 |
-
 | 3 | 人设 | 名字、性格、语气，用户给的身份 | 用户，设置里的人设栏 | 有 | 有 |
-
-| 4 | 仓库规则 | `AGENTS.md`，从仓库根排到项目目录 | 仓库 | 有 | 无，CLI 自己会读 |
+| 4 | 仓库规则 | 从仓库根到项目目录的 `AGENTS.md` | 仓库 | 有 | 应用不重复注入，外部 CLI 自身行为待实测 |
 | 5 | 项目规则 | 设置里给这个项目单独写的 | 用户 | 有 | 有 |
 | 6 | 全局规则 | 设置里的全局规则 | 用户 | 有 | 有 |
 | 7 | 目录 | 工具、skill、MCP server 的一句话目录 | 应用加第三方 | 有 | 无 |
@@ -220,10 +221,10 @@ and the user's current message overrides all of them.</base>
 | 日期变了 | 追加一行（日期不进开场块） | 一行 |
 | 语言、项目目录变了 | 追加一行 | 一行 |
 | 载入 skill、读说明书 | 工具结果进对话 | 无额外 |
-| 换模型、压缩 | 重组开场块 | 新模型本来就是冷缓存 |
+| 原生换模、压缩或切换接入路径 | 按 3.1 的条件重组 | 重新建立可复用前缀 |
 | 思考档位、权限、Plan 状态 | 不属于开场块，不触发 | 见 3.7 |
 
-- 更新块累计超过 4k 改成一次重组（3.1）。
+- 原生更新块累计超过 4k 时重组开场，后续请求过滤已吸收的更新。ACP 续接保留增量语义。
 - 「下一条消息生效」不变；和第二稿确认的「接受一次缓存失效」不同，追加更新块不再让前缀整段失效，被改的段到下次重组才换正文（见开头的说明）。
 
 ### 3.6 用户发送的数据
@@ -231,15 +232,15 @@ and the user's current message overrides all of them.</base>
 | 类型 | 处理 |
 |---|---|
 | 用户的话 | 原样，排在本条消息最后 |
-| 文本、代码附件 | 正文进这条用户消息一次，带标签；同文件（同 hash）再附只发标签 |
+| 文本、代码附件 | 按四态规则发送正文或复用标签，同轮同内容保留各自的文件名与顺序 |
 | Word、PPT、Excel、PDF | 提取文字后同上 |
 | 图片、GIF、视频帧 | 缩放、抽帧后发送（沿用现状） |
 | 引用片段 | 围栏包住，随材料进消息 |
 | 点名的 skill、斜杠命令 | 展开进对话（P4.8）；压缩后靠重建提示提醒 |
 | 回合中途的引导（Steer） | 按顺序追加为用户消息 |
-| 重试 | 读取完整待重试热回合的副本，沿用原文、附件编号和引用。按当前规则、目标模型、有效历史和本次去附件选项重建，补发正文前验真 |
+| 重试 | 按 `pendingTurnId` 读取原记录副本，重新计算规则、目标和附件可见性。带附件时保留原编号与引用，仅重试文本时只发送用户原文 |
 
-**顺序**：更新块（3.5，中立存为紧邻本轮 `RoleUser` 之前的 `RoleDeveloper` 消息），随后在 `RoleUser` 内依次为：附件、引用片段、用户的话。材料在前、问题在后：Anthropic 明确建议长材料放顶部、问题放最后；Gemini 建议资料在前、指令和问题放最末。
+更新块以 `RoleDeveloper` 消息紧邻本轮 `RoleUser`。用户消息内依次放附件、引用片段和用户原文。
 
 **附件标签（带本地路径与极短简介，及四态复用规则）**：
 - 首次发送形如 `<file id="7" name="report.md" path="...\cache\attachment\9f8a1b2c3d4e5f60.txt" sha256="..." bytes="123456" lines="420" brief="Markdown doc, 420 lines · # Report...">...</file>`，编号会话内递增，正文保留首行缩进与尾换行，内部同名闭合标签 `</file` 在原始字节上按纯 ASCII 转义为 `&lt;/file`。
@@ -250,12 +251,11 @@ and the user's current message overrides all of them.</base>
   4. 仅剩不可用历史指针且当前未提供正文 → 明确提示附件不可用并请求重新提供，绝不伪称可读回。
 - 引用片段用动态反引号围栏，外层比片段内最长连续反引号多一个（至少 3 个）。
 
-**能省什么、省不了什么**（对应「发送过的文件带 hash，下次复用远端缓存」）：
+**附件摘要与前缀缓存**
 
-- 能做到：正文进历史一次且逐字不改动（前缀缓存命中它）；同 hash 再附只发自闭合标签；遮蔽或压缩后留「极短简介 + 本地可读路径」，正文既在 `<DataRoot>/cache/attachment/<sha256[:16]>.txt`（或工作区原路径）又在冷分片，模型可用 `read` 直接按路径读回。
-- 省不了窗口：12 万汉字按估算器约 180k token，第一次之后每次请求它都占着窗口。缓存只把**价钱**降到约 0.1 倍，不会把它从上下文里拿掉。
-- 没有的接口：上游没有「发内容 hash 取缓存」的 API。OpenAI 的缓存按请求**前缀逐字匹配**，`prompt_cache_key` 只是路由提示；Gemini、xAI 同样是前缀匹配。所以 hash 只在本地有用（识别「同一个文件」与内容寻址落盘），当不了远端的取件凭证。
-- 厂商的文件上传接口（Files API 一类）本阶段不做；做了也是另一条通道，不占这个窗口。
+- 文件的完整 SHA-256 用于本地身份判断。发送标签、短文件名和本地路径都不能单独证明远端看过正文。ACP 以实际交付记录和新建前言中保留的内容为准。
+- P4.1 的无工具会话无法凭本地路径自行读回文件。正文被移出后，附件可从本轮提供的内容或已验真的缓存补发。补发量计入水位，无法取得可信正文时请求重新附加。
+- 已保留的正文持续占用上下文。约 12 万汉字按当前估算器约为 18 万 token。本阶段不接入供应商文件上传服务，客户端也不承诺具体缓存命中率或折扣。
 
 各类型的编码、头尾截留、本地落盘与超限询问细则见第 5 节。
 
@@ -267,7 +267,7 @@ and the user's current message overrides all of them.</base>
 | git 状态、目录树 | 变得太快，模型需要时自己查 |
 | 模型名称 | 对干活没有帮助 |
 | Plan、`/goal` 状态 | P4.7 决定放哪里 |
-| 思考档位 | 是请求参数不是提示词；中途改会破缓存（OpenAI 有不破前缀换档位的办法，归 P4.4） |
+| 思考档位 | 作为请求参数独立传递。单改档位不触发开场重组、模型切换记录或更新块。客户端前缀与供应商命中率分开验证 |
 
 ---
 
@@ -358,7 +358,7 @@ and the user's current message overrides all of them.</base>
 | 400k | 340k | 40k | 4k | 30.5k | 16k | 300k |
 | 1M | 892.5k | 105k | 4k | 95.5k | 42k | 787.5k |
 
-### 4.5 压缩后的空间给谁
+### 4.5 压缩后的空间分配（P4.2 目标）
 
 按这个顺序分，前面的不让：
 
@@ -374,7 +374,7 @@ and the user's current message overrides all of them.</base>
 - **压到 32k 大小**（窗口 80k 至 320k 的模型，T = 32k）：固定 5k + 摘要 4k + 重建提示 0.5k + 本回合 0.5k + 最近原文 22k。
 - **换到 32k 窗口的模型**（T = 12.8k）：固定 5k + 摘要 2k + 重建提示 0.5k + 本回合 0.5k + 最近原文 4.8k。
 
-### 4.6 压缩的步骤
+### 4.6 压缩的步骤（P4.2 设计）
 
 1. **估算**：固定部分加历史加本回合超过 L 才压。估算要算上工具声明和开场块（指令现状已算，`switch.go:346-351`；工具声明还没算，归 P4.2）。
 2. **不调模型的清理先做**：折叠已完成的工具输出、遮蔽旧工具输出、遮蔽旧附件正文（修 2.3 第 1 条的后半段；工具参数的遮蔽和长回合的切法归 P4.2）。
@@ -420,22 +420,39 @@ and the user's current message overrides all of them.</base>
 | 类型 | 处理 |
 |---|---|
 | 代码、纯文本 | 前端先检测 UTF-16LE/BE BOM 再做二进制嗅探（不误杀 UTF-16），传原始字节至后端经 `core/tool.DetectAndDecode` 无损解码；单个正文上限 12 万字符，超长时保留**前 8 万字符 + 省略字数与本地路径说明 + 尾 4 万字符**（保留日志尾部报错堆栈） |
-| Word、PPT、Excel、PDF | 前端完整提取纯文本（不以 12 万字发送上限截停提取）后计算完整 SHA-256 并交后端缓存与 12 万字（头 8 万 + 尾 4 万）切片；超解析流/XML 上限时标明 `partial` 与缺失范围且不登记为可完整复用全文；扫描版 PDF 提示改用截图 |
+| Word、PPT、Excel、PDF | 先提取再计算摘要和切片。PDF 见下文完整性约束。提取器报告不完整时保留缺失提示，部分正文不得登记为可复用全文 |
 | 图片 / GIF / 视频 | 沿用现有 `core/tool/media.go` 缩放、GIF 3 帧、视频最多 8 帧链路 |
 | 音频、压缩包、可执行文件 | 拒收并明确提示 |
 | 本地可读路径与极短简介 | 具工作区原路径且内容摘要验真通过的保留 `path`；其余（拖拽流/提取文档/源文件已改动）按内容寻址原子写入 `<DataRoot>/cache/attachment/<sha256[:16]>.txt`（冲突回退 64 位名，写盘失败诚实报错）。入库同步生成 ≤120 字确定性 `brief`，复用严格遵循 §3.6 四态策略：仅当同内容正文仍在本轮可见历史/同轮内，或当前模型具备 `read` 权限且经摘要校验本地可读时发 `<file ... reused="true" />`；无工具且已被压缩移出历史时沿用原 ID 重发允许正文 |
 | 引用片段 | 围栏反引号数 = `max(3, 片段内最长连续反引号 + 1)` |
 | 界面气泡投影 | `current_window.jsonl` 将 `<file ...>...</file>` 投影为紧凑附件头 `[Attached file: name · bytes]`，跳过 `RoleDeveloper` 更新块；冷分片与 `current_context.jsonl` 保持 100% 原文 |
 
+**PDF 完整性。** 明文和 Flate 流经过同一文字操作符解析器，支持 `Tj`、`TJ`、单引号和双引号。双引号的两个间距参数不进入正文。字面量、八进制转义和十六进制操作数统一校验，保留可打印 ASCII、允许的空白及带 BOM 的合法 UTF-16。无法可靠解码时只保留可读文字并标记 `partial`，没有可读文字时拒绝。保留最多 160 个流、每流输入 2 MiB、解压输出 16 MiB 的限制。
+
+**旧记录。** 对可信附件引用或严格匹配的旧标签，重试时复核 PDF 内联正文和实际读回的字节。非法控制字符、无效 UTF-8 或纯空白内容不得发出或登记。用户在普通正文中举例的 `<file>` 标签不作为附件处理。部分提取保留原编号，不能据此认定全文可复用。
+
 ### 5.4 一条消息太大时（同步预检询问）
 
-- **计量范围**覆盖 `Send`、`Steer`、`Retry`。原生模型按固定部分加本轮输入计量，并预估压缩移出正文后需要补发的内容。水位 $L$ 为窗口乘以 `CompactAt`，默认 85%，有效范围 50%–95%。等于水位可发送。
-- **ACP** 对可用的恢复和新建分支分别组装，独立取本轮 token 数和 UTF-8 字节数的最大值。超过 $L$ 或 160 KiB 就询问。新建时前言已包含的规则不重复计入本轮。无可用分支时返回具体错误，实际回退缺少可信正文时在 `session/prompt` 前停止。
-- **超限预检**在占槽和压缩前返回 `accepted=false`、`needsOversizeConfirm=true`、触发原因、估算量、上限和适用时的最大附件。不改写选型、`PromptState` 或原热回合。
-- **发送和引导**撤回乐观气泡，草稿、附件与引用退回输入框，用户可选「返回修改」。
-- **重试**保留原错误卡。点击「返回」、关闭弹窗或按 Esc 只取消本次尝试。即使选择了「仅重试文本」，原文、全部附件、引用、重试入口及输入框已有草稿均保持原样。
-- **仍然发送**按原选项携带 `forceSend=true` 重新提交一次。重试同时带回预检的 `retryVersion`，待重试回合被替换后旧确认失效。仍超限时跳过无意义的历史压缩，强制标记不持久化。未确认的重试若到执行期才超限，只提示一次并保留可重试记录。
-- **独立校验**始终执行权限检查、附件验真和物理大小校验。单条记录 JSON 序列化上限约 14.8 MiB（`validateUserMessageSize` / `ErrMessageTooLarge`）。
+[会话层](../core/session/turn.go) 的 `PreviewSend` 与 `PreviewRetry` 共用 [`prepareModelBeforeSend`](../core/session/switch.go) 的目标解析、历史清洗和压缩后预测。Send、排队 Steer、Retry 都要在占槽、让位或压缩之前判断本轮能否容纳。
+
+| 检查 | 规则 |
+|---|---|
+| 水位 | `L = floor(ContextWindow × CompactAt / 100)`。有效比例 50%–95%，默认 85%。32k 窗口下 27,200 token 放行，27,201 先询问 |
+| 原生 | 比较固定部分和本轮实际输入。历史参与是否压缩的判断。预计移出旧正文时，按切点后的可见内容重算本轮补发量 |
+| ACP | 对可用的恢复与新建分支独立组装。分别取本轮 token 和新增文本 UTF-8 字节的最大值。超过 L 或 163,840 字节就询问。前言中已吸收的规则不重复计量。无有效分支时返回实际错误 |
+| 压缩后预测 | 当压缩将清除远端绑定时，按新建会话预估附件正文补发。保留可正常压缩的短问题路径。禁用自动压缩且未切换模型时，不假定会发生自动压缩 |
+| 超限响应 | `accepted=false`、`needsOversizeConfirm=true`，附原因、估算、限额及适用时的最大附件。不发送摘要或正式请求，不推进压缩游标、选型和 `PromptState` |
+| 执行期变化 | 排队后再次检查。只按 `clientMessageId` 退回对应提交一次。重试仍被拒绝时保留原失败回合。ACP 在真正发送 `session/prompt` 前按实际分支复核 |
+| 明确确认 | 依原选项提交 `forceSend=true`。仍然超限时跳过无意义压缩。权限、附件验真与物理记录上限仍生效，约 14.8 MiB 的用户消息 JSON 上限由 `validateUserMessageSize` 计算 |
+
+### 5.5 重试身份与草稿恢复
+
+1. **定位失败回合。** 普通和强制 Retry 都必须提供 `pendingTurnId`，由失败事件或当前待重试视图取得。只传会话 ID、跨会话、同一轮次的旧标识都不能发出请求。核心 Go 调用使用 `RetryOptions.PendingTurnID`。
+2. **确认超限。** 预检返回一次性 `retryVersion`。确认时带回原回合标识和版本，保持附件取舍、实际目标、档位、预算、规则及内容不变。正式占槽时再次核对并消费确认。变更选项或重开会话后重新预检，不能重放旧确认。
+3. **恢复未发出的新消息。** A 已失败，B 在占槽前被拒绝，只有 A 可以原地重试。空输入框自动退回 B。已有正文、文件或引用时，保留草稿 C，B 单独显示恢复入口。同一会话中的同一消息只恢复一次。
+4. **取消与仅重试文本。** 返回、关闭、Esc 保留原卡、附件、引用和当前草稿。仅重试文本真正开始后显示服务器提供的原文，去掉已剥离的附件和引用。执行期若退回原失败回合则恢复原消息。
+
+详见[桌面接口迁移](desktop_design.md#retry-client-migration)、[会话身份生命周期](session_design.md#p41-retry)和[线路约束](provider_design.md)。
 
 ## 6. 用户看得到什么（原则）
 
@@ -445,7 +462,7 @@ and the user's current message overrides all of them.</base>
 
 ## 7. 归属和验收（正式定稿）
 
-**P4.1 落地范围**：`core/harness/{harness.go,prompt.go,harness_test.go}`、`core.DataLocal.CacheAttachmentDir/File`、`session.json` `PromptState`、`core/provider` 四线路前缀保真兼容层（`wire/{responses,wire,chat,gemini}.go`、`grok/grok.go`、`api/api.go`、`acp/protocol.go`）、`core/session` `PromptResolver` 回调接缝、`desktop/service` 人设/清空全局规则/后端附件解码与超大消息预检、`desktop/ui` 设置页人设栏/删前端拼指令/超大消息弹窗及 `tests/harness_p41_test.go` L2 前缀字节零漂移测试。
+**P4.1 归属。** `core/harness` 负责装配和附件规则，`core/session` 与 `core/capsule` 负责准入、选择与持久化，`core/provider` 负责线路编码，`desktop/service` 与 `desktop/ui` 负责交互和输入准备。跨包验收入口为 [harness_p41_test.go](../tests/harness_p41_test.go) 与 [harness_native_test.go](../tests/harness_native_test.go)。
 
 **交给后续阶段**：
 - **P4.2**：步边界切分压缩、分段连续摘要、旧附件与大工具参数纯函数 Mask（遮蔽后留 `<file ... path="..." brief="..." />`）、$T$ 空间复核与图片估算校准。
@@ -461,7 +478,9 @@ and the user's current message overrides all of them.</base>
 6. 正文含 `</repository_rules>` 或 `</file>` 经转义不逃逸分段；含三重反引号的引用片段自动升至四重围栏。
 7. L2 假上游字节审计：中途改规则后，Responses 顶层 `instructions` 为空且前序 `input` 逐字节一致；Grok 带恒定 `x-grok-conv-id`；Gemini `systemInstruction` 与 Chat `messages[0] (system)` 一字未改；ACP 不断 `session/resume` 且仅在下一轮补发一次。
 8. UTF-16 / GB18030 / Shift-JIS / Big5 附件预览与发送均无乱码解码；300 KB 日志与 21 页 PDF 保留末行/末页；同 `sha256` 仅在正文仍可见或模型具备已验真读回权限时发自闭合标签并保留 `path + brief`（P4.1 无工具会话在压缩移出后按原 ID 重发正文）；超 $L$（含预判自动压缩触发附件正文回弹）及 ACP 160 KiB（含本轮规则更新）弹窗时历史零压缩且草稿完好。
-9. 重试切小窗口、附件补发或 ACP 规则变大时，确认前摘要和上游请求增量均为 0。取消后重启仍可带附件重试，确认只发一次，失败后的下次重试重新判断水位。
+9. 重试切小窗口、附件补发或 ACP 规则变大时，确认前摘要与上游请求增量均为 0。仅允许重试匹配的失败回合。取消后重启仍可取得当前回合标识。合法确认只发一次，失败后的下次重试重新判断水位。
+
+**收尾验收。** 另测无头单改档位和桌面同模型改档的 low → high → low、换模后上游失败、索引重建、旧 PDF 和未发送草稿隔离。[四批验收报告](p41_final_fix_report.md) 列出原生 65 组、改档 10 组、ACP 与窗口实测的独立结果。
 
 ## 8. 依据和未验证的部分
 

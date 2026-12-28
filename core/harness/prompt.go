@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"wittycode/core"
@@ -1940,6 +1941,49 @@ func sliceAttachmentBody(fullText, targetPath string) (string, int, bool) {
 	return sentText, sentRunes, truncated
 }
 
+// ValidatePDFText rejects binary or empty extracted PDF text before it can enter attachment state.
+// ValidatePDFText 在提取的 PDF 正文进入附件状态前拦截二进制控制字符及空白正文。
+func ValidatePDFText(name, body string) error {
+	if !strings.EqualFold(filepath.Ext(strings.TrimSpace(name)), ".pdf") {
+		return nil
+	}
+	control := strings.IndexFunc(body, func(r rune) bool {
+		return r != '\t' && r != '\r' && r != '\n' && unicode.IsControl(r)
+	})
+	if control >= 0 || !utf8.ValidString(body) || strings.TrimSpace(body) == "" {
+		return fmt.Errorf("%w: %s", ErrBinaryAttachment, name)
+	}
+	return nil
+}
+
+// ValidatePendingPDF checks only a trusted attachment part, never free-form user text.
+// ValidatePendingPDF 仅对已确认的附件块校验内联正文，不扫描用户自由输入的标签。
+func ValidatePendingPDF(name, part string) error {
+	if !strings.EqualFold(filepath.Ext(strings.TrimSpace(name)), ".pdf") {
+		return nil
+	}
+	head, rest, ok := strings.Cut(strings.TrimSpace(part), ">")
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrBinaryAttachment, name)
+	}
+	if strings.HasSuffix(head, "/") && rest == "" && strings.Contains(head, `reused="true"`) {
+		return nil
+	}
+	body, ok := strings.CutSuffix(rest, "</file>")
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrBinaryAttachment, name)
+	}
+	if strings.Contains(head, ` partial="true"`) && strings.HasPrefix(strings.TrimSpace(body), "[Partial extraction notice: ") {
+		if notice, text, found := strings.Cut(body, "]\n\n"); found {
+			if err := ValidatePDFText(name, notice); err != nil {
+				return err
+			}
+			body = text
+		}
+	}
+	return ValidatePDFText(name, body)
+}
+
 // RebuildRetryAttachmentPart re-evaluates one pending turn's attachment part against current visible history and tool capability (R4).
 // Preserves the original attachment ID, keeps reused="true" when body is still visible or readable, re-inlines verified cached/source
 // text when compaction evicted the body on a tool-less session, or returns ErrAttachmentUnavailable if no verified content exists.
@@ -2023,6 +2067,9 @@ func RebuildRetryAttachmentPart(
 	}
 
 	// P1-4: Strictly read-and-verify candidate disk file in ONE read against trusted content digest (never trusting filename/readability or empty expected hash).
+	if err := ValidatePendingPDF(name, priorPartText); err != nil {
+		return PreparedAttachment{}, err
+	}
 	expectedCacheSHA := normalizeSHA256Hex(ref.CacheSHA256)
 	resolvedPath, resolvedCached, verifiedBytes, hasVerifiedDisk := readVerifiedAttachmentForRetry(local, sourcePath, cachePath, isCached, digestHex, expectedCacheSHA)
 
@@ -2078,6 +2125,9 @@ func RebuildRetryAttachmentPart(
 			loaded = true
 		}
 		if loaded {
+			if err := ValidatePDFText(name, fullText); err != nil {
+				return PreparedAttachment{}, err
+			}
 			if lines <= 0 && fullText != "" {
 				lines = strings.Count(fullText, "\n") + 1
 			}

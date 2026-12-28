@@ -189,6 +189,7 @@ type PromptResolveContext struct {
 // per-turn added attachment delta, lightweight retry refs, next PromptState to commit, and optional resolution error.
 // PromptResolution 承载本轮开场块、可选更新块、执行期装配的用户内容块、本轮新增附件表、重试轻量附件引用、待落盘 PromptState 及可能错误。
 type PromptResolution struct {
+	Notices           []string
 	Instructions      string
 	FreshInstructions string
 	DeveloperUpdate   string
@@ -227,7 +228,7 @@ type SendRequest struct {
 	AutoCompactDisabled       bool
 	SkipCompaction            bool
 	RejectOversizeUnconfirmed bool
-	retryEpoch                uint64
+	retry                     retryAttempt
 	AutoCompactPercent        int
 	OnInteract                provider.InteractFunc
 	Summarizer                capsule.Summarizer
@@ -307,6 +308,7 @@ type Session struct {
 	cancelledSteerIDs   map[string]struct{}
 	hotCache            *HotCache
 	hotCachePersisted   bool
+	retryPermit         retryPermit
 	retryEpoch          uint64 // invalidate outstanding retry confirmations on every admitted turn
 	hotCacheUnloaded    bool
 	deleted             bool

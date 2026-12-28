@@ -555,6 +555,7 @@ export interface WindowTurnDTO {
 }
 
 export interface PendingTurnViewDTO {
+  pendingTurnId: string;
   turn: WindowTurnDTO;
   hasAttachments: boolean;
   canRetryText: boolean;
@@ -1199,7 +1200,6 @@ export const desktopApi = {
       attachments?: SendAttachmentDTO[];
       contextChips?: SendContextChipDTO[];
       maxImageSide?: number;
-      instructions?: string;
       workingDir?: string;
       modelId?: string;
       sessionModelId?: string;
@@ -1216,7 +1216,6 @@ export const desktopApi = {
       attachments?: SendAttachmentDTO[];
       contextChips?: SendContextChipDTO[];
       maxImageSide?: number;
-      instructions?: string;
       workingDir?: string;
       modelId?: string;
       sessionModelId?: string;
@@ -1228,6 +1227,7 @@ export const desktopApi = {
     }) => invokeGo<SendAckDTO>("wittycode/desktop/service.Session.Steer", req),
     retry: (req: {
       sid: string;
+      pendingTurnId: string;
       stripAttachments?: boolean;
       forceSend?: boolean;
       retryVersion?: string;
@@ -1235,7 +1235,6 @@ export const desktopApi = {
       sessionModelId?: string;
       effort?: string;
       permissionMode?: string;
-      instructions?: string;
       compactAuto?: boolean;
       compactAt?: number;
       maxImageSide?: number;

@@ -16,6 +16,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -38,6 +39,7 @@ import (
 	"unicode/utf8"
 
 	"wittycode/core"
+	"wittycode/core/capsule"
 	"wittycode/core/harness"
 	"wittycode/core/locale"
 	"wittycode/core/provider"
@@ -2321,6 +2323,7 @@ func TestSessionPendingTurnHydrationAndRetry(t *testing.T) {
 	// Retry text-only (StripAttachments=true) -> succeeds, clears PendingTurn, commits Turn 1.
 	if _, err := b.Session.Retry(ctx, RetryTurnReq{
 		SessionID:        sid,
+		PendingTurnID:    detail.PendingTurn.PendingTurnID,
 		StripAttachments: true,
 	}); err != nil {
 		t.Fatalf("Session.Retry: %v", err)
@@ -3557,6 +3560,13 @@ func TestIntegrityDeletedProjectDirAndLegacyHotRetry(t *testing.T) {
 		t.Fatalf("Create unbound: %v", err)
 	}
 	unboundSID, _ := core.SessionIDParse(unbound.Catalog.SessionID)
+	legacySess, err := b.Session.openValidated(ctx, unbound.Catalog.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := legacySess.Close(); err != nil {
+		t.Fatal(err)
+	}
 	hotPath, err := dl.SessionHotCache(unboundSID)
 	if err != nil {
 		t.Fatalf("SessionHotCache: %v", err)
@@ -3577,7 +3587,10 @@ func TestIntegrityDeletedProjectDirAndLegacyHotRetry(t *testing.T) {
 	if err := os.WriteFile(hotPath, rawHot, 0o600); err != nil {
 		t.Fatalf("write hot: %v", err)
 	}
-	if _, err := b.Session.Retry(ctx, RetryTurnReq{SessionID: unbound.Catalog.SessionID}); err != nil {
+	if _, err := b.Session.Retry(ctx, RetryTurnReq{
+		SessionID:     unbound.Catalog.SessionID,
+		PendingTurnID: servicePendingID(t, b, unbound.Catalog.SessionID),
+	}); err != nil {
 		t.Fatalf("Retry legacy hot: %v", err)
 	}
 	select {
@@ -3831,7 +3844,7 @@ func TestIntegritySteerDuringRetrySurvivesSecondFailure(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	if _, err := b.Session.Retry(ctx, RetryTurnReq{SessionID: sid}); err != nil {
+	if _, err := b.Session.Retry(ctx, RetryTurnReq{SessionID: sid, PendingTurnID: servicePendingID(t, b, sid)}); err != nil {
 		t.Fatalf("Retry: %v", err)
 	}
 	<-retryStarted
@@ -4038,7 +4051,11 @@ func TestOversizeDuringRetry(t *testing.T) {
 	if err := sess.Send(ctx, session.SendRequest{Text: "keep me"}, nil); err == nil {
 		t.Fatal("expected initial failure")
 	}
-	opts := session.RetryOptions{Target: &session.SwitchTarget{ModelID: "retrytest:m1", ContextWindow: 32000}}
+	opts := session.RetryOptions{
+		PendingTurnID: sess.PendingTurn().PendingTurnID,
+		Target: &session.SwitchTarget{ModelID: "retrytest:m1",
+			ContextWindow: 32000},
+	}
 	p, err := sess.PreviewRetry(ctx, opts)
 	if err != nil || p.Reason != "" {
 		t.Fatal(p, err)
@@ -4552,3 +4569,121 @@ func TestP41PersonaClearGlobalRulesAndOversizePrecheck(t *testing.T) {
 }
 
 //endregion -----------------------------------------------------------------
+
+func servicePendingID(t *testing.T, b *Bundle, sid string) string {
+	t.Helper()
+	d, err := b.Session.Open(context.Background(), sid)
+	if err != nil || d.PendingTurn == nil || d.PendingTurn.PendingTurnID == "" {
+		t.Fatalf("expected a pending turn in %s, err=%v", sid, err)
+	}
+	return d.PendingTurn.PendingTurnID
+}
+
+func TestLegacyPDFRetryGuard(t *testing.T) {
+	ctx := context.Background()
+	for _, kind := range []string{"inline", "cached", "partial", "legacy", "blank"} {
+		t.Run(kind, func(t *testing.T) {
+			b, dl, _, _, _ := newTestBundle(t)
+			fb := &p41MockStreamBackend{}
+			b.Session.switcher.RegisterStream("mock", fb)
+			d, err := b.Session.Create(ctx, CreateSessionReq{Title: "Legacy PDF", ModelID: "mock:m1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sid := d.Catalog.SessionID
+			s, err := b.Session.openValidated(ctx, sid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			body := "prefix\x00tail"
+			if kind == "blank" {
+				body = " \t\n"
+			}
+			digest := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+			path, _ := dl.CacheAttachmentFile(digest)
+			if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(path, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			tag := fmt.Sprintf(`<file id="1" name="old.pdf" sha256="%s"`, digest[:16])
+			if kind == "partial" {
+				tag += ` partial="true"`
+				body = "[Partial extraction notice: truncated]\n\n" + body
+			}
+			if kind == "cached" {
+				tag += ` reused="true" />`
+			} else {
+				tag += ">\n" + body + "\n</file>"
+			}
+			ref := session.PendingAttachmentRef{PartIndex: 0, ID: 1, Name: "old.pdf", SHA256: digest, CacheSHA256: digest,
+				IsCached: true, CachePath: path, Partial: kind == "partial"}
+			hot := session.HotCache{
+				Status: "error", TurnSeq: 1, Text: "keep only this", ModelID: "mock:m1", HasAttachments: true,
+				UserParts:      []provider.Part{{Kind: provider.PartText, Text: tag}, {Kind: provider.PartText, Text: "keep only this"}},
+				AttachmentRefs: []session.PendingAttachmentRef{ref},
+			}
+			if kind != "partial" {
+				hot.AddedAttachments = map[string]capsule.SeenAttachment{digest: {ID: 1, Name: ref.Name, IsCached: true, Path: path}}
+			}
+			if kind == "legacy" {
+				hot.AttachmentRefs = nil
+			}
+			p, _ := dl.SessionHotCache(core.SessionID(sid))
+			orig, err := json.Marshal(hot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(p, orig, 0600); err != nil {
+				t.Fatal(err)
+			}
+			id := servicePendingID(t, b, sid)
+			for _, attempt := range []RetryTurnReq{
+				{SessionID: sid, PendingTurnID: id},
+				{SessionID: sid, PendingTurnID: id, ForceSend: true},
+				{SessionID: sid, PendingTurnID: id, ModelID: "acp:fake"},
+			} {
+				a, err := b.Session.Retry(ctx, attempt)
+				if a.Accepted || !errors.Is(err, harness.ErrBinaryAttachment) {
+					t.Fatalf("invalid PDF passed body guard: %+v %v", a, err)
+				}
+				disk, err := os.ReadFile(p)
+				if err != nil || !bytes.Equal(orig, disk) || servicePendingID(t, b, sid) != id {
+					t.Fatal("lost original hot turn")
+				}
+			}
+			a, err := b.Session.Retry(ctx, RetryTurnReq{SessionID: sid, PendingTurnID: id, StripAttachments: true})
+			if err != nil || !a.Accepted {
+				t.Fatal(err, a)
+			}
+			for deadline := time.Now().Add(4 * time.Second); ; {
+				d, err := b.Session.Open(ctx, sid)
+				if err != nil || time.Now().After(deadline) || d.Catalog.RunState == "error" {
+					t.Fatal(d.Catalog, err)
+				}
+				if d.Catalog.RunState == "done" {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			obj, _ := b.Session.openValidated(ctx, sid)
+			h, _ := obj.Header()
+			if h.PromptState == nil || len(h.PromptState.SeenAttachments) != 0 {
+				t.Fatal("registered bad PDF")
+			}
+			fb.mu.Lock()
+			defer fb.mu.Unlock()
+			if len(fb.requests) != 1 {
+				t.Fatal("expected only plain retry", len(fb.requests))
+			}
+			msgs := fb.requests[0].Messages
+			if parts := msgs[len(msgs)-1].Parts; len(parts) != 1 || parts[0].Text != hot.Text {
+				t.Fatal("stripped retry sent extra material")
+			}
+		})
+	}
+}

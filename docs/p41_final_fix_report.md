@@ -1,108 +1,73 @@
-# P4.1 最终修复与验收报告
+# WittyWorkGo P4.1 四批修复与验收报告
 
-**验收日期** 2026-12-28 · **分支** `dev` · **基线** `140cfcf` · **范围** P4.1 五批收尾及两项补修
+**结论**　以 `4463ab5` 为修复前基线，四批共 2 项 P1、5 项 P2 和 3 项 P3 已通过离线验收。下一阶段为 [P4.2 上下文投影与压缩](harness_design_v2.md)。
 
-**结论**　本轮七道离线门禁和 Windows 桌面构建全部通过。最后复现的两个问题均已修复。无头客户端单改思考档位后，下一次省略模型的请求使用新档位。PDF 中无法可靠解码的文字不会作为完整正文进入附件复用表。`VisibleBodies` 沿用此前完成的快照隔离与生命周期策略，本次补修未调整容量或淘汰规则。
+**基线**　`4463ab58c25350963c07929dcaeb1b1d898b9e0996841cb30a32c11f53c7134e`。验收日期为 2026-12-28，环境为 Windows amd64、Go 1.27.3、Node.js 24.20.0、WebView2 159.0.4402.78。
 
-## 1. 最后两项补修
+**依据**　[提示词装配与验收规范](harness_p41_prompt.md) · [桌面调用迁移](desktop_design.md#retry-client-migration) · [会话契约](session_design.md#p41-retry) · [供应商线路](provider_design.md)
 
-### 1.1 单改 Effort 时同步展示和执行状态
+## 1. 需要同步适配的调用方
 
-旧实现允许 `SelectModelReq` 省略 `ModelID`，但只更新会话头和磁盘目录。已有的桌面选型缓存会盖住新值，执行层也仍会从旧目标取档位。若存在待切换的模型，执行切换时还可能把旧档位写回 `session.json`。
+**普通 Retry 必须显式关联失败回合。** 桌面端、开发接口和无头调用应从失败事件或当前会话的 `pendingTurn.pendingTurnId` 取得标识。桌面服务提交 `sid` 和 `pendingTurnId`，直接调用 Go 会话时在 `RetryOptions` 中携带 `PendingTurnID`。仅传会话 ID 的旧调用会被拒绝。
 
-[桌面服务](../desktop/service/session.go) 现在同步已有的展示缓存并推进选择版本。[会话层](../core/session/switch.go) 将新档位应用到当前有效目标。有待选模型时复制后再更新，使已捕获的请求继续使用原快照。单改档位不替换模型、来源、能力或窗口，不把 Fusion 发给上游。
+**强制确认单次有效。** 预检若返回 `needsOversizeConfirm`，用户同意后原样保留请求选项并带回 `forceSend=true` 与 `retryVersion`。提交新选项须重新预检。重开会话实例后重新读取当前失败回合标识。标识与确认仅在内存维护，不修改旧热缓存文件格式。
 
-| 场景 | 修复前的实测行为 | 本轮验证结果 |
+## 2. 四批实施与反例结果
+
+| 批次与编号 | 修复落点 | 验收证据 |
 |---|---|---|
-| 未建立展示缓存，m1 从 low 改为 high | 目录可显示 high，实际请求仍为 low | 下一轮使用 m1/high，32k 窗口保留 |
-| m1/low 已完成一轮，再单改 high | 磁盘为 high，界面和下一次请求仍为 low | 目录、磁盘、有效目标与实际请求均为 high |
-| 待选 m2/low，再单改 high | 使用 m2/low，之后磁盘退回 low | 使用 m2/high，64k 窗口与新档位保留 |
-| 已选择 Fusion，再单改 high | 实际模型仍使用旧档位 | 保持 Fusion 展示和窗口 0，当前具体模型使用 high |
-| 请求以 low 绑定，随后用户改为 high | 旧请求提交时可覆盖新档位 | 旧请求仍为 low，下一次隐式请求为 high |
+| 一 · P1-1 | [错误卡与消息关联](../desktop/ui/bridge/streamReducer.ts#L69) 和 [未发送草稿](../desktop/ui/bridge/composerDraftStore.ts#L154) | B 在占槽前被拒绝后无法重发 A。空框恢复 B，已有草稿 C 则独立保留 B，恢复不触发发送。覆盖同 ID 不同对象的重复通知 |
+| 一 · P2-1 | [核心预检和占槽](../core/session/turn.go#L150) 与 [桌面 Retry](../desktop/service/session.go#L1117) | 漏传、跨会话、改变选项、旧确认重放均拒绝。双并发确认只有一次执行。已用有效回合 ID 单独验证确认失效原因 |
+| 一 · P3-2 | [前端事件回放](../desktop/ui/bridge/bridge.test.mjs#L3263) | 取消保留原卡。仅重试文本成功后，正文、已送达气泡及重载结果一致。只有引用且无独立正文时不提供纯文本重试 |
+| 一 · P3-3 | [Bridge 请求声明](../desktop/ui/bridge/events.ts) | Send、Steer、Retry 移除前端 `instructions` 声明。保留后端提示词组装及 Provider 九字段契约 |
+| 二 · P1-2 | [统一预算预判](../core/session/switch.go#L637) 和 [ACP 回归用例](../tests/harness_p41_test.go#L4148) | 新建、同档案切换、运行中 Steer、Retry、大输入、关闭自动压缩六项通过。确认前没有新增摘要或正式请求，压缩游标不变 |
+| 三 · P2-2 | [索引重建](../core/capsule/index.go#L842) | 历史执行 low、选型已为 high 时，重建和重启均保留 high。补齐重建后的档位断言 |
+| 三 · P2-3 | [选型提交](../core/session/switch.go#L313) 与 [桌面会话服务](../desktop/service/session.go) | 选型提交后立即更新目录。显式换模后注入 500，列表、详情、会话头和有效目标均保留已提交的选型。较新选择不被旧请求覆盖 |
+| 三 · P3-1 | [交错请求](../core/session/session_test.go#L2440) 和 [缓存对照](../tests/harness_native_test.go#L741) | 只传 Effort 保留当前会话选型。较早的 B/low 按原参数执行，改档时选中 A 则后续用 A/high。重启前后一致 |
+| 四 · P2-4 | [PDF 文字提取](../desktop/ui/component/attachmentPrep.ts#L618) | 明文及 Flate 流中，单引号、双引号、混排、仅含新操作符的流均能提取。尾文不同的样本得到不同摘要。错误操作数标出缺失 |
+| 四 · P2-5 | [PDF 正文校验](../core/harness/prompt.go#L1946) 和 [旧记录测试](../desktop/service/service_test.go#L4582) | 使用旧格式等价样本，覆盖内联、读回、部分提取、旧引用和空白正文。非法正文返回附件错误，保留原记录，未登记全文。可仅发送合法用户文字 |
 
-证据见 [TestEffortOnlySelection](../desktop/service/service_test.go#L4266) 和 [TestEffortOnlySurvivesOlderRequest](../core/session/session_test.go#L1845)。测试使用独立数据目录，读取实际 `session.json`，同时核对目录和模拟 Provider 捕获的请求。
+## 3. 最终自动验证
 
-### 1.2 PDF 控制字节与正文完整性
+[原生矩阵](../tests/harness_native_test.go) 覆盖 OpenAI Responses、Chat Completions、Gemini、ChatGPT Plan 和 Grok。每条路径各运行 13 项，包含前缀、临界值、发送、排队引导、重试、正常压缩、规则更新、错误消息关联、缺失确认、更换去附件选项、重放、换模失败及索引重建。
 
-修复前，`(A\000B) Tj` 和 `<410042> Tj` 会得到不同的完整性判定。极端样本 `(\000) Tj` 甚至会生成仅含 NUL 的附件。通过桌面服务送入该内容时，模拟上游收到了 NUL，`SeenAttachments` 也新增了一条记录。
-
-[附件提取器](../desktop/ui/component/attachmentPrep.ts#L592) 统一校验字面量、八进制转义与十六进制操作数。允许可打印 ASCII、制表符、换行和回车。带 BOM 的 UTF-16 按声明端序严格解码，再检查控制字符。对于未知字体映射的裸高字节、非法控制字符和损坏编码，放弃不可信的操作数，保留其余可读内容。
-
-| 输入或入口 | 验收结果 |
-|---|---|
-| 明文及 Flate 流中的嵌套括号、转义括号、八进制括号、混合 `TJ` 数组 | 正文顺序完整。仅末页不同的文档生成不同摘要，字符串内的 `] TJ` 不会提前结束数组 |
-| 不可靠的 `Tj` 字符串或 `TJ` 数组项，前后仍有文字 | 保留可读文字，标注 `partial` 和缺失提示，不登记可复用全文 |
-| 只有 NUL、裸高字节或无可读文字 | 前端拒收。直接向服务提交带非法控制字符或只有空白的 PDF 提取文本时，即使强制发送也在写缓存前拒绝 |
-| 可打印文本、合法空白、带 BOM 的 UTF-16LE / UTF-16BE 中文 | 字面量与十六进制结果一致，同一内容的摘要相同 |
-
-证据见 [Bridge 字节和摘要测试](../desktop/ui/bridge/bridge.test.mjs#L2885)、[服务入口校验](../desktop/service/attachment_prep.go) 和 [TestPDFTextBeforeRegistration](../desktop/service/service_test.go#L4374)。服务接收的是提取后的 Unicode 文本，原始字节和字体映射由提取器判断。
-
-## 2. 五批修复回顾
-
-| 批次 | 修复与验收要点 |
-|---|---|
-| 1 · D3 | PDF 按字符串、转义和数组边界提取文字。损坏流和未闭合字符串给出缺失提示，流数超限单独提示。保留 21 页、扫描件、损坏压缩流和 170 流回归用例 |
-| 2 · F1 | m1 执行期间选择 Fusion，或先选 m2 再选 Fusion，完成后重启仍保持 Fusion。回合记录和用量归属 m1，后续请求使用具体主模型。较新的模型和档位不会被旧回合追加覆盖 |
-| 3 · F2、Q2-B | Retry 读取完整热回合副本，按最新规则、实际窗口、历史、压缩后可能补发的正文及去附件选项预检。ACP 的恢复和新建分支独立组装，对可用分支分别取 token、字节最大值。没有有效分支时返回具体错误 |
-| 4 · Q2-A | ACP 保存、读取和持久化快照隔离正文摘要集合。修改输入或读取副本不再污染已发布状态。旧缓存没有摘要证据时按实际需要补发 |
-| 5 · Q1、D1、D2 | 调整涉及的 Go 多字段赋值、长签名、结构体和双语注释。对齐 [存储布局](layout_spec.md)、[Harness 设计](harness_design_v2.md)、[P4.1 规格](harness_p41_prompt.md) 与 [交接文档](HANDOFF.md) |
-
-核心回归入口包括 [Fusion 执行期改选](../tests/harness_p41_test.go#L2767)、[会话头与索引重建](../core/capsule/capsule_test.go#L521)、[ACP 快照隔离与重启](../core/provider/acp/acp_test.go#L1042) 和 [ACP 分支估算](../core/session/session_test.go#L1911)。
-
-### Retry 验收边界
-
-| 场景 | 实测结果 |
-|---|---|
-| 128k 失败回合换到 32k，默认水位 85% | 27,200 token 放行，27,201 token 要求确认。确认前没有摘要和上游请求，原热回合文件不变 |
-| 自动压缩预计会移出可复用附件正文 | 预检将补发正文计入本轮。确认后跳过无意义压缩，只发送一次，历史中正文不重复 |
-| ACP 恢复时 150,000 字节输入叠加约 26,000 字节新规则 | 要求确认。仅新建且规则已在前言中时不重复计量。隔离 token 限制后，163,840 字节放行，163,841 字节询问 |
-| 超限弹窗中的返回、关闭或 Esc | 取消本次尝试。即使选择仅重试文本，原错误卡、全部附件、引用、重试入口和当前草稿仍保留 |
-| 旧确认、重复点击及下次重试 | 待重试回合被替换后旧确认失效。强制标记仅对当前尝试有效，不持久化。权限、附件验真与物理上限仍生效 |
-| 未确认的请求到执行期才超限 | 保留待重试记录，只提示一次。错误卡以明确的待重试状态决定按钮可见性。普通发送或引导被退回时不开放该入口 |
-
-证据见 [窗口切换、重启和单次确认](../tests/harness_p41_test.go#L3507)、[压缩前补发预测](../tests/harness_p41_test.go#L3597)、[ACP 规则与字节预算](../tests/harness_p41_test.go#L4107)、[临界值](../core/session/session_test.go#L1871)、[执行期错误事件](../desktop/service/service_test.go#L4025) 和 [错误卡渲染条件](../desktop/ui/component/chat/TranscriptCards.tsx)。
-
-## 3. 完整验证和构建溯源
-
-本轮在 Windows amd64、Go 1.27.3、Node.js 24.20.0 下执行 [build_desktop.ps1](../scripts/build_desktop.ps1)，未跳过任何门禁。依赖来自本机缓存，测试使用临时数据目录、本地 HTTP 假上游和模拟 ACP 子进程。
+确认类负例先取得有效的 `pendingTurnId`，再单独检验 `retryVersion` 的失效原因。重启重放测试在重新取得有效回合标识后，仍然必须拒绝旧确认。[ACP 测试](../tests/harness_p41_test.go) 独立检查预检阶段的 RPC 增量、压缩游标和实际分支内容。
 
 | 检查 | 结果 |
 |---|---|
-| 1 · gofmt、2 · go vet | 通过 |
-| 3 · 静态审计、4 · 冻结目录 | 双语注释、分层依赖、Wails 隔离、事件常量、资源和多语言检查通过。`temp/` 差异为 0，清单校验通过 |
-| 5 · TypeScript 和 Bridge | 严格类型检查通过，41 项通过，0 失败 |
-| 6 · Go 全量离线测试 | `CGO_ENABLED=0`，20 个包返回 `ok`，包含会话、桌面服务、ACP、Capsule 和跨线路集成测试 |
-| 7 · 无头交叉编译 | Windows、macOS、Linux 各 amd64 和 arm64，6 个目标全部通过 |
-| 原生桌面 | Vite 打包、`go vet -tags desktop ./desktop/...`、Windows Wails 可执行文件构建通过，构建脚本已清理临时资源 |
-| 差异检查 | `git diff --check` 与 `git diff --check ab8034c --` 均通过 |
+| 原生 API 基线 | OpenAI Responses、Chat Completions、Gemini、ChatGPT Plan、Grok 各 13 组，共 **65/65**。35 组已有行为保持，25 组原失败断言通过，5 组 A/B 检查请求归属与次数 |
+| 原生改档缓存 | **10/10**。五条路径各测只传档位、同时传当前模型两种入口。low → high → low，校验有效请求参数、历史前缀、缓存路由及附件正文次数 |
+| ACP | 新增 6 项预算预判和 1 项改档续接均通过。模拟 ACP 改档测试观测到 1 次新建、2 次续接、正文仅 1 次。已有恢复回退及快照测试继续通过 |
+| 预算边界 | 32k 窗口 85% 水位下 27,200 token 放行，27,201 先询问。ACP 字节检查隔离 token 限制后，163,840 字节放行，163,841 先询问 |
+| 前端 | TypeScript 严格检查通过，Bridge **44/44** |
+| 工程门禁 | gofmt、go vet、静态审计、冻结目录、前端检查、全量 Go 离线测试、六平台无头交叉编译，**7/7**。20 个 Go 包报告 ok |
+| 原生构建 | Vite、desktop 标签 vet、Windows Wails 构建通过。Windows、macOS、Linux 的 amd64 与 arm64 无头交叉编译均通过 |
+| 审查与交付 | 唯一一次正式审查发现重复退回可能产生第二个恢复入口。按会话和消息 ID 去重后，重复对象测试、窗口定向复验和最终构建均通过。无剩余已知阻塞项 |
 
-**构建产物**　`%TEMP%\wittyworkgo-p41-beb118ed-6a4d-4c3f-a797-d6e0124772b4.exe`，30,769,152 字节。同名 `.exe.log` 保存完整日志。产物与日志均不入库。
-
-**SHA-256**　`D0227045E0A22E5E8206A97A6D5073E5C54FB3CF0A46599BE846F31F6F1E9161`
-
-`go version -m` 记录 `140cfcfb9ba276ffc53ec2c65ee20b723707d69fb102d79d41062ea892896ed4` 和 `vcs.modified=true`，对应提交前验收的工作区。用下列命令可定位包含本报告的修复提交。
-
-```powershell
-git log -1 --diff-filter=A --format=%H -- docs/p41_final_fix_report.md
-```
-
-### 复现步骤
-
-使用已安装的前端依赖和 Go 模块缓存。先确认 `desktop/ui/dist/`、`desktop/ui/tsconfig.tsbuildinfo` 与 `rsrc_windows_amd64.syso` 没有需要保留的文件，脚本会清理这些临时产物。
+先在仓库根目录运行 `npm ci --prefix desktop/ui`，准备好 Go 模块缓存。最终构建使用下面的命令。脚本会清理产物目录，复验时应在已准备好依赖的隔离工作区运行。
 
 ```powershell
 $env:CGO_ENABLED = "0"
 $env:WITTYCODE_OFFLINE = "1"
 $env:GOPROXY = "off"
 $env:npm_config_offline = "true"
-$out = Join-Path $env:TEMP ("wittyworkgo-p41-{0}.exe" -f [guid]::NewGuid())
-& pwsh -NoProfile -File .\scripts\build_desktop.ps1 -Out $out
+$env:GOFLAGS = "-v"
+$out = Join-Path $env:TEMP ("WittyWorkGo-p41-{0}.exe" -f [guid]::NewGuid())
+pwsh -NoProfile -File .\scripts\build_desktop.ps1 -Out $out
 ```
 
-## 4. 证据范围与剩余风险
+## 4. WebView2 实机走查
 
-- **窗口走查**沿用前五批的隔离 WebView2 实测。调试包通过临时 Go overlay 增加本机调试端口及独立浏览器目录。三种取消操作前后，热回合文件摘要一致。重启后仍可使用两份附件和引用重试，双击「仍然发送」仅新增一次请求。损坏 PDF 的缺失提示已在窗口核对。草稿保留的验证范围为取消操作本身。
-- **本轮补修**通过 Go 服务集成测试及前端真实文件字节样本复验。最终构建不含调试 overlay，未在该包上重复窗口走查。Vite 报告部分压缩后分块超过 500 kB。此前走查遇到 `/wails/custom.js` 返回 404，未观察到对上述交互的影响。
-- **ACP 容量**保持现状。普通重启可恢复摘要，远端新建时按实际保留正文重建，压缩确实改写上下文后清理旧绑定。没有增加固定条目上限。超长会话仍可能积累较多摘要。
-- **兼容性与非目标**保留 `provider.Request` 九字段、`provider.Message`、`core.DataWitty` 外层结构、`RunAgent` 签名和历史存储格式。未引入依赖或迁移。保留 PDF 160 流、单流输入 2 MiB、解压输出 16 MiB 及附件 12 万字符切片上限。未增加 OCR 或字体映射引擎，未进入 P4.2。
-- **未执行**真实供应商 L3 实网验证和 Go Race Detector。并发快照测试覆盖输入隔离、并发读写与重启，不能替代竞态检测。
+- 使用独立数据目录、本地 HTTP 模拟上游、两份文本附件和引用片段。通过临时 Go overlay 为测试进程开启独立浏览器目录及本机调试端口。用 Playwright 操作实际 Wails 窗口。
+- 首轮测试中 A 失败，B 写入附件缓存时被拒。空白输入框自动恢复 B。再次拒绝 B 并在响应前输入 C，C 保持原样，B 独立保留。切换会话不串入，清空后可以恢复 B。含损坏文字的 PDF 显示部分提取提示。
+- 小窗口下选择仅重试文本，分别执行返回、关闭和 Esc。三次操作前后的热缓存文件 SHA-256 均一致，无新增请求。
+- 重启后带附件重试，双击确认只发出一次请求。模拟失败后再次出现确认。改用纯文本重试，原文成功送达，附件及引用均未出现在本轮正文，草稿保持不变，重载后显示一致。
+- 最终 EXE 已独立验证启动。Wails 清除外部调试参数，因此最终修正后的交互复验采用与交付源码哈希相同的副本及临时调试配置。C 仍在时仅重试 A，随后清空 C 并恢复 B，只出现一份 B 与其附件。模拟上游共收到 A 的首次请求和主动重试两次，恢复 B 无新增请求。
+
+## 5. 验收边界与版本追溯
+
+- 仅验证客户端出站行为和模拟上游。未调用真实付费服务，未测供应商真实 `CachedTokens` 命中率，未运行 Go Race Detector。
+- Windows 创建文件符号链接所需权限不足，A1 中该项最佳努力检查跳过。同组目录 Junction 越界检查通过。Vite 提示部分压缩后分块大于 500 kB。测试窗口有既有的 `/wails/custom.js` 404，未观察到对本次交互的影响。
+- Fusion 仅做已有行为回归。`VisibleBodies` 容量与淘汰策略保持原样。未引入 OCR、历史迁移、P4.2 压缩改造或新依赖。
+- 交付构建未加载调试 overlay。`go version -m` 记录基线为 `4463ab5` 且 `vcs.modified=true`。包大小 30,770,176 字节，SHA-256 为 `A3844496B10638F401184690052A956163EF4C8C059A9B12C4B75B5F034DDB71`。
+- 构建摘要仅对应四批修复完成时的本地工作区。发布或复验时以实际构建版本和摘要为准。旧报告可用 `git show 4463ab5:docs/p41_final_fix_report.md` 查阅。

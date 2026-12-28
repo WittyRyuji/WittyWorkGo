@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
+import { t } from "../bridge/locale";
 import { Upload } from "lucide-react";
 import type {
   AgentSeat,
   ChatAttachment,
+  ChatMessage,
   ComposerContextChip,
   LanguageCode,
   PermissionMode,
@@ -53,6 +55,8 @@ interface ChatStreamProps {
   fullAccessUnlocked?: boolean;
   clearComposerTick?: number;
   draftSyncTick?: number;
+  rejectedDrafts?: ChatMessage[];
+  onRecoverRejected?: (sid: string, id: string) => void;
   composerSeed?: string;
   onClearComposerSeed?: () => void;
   pendingContextChips?: ComposerContextChip[];
@@ -139,6 +143,8 @@ export function ChatStream({
   fullAccessUnlocked = true,
   clearComposerTick = 0,
   draftSyncTick = 0,
+  rejectedDrafts = [],
+  onRecoverRejected,
   composerSeed,
   onClearComposerSeed,
   pendingContextChips = [],
@@ -1499,6 +1505,25 @@ export function ChatStream({
         onResolveSpecialCard={onResolveSpecialCard}
       />
 
+      {rejectedDrafts.length > 0 && (
+        <div className="mx-auto max-h-32 w-full max-w-3xl shrink-0 overflow-y-auto px-4" role="status">
+          {rejectedDrafts.map((msg) => (
+            <div key={msg.id} className="flex items-center gap-3 py-1 text-[12px]">
+              <span className="min-w-0 flex-1 truncate" style={{ color: "var(--text-secondary)" }}>
+                {t(lang, "chat.unsent.label")} · {msg.content || msg.attachments?.[0]?.name || msg.contextChips?.[0]?.filePath}
+              </span>
+              <button
+                type="button"
+                disabled={hasDraft || draft.length > 0}
+                className="calm-ctl shrink-0 rounded px-2 py-1 disabled:opacity-60"
+                onClick={() => onRecoverRejected?.(session.id, msg.id)}
+              >
+                {t(lang, hasDraft || draft.length ? "chat.unsent.busy" : "chat.unsent.restore")}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
       <ChatComposer
         lang={lang}
         resolvedTheme={resolvedTheme}

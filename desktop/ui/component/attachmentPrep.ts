@@ -660,6 +660,8 @@ function decodePdfTextOperators(content: string): { lines: string[]; partial: bo
   let arrayOperand: string | undefined;
   let depth = 0;
   let validArray = true;
+  let numbers = 0;
+  let spacingOperands = 0;
   while (i < content.length) {
     const c = content[i++];
     if (whitespace.test(c)) continue;
@@ -669,6 +671,7 @@ function decodePdfTextOperators(content: string): { lines: string[]; partial: bo
     }
     if (c === "[") {
       if (depth++ === 0) {
+        numbers = 0;
         stringOperand = undefined;
         arrayOperand = "";
         validArray = true;
@@ -698,6 +701,8 @@ function decodePdfTextOperators(content: string): { lines: string[]; partial: bo
         if (value === null) validArray = false;
         arrayOperand += value ?? "";
       } else {
+        spacingOperands = numbers;
+        numbers = 0;
         stringOperand = value ?? undefined;
         arrayOperand = undefined;
       }
@@ -713,11 +718,17 @@ function decodePdfTextOperators(content: string): { lines: string[]; partial: bo
       if (!spacing.test(word)) validArray = false;
       continue;
     }
-    if (word === "Tj" || word === "TJ") {
+    // A double quote takes word spacing, character spacing and a string, in that order.
+    if (word === "Tj" || word === "TJ" || word === "'" || word === '"') {
       const value = word === "TJ" ? arrayOperand : stringOperand;
-      if (value === undefined || (word === "TJ" && !validArray)) partial = true;
-      if (value?.trim()) lines.push(value.trim());
+      if (value === undefined || (word === '"' && spacingOperands !== 2)) {
+        partial = true;
+      } else {
+        if (word === "TJ" && !validArray) partial = true;
+        if (value.trim()) lines.push(value.trim());
+      }
     }
+    numbers = spacing.test(word) ? numbers + 1 : 0;
     stringOperand = undefined;
     arrayOperand = undefined;
   }
@@ -899,7 +910,7 @@ async function extractPdfText(bytes: Uint8Array): Promise<ExtractedDocResult> {
       textChunk = bytesToRawISO88591(rawSlice);
     }
 
-    if (textChunk.includes("Tj") || textChunk.includes("TJ")) {
+    if (textChunk.includes("Tj") || textChunk.includes("TJ") || (!meta.isImage && /['"]/.test(textChunk))) {
       const decoded = decodePdfTextOperators(textChunk);
       if (decoded.lines.length > 0) extracted.push(decoded.lines.join(" "));
       if (decoded.partial) {

@@ -78,7 +78,8 @@ Full rules live in `docs/go_style_guide.md` and `docs/layout_spec.md`:
   - Always isolate filesystem state inside `t.TempDir()` with `WITTYCODE_OFFLINE=1` — never touch the user's real `%APPDATA%\WittyCode` directory during unit or E2E tests.
   - `TestConnection` tests connectivity only (`GET /models` or equivalent); model discovery queries `/models` only — never send unsolicited `:countTokens` or `:generateContent` inference probes.
 - **Provider & ACP Boundaries**:
-  - `core/provider` is the sole multi-backend adapter (`Switcher` + unified `ModelData`); `core/provider/acp` stays strictly stateless (interactive approvals delegate upward via `provider.InteractFunc`, defaulting to safe cancellation when `nil`; Phase 4 adds external CLI binary `(path, mtime, size)` fingerprinting and bounded `initialize` handshake fallback).
+  - `core/provider` owns protocol encoding and sends a unified `ModelData` stream upstream. The ACP host may retain local resume metadata, delivery digests and sidecar state. Session owns the transcript and retry identity. Route approvals through `provider.InteractFunc` and cancel safely if it is absent. See [the provider contract](provider_design.md).
+  - Keep retry identity and confirmation inside the session and desktop layers. Use a pending ID from a real failure in positive tests. Verify the reason for rejection in negative tests, especially when exercising expired confirmations or unavailable attachments.
 
 ---
 

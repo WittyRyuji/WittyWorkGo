@@ -65,19 +65,18 @@ interface LiveTurnTelemetry {
   >;
 }
 
-// The same size error can return a new draft or leave a retryable HotCache.
-// Older error cards without an explicit pending flag still use the machine code.
+// Only a server-issued pending ID can identify the recoverable input. Compact has its own action.
 export function canRetryErrorCard(card: ChatMessage["specialCard"]): boolean {
   if (card?.kind !== "error") return false;
   if (card.code === "ERR_COMPACT_FAILED") return true;
-  return card.pendingTurn ?? (card.code !== "ERR_MESSAGE_TOO_LARGE" && card.code !== "ERR_TURN_OVERSIZE");
+  return card.pendingTurn === true && Boolean(card.pendingTurnId);
 }
 
 const liveTurnTelemetryMap = new Map<string, LiveTurnTelemetry>();
 const userStoppedSessions = new Set<string>();
 
 export function clearLiveTurnTelemetry(sid: string, markStopped = false): void {
-  liveTurnTelemetryMap.delete(sid);
+  if (!markStopped || !liveTurnTelemetryMap.get(sid)?.retry) liveTurnTelemetryMap.delete(sid);
   if (markStopped) {
     userStoppedSessions.add(sid);
   } else {
@@ -465,20 +464,30 @@ export function applyDataWittyFrame(
       const telemetry = createEmptyTelemetry(nowMs, turnModelId, clientMessageId, startTurnSeq);
       liveTurnTelemetryMap.set(sid, telemetry);
       if (payload.retry ?? payload.Retry) {
-        const user = [...s.messages].reverse().find((m) => m.role === "user" && !m.steeringPending);
-        if (user) {
-          const idx = s.messages.indexOf(user);
-          const strip = Boolean(payload.stripAttachments ?? payload.StripAttachments);
-          const card = s.messages.find((m, i) =>
-            i > idx && m.specialCard?.kind === "error" && m.specialCard.pendingTurn,
-          )?.specialCard;
-          telemetry.retry = { user, card, strip };
-          const messages = s.messages.filter((m, i) =>
-            i <= idx || m.steeringPending || (!m.failed && m.specialCard?.kind !== "error"),
-          );
-          messages[idx] = { ...user, deliveryState: "sending", attachments: strip ? undefined : user.attachments };
-          return { ...s, runState: "working", updatedAgo: "now", messages };
-        }
+        const id = String(payload.pendingTurnId ?? payload.PendingTurnID ?? "");
+        const user = id && s.messages.find((m) => m.role === "user" && m.pendingTurnId === id);
+        if (!user) return s;
+        const idx = s.messages.indexOf(user);
+        const strip = Boolean(payload.stripAttachments ?? payload.StripAttachments);
+        const cardIndex = s.messages.findIndex((m, i) =>
+          i > idx && m.specialCard?.kind === "error" && m.specialCard.pendingTurnId === id,
+        );
+        const card = s.messages[cardIndex]?.specialCard;
+        telemetry.retry = { user, card, strip };
+        telemetry.clientMessageId = user.id;
+        const messages = s.messages.filter((m, i) =>
+          i !== cardIndex && !(i > idx && i < cardIndex && m.role === "assistant" && m.failed && !m.specialCard),
+        );
+        messages[idx] = {
+          ...user,
+          deliveryState: "sending",
+          ...(strip ? {
+            content: String(payload.retryText ?? payload.RetryText ?? user.content),
+            attachments: undefined,
+            contextChips: undefined,
+          } : {}),
+        };
+        return { ...s, runState: "working", updatedAgo: "now", messages };
       }
       // A new turn starting sinks any earlier failed turn into Capsule, so earlier non-compact error cards are no longer retryable.
       const settledErrors = s.messages.map((m) =>
@@ -1320,22 +1329,22 @@ export function applyDataWittyFrame(
       userStoppedSessions.delete(sid);
       // ACP can reject the actual branch after initialization. Restore the pending input in that case.
       const pendingRetry = Boolean(payload.pendingRetry ?? payload.PendingRetry);
-      const retry = liveTurnTelemetryMap.get(sid)?.retry;
+      const pendingId = String(payload.pendingTurnId ?? payload.PendingTurnID ?? "");
+      const tel = liveTurnTelemetryMap.get(sid);
+      const retry = tel?.retry;
       const retryUser = pendingRetry && retry?.user;
       liveTurnTelemetryMap.delete(sid);
       const messages = retryUser ? s.messages.map((m) => m.id === retryUser.id ? retryUser : m) : s.messages;
       const msgText = String(payload.message ?? payload.Message ?? "Provider error");
       const rawCode = String(payload.code ?? payload.Code ?? "").trim();
       const errClientMsgId = String(payload.clientMessageId ?? payload.ClientMessageID ?? "").trim();
-      // Skip queued steeringPending bubbles so attachment & text flags always belong to the failed turn, not a pending steer.
-      const lastUser = [...messages]
-        .reverse()
-        .find((m) => m.role === "user" && !m.steeringPending);
-      // After hydration a text file is a compact label in content. The card still has the original retry flags.
+      const failedId = errClientMsgId || retry?.user.id || tel?.clientMessageId;
+      const lastUser = messages.find((m) => m.role === "user" &&
+        (pendingRetry ? !!pendingId && m.pendingTurnId === pendingId : m.id === failedId));
       const priorCard = pendingRetry
-        ? retry?.card ?? messages.find((m) => m.specialCard?.kind === "error" && m.specialCard.pendingTurn)?.specialCard
+        ? retry?.card ?? messages.find((m) => m.specialCard?.kind === "error" && m.specialCard.pendingTurnId === pendingId)?.specialCard
         : retry?.strip ? undefined : retry?.card;
-      const hasAttachments = priorCard?.hasAttachments ?? Boolean(lastUser?.attachments?.length);
+      const hasAttachments = priorCard?.hasAttachments ?? Boolean(lastUser?.attachments?.length || lastUser?.contextChips?.length);
       const canRetryText = priorCard?.canRetryText ?? Boolean(lastUser?.content.trim());
       const isCancelled =
         rawCode === "ERR_TURN_CANCELLED" ||
@@ -1344,36 +1353,36 @@ export function applyDataWittyFrame(
         );
       const errCode = rawCode || (isCancelled ? "ERR_TURN_CANCELLED" : "ERR_SESSION_RUNTIME");
       const isUnexecutableTurnErr = !pendingRetry &&
-        (errCode === "ERR_MESSAGE_TOO_LARGE" || errCode === "ERR_TURN_OVERSIZE");
-      const allowPendingRetry = !isUnexecutableTurnErr;
+        ((!pendingId && !!errClientMsgId) || errCode === "ERR_MESSAGE_TOO_LARGE" || errCode === "ERR_TURN_OVERSIZE");
+      const allowPendingRetry = !!pendingId && !!lastUser && !isUnexecutableTurnErr;
       const baseMsgs = messages.filter((m) => {
         if (isUnexecutableTurnErr && errClientMsgId && m.id === errClientMsgId) return false;
-        if (pendingRetry && m.specialCard?.kind === "error" && m.specialCard.code !== "ERR_COMPACT_FAILED") {
-          return m.specialCard.pendingTurn === false;
-        }
+        if (allowPendingRetry && m.specialCard?.kind === "error" && m.specialCard.pendingTurnId === pendingId) return false;
         return true;
       });
-      const updatedMsgs = markLatestSendingUserMessage(
-        baseMsgs.map((m) => {
-          if (m.streaming) {
-            const term = isCancelled ? "cancelled" : "error";
-            return {
-              ...m,
-              streaming: false,
-              failed: true,
-              deliveryState: "failed" as const,
-              thoughtDurationMs: undefined,
-              activitySteps: finalizeActivitySteps(m.activitySteps, nowMs, term),
-              blocks: finalizeMessageBlocks(m.blocks, nowMs, term),
-            };
-          }
-          if (m.role === "user" && !m.steeringPending && m.goalMode && m.goalState === "active") {
-            return { ...m, goalState: "failed" as const };
-          }
-          return m;
-        }),
-        { deliveryState: "failed", steeringPending: false },
-      );
+      const updatedMsgs = baseMsgs.map((m): ChatMessage => {
+        if (m === lastUser && allowPendingRetry) {
+          if (pendingRetry) return m;
+          return { ...m, pendingTurnId: pendingId, deliveryState: "failed", steeringPending: false,
+            goalState: m.goalMode ? "failed" : m.goalState };
+        }
+        if (m.streaming) {
+          const term = isCancelled ? "cancelled" : "error";
+          return {
+            ...m,
+            streaming: false,
+            failed: true,
+            deliveryState: "failed" as const,
+            thoughtDurationMs: undefined,
+            activitySteps: finalizeActivitySteps(m.activitySteps, nowMs, term),
+            blocks: finalizeMessageBlocks(m.blocks, nowMs, term),
+          };
+        }
+        if (m.role === "user" && !m.steeringPending && m.goalMode && m.goalState === "active") {
+          return { ...m, goalState: "failed" as const };
+        }
+        return m;
+      });
       const errCardMsg: ChatMessage = {
         id: `err-${sid}-${env.seq}`,
         role: "assistant",
@@ -1392,6 +1401,7 @@ export function applyDataWittyFrame(
           hasAttachments: allowPendingRetry ? hasAttachments : false,
           canRetryText: allowPendingRetry ? canRetryText : false,
           pendingTurn: allowPendingRetry,
+          pendingTurnId: allowPendingRetry ? pendingId : undefined,
         },
       };
       // Insert the error card strictly BEFORE the first trailing steeringPending user bubble so queued steers stay below it.
