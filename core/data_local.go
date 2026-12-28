@@ -317,6 +317,26 @@ func (d *DataLocal) SessionCurrentWindow(sid SessionID) (string, error) {
 	return filepath.Join(dir, "current_window.jsonl"), nil
 }
 
+// SessionRuntime resolves private, unsynced tool streams owned by this session.
+// SessionRuntime 定位会话独占且永不同步的工具运行目录。
+func (d *DataLocal) SessionRuntime(sid SessionID) (string, error) {
+	dir, err := d.SessionDir(sid)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "runtime"), nil
+}
+
+// SessionCheckpoint resolves the private rolling summary checkpoint.
+// SessionCheckpoint 定位仅本机保留的分段摘要断点。
+func (d *DataLocal) SessionCheckpoint(sid SessionID) (string, error) {
+	dir, err := d.SessionDir(sid)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "compact_checkpoint.json"), nil
+}
+
 // SessionHotCache returns <DataRoot>/session/<sid>/hot_cache.json (local-only uncommitted turn recovery snapshot).
 // SessionHotCache 返回单会话未下沉热回合恢复快照路径 hot_cache.json（仅限本机，永不同步，下沉 Capsule 后即删）。
 func (d *DataLocal) SessionHotCache(sid SessionID) (string, error) {

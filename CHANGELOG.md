@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- [P4.2 context management](docs/harness_p42_context.md) with local summary checkpoints, progress, Stop, per-model effective windows and one-time compaction consent when switching models.
+- Per-invocation receipts, local runtime logs and the session-side `recall` interface for lines, keywords, diff hunks and paged full reads. The [acceptance report](docs/p42_acceptance_report.md) distinguishes simulated steps from the upcoming tool loop.
+
 - **[P4.1 prompt assembly](docs/harness_p41_prompt.md)** for native API and ACP sessions. The backend builds an eight-part opening block, discovers bound-repository `AGENTS.md` files, supports a separate persona and explicit clearing of global rules, and appends updates when instructions change.
 - Content-addressed text attachments, references with collision-safe fences and partial extraction notices. Reuse depends on verified access to the body. The desktop estimates which attachment bodies compaction would evict and asks before starting a summary if the rebuilt input is too large.
 - [Native regression matrix](tests/harness_native_test.go) for five routes plus ACP subprocess tests, including effort changes and session recovery. See the [acceptance report](docs/p41_final_fix_report.md) for coverage and limitations.
@@ -36,6 +39,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Repository documentation (`README.md`, `README.zh-CN.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `NOTICE`, PR & Issue templates).
 
 ### Changed
+
+- Removed the `maskAt` percentage. The 4,096-token content limit is independent of the model window. Rolling summaries carry prior results forward, and native usage accounting counts cached inputs once.
 
 - **Breaking change for [Retry callers](docs/desktop_design.md#retry-client-migration).** Supply the pending turn ID with every retry. A forced retry requires the matching single-use confirmation version. Refresh the pending view after reopening the session.
 - Reasoning effort can change independently of the selected model. The sidebar, session header and next request agree even after an upstream failure or an index rebuild.

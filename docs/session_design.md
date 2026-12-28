@@ -1,6 +1,6 @@
 # 会话运行时与存储设计 · core、capsule、session
 
-> 已同步至 P4.1 离线验收版，2026-12-28。当前调用协议见 [P4.1 Retry](#p41-retry)，历史阶段划分见第 5 节。
+> 已同步至 P4.2 离线验收版，2026-12-28。当前调用协议见 [P4.1 Retry](#p41-retry) 和 [P4.2 会话接口](#p42-session)，历史阶段划分见第 5 节。
 > 依赖基线：[docs/layout_spec.md](layout_spec.md) · [docs/go_style_guide.md](go_style_guide.md) · [docs/guideline.md](guideline.md)  
 > 约束：`CGO_ENABLED=0`，本阶段仅引入纯 Go `modernc.org/sqlite`（仅用于 `core/capsule` 与 `core/session`；`package core` 保持 100% 标准库零外部依赖；全仓纯 Go 依赖总清单见 `docs/guideline.md`）。
 
@@ -27,7 +27,7 @@ Layer 0:        core      core/provider   core/locale
 
 **核心架构不变量**：
 1. **依赖边界。** `core/session` 和 `core/capsule` 只依赖中立的 Provider 类型、能力与接口。桌面服务注入 `PromptResolver`，由 `core/harness` 完成装配。会话包不直接引用 `harness`、`api`、`gpt`、`grok`、`acp` 或 `wire`。
-2. **DB 轻量化红线**：`session/index.db` 与 `session/<sid>/session_self.db` 绝不存放大正文或原始工具输出；正文与 `>4K token` 工具输出统一顺序追加到 `context.XXXX.jsonl` 分片，DB 只存 `(shard, offset, length)` 字节指针与 FTS5 `trigram` 倒排索引。
+2. **数据归属。** `session/index.db` 管理侧栏。`session/<sid>/session_self.db` 索引分片位置、可检索文本和逐次调用元数据。原始会话消息写入 `context.XXXX.jsonl`。新工具的 stdout 和 stderr 只存于本机 `runtime/`，不得复制到历史、FTS5 或摘要断点。
 3. **单一真相与零旧壳补丁**：Phase 2 全程通过纯 Go 单元测试与离线模拟后端验证，**不向已冻结的 `temp/` 追加任何补丁**；所有契约直接面向 Phase 3 Wails v3 原生桌面端。
 
 ---
@@ -54,10 +54,12 @@ Layer 0:        core      core/provider   core/locale
 | 文件 | 核心类型 / 接口 | 关键方法 | 职责与硬指标 |
 | :--- | :--- | :--- | :--- |
 | **`capsule/capsule.go`** | `Capsule`, `Config`, `Summarizer` 接口, `Record`, `RecordKind`, `TurnRecord`, `ToolOutputRecord`, `ToolReceipt`, `CompactionRecord`, `WindowTurn`, `WindowBlock` | `New(cfg Config) (*Capsule, error)`<br>`(*Capsule).Close() error`<br>`(*Capsule).AppendTurn(ctx, turn) (ShardPointer, bool, error)`<br>`(*Capsule).StoreToolOutput(ctx, turnSeq, callID, toolName, statusCode, ok, rawBody) (ToolReceipt, bool, error)`<br>`(*Capsule).Messages() ([]provider.Message, error)` | 包契约入口与主控协调；串联分片写入、索引更新、活跃上下文与 3 轮窗口同步 |
-| **`capsule/shard.go`** | `shardWriter`, `ShardPointer` (`Shard uint32`, `Offset int64`, `Length uint32`), `PruneStats` | `AppendRecord(rec Record) (ShardPointer, error)`<br>`ReadRecordAt(ptr ShardPointer) (Record, error)`<br>`ScanShard(shard uint32, fn) error`<br>`TruncateToolOutput(raw string) (string, bool)`<br>`(*Capsule).PruneToolOutputs(ctx, keepRecentTurns int) (PruneStats, error)` | **0-based `context.0000.jsonl` 滚卷策略**：<br>• 目标 **8 MB**，达 **90% (`7.2 MB`)** 在写完当前记录后滚动至下一分片<br>• 写入前防御性检查：非空分片若 `written + len > 15.9 MB` 先滚卷<br>• 单文件硬上限 **15.9 MB**，单次读取安全闸门 **16 MB**<br>• 单条工具输出 **4 MB 硬顶**（超长首尾截断并标 `[truncated]`）；`>4K token` 正文落分片、活跃上下文仅留最小回执 `ToolReceipt`<br>• **存储裁剪规则**：清理旧工具正文时**始终保留最小回执**并重写分片同步更新指针 |
-| **`capsule/index.go`** | `selfIndex` (`*sql.DB` + `session.json`), `SearchHit`, `SessionHeader` | `openSelfIndex(dbPath, metaPath, sid)`<br>`ReadHeaderFromDir(dir, sid)`<br>`InsertRecord(ptr, rec, searchableText)`<br>`LookupTurnPointers(beforeTurnSeq, limit)`<br>`SearchFTS(query, limit) ([]SearchHit, error)`<br>`RebuildIndex(ctx) (int, error)` | 职责解耦：<br>• **`session/<sid>/session.json`**：会话基本信息唯一真相源（标题、模型/`Fusion`、档位、权限、置顶、Token 累计账本、轮数、时间戳），原子写盘且肉眼可读；旧库兜底回读采用 `mode=ro`（无 `-wal` 时附加 `immutable=1`）杜绝残留侧文件<br>• **`session/<sid>/session_self.db`**（WAL + `busy_timeout=5000`）：纯可抛弃重建的上下文索引库（`context_state` 分片游标 + `(shard_no, byte_offset, byte_len)` 指针表 + FTS5 `trigram` 倒排），删库后从 `context.*.jsonl` 一键 100% 无损重建 |
+| **`capsule/shard.go`** | `ShardPointer`、`PruneStats` | `ReadRecordBySeq`、`ReadToolReceipt`、`PruneToolOutputs` | 8 MiB 目标、90% 滚卷、15.9 MiB 硬上限、16 MiB 读取闸门。旧式 `tool_output` 记录仍按 4 MiB 截断，裁剪后保留回执并更新物理指针 |
+| **`capsule/index.go`** | `selfIndex` (`*sql.DB` + `session.json`), `SearchHit`, `SessionHeader` | `openSelfIndex(dbPath, metaPath, sid)`<br>`ReadHeaderFromDir(dir, sid)`<br>`InsertRecord(ptr, rec, searchableText)`<br>`LookupTurnPointers(beforeTurnSeq, limit)`<br>`SearchFTS(query, limit) ([]SearchHit, error)`<br>`RebuildIndex(ctx) (int, error)` | 职责解耦：<br>• **`session/<sid>/session.json`**：会话基本信息唯一真相源（标题、模型/`Fusion`、档位、权限、置顶、Token 累计账本、轮数、时间戳），原子写盘且肉眼可读；旧库兜底回读采用 `mode=ro`（无 `-wal` 时附加 `immutable=1`）杜绝残留侧文件<br>• **`session/<sid>/session_self.db`**（WAL + `busy_timeout=5000`）：纯可抛弃重建的上下文索引库（`context_state` 分片游标 + `(shard_no, byte_offset, byte_len)` 指针表 + FTS5 `trigram`、逐次调用表及版本），从 `context.*.jsonl` 恢复已提交索引 |
 | **`capsule/window.go`** | `WindowPage` (`Turns []WindowTurn`, `HasMore bool`, `OldestTurnSeq uint32`) | `(*Capsule).LoadWindow() (WindowPage, error)`<br>`(*Capsule).LoadPageBefore(beforeTurnSeq uint32, pageSize int) (WindowPage, error)`<br>`(*Capsule).WriteCurrentContext(msgs []provider.Message) error`<br>`(*Capsule).ReadCurrentContext() ([]provider.Message, error)` | • 原子维护 `current_context.jsonl`（中性 `provider.Message` 快照，Tier 1 秒开续聊）<br>• 原子维护 `current_window.jsonl`（最新 **3 轮**结构化 UI 渲染缓存，Tier 1 零扫描渲染）<br>• 上滑翻页每次通过 `session_self.db` 字节偏移向前回溯 **3 轮**（`pageSize` 默认 3） |
-| **`capsule/history.go`** | `MaskConfig`, `MaskResult`, `CompactRequest`, `CompactResult`, `HistoryQuery`, `HistoryExcerpt`, `HistoryResult` | `EstimateTokens(text string) int`<br>`EstimateMessagesTokens(msgs []provider.Message) int`<br>`(*Capsule).MaskOldToolResults(cfg MaskConfig) (MaskResult, error)`<br>`(*Capsule).Compact(ctx, req CompactRequest, sum Summarizer) (CompactResult, error)`<br>`(*Capsule).SearchHistory(ctx, req HistoryQuery) (HistoryResult, error)` | **会话历史双向生命周期**：<br>• 下放方向：保守 UTF-8 Token 估算、旧工具掩码、注入 `Summarizer` 摘要压缩并刷新 `current_context.jsonl`<br>• 检索方向：预算受控冷分片原文检索（FTS5 `trigram` 命中 → 按最新优先 `ReadRecordAt` 精确 seek → 去重已交付 ID → 扣减预算 → 返回带溯源摘录，与 Phase 6 `core/memory` 的 `Recall` 彻底去歧义） |
+| **`capsule/history.go`** | `CompactRequest`、`CompactResult`、`HistoryQuery` | `CommitContext`、`LastCompaction`、`SearchHistory` | 保存已复核快照，检查来源和提交身份。历史检索与运行日志查询分别处理 |
+| **`capsule/projection.go`** | `ProjectionOptions`、`Projection` | `Project`、`StepEnds`、`SplitHistory`、`RecoveryHints` | 在工作副本上投影旧参数与附件。完整步骤之间才允许切分 |
+| **`capsule/calls.go`** | `ToolOutcome`、`ToolEntry` | `ToolCall`、`TurnContext` | 按发起顺序编号，以调用 ID 匹配乱序结果并重建索引 |
 | **`capsule/capsule_test.go`** | — | — | 汇总白盒单测（8MB/90%/15.9MB/16MB 边界、4MB 工具截断、裁剪保留回执、FTS5 中英历史检索、损坏 DB 重建、3 轮窗口与翻页、Mask/Compact/SearchHistory 预算门禁） |
 
 ---
@@ -77,6 +79,9 @@ Layer 0:        core      core/provider   core/locale
 | **`session/index.go`** | `catalogDB` (`*sql.DB`), `ListFilter` | `openCatalogDB(path) (*catalogDB, error)`<br>`Upsert(entry CatalogEntry) error`<br>`List(filter) ([]CatalogEntry, error)`<br>`RebuildFromSessions(ctx, local) (int, error)` | 管辖 `session/index.db` 侧栏目录索引（`sid, title, wid, pid, meta_id, model_id, effort, permission_mode, updated_at, last_opened_at, created_at, pinned, archived, turn_count`），启动 `<1ms` 无需遍历子目录；损坏时自动扫描 `session/*/session.json` 重建 |
 | **`session/stream.go`** | `StreamBridge`, `SSEEncoder` | `NewStreamBridge(sid, seq, emit) *StreamBridge`<br>`(*StreamBridge).EmitModelData(d provider.ModelData) error`<br>`(*StreamBridge).EmitEvent(kind core.WittyKind, payload any) error`<br>`EncodeSSE(w io.Writer, evt core.DataWitty) error` | **标准化单流 `DataWitty` 下行编码**：将 `provider.ModelData` 与会话/胶囊状态变更统一封装为有序 `core.DataWitty` 推向单条消费流（与 `wire/sse.go` 上行流解析清晰区分） |
 | **`session/switch.go`** | `SwitchTarget`、`SwitchOutcome`、`RetryPreview` | `SelectAndPersistModel`、`BindRequestTarget`、`EffectiveTargetRaw`、`prepareModelBeforeSend`、`commitRequestTarget` | 捕获请求目标和选型版本，预测压缩后的输入，校验通过后提交切换并发布目录 |
+| **`session/compaction.go`** | `ContextPolicy`、`WindowBudget`、`CompactProgress` | `ResolveWindowBudget`、`CompressionProgress` | 预算、分段请求、有限重试、断点和授权 |
+| **`session/steps.go`** | `StepRequest`、`StepView` | `PrepareStep`、`PendingStep`、`CommitStepTurn` | 热回合接续和最终发布。真实 Loop 在 P4.4 接入 |
+| **`session/runtime.go`、`session/log_query.go`** | `ToolLog`、`ToolEvent`、`RecallQuery`、`RecallPage` | `BeginToolLog`、`WriteChunk`、`Finish`、`Recall`、`ClearRuntimeLogs` | 本机有序收集、终态确认和受控分页读回 |
 | **`session/sync.go`** | `SyncDriver` 接口, `SyncEvent`, `NopSyncDriver` | `OnSessionOpen(ctx, sid)`<br>`OnTurnCommitted(ctx, sid, latestShard)`<br>`OnScrollMiss(ctx, sid, shard)`<br>`OnHistoryMiss(ctx, sid, shard)`<br>`OnCatalogChanged(ctx, sid)` | 为 Phase 8 `core/cloud` 预留的极简驱动契约（5 个事件钩子），Phase 2–7 默认注入 `NopSyncDriver`，Phase 8 无缝接入 Tier 0–2 同步与高优按需拉取 |
 | **`session/session_test.go`** | — | — | 汇总集成单测（使用内存假 `StreamBackend`/`AgentBackend`：完整 `Send → DataWitty SSE → 落盘 → 重开 3 轮窗口 → 上滑分页`、跨模型 Token 账本、懒切换 `A→B` 直发与 B 正常质量压缩、损坏 `index.db` 自动重建、`SyncDriver` 钩子断言） |
 
@@ -105,6 +110,22 @@ Layer 0:        core      core/provider   core/locale
 - **缓存影响。** 单改思考档位不应独自触发换模、压缩、重组开场块或重发可见附件。真实换模或窗口分档变化仍按[提示词规范](harness_p41_prompt.md)处理，确认内容变化时重新预检。
 
 [桌面请求与事件示例](desktop_design.md#retry-client-migration) · [身份及并发测试](../core/session/session_test.go) · [跨线路验证](../tests/harness_native_test.go)
+
+<a id="p42-session"></a>
+
+### P4.2 会话接口
+
+完整计算方式见[上下文管理规范](harness_p42_context.md)。下表列出会话层的状态责任。
+
+| 操作 | 输入与结果 | 写入时机 |
+|---|---|---|
+| 预检 | `PreviewSend`、`PreviewRetry`，返回 `RetryPreview` | 共享实际保留范围。预检不占执行槽、发起摘要或提交模型变化 |
+| 单次授权 | `SendRequest.CompactVersion`、`RetryOptions.CompactVersion` | 只在执行通过绑定校验时消费。与 `retryVersion`、`forceSend` 分开 |
+| 手动压缩 | `CompactNow` 使用会话单活槽和现有取消上下文 | 最终复核通过且有净收益才提交，未改变历史时保留远端绑定 |
+| 回合内压缩 | `PrepareStep` 接受完整的未提交回合，返回新的工作副本与 `NextStep` | 分段成功写本机断点。`CommitStepTurn` 校验来源、候选内容和选型后归档原始回合并发布 |
+| 恢复 | `PendingStep`、`CompressionProgress` | 打开会话只恢复本地状态。已发布快照按 `CommitID` 去重，不自动调用上游或重放工具 |
+
+正常压缩按 `CompactionUpTo` 记录覆盖的回合，`StepEnd` 补充轮内位置，`KeptMessages` 记录保留段。会话打开时核对分片、索引、摘要及保留段的一致性。工作副本、正式历史和 `hot_cache.json` 各自独立。失败不能把临时摘要写成正式历史。
 
 ---
 
@@ -144,9 +165,11 @@ CREATE INDEX IF NOT EXISTS idx_sessions_proj ON sessions (pid, deleted_at, updat
 CREATE INDEX IF NOT EXISTS idx_sessions_meta ON sessions (meta_id, deleted_at, updated_at DESC);
 ```
 
-### 3.2 单会话基本信息与 Context 索引：`session.json` + `hot_cache.json` + `session_self.db`
+### 3.2 单会话元数据、本机恢复文件与可重建索引
 - `session/<sid>/session.json` 保存会话选择（`modelId`、`effort`、`contextWindow`）、权限、使用量和 `promptState` 等元数据。重建索引时保留已有模型及其档位，包括默认档位。只有旧记录缺少选型信息时才用执行历史补全，避免把别的模型的档位套到当前选择上。
 - `session/<sid>/hot_cache.json` 是本机独占的单轮恢复快照。失败、取消或退出时原子落盘。保留正文、原始用户输入、工具和附件引用。进程内的 `pendingTurnId`、`retryVersion` 及本次强制标记均不进入该文件。
+- `session/<sid>/runtime/` 保存按调用编号组织的本机日志、流边界和状态文件。成功日志满足条件后可清理，异常日志跨重启保留到用户明确清理或删除会话。物理位置不会写入模型回执。
+- `session/<sid>/compact_checkpoint.json` 保存最近完成的累计摘要、来源校验、执行位置和恢复所需输入。原子替换，不参与同步，不存确认凭证。
 - `session/<sid>/session_self.db`（纯可重建 Context 索引库，对应云端 PGV `session_records`）：
 ```sql
 -- 仅保存与 context.*.jsonl 分片强绑定的游标（可从分片 100% 无损重建）
@@ -174,6 +197,23 @@ CREATE TABLE IF NOT EXISTS records (
 CREATE INDEX IF NOT EXISTS idx_records_turn  ON records (turn_seq DESC, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_records_shard ON records (shard_no, byte_offset);
 
+-- 一份会话库内按发起顺序唯一定位，record_seq 可以被多个调用共用。
+CREATE TABLE IF NOT EXISTS tool_calls (
+    turn_seq   INTEGER NOT NULL,
+    tool_index INTEGER NOT NULL,
+    call_id    TEXT NOT NULL,
+    tool_name  TEXT NOT NULL,
+    record_seq INTEGER NOT NULL,
+    status     TEXT NOT NULL,
+    exit_code  INTEGER,
+    summary    TEXT,
+    PRIMARY KEY (turn_seq, tool_index)
+);
+CREATE TABLE IF NOT EXISTS index_versions (
+    name    TEXT PRIMARY KEY,
+    version INTEGER NOT NULL
+);
+
 -- 端侧离线全文索引（不直接同步到云端；rowid 与 records.seq 严格 1:1 对应）
 CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
     content,
@@ -181,9 +221,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
 );
 ```
 
+[索引实现](../core/capsule/index.go)与[绑定逻辑](../core/capsule/calls.go)在写回合时使用同一事务。旧库首次打开补建逐次索引，保留原会话头。`T12.37` 表示第 12 轮第 37 次调用，不能单独用工具名、返回次序或 `record_seq` 区分。日志可用性以本机文件及执行实例为准，索引重建不会恢复已清理的日志。
+
 ---
 
-## 4. `DataWitty` Phase 2 事件号规划
+## 4. `DataWitty` 事件号与压缩进度
 
 延续 `core.WittyDomain` 每域 1,000 槽规则（`WittyKindToDomain(kind) == domain`）：
 
@@ -192,7 +234,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
 | `DomainSystem (0)` | `0–999` | `KindSystemError (1)` 可携带 `clientMessageId`、`pendingTurnId`、`pendingRetry` 和错误码。`KindSystemNotice (2)` 传递提示 |
 | `DomainModel (1)` | `1000–1999` | `KindModelStarted (1001)`, `KindModelTextDelta (1002)`, `KindModelTextDone (1003)`, `KindModelReasonDelta (1004)`, `KindModelReasonDone (1005)`, `KindModelToolBegun (1006)`, `KindModelToolDone (1007)`, `KindModelToolProgress (1008)`, `KindModelUsage (1009)`, `KindModelFinished (1010)` |
 | `DomainSession (2)` | `2000–2999` | `KindSessionCreated (2001)`、`KindSessionOpened (2002)`、`KindSessionState (2003)`、`KindSessionTurnStart (2004)`、`KindSessionTurnDone (2005)`、`KindSessionSwitched (2006)`、`KindSessionTitled (2007)`、`KindSessionWindow (2008)` |
-| `DomainCapsule (3)` | `3000–3999` | `KindCapsuleShardRolled (3001)`, `KindCapsuleMasked (3002)`, `KindCapsuleCompactStart (3003)`, `KindCapsuleCompactDone (3004)`, `KindCapsuleRecalled (3005)`, `KindCapsulePruned (3006)` |
+| `DomainCapsule (3)` | `3000–3999` | `KindCapsuleShardRolled (3001)`, `KindCapsuleMasked (3002)`, `KindCapsuleCompactStart (3003)`, `KindCapsuleCompactDone (3004)`, `KindCapsuleRecalled (3005)`, `KindCapsulePruned (3006)`, `KindCapsuleCompactProgress (3007)` |
 
 `TurnStartPayload` 保留 `clientMessageId`、模型与轮次。重试时还携带 `pendingTurnId`、`retry` 和按需设置的 `stripAttachments`、`retryText`。`pendingRetry=true` 表示这次重试未能执行，原记录还可以重试。事件外层与事件编号保持不变。
 
@@ -200,7 +242,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
 
 ## 5. Phase 2 实施记录与当前验收
 
-P4.1 的回归检查以[最终报告](p41_final_fix_report.md)为准。下列步骤保留 Phase 2 的实现顺序。
+[P4.2 实施与验收报告](p42_acceptance_report.md)和 [P4.1 最终报告](p41_final_fix_report.md)记录当前验证边界。下列步骤保留 Phase 2 的实现顺序。
 
 1. **Step 2A — `package core`**：
    - 实现 `core.go`、`data_local.go`、`data_witty.go`、`id_codec.go`、`settings.go`、`core_test.go`。

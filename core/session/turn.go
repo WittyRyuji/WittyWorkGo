@@ -261,7 +261,7 @@ func retryBinding(
 	h := sha256.New()
 	err := json.NewEncoder(h).Encode([]any{
 		req.retry.id, req.retry.permission, strip, target, req.WorkingDir,
-		req.AutoCompactDisabled, req.AutoCompactPercent, req.ServiceTier, req.Tools,
+		req.AutoCompactDisabled, req.AutoCompactPercent, req.Policy, req.ServiceTier, req.Tools,
 		history, prompt.Instructions, prompt.DeveloperUpdate, prompt.FreshInstructions,
 		prompt.UserParts, prompt.FreshUserParts, prompt.AttachmentRefs,
 	})
@@ -348,6 +348,7 @@ func (s *Session) retryRequest(opts RetryOptions) (SendRequest, error) {
 		}
 	}
 	req := SendRequest{
+		Policy: opts.Policy, CompactVersion: opts.CompactVersion, Operation: "retry",
 		Text:                      hot.Text,
 		Parts:                     cloneParts(hot.UserParts),
 		HasAttachments:            hot.HasAttachments,
@@ -847,6 +848,9 @@ func (s *Session) executeTurn(
 		return ErrRetryConfirmation
 	}
 	s.retryPermit = retryPermit{}
+	if req.CompactVersion == "" {
+		s.compactPermit = retryPermit{}
+	}
 	s.retryEpoch++
 	turnDone := make(chan struct{})
 	s.state = StateRunning
@@ -1089,7 +1093,7 @@ func (s *Session) executeTurn(
 		if req.AutoCompactPercent >= 50 && req.AutoCompactPercent <= 95 {
 			pct = req.AutoCompactPercent
 		}
-		maxTok := (swOutcome.Target.ContextWindow * pct) / usableWindowDenominator
+		maxTok := ResolveWindowBudget(swOutcome.Target, req.Policy.UseLongContextThreshold, pct).Limit
 		agentOpts = &provider.AgentTurnOptions{
 			FreshInstructions:    swOutcome.ResolvedFreshInstructions,
 			FreshUserParts:       cloneParts(swOutcome.ResolvedFreshUserParts),
@@ -1543,7 +1547,26 @@ func (s *Session) executeTurn(
 	defer leaveCommit()
 
 	commitCtx := context.WithoutCancel(ctx)
+	var toolStates map[string]string
+	if len(toolCalls) == 0 && len(acpProgressMap) != 0 {
+		toolStates = map[string]string{}
+		for id, p := range acpProgressMap {
+			status := "unknown"
+			switch strings.ToLower(strings.TrimSpace(p.Status)) {
+			case "completed", "done", "ok", "success", "succeeded":
+				status = "ok"
+			case "failed", "error", "denied", "rejected":
+				status = "failed"
+			case "cancelled", "canceled", "aborted":
+				status = "cancelled"
+			case "timeout":
+				status = "timeout"
+			}
+			toolStates[id] = status
+		}
+	}
 	turnRec := capsule.TurnRecord{
+		ToolStates:       toolStates,
 		TurnSeq:          turnSeq,
 		ModelID:          swOutcome.Target.ModelID,
 		Effort:           swOutcome.Target.Effort,
@@ -1615,6 +1638,7 @@ func (s *Session) executeTurn(
 	s.hotCacheUnloaded = false
 	s.mu.Unlock()
 	_ = s.clearHotCacheFile()
+	_ = s.cleanRuntime(commitCtx, false)
 
 	autoTitle := ""
 	if uErr := s.cap.UpdateHeader(func(h *capsule.SessionHeader) {

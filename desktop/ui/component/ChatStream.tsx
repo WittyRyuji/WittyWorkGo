@@ -48,6 +48,7 @@ interface ChatStreamProps {
   fusionConfig?: FusionConfigSlice;
   compactAt?: number;
   compactAuto?: boolean;
+  useLongContextThreshold?: boolean;
   maxImageSide?: number;
   maxAttachmentMB?: number;
   compact?: boolean;
@@ -136,6 +137,7 @@ export function ChatStream({
   fusionConfig,
   compactAt = 85,
   compactAuto = true,
+  useLongContextThreshold = false,
   maxImageSide = 2048,
   maxAttachmentMB = 20,
   compact = false,
@@ -1256,7 +1258,7 @@ export function ChatStream({
               .map((mc) => ({
                 id: mc.id,
                 label: mc.label || mc.id,
-                meta: formatContextWindowShort(mc.contextWindow) || mc.note,
+                meta: formatContextWindowShort(useLongContextThreshold && mc.longContextThreshold && mc.contextWindow ? Math.min(mc.contextWindow, mc.longContextThreshold) : mc.contextWindow) || mc.note,
               }))
               .filter(
                 (m) =>
@@ -1522,6 +1524,17 @@ export function ChatStream({
               </button>
             </div>
           ))}
+        </div>
+      )}
+      {session.compactProgress && (
+        <div role="status" aria-live="polite" data-compact-phase={session.compactProgress.phase}
+          className="flex items-center justify-between gap-3 px-5 py-2 text-xs" style={{color:"var(--text-secondary)"}}>
+          <span>{session.compactProgress.phase === "paused"
+            ? (lang === "zh-CN" ? "压缩已暂停 · 再次发起时校验断点" : "Paused · resume on the next compression")
+            : session.compactProgress.phase === "waiting"
+              ? (lang === "zh-CN" ? "压缩等待重试" : "Waiting to retry")
+              : (lang === "zh-CN" ? "正在压缩上下文" : "Compacting context")}</span>
+          <span className="tabular-nums">{session.compactProgress.completed} / {session.compactProgress.estimatedTotal || "…"} {lang === "zh-CN" ? "段（预计）" : "segments (est.)"}</span>
         </div>
       )}
       <ChatComposer

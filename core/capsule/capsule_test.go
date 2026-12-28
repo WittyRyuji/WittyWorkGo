@@ -319,13 +319,13 @@ func TestMaskCompactAndFTS5HistorySearch(t *testing.T) {
 		}
 	}
 
-	// 1. MaskOldToolResults folds turn 1's bulky tool output while keeping recent turns intact.
+	// 1. A legacy low threshold must not override the single-result 4096 token limit.
 	maskRes, err := capInst.MaskOldToolResults(MaskConfig{KeepRecentMessages: 4, MinMaskTokens: 50})
 	if err != nil {
 		t.Fatalf("MaskOldToolResults: %v", err)
 	}
-	if maskRes.MaskedCount != 1 || maskRes.SavedTokens <= 0 {
-		t.Fatalf("MaskOldToolResults = %+v, want 1 masked", maskRes)
+	if maskRes.MaskedCount != 0 || maskRes.SavedTokens != 0 {
+		t.Fatalf("under 4096 must remain intact, even with a legacy low threshold: %+v", maskRes)
 	}
 
 	// 2. Compact calls Summarizer preserving requested normal-quality effort (never forcing EffortOff).

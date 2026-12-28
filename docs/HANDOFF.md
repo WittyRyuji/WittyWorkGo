@@ -2,11 +2,17 @@
 
 Updated 2026-12-28 · Development branch `dev` · Go 1.27 · `CGO_ENABLED=0`
 
-**P4.1 passed offline acceptance.** Start with [the final report](p41_final_fix_report.md), [the interface migration](desktop_design.md#retry-client-migration) and [the Phase 4 roadmap](harness_design_v2.md). P4.2 context projection and compaction is next.
+**P4.2 passed offline acceptance.** Start with [the implementation report](p42_acceptance_report.md), [the context contract](harness_p42_context.md) and [the desktop confirmation contract](desktop_design.md#compact-confirmation). The next design discussion is the [P4.3 Router](harness_design_v2.md#p43-router).
 
 ---
 
 ## 1. Completed & Active Stabilization Milestones
+
+### P4.2 · Context projection and resumable compaction
+
+- Session owns runtime logs, indexed reads, the effective window, single-use consent and summary progress. Capsule owns the rebuildable per-call index, deterministic projections and committed snapshots.
+- The [native and ACP tests](../tests/harness_p42_test.go) cover real serialization against local endpoints. Simulated steps cover `PrepareStep` and `CommitStepTurn`. P4.4 will connect the loop and P4.5 will register seven tools, including a single `recall` tool.
+- Full offline gates passed on Windows. The [report](p42_acceptance_report.md) records the WebView2 stop/restart check and the targeted runs after review. Live provider billing and cache hits remain unverified.
 
 ### Phase 1 — `core/provider` + `core/locale` + Frozen Strangler-Fig Bridge (`temp/`)
 
@@ -57,9 +63,9 @@ All 9 Phase 1 Go packages (`main`, `core/locale`, `core/provider`, `wire`, `api`
 ### Phase 2 — Kernel (`core`), Context Engine (`core/capsule`), and Session Runtime (`core/session`) (`docs/session_design.md`)
 - **`core`** (`core.go`, `id_codec.go`, `data_witty.go`, `data_local.go`, `settings.go`, `core_test.go`):
   - Pure stdlib Layer 0 kernel: `WittyDomain` (`0..8`, `64=Plan`), `WittyKind` (1,000 slots/domain), `DataWitty` + atomic `DataSequence`, strongly typed Base36/Base62 IDs (`SessionID`, `ProjectID`, `WorkspaceID`, `MemoryID`, `UserID`) + `YYMMDD`/`YYYYMMDD` validators, sole `DataLocal` path resolver (including short and full attachment digests), and atomic `Settings` (`InterfaceSettings` default `en-US`) / `WorkspaceDocument` / `ProjectMeta` IO.
-- **`core/capsule`** (`capsule.go`, `shard.go`, `index.go`, `window.go`, `history.go`, `capsule_test.go`):
-  - 0-based `context.XXXX.jsonl` shards (**8 MiB target / 90% roll / 15.9 MiB hard cap / 16 MiB read gate**), **4 MiB** UTF-8-safe tool output cap, receipt-preserving `PruneToolOutputs`, PGV-compatible `session_self.db` (`session_header`, `records` with `shard_no`/`byte_offset`/`byte_len`/`content_hash`, FTS5 `trigram` + short-query fallback, `RebuildIndex`), `current_context.jsonl` + 3-turn `current_window.jsonl` + lazy pagination, and unified `history.go` (`MaskOldToolResults`, injectable `Summarizer` `Compact`, and budget-gated `SearchHistory`).
-- **`core/session`** (`session.go`, `manager.go`, `turn.go`, `steer.go`, `ledger.go`, `index.go`, `stream.go`, `switch.go`, `sync.go`, `hot_cache.go`, `session_test.go`):
+- **`core/capsule`** (`capsule.go`, `shard.go`, `index.go`, `calls.go`, `window.go`, `history.go`, `projection.go`):
+  - Transcript shards roll at 90% of 8 MiB. `session_self.db` holds disposable cursors, shard pointers, the per-call index, migration markers and FTS5. Session metadata lives in `session.json`. `current_context.jsonl` and the three-turn `current_window.jsonl` can be recovered from durable records. The legacy 4 MiB output cap applies to `StoreToolOutput`.
+- **`core/session`** (`session.go`, `manager.go`, `turn.go`, `steer.go`, `ledger.go`, `index.go`, `stream.go`, `switch.go`, `compaction.go`, `steps.go`, `runtime.go`, `log_query.go`, `sync.go`, `hot_cache.go`):
   - `Manager` + single-slot `Session` runtime state machine, cross-model cumulative `TokenLedger`, PGV-compatible global sidebar `session/index.db` + `RebuildCatalog`, single-stream `DataWitty` SSE (`StreamBridge` + `EncodeSSE` in `stream.go`), lazy same-session `A → B` switching (sanitized direct send or Model-B normal-quality compaction; never forces `EffortOff`, never calls dead A), and optional 5-hook `SyncDriver` (`OnHistoryMiss` / `NopSyncDriver` locally; Phase 8 `core/cloud` ready).
 
 ### `core/locale` Multi-Surface Localization Engine (`core/locale/` + `desktop/ui/locale/`)
@@ -114,16 +120,16 @@ All 9 Phase 1 Go packages (`main`, `core/locale`, `core/provider`, `wire`, `api`
 
 ---
 
-## 3. Master 8-Phase Deployment Roadmap (P4.1 verified, P4.2 next)
+## 3. Master 8-Phase Deployment Roadmap (P4.2 verified, P4.3 next)
 
 Follow Phase 1–3 discipline for every phase: **architecture mindmap + package/file spec (`docs/<phase>_design.md`) approved first -> implement with bilingual comments & consolidated `<pkg>_test.go` -> verify natively (pure Go tests + native Wails v3 UI) -> push green CI**.
 
 | Phase | Domain | Core Scope | Status |
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | `core/provider` + `core/locale` | Three wire codecs, BYOK, ChatGPT Plan, Grok, ACP and multi-surface localization | **DONE** |
-| **Phase 2** | **Kernel, Session & Capsule** (`core` + `core/capsule` + `core/session`) | `core` (`core.go`, `data_local.go`, `data_witty.go`, `id_codec.go`, `settings.go`); `core/capsule` (PGV-compatible `session_self.db` pointers+FTS5, 0-based 8MB/90% shards w/ inline `>4K` tool outputs & 4MB cap, `current_window.jsonl`, Mask/Compact, SearchHistory); `core/session` (lifecycle, single-stream `DataWitty` SSE, PGV-compatible `session/index.db`, 3-turn instant window + lazy pagination, lazy `A→B` switch, `SyncDriver` hook) | **DONE** |
+| **Phase 2** | **Kernel, Session & Capsule** (`core` + `core/capsule` + `core/session`) | `core` (`core.go`, `data_local.go`, `data_witty.go`, `id_codec.go`, `settings.go`); `core/capsule` (PGV-compatible `session_self.db` pointers+FTS5, 0-based 8MB/90% shards with legacy 4 MiB tool records, `current_window.jsonl`, Mask/Compact, SearchHistory); `core/session` (lifecycle, single-stream `DataWitty` SSE, PGV-compatible `session/index.db`, 3-turn instant window + lazy pagination, lazy `A→B` switch, `SyncDriver` hook) | **DONE** |
 | **Phase 3 / 3.5** | **Desktop UI Base (`desktop/` Wails v3)** | Phase 3 native Windows `CGO_ENABLED=0` Wails v3.1.0 shell (`desktop/`, `desktop/service`, `desktop/aaf`, `desktop/devapi`, `desktop/ui`) **DONE**; Phase 3.5 stabilization, Full-Repo 6D Audit Closure (Rounds 1–8) & 5-item P0 Integrity/Security Remediation (`docs/p35_integrity_fix.md`, merged at `3abff50`): `HotCache`, `session.json` truth separation, Layer 1 `core/tool` + `core/safety`, `<DataRoot>/log/` rolling logger, `provider.SystemProxyFunc`, `auth/gpt/` unification, `React.lazy` code-splitting, ACP sidecar sub-agent model/token telemetry, `TokenLedger` `Sub*` conservation, ACP model display normalization, oversized-record 4-stage degrade, FIFO Steer + Stop draft return, shared default project (`workspace/default/` / `defa-ult0`) + Full first-use unlock, ACP real command approval, strict SSE EOF + incomplete badges, 7/7 gates & 38/38 frontend tests **DONE** | **DONE** |
-| **Phase 4** | **Harness & Basic Tool** | [Master map v2.5](harness_design_v2.md) covers P4.1–P4.10. [Prompt assembly v1.1](harness_p41_prompt.md) is verified. Next comes context projection, then routing, the single-model loop, tools, permissions and the remaining planned stages. | **IN PROGRESS · P4.2 NEXT** |
+| **Phase 4** | **Harness & Basic Tool** | [Master map v2.6](harness_design_v2.md) covers P4.1–P4.10. Prompt assembly and context management passed offline acceptance. Next comes the Router state machine, followed by the loop, tool registration, permissions and evaluation. | **IN PROGRESS · P4.3 NEXT** |
 | **Phase 5** | **Safety, Sandbox & Advanced Tool** (`core/safety` expansion + `core/sandbox` + `core/tool`: `browser/`, `screen/`) | Expand Phase 3.5 **`core/safety`** baseline: migrate `auth/permissions.json` SecretBox persistence down from Layer 4 `desktop/service` into Layer 1 `core/safety`, move ACP `remoteSessionID` from `acp.Host` into `SessionHeader` to restore 100% Layer 0 statelessness, add zero-telemetry egress gate (Personal vs Strict/Offline) + `core.Settings.Proxy` full UI & hot-reload, optional Argon2id Master Passphrase w/ TTL exemption & zero DPAPI/Keychain dependency, bidirectional prompt-injection/secret scrubber & write-back anti-clobber guard, full Shell AST decomposition & MCP/repo-config SHA-256 pinning; add **`core/sandbox`** (OS-level confinement & `<DataRoot>/auth/` reverse-read denial) + Browser/Screen tools | Planned |
 | **Phase 6** | **Simplified Local Memory** (`core/memory`) | Cross-provider 100% self-contained deterministic local shared memory (`memory/index.db` L0 + FTS5 `trigram` w/ PGV 1:1 ANSI SQL schema, `journal.jsonl`, `YYMMDD/mem.xxxx.md` L1 + `YYMMDD/asset/`) + per-package SQLite dual-handle concurrency (`writerDB` `MaxOpenConns(1)` MPSC group-commit + concurrent `readerDB` pool) + wire `MemoryTab` & `MemoryStarMap` to live Go backend (zero PGV-dependent $Q/K/\text{Warm}$ scoring in Phase 6) | Planned |
 | **Phase 7** | **Fusion & Local Fusion Drive** (`core/fusion`) | Multi-model seat orchestration on top of `core/harness`: L1 resident discussion & host-managed structured order dispatch (`FusionOrder` / `fusion_dispatch` MCP steering external ACP agents away from opaque internal sub-agents so L2/L3 seats execute via independent `StreamBackend` or isolated `AgentBackend` runs with per-seat `BySeat` Token ledgers; lowest cost-slider degrades to direct `core/harness`), real `@Seat` multi-model routing, L2/L3 fixed-schema receipts isolating execution noise from L1, fresh-context cross-vendor anti-affinity QS, host-side deterministic Diff sampling for external ACP seats, local Fusion Drive, complete `core/locale` TSX AST enforcement & WebP/Opus binary media compression. **100% pure-local parity complete — cleanly DELETE `package temp`** | Planned |
@@ -139,16 +145,16 @@ Follow Phase 1–3 discipline for every phase: **architecture mindmap + package/
   - `SessionID`: 12-char lowercase Base36 (`xxxx-xxxx-xxxx`, Windows NTFS case-safe); `ProjectID` / `WorkspaceID`: 8-char Base36 (`xxxx-xxxx`); `MemoryID`: 4-char Base36 (`mem.xxxx.md`); Cloud `UserID` (P8): 8-char Base62 (`xxxxxxxx`).
 - **Storage & Sharding Budgets**:
   - Top-level `<DataRoot>` contains `settings.json`, `workspace.json` and seven directories. See [the layout](layout_spec.md) for path budgets, including the full-digest attachment fallback.
-  - Shards (`context.0000.jsonl`): **8 MB** target, **90% (7.2 MB)** roll after current record, **15.9 MB** hard cap, **16 MB** read gate, **4 MB** single tool output cap.
+  - Shards target 8 MiB and roll after the current record at 90%. Keep the 15.9 MiB hard cap and 16 MiB read gate. Raw execution logs live in `session/<sid>/runtime/`. Logs and `compact_checkpoint.json` stay local.
   - Model choices persist immediately. Admission and any necessary compaction use the actual target. An oversized new input requires confirmation before compaction or a Steer handoff.
 - **Zero Vendor Leakage**: Both `core/session` and `core/capsule` consume `provider.ModelData` / `provider.Message` exclusively.
 
-### Phase 4 handoff · P4.1 complete
+### Phase 4 handoff · P4.2 complete
 
 - **Current behavior.** [The P4.1 specification](harness_p41_prompt.md) owns the rules for the opening block, incremental changes, attachment visibility and confirmation. The [session](session_design.md) and [provider](provider_design.md) contracts explain who owns the state.
 - **Caller migration.** All Retry callers must pass the pending ID from the selected failure. An oversized retry also requires the latest matching confirmation version. Read both again after reopening a session if another confirmation is needed. The desktop preserves a newer draft when an earlier submission is rejected.
-- **Regression coverage.** [Five native routes](../tests/harness_native_test.go) cover 65 baseline cases and 10 effort/cache controls. [Cross-package tests](../tests/harness_p41_test.go) cover ACP resume, fallback and post-compaction projection. See [the acceptance report](p41_final_fix_report.md) for limits and commands.
-- **P4.2 starting point.** Keep preflight and execution aligned when changing history projection, masking or compaction. Check the real split boundary, whether an attachment must be resent and whether the remote binding survives. Preserve error-card identity, text-only retry and deliberate effort-only selection. Do not treat offline prefix equality as proof of provider cache hits.
+- **Regression coverage.** [The P4.1 report](p41_final_fix_report.md) records the 65-case native baseline and 10 effort/cache controls. [P4.2](p42_acceptance_report.md) adds three-entry confirmation, 100 calls with out-of-order results, recovery after segment 40, step 61 continuation and independent ACP checks.
+- **P4.3 starting point.** Keep routing deterministic. The caller supplies admission, tool completion and compaction outcomes. A successful summary needs a budget recheck before continuation. Preserve paused, waiting-for-consent and stopped states. The Router must never send a provider request, write a checkpoint or replay a finished tool. See [the design questions](harness_design_v2.md#p43-router).
 - **Earlier decisions.** [Phase 3.5 integrity](p35_integrity_fix.md) and the [original harness draft](harness_design.md) remain historical references. The current [Phase 4 roadmap](harness_design_v2.md) governs stage boundaries.
 
 ### Phase 5–8 Architectural Direction Notes *(Detailed Specs Locked Per Phase via `docs/<phase>_design.md`)*

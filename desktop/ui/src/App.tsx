@@ -77,6 +77,8 @@ const LazyCommandPalette = lazy(() =>
   import("../component/Drawers").then((m) => ({ default: m.CommandPalette })),
 );
 
+import { findModelConfig } from "../bridge/modelCatalog";
+
 export function App() {
   // Detect live Go backend synchronously on first render so native desktop starts 100% clean (zero mock test filler)
   const liveBackend = useMemo(() => isLiveBackend(), []);
@@ -551,8 +553,19 @@ export function App() {
   // Reconcile defaultModel & untouched New Conversation draft against live provider availability:
   // - Situation A (some providers healthy, selected/default model unavailable): NEVER silently switch away; keep user's model so ChatStream displays red `!` & blocks Send with clear reason.
   // - Situation B (zero reachable providers anywhere): clear draft model to "" ("No Available Model") and hide effort pill; clean saved defaultModel only if its provider was signed out / removed.
-  const activeSession =
-    sessions.find((s) => s.id === activeSessionId) ?? sessions[0];
+  const selectedSession = sessions.find((s) => s.id === activeSessionId) ?? sessions[0];
+  const activeSession = useMemo(() => {
+    const s = selectedSession;
+    if (!s || s.model === "Fusion") return s;
+    const mc = findModelConfig(providers, s.model);
+    const raw = s.physicalWindow || mc?.contextWindow || s.contextWindowTokens;
+    const hint = mc?.longContextThreshold || s.longContextThreshold || 0;
+    const win = prefs.useLongContextThreshold && hint > 0 ? Math.min(raw, hint) : raw;
+    if (!win || win === s.contextWindowTokens) return s;
+    const pct = Math.min(100, Math.round(100 * s.contextUsedTokens / win));
+    return { ...s, contextWindowTokens: win, contextPercent: pct,
+      contextTokensLabel: `${pct}% · ${Math.round(s.contextUsedTokens / 1000)}K/${Math.round(win / 1000)}K` };
+  }, [selectedSession, providers, prefs.useLongContextThreshold]);
   const activeFile: WorkspaceFile | null =
     files.find((f) => f.path === activeFilePath) ?? files[0] ?? null;
 
@@ -1544,6 +1557,7 @@ export function App() {
                 }}
                 compactAt={prefs.compactAt}
                 compactAuto={prefs.compactAuto}
+                useLongContextThreshold={prefs.useLongContextThreshold}
                 maxImageSide={prefs.maxImageSide ?? 2048}
                 maxAttachmentMB={prefs.maxAttachmentMB ?? 20}
                 liveBackend={liveBackend}
@@ -1690,6 +1704,7 @@ export function App() {
                 }}
                 compactAt={prefs.compactAt}
                 compactAuto={prefs.compactAuto}
+                useLongContextThreshold={prefs.useLongContextThreshold}
                 maxImageSide={prefs.maxImageSide ?? 2048}
                 maxAttachmentMB={prefs.maxAttachmentMB ?? 20}
                 workspaceMode={settings.workspaceMode}
@@ -1918,6 +1933,7 @@ export function App() {
       <OversizeMessageModal
         open={Boolean(oversizePrompt)}
         isRetry={oversizePrompt?.isRetry}
+        compactOnly={oversizePrompt?.compactOnly}
         lang={settings.language}
         oversizeReason={oversizePrompt?.oversizeReason}
         estimatedTokens={oversizePrompt?.estimatedTokens ?? 0}

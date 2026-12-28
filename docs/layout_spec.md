@@ -1,6 +1,6 @@
 # WittyWorkGo — Locked Directory, `package core` & Storage Specification
 
-> **Locked storage layout · P4.1 update · 2026-12-28**
+> **Locked storage layout · P4.2 update · 2026-12-28**
 > Scope: Complete **Local UserData (`core.DataLocal`)** on-disk layout, **`package core` API contract**, **Tier 0–2 Cloud Sync model**, and **Go Repository (`WittyWorkGo/`)** package layout across Phases 1–8.  
 > Hard Scope Rule: **Phases 1–8 contain ZERO experimental feature implementations.** Any experimental ideas (including PGV-dependent $Q/K/\text{Warm}$ dynamic scoring, Weekly Dreaming procedural skills, `HyperMemory`, and `WittyFabric`) are parked strictly in the Appendix outside the 8-phase roadmap.
 
@@ -44,12 +44,17 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 │   ├── index.db                        # [Tier 0 SYNC metadata] Global sidebar catalog index (sid, title, wid, pid, meta_id, model_id, effort, permission_mode, updated_at, last_opened_at, pinned; rebuilt from session/*/session.json)
 │   └── <sid>/                          # SessionID: 12-char lowercase Base36 (xxxx-xxxx-xxxx, Windows NTFS case-safe)
 │       ├── session.json                # Authoritative selection (modelId, effort, contextWindow), promptState, usage and metadata
-│       ├── session_self.db             # Disposable per-session Context index SQLite (modernc.org/sqlite): context_state shard cursors + shard/offset pointers + FTS5 trigram (100% rebuildable from context.*.jsonl)
+│       ├── session_self.db             # Disposable cursors, shard pointers, FTS5, tool_calls and index_versions
 │       ├── current_context.jsonl       # [Tier 1 SYNC] Fixed-name active/compacted LLM context snapshot (neutral provider.Message)
 │       ├── current_window.jsonl        # [Tier 1 SYNC] Structured UI render cache of latest 3 turns (instant open on new machine)
 │       ├── hot_cache.json              # One recoverable failed or interrupted turn with trusted attachment references. Local only
 │       ├── hot_cache_oversize.json     # [Phase 3.5 — LOCAL ONLY, NEVER SYNC] Preserved raw backup created only when an oversized legacy hot_cache.json user text must be degraded to avoid deadlock
-│       └── context.0000.jsonl          # [Tier 2 LAZY SYNC] 0-based verbatim turns + >4K tool outputs (8MB/90% roll, 15.9MB cap, 16MB gate)
+│       ├── compact_checkpoint.json      # Local only, last completed summary prefix and recovery identity
+│       ├── runtime/                     # Local only, private execution data keyed by turn and invocation
+│       │   ├── T12.37.json              # Example invocation manifest, terminal status and instance identity
+│       │   ├── T12.37.log               # Ordered stdout and stderr bytes
+│       │   └── T12.37.seq               # Stream boundaries for that invocation
+│       └── context.0000.jsonl          # [Tier 2 LAZY SYNC] Turns, receipts, switches, summaries and legacy tool_output
 ├── project/                            # [Phase 2 / 8] Physical per-project metadata (ProjectID: 8-char lowercase Base36 xxxx-xxxx)
 │   └── <pid>/
 │       └── meta.json                   # Local path mapping (local-only) + Phase 8 immutable MetaId & multi-signal fingerprint
@@ -76,6 +81,8 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 | `log/` | **Never Sync** | Machine diagnostics only |
 | `workspace/` | **Never Sync** | Built-in default project (`workspace/default/`, reserved ID `defa-ult0`) for unbound sessions; user files stay local and are never auto-cleaned |
 | `session/<sid>/hot_cache.json` and `hot_cache_oversize.json` | **Never Sync** | Interrupted input and legacy backup. The pending identity and confirmation version have no on-disk fields |
+| `session/<sid>/compact_checkpoint.json` | **Never Sync** | Completed summary progress and recovery inputs. Separate from failed turns and one-use permissions |
+| `session/<sid>/runtime/` | **Never Sync** | Raw execution logs and local lookup metadata. Exclude from snapshots, Fork, exports and general cache rotation |
 | `settings.json`, `workspace.json`, `project/<pid>/meta.json` | **Tier 0** | Lightweight config & `MetaId` / fingerprint (local disk paths stripped) |
 | `session/<sid>/session.json` and `session/index.db` (logical catalog metadata) | **Tier 0 (Highest)** | The session header owns the model and effort. The sidebar index is derived. Future sync must respect the local-only cache boundary and avoid copying raw SQLite WAL files |
 | `session/<sid>/current_context.jsonl` + `current_window.jsonl` | **Tier 1 (Instant Open)** | Tiny (`~10–40 KB` compressed/session); opening a session on a new machine pulls both in `3–5s` for immediate 3-turn UI rendering + instant continuation |
@@ -87,19 +94,19 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 - During Phases 1–7 while `temp/` remains frozen as a legacy fallback/parity reference, Phase 1 files currently at `<DataRoot>/` root (`models.json`, `providers.json`, `master.key`, `chatgpt/`, `grok.json`, `model-specs-cache.json`, `chatgpt_prefs.json`, `antigravity_prefs.json`) remain compatible in-place so existing signed-in credentials never break.
 - `core/data_local.go` (`core.DataLocal`) is the sole path resolver and handles smooth migration into `auth/` and `cache/` when `temp/` is deleted at the end of Phase 7 (or via one-time migration when Phase 2 activates `core.DataLocal`).
 
-### 1.4 Context Sharding, Instant Window, Inline Tool Outputs, SQLite Concurrency & Model Switching Rules
+### 1.4 Context Sharding, Runtime Logs, SQLite Concurrency & Model Switching Rules
 
 1. **Clean Separation: `session.json` (Metadata Truth) + `session_self.db` (Context Index) + `session/index.db` (Sidebar Catalog Index)**:
    - `session/<sid>/session.json` owns the current selection (`modelId`, `effort`, `contextWindow`), permission mode, usage ledger and optional `promptState`. The latter holds the opening block, segment fingerprints, absorbed-update boundary, update budget, attachment metadata and next file ID. A local path in an attachment entry is not evidence that another device can read it.
    - `session/index.db` mirrors catalog entries. A validated model change is published before inference, even if the upstream request later fails. Rebuilds preserve a saved selection, including its default effort. Historical execution records supply a fallback only for missing legacy selections.
-   - `session/<sid>/session_self.db` is strictly a disposable Context index storing `context_state` (`active_shard, last_turn_seq, compaction_upto`), single-format shard byte-offset pointers `(shard_no, byte_offset, byte_len)`, and FTS5 `trigram` index ONLY — **never** session basic metadata, verbatim transcripts, or large tool outputs; deleting it triggers 100% lossless rebuild from `context.*.jsonl`.
+   - `session/<sid>/session_self.db` holds `context_state`, `records` byte offsets, FTS5, `tool_calls` and `index_versions`. Session metadata belongs in `session.json`. Rebuild durable call identity and status from shards. Local log availability must be checked on the current machine.
    - `hot_cache.json` holds one recoverable turn. `pendingTurnId` is an in-memory identity of that failure. `retryVersion` is a separate one-use approval for a particular oversize preview. Neither belongs in a shard, sync record or provider request. Reopening the session instance restores the input and issues a fresh identity.
    - `cache/acp_sessions.json` stores the optional `visibleBodies` set for each remote binding. A digest is added only for trusted text actually retained by the remote session. Rebuild the set from retained content on a fresh session. Clear an obsolete binding after compaction changes the context. The 512-entry bounds apply to sidecar offsets and seat totals, not this set.
-2. **Unified Shard Storage for `> 4K token` Tool Outputs (Zero `output/` Small-File Explosion)**:
-   - Tool outputs `<= 4K tokens` stay inline in `current_context.jsonl` and `context.XXXX.jsonl`.
-   - Tool outputs `> 4K tokens` are capped at a realistic **4 MB** hard safety ceiling in `core/tool` (head/tail truncated with `[truncated]` notice if a runaway command emits more) and appended directly into `context.XXXX.jsonl` as a `tool_output` JSONL record, recording `(shard, offset, len)` in `session_self.db`. (`7.2 MB + 4 MB = 11.2 MB < 15.9 MB` hard cap.)
-   - `current_context.jsonl` keeps ONLY the minimal receipt (`status code + ok/err + shortest evidence + shard/offset/len pointer`).
-   - **Storage Pruning Rule**: When Storage Manager UI prunes old bloated `tool_output` bodies from historical shards, strip only the raw output body and **always preserve the minimal receipt (`status code + shortest evidence`)** matching `current_context.jsonl`, rewriting the compacted shard and refreshing `session_self.db` offsets.
+2. **Execution output and receipts** ([P4.2 contract](harness_p42_context.md))
+   - `DataLocal.SessionRuntime` resolves the private per-session runtime directory. Stream the full log to disk, including output larger than 4 MiB. Keep process output out of the model transcript and the searchable index. Only the stable receipt and evidence actually returned on demand become conversation data.
+   - The existing `StoreToolOutput` path for persisted `tool_output` records retains its 4 MiB cap. `PruneToolOutputs` preserves receipts and updates physical offsets. The runtime log path bypasses this truncation.
+   - Release a successful zero-exit log after the turn commits and no reader or recovery state needs it. Keep failed, timed-out, cancelled and interrupted logs locally across restarts until explicit cleanup or session deletion. A missing log must not redirect to another invocation.
+   - `DataLocal.SessionCheckpoint` stores the last valid cumulative summary and source identity. A committed compaction records the retained messages, commit ID and covered step. Recover interrupted writes from the durable record without appending the same compaction again.
 3. **Cloud-Optimized Shard Rolling (`8MB / 90% / 15.9MB / 16MB`)**:
    - Shard filenames are 0-based and letter-prefixed (`context.0000.jsonl`, `context.0001.jsonl`, ...).
    - Target shard size: **8 MB** (`~2 MB` zstd-compressed for fast on-demand remote recall).
@@ -111,7 +118,7 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 5. **Selection and admission** ([session contract](session_design.md#p41-retry))
    - Selecting B persists the choice immediately. Execution switches lazily. A bound request keeps its original target, while a later selection governs subsequent requests. Usage follows the model that executed.
    - Before Send, Steer or Retry starts, sanitize the history for the effective target. If compaction would evict a reusable body, include its projected replacement in the input check. ACP checks the possible resume and fresh branches separately.
-   - If the new input alone exceeds the threshold, ask before handing off or compacting. A confirmed oversized attempt skips unnecessary compaction. When only history needs to shrink, use B at normal reasoning quality. A change of effort alone does not force a new opening or an ACP reset.
+   - Preserve the physical model window in metadata. Derive the effective budget with `ResolveWindowBudget`. A single oversized input follows P4.1 confirmation. With automatic summaries off, a switch that needs a smaller history requires a separate one-use `compactVersion`. Changing reasoning effort alone does not reset the opening or ACP binding.
 6. **Memory L0 → L1 Self-Containment (Phase 6 Simplified Deterministic Scope)**:
    - **`memory/index.db`** stores the **L0 minimal core memory summary** + `day` (`YYMMDD`) + `mid` (4-char lowercase Base36, $36^4 = 1,679,616$/day) + `source_sid` (provenance pointer to session shards) + deterministic scope/tags + PGV-compatible `content_hash` / `revision` / `deleted_at` + FTS5 `trigram`. Fast retrieval scans L0 first without reading files.
    - Drilling into a hit resolves **`memory/<YYMMDD>/mem.<mid>.md`** (L1 full detail) deterministically from `day + mid`.
@@ -161,6 +168,8 @@ WittyWorkGo/
 │   ├── harness_design_v2.md            # Phase 4 roadmap and stage ownership
 │   ├── harness_p41_prompt.md           # P4.1 prompt, budget and attachment specification
 │   ├── p41_final_fix_report.md         # P4.1 offline acceptance and residual limits
+│   ├── harness_p42_context.md          # Execution logs, recall, budgets and recovery
+│   ├── p42_acceptance_report.md        # P4.2 implementation and acceptance evidence
 │   ├── fusion_discussion.md            # Phase 7 core/fusion pending discussion draft (to be locked as fusion_design.md)
 │   └── ...                             # One <phase>_design.md per phase
 ├── core/                               # Domain kernel & packages (NO internal/, all single lowercase singular words)
@@ -177,12 +186,12 @@ WittyWorkGo/
 │   │   ├── gpt/                        # ChatGPT Plan OAuth PKCE multi-account backend
 │   │   ├── grok/                       # xAI Grok Build device-code OAuth backend
 │   │   └── acp/                        # CLI process lifecycle, local resume evidence, branch estimation and sidecar telemetry
-│   ├── capsule/                        # [Phase 2/3.5 — DONE] Context engineering (capsule.go, index.go w/ session.json truth + immutable=1 legacy read, shard.go, window.go, history.go)
-│   ├── session/                        # Layer 2 execution, preflight, HotCache, Steer, ledger, catalog and sync hooks
+│   ├── capsule/                        # Layer 1 history, calls.go, projection.go, window and index recovery
+│   ├── session/                        # Layer 2 admission, runtime.go, log_query.go, compaction.go, steps.go and sync hooks
 │   ├── harness/                        # Layer 2 P4.1 harness.go and prompt.go. Router, loop and tools follow in later stages
 │   ├── safety/                         # [Phase 3.5 baseline DONE — safety.go; Phase 5 expansion] Shell tokenizer & Ask/Auto/Full boundary (P3.5); egress gate, Argon2id passphrase, scrubber, Layer-1 permissions store & SHA-256 pinning (P5)
 │   ├── sandbox/                        # [Phase 5 — Planned] Standalone OS-level sandbox isolation, <DataRoot>/auth/ read-block & System Memory Safe guards
-│   ├── tool/                           # [Phase 3.5 DONE — encoding.go, media.go, proc_*.go; Phase 4–5] Lossless text codec, media budget/GIF/ffmpeg & console guards (P3.5); stateless incremental edit & WriteScope (P4), PermissionRouter, IO/Shell (4MB cap)
+│   ├── tool/                           # [Phase 3.5 DONE — encoding.go, media.go, proc_*.go; Phase 4–5] Lossless text codec, media budget/GIF/ffmpeg & console guards (P3.5); stateless incremental edit & WriteScope (P4), PermissionRouter, IO/Shell with session-owned runtime logs
 │   │   ├── browser/                    # [Phase 5 — Planned] Off-screen Web-Browser automation
 │   │   └── screen/                     # [Phase 5 — Planned] Computer Use & Off-Screen Testing
 │   ├── memory/                         # [Phase 6 — Planned] Simplified deterministic local cross-provider shared memory & per-package SQLite dual-handle store
@@ -223,14 +232,14 @@ Naming convention across `package core` (and future value-type helpers):
 | :--- | :--- | :--- | :--- |
 | **`core/core.go`** | `WittyDomain` (`0=System`, `1=Model`, `2=Session`, `3=Capsule`, `4=Harness`, `5=Tool`, `6=Memory`, `7=Fusion`, `8=Cloud`, `64=Plan`), `WittyKind`, `DataEmitter`, `DataEmitterFunc` | — | `WittyDomainValidate(d) error`<br>`WittyKindToDomain(k) WittyDomain`<br>`WittyKindValidate(k) error` |
 | **`core/data_witty.go`** | `DataWitty`, `DataSequence` | `NewDataWitty(kind, sid, seq, payload)`<br>`NewDataSequence()` | `DataWittyValidate(d) error`<br>`(*DataSequence).Next(kind, sid, payload)`<br>`(*DataSequence).NextSeq() uint32` |
-| **`core/data_local.go`** | `DataLocal` | `NewDataLocal(root)` | `DataLocalDefaultDir() (string, error)`<br>`(*DataLocal)` typed path & `EnsureBaseDirs()` methods (`AuthGPTDir`, `AuthMCPFile`, `AuthPermissionsFile`, `WorkspaceRootDir`, `DefaultWorkspaceDir`, `SessionIndexDB`, `SessionMetaFile`, `SessionSelfDB`, `SessionCurrentContext`, `SessionCurrentWindow`, `SessionHotCache`, `SessionHotCacheOversize`, `SessionContextShard`, `ProjectMetaFile`, `MemoryIndexDB`, `MemoryJournalFile`, `MemoryNoteFile`, `MemoryAssetDir`, `CacheAttachmentDir`, `CacheAttachmentFile`, `CacheWallpaperDir`, `CacheAvatarDir`, `CacheSkillDir`, `CacheProviderModelsFile`, `CacheACPSessionsFile`, `LogErrorFile`, `LogInfoFile`) |
+| **`core/data_local.go`** | `DataLocal` | `NewDataLocal(root)` | `DataLocalDefaultDir() (string, error)`<br>`(*DataLocal)` typed path & `EnsureBaseDirs()` methods (`AuthGPTDir`, `AuthMCPFile`, `AuthPermissionsFile`, `WorkspaceRootDir`, `DefaultWorkspaceDir`, `SessionIndexDB`, `SessionMetaFile`, `SessionSelfDB`, `SessionCurrentContext`, `SessionCurrentWindow`, `SessionHotCache`, `SessionHotCacheOversize`, `SessionRuntime`, `SessionCheckpoint`, `SessionContextShard`, `ProjectMetaFile`, `MemoryIndexDB`, `MemoryJournalFile`, `MemoryNoteFile`, `MemoryAssetDir`, `CacheAttachmentDir`, `CacheAttachmentFile`, `CacheWallpaperDir`, `CacheAvatarDir`, `CacheSkillDir`, `CacheProviderModelsFile`, `CacheACPSessionsFile`, `LogErrorFile`, `LogInfoFile`) |
 | **`core/id_codec.go`** | `SessionID` (`xxxx-xxxx-xxxx` Base36)<br>`ProjectID` (`xxxx-xxxx` Base36; reserved `DefaultProjectID = "defa-ult0"`)<br>`WorkspaceID` (`xxxx-xxxx` Base36)<br>`MemoryID` (`xxxx` Base36)<br>`UserID` (`xxxxxxxx` Base62) | `NewSessionID()`<br>`NewProjectID()` *(skips `DefaultProjectID`)*<br>`NewWorkspaceID()`<br>`NewMemoryID()` | `SessionIDParse` / `SessionIDValidate`<br>`ProjectIDParse` / `ProjectIDValidate`<br>`WorkspaceIDParse` / `WorkspaceIDValidate`<br>`MemoryIDParse` / `MemoryIDValidate`<br>`UserIDParse` / `UserIDValidate`<br>`DayFormat(t)` / `DayValidate(day)` |
 | **`core/core_test.go`** | — | — | Consolidated white-box unit tests |
 
 ### 2.3 Strict Unidirectional Dependency DAG & Dual-Branch Entry Dispatch (Zero Import Cycles)
 
 - **Dual-Branch Turn Dispatch** at host entry (`main.go` / `desktop/`):
-  - **Single-model path in P4.1.** The desktop injects a prompt resolver into `core/session`. It calls `core/harness` for assembly. The agent loop and `TurnRunner` integration are planned for P4.4.
+  - **Single-model path through P4.2.** The desktop injects a prompt resolver into `core/session`. Session owns the active operation and asks Capsule for projections and durable snapshots. See [the P4.2 specification](harness_p42_context.md). Router design follows in P4.3, the agent loop and `TurnRunner` integration in P4.4.
   - **Multi-Model branch**: routes into **`core/fusion`** (Phase 7), which **depends downward on `core/harness`** to drive multiple coordinated agent seats.
   - `core/harness` **never** imports `core/fusion`.
 - **Dependency Inversion for Layer 0 `core/provider` ↔ Layer 1 `core/safety`**:

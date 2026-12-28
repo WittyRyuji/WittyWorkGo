@@ -14,7 +14,13 @@
 package provider
 
 import (
+	"bytes"
 	"encoding/base64"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+	"io"
 	"net/url"
 	"strings"
 )
@@ -159,3 +165,25 @@ func sameOrigin(a, b string) bool {
 }
 
 //endregion -----------------------------------------------------------------
+
+// EstimateImageTokens reserves a conservative tile budget from encoded dimensions.
+// EstimateImageTokens 按已缩放图片尺寸估算分块预算，未知尺寸维持原预留量。
+func EstimateImageTokens(part *ImagePart) int {
+	if part == nil {
+		return 512
+	}
+	var r io.Reader = bytes.NewReader(part.Data)
+	if len(part.Data) == 0 {
+		_, encoded, ok := strings.Cut(part.DataURL, ";base64,")
+		if !ok {
+			return 512
+		}
+		r = base64.NewDecoder(base64.StdEncoding, strings.NewReader(encoded))
+	}
+	cfg, _, err := image.DecodeConfig(io.LimitReader(r, 256<<10))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 512
+	}
+	tiles := ((min(cfg.Width, 65536) + 511) / 512) * ((min(cfg.Height, 65536) + 511) / 512)
+	return tiles * 512
+}

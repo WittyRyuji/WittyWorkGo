@@ -196,7 +196,7 @@ export function mapWindowTurnsToMessages(
             }
           }
         }
-        if (!matchedStep && rawToolName) {
+        if (!matchedStep && !callId && rawToolName) {
           for (let bi = msgBlocks.length - 1; bi >= 0 && !matchedStep; bi--) {
             const blk = msgBlocks[bi];
             if (blk.kind !== "activity") continue;
@@ -210,6 +210,7 @@ export function mapWindowTurnsToMessages(
           }
         }
         if (matchedStep) {
+          if (b.index) matchedStep.toolIndex = b.index;
           if (formattedOutput) matchedStep.output = formattedOutput;
           matchedStep.status = stepStatus;
           runtimeAgents = upsertRuntimeSubAgentFromTool(runtimeAgents, {
@@ -241,6 +242,7 @@ export function mapWindowTurnsToMessages(
           pushActivityStep(
             {
               id: callId || `${sid}-t${turn.turnSeq}-tool-${i}`,
+              toolIndex: b.index,
               kind: "tool",
               category: classified.category,
               name: classified.name,
@@ -590,7 +592,13 @@ export function mapGoSessionDetail(
     }
   }
   const ledger = detail.usage;
-  const totalIn = ledger?.totalInput ?? 0;
+  const includesCache = (id: string) => base.model !== "Fusion" && /^(api|gpt|grok):/i.test(id);
+  const byModelLedger = Object.entries(ledger?.byModel ?? {});
+  const countedCache = byModelLedger.length
+    ? byModelLedger.reduce((sum, [id, stats]) => sum + (includesCache(id)
+        ? Math.min(stats.input ?? 0, (stats.cached ?? 0) + (stats.cacheWrite ?? 0)) : 0), 0)
+    : includesCache(base.model) ? (ledger?.totalCached ?? 0) + (ledger?.totalCacheWrite ?? 0) : 0;
+  const totalIn = Math.max(0, (ledger?.totalInput ?? 0) - countedCache);
   const totalOut = ledger?.totalOutput ?? 0;
   const totalCached = ledger?.totalCached ?? 0;
   const totalCacheWrite = ledger?.totalCacheWrite ?? 0;
@@ -636,8 +644,7 @@ export function mapGoSessionDetail(
       } else if ((tu.InputTokens ?? 0) + (tu.OutputTokens ?? 0) > 0) {
         latestCtxUsed =
           (tu.InputTokens ?? 0) +
-          (tu.CachedTokens ?? 0) +
-          (tu.CacheWriteTokens ?? 0) +
+          (includesCache(turns[i]?.modelId || base.model) ? 0 : (tu.CachedTokens ?? 0) + (tu.CacheWriteTokens ?? 0)) +
           (tu.OutputTokens ?? 0);
       }
     }
@@ -646,7 +653,8 @@ export function mapGoSessionDetail(
   const ledgerTotal = totalIn + totalOut + totalCached + totalCacheWrite;
   // Never conflate cumulative multi-turn token totals with single-request context window occupancy.
   const used = latestCtxUsed > 0 ? latestCtxUsed : 0;
-  const win = latestCtxWin > 0 ? latestCtxWin : base.contextWindowTokens || 128000;
+  const physicalWindow = detail.physicalWindow || latestCtxWin || base.contextWindowTokens || 128000;
+  const win = detail.effectiveWindow || physicalWindow;
   const pct = used > 0 ? Math.min(100, Math.max(1, Math.round((used / win) * 100))) : 0;
 
   const byModel: Record<string, number> = {};
@@ -654,7 +662,7 @@ export function mapGoSessionDetail(
   if (ledger?.byModel && Object.keys(ledger.byModel).length > 0) {
     for (const [mId, stats] of Object.entries(ledger.byModel)) {
       if (!mId.trim() || mId.trim().toLowerCase() === "fusion") continue;
-      const mIn = stats.input ?? 0;
+      const mIn = Math.max(0, (stats.input ?? 0) - (includesCache(mId) ? (stats.cached ?? 0) + (stats.cacheWrite ?? 0) : 0));
       const mOut = stats.output ?? 0;
       const mCached = stats.cached ?? 0;
       const mCW = stats.cacheWrite ?? 0;
@@ -674,7 +682,7 @@ export function mapGoSessionDetail(
       if (!tu) continue;
       const mId = (turn.modelId || base.model || "").trim();
       if (!mId || mId.toLowerCase() === "fusion") continue;
-      const mIn = tu.InputTokens ?? 0;
+      const mIn = Math.max(0, (tu.InputTokens ?? 0) - (includesCache(mId) ? (tu.CachedTokens ?? 0) + (tu.CacheWriteTokens ?? 0) : 0));
       const mOut = tu.OutputTokens ?? 0;
       const mCached = tu.CachedTokens ?? 0;
       const hasCW = tu.CacheWriteTokens !== null && tu.CacheWriteTokens !== undefined;
@@ -779,6 +787,10 @@ export function mapGoSessionDetail(
       ? (existing?.activeGoal ?? hydrated.activeGoal ?? null)
       : (hydrated.activeGoal ?? existing?.activeGoal ?? null),
     contextWindowTokens: win,
+    physicalWindow,
+    longContextThreshold: detail.longContextThreshold,
+    windowCap: win < physicalWindow ? win : undefined,
+    compactProgress: detail.compactProgress ?? (preservedInflight ? existing?.compactProgress : undefined),
     contextUsedTokens: used,
     contextPercent: pct,
     contextTokensLabel: `${pct}% · ${Math.round(used / 1000)}K/${Math.round(win / 1000)}K`,

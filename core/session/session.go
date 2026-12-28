@@ -209,6 +209,9 @@ type PromptResolver func(ctx PromptResolveContext) PromptResolution
 // SendRequest carries one user turn input and optional runtime callbacks for Session.Send.
 // SendRequest 承载单次用户发送的输入内容、系统指令、可用工具及可选交互/摘要/提示词解析回调。
 type SendRequest struct {
+	Policy                    ContextPolicy
+	CompactVersion            string
+	Operation                 string
 	Text                      string
 	Parts                     []provider.Part
 	HasAttachments            bool
@@ -313,6 +316,10 @@ type Session struct {
 	hotCacheUnloaded    bool
 	deleted             bool
 	hotCacheWriteMu     sync.Mutex
+	progress            *CompactProgress
+	compactPermit       retryPermit
+	runtimeMu           sync.RWMutex
+	runtimeActive       map[string]*ToolLog
 }
 
 //endregion -----------------------------------------------------------------
@@ -474,6 +481,7 @@ func (s *Session) closeInternal() error {
 	if fallbackSnap != nil {
 		_ = s.persistHotCacheAtomic(fallbackSnap)
 	}
+	s.interruptRuntime()
 	return s.cap.Close()
 }
 

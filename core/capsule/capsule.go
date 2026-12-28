@@ -172,6 +172,7 @@ type ToolReceipt struct {
 // while keeping full verbatim tool traces in cold shards and current_window.jsonl.
 // TurnRecord 在分片中完整逐字记录一轮用户到助手的对话内容与用量；可选 ContextMessages（不落盘至分片）用于向 current_context.jsonl 写入轻量不可变活跃上下文。
 type TurnRecord struct {
+	ToolStates          map[string]string  `json:"toolStates,omitempty"`
 	TurnSeq             uint32             `json:"turnSeq"`
 	ModelID             string             `json:"modelId,omitempty"`
 	Effort              provider.Effort    `json:"effort,omitempty"`
@@ -203,6 +204,8 @@ type ToolOutputRecord struct {
 // CompactionRecord logs one committed context compaction boundary and synthesized summary.
 // CompactionRecord 记录一次已提交的上下文压缩边界、模型档位及生成的摘要正文。
 type CompactionRecord struct {
+	CommitID     string             `json:"commitId,omitempty"`
+	StepEnd      int                `json:"stepEnd,omitempty"`
 	UpToTurnSeq  uint32             `json:"upToTurnSeq"`
 	ModelID      string             `json:"modelId,omitempty"`
 	Effort       provider.Effort    `json:"effort,omitempty"`
@@ -243,6 +246,8 @@ type Record struct {
 // WindowBlock represents one rendered UI block cached inside current_window.jsonl.
 // WindowBlock 表示缓存在 current_window.jsonl 中的单个结构化界面渲染块。
 type WindowBlock struct {
+	Index    string       `json:"index,omitempty"`
+	Brief    string       `json:"brief,omitempty"`
 	Kind     string       `json:"kind"`
 	Text     string       `json:"text,omitempty"`
 	MimeType string       `json:"mimeType,omitempty"`
@@ -410,6 +415,10 @@ func New(cfg Config) (*Capsule, error) {
 		idx: idx,
 	}
 	hdr, hErr := idx.loadHeader()
+	if err := cap.upgradeCalls(); err != nil {
+		_ = idx.close()
+		return nil, err
+	}
 	needsRebuild := (dbWasMissing && metaExisted) ||
 		(hErr == nil && hdr.TurnCount > 0 && hdr.LastTurnSeq == 0)
 	if needsRebuild {
@@ -427,6 +436,22 @@ func New(cfg Config) (*Capsule, error) {
 		if _, rErr := cap.RebuildIndex(context.Background()); rErr != nil && !errors.Is(rErr, ErrShardCorrupt) {
 			_ = idx.close()
 			return nil, fmt.Errorf("rebuild shard pointer index: %w", rErr)
+		}
+	}
+	hdr, hErr = idx.loadHeader()
+	if hErr != nil {
+		_ = idx.close()
+		return nil, hErr
+	}
+	// A crash can leave a committed record ahead of the header.
+	// 分片和索引已提交但会话头未更新时，从分片追平水位。
+	if ptr, ok, err := idx.latestCompactionPointer(); err == nil && ok {
+		if rec, err := cap.readRecordAtLocked(ptr); err == nil && rec.Compaction != nil && rec.Compaction.UpToTurnSeq > hdr.CompactionUpTo {
+			hdr.CompactionUpTo = rec.Compaction.UpToTurnSeq
+			if err := idx.saveHeader(hdr); err != nil {
+				_ = idx.close()
+				return nil, err
+			}
 		}
 	}
 	cap.catchUpCachesLocked()
@@ -582,7 +607,7 @@ func (c *Capsule) AppendTurn(ctx context.Context, turn TurnRecord) (ShardPointer
 	}
 	contextMsgs := turn.ContextMessages
 	if len(contextMsgs) == 0 {
-		contextMsgs = turn.Messages
+		contextMsgs = TurnContext(turn)
 	}
 	activeMsgs = append(activeMsgs, contextMsgs...)
 	if err := c.writeCurrentContextLocked(activeMsgs); err != nil {

@@ -8,7 +8,7 @@
 
 **WittyWorkGo** 是 **WittyCode** 的纯 Go 重构版，旨在将 `WittyCode`（编程代理与多模型 Fusion 协同）与 `WittyChat`（日常多模型对话）收口为单一跨平台纯 Go 内核与原生 Wails v3 桌面应用（支持 `Windows`、`macOS`、`Linux`）。
 
-> **当前进度**　`dev` 分支处于 Alpha 开发阶段。Phase 1–3.5 已完成，[P4.1 提示词装配](docs/harness_p41_prompt.md) 已通过离线验收。下一阶段为 [P4.2 上下文投影与压缩](docs/harness_design_v2.md)。
+> **当前进度**　`dev` 处于 Alpha 开发阶段。Phase 1–3.5 已完成，[P4.1 提示词装配](docs/harness_p41_prompt.md) 和 [P4.2 上下文管理](docs/harness_p42_context.md) 已通过离线验收。下一阶段为 [P4.3 Router 状态机](docs/harness_design_v2.md#p43-router)。
 
 ---
 
@@ -26,12 +26,16 @@
   - CLI 使用 `core/locale/cli/`，桌面 Go 与 Vite 共用 `desktop/ui/locale/` 中的词表。
   - 按 `Surface` 索引枚举路由（`SurfaceCLI = 0`、`SurfaceDesktop = 1`，可扩展后续端），以 `en-US` 作为基准校验语言与默认启动语言，CI 强校验所有语言词条与占位符 100% 对齐。
 - **上下文胶囊与会话运行时（`core`、`core/capsule`、`core/session`）**：
-  - 0-based `context.XXXX.jsonl` 上下文分片（**8 MiB** 目标 / **90%** 写后滚卷 / **15.9 MiB** 硬上限 / **16 MiB** 读取闸门），单条工具输出 **4 MiB** UTF-8 安全硬顶，历史正文裁剪永留最小回执 `ToolReceipt`。
-  - 轻量可读 `session/<sid>/session.json` 作为会话基本信息唯一真相源，配合可无损重建的 `session_self.db`（字节偏移指针 + FTS5 `trigram`）与全局侧栏 `session/index.db`，严格采用 **PostgreSQL + pgvector（PGV）1:1 兼容 SQL**，Phase 8 迁移云端零改表结构。
+  - 历史分片以 8 MiB 为目标，达到 90% 后滚卷，单记录上限 15.9 MiB，读取上限 16 MiB。旧版持久工具输出的 4 MiB 限制与本机运行日志分开处理。
+  - `session/<sid>/session.json` 保存会话元数据。`session_self.db` 维护可重建的分片位置、工具调用索引和全文检索，`session/index.db` 用于侧栏目录。
   - 最近 3 轮可立即打开，更早记录按需翻页。失败或中断的回合保存在本机 `hot_cache.json`，可原地重试。重建索引保留模型与思考档位，用量按实际执行模型统计。
 - **提示词装配与失败恢复（`core/harness`，P4.1）**
   - 后端统一装配仓库规则、用户偏好、附件和引用。发送、引导和重试都在启动摘要前预估输入预算。
   - 新消息在执行前被拒绝时可单独恢复，保留原失败回合和新草稿。[重试调用方](docs/desktop_design.md#retry-client-migration) 必须提供 `pendingTurnId`，超限强制发送还须附上对应的一次性 `retryVersion`。
+- **长会话与上下文预算（P4.2）**
+  - 在**设置 → 会话**勾选**按模型长上下文阈值管理窗口**后，占用显示和压缩预算使用该模型的有效窗口。以 272,000 token 的有效窗口为例，默认 85% 设置下，超过 231,200 token 时触发自动压缩。
+  - 每段摘要完成后在本机保存进度。点击停止会中断当前操作，后续请求满足条件时可从断点继续。关闭自动压缩后切到小窗口模型，若仅历史放不下，可单独授权本次压缩。
+  - 会话层提供带索引的工具回执和 `recall` 四种读回模式。离线验收使用模拟工具步骤，真实执行循环和工具注册分别在 P4.4、P4.5 接入。
 
 ---
 
@@ -42,7 +46,7 @@
 | **Phase 1** | `core/provider` + `core/locale` | 3 协议编码、BYOK/GPT/Grok/ACP、`SecretBox`、多端本地化路由（默认 `en-US`）与已冻结的 `temp/` 临时桥接 | **DONE** |
 | **Phase 2** | `core` + `core/capsule` + `core/session` | 内核（`DataLocal`、`DataWitty`、Base36/62 ID、`Settings`）、8 MiB 分片、PGV 兼容 SQLite FTS5、3 轮窗口、懒切换 `A→B` 与 `SyncDriver` 钩子 | **DONE** |
 | **Phase 3 / 3.5** | `desktop/` + `core/tool` + `core/safety` 基线 | 原生 `CGO_ENABLED=0` Wails v3.1.0 桌面壳（`desktop/`、`desktop/service`、`desktop/aaf`、`desktop/devapi`、`desktop/ui`）、全量 `core/locale`、模块化 13 页设置中心、Pro CodeMirror 6 + 无损编码、`HotCache` 恢复、`Steer`、ACP 子代理侧车遥测与六维审计封板 | **DONE** |
-| **Phase 4** | `core/harness` + `core/tool` | P4.1 提示词装配与重试保护已完成。下一步为 P4.2 上下文投影，后续再接入路由、单模型循环、工具与权限 | **进行中** |
+| **Phase 4** | `core/harness` + `core/session` + `core/capsule` + `core/tool` | **P4.1、P4.2 已完成**。下一步为 P4.3 路由状态机，随后接入执行循环、工具、权限和评测 | **进行中** |
 | **Phase 5** | `core/safety` + `core/sandbox` + `browser/` `screen/` | 完整 Layer 1 `core/safety`（出站门禁、可选 Argon2id 主口令、Shell AST 授权、SHA-256 钉扎）、OS 级沙箱隔离、离屏浏览器与计算机操作 + 原生 UI | Planned |
 | **Phase 6** | `core/memory` | 跨 Provider 100% 自包含本地共享记忆（L0 索引 + L1 每日 Markdown 与 `asset/`）+ 原生 UI | Planned |
 | **Phase 7** | `core/fusion` | 多模型席位编排、跨模型交接、本地 Fusion Drive + 原生 UI（纯本地完全体达成，**彻底删除 `package temp`**） | Planned |
@@ -100,11 +104,11 @@ WittyWorkGo/
 ├── core/                   # Layer 0 纯标准库内核：core.go, data_local.go, data_witty.go, id_codec.go, settings.go
 │   ├── locale/             # Layer 0 多端本地化路由与 CLI 词表
 │   ├── provider/           # Layer 0 厂商中立 Switcher、ModelData、SecretBox、proxy_*.go 与 wire/api/gpt/grok/acp
-│   ├── capsule/            # Layer 1 上下文工程（分片、FTS5、session.json、3 轮窗口、history 压缩与回溯）
+│   ├── capsule/            # Layer 1 历史分片、调用索引、上下文投影、步骤切分和快照
 │   ├── safety/             # Layer 1 Shell 分词与 Ask/Auto/Full 权限基线（P5 扩展完整安全层）
 │   ├── tool/               # Layer 1 无损多编码编解码、图片/GIF/ffmpeg 媒体处理与终端隐藏（P4–5 扩展工具集）
 │   ├── harness/            # Layer 2 提示词装配、规则预算与附件处理
-│   └── session/            # Layer 2 回合准入、HotCache、Steer、TokenLedger 与模型选择
+│   └── session/            # Layer 2 回合准入、运行日志、按需读回、断点压缩与模型选择
 ├── desktop/                # Layer 4 原生 Wails v3 桌面壳（launch_windows.go 单文件隔离、assets.go）
 │   ├── service/            # 5 大强类型纯 Go 服务：Window、Settings、Provider、Session、Workspace
 │   ├── aaf/                # 独立外置 Agent Avatar Framework（AAF）伴侣桥接
@@ -123,7 +127,8 @@ WittyWorkGo/
 - [Provider 设计](docs/provider_design.md) — 线路适配、前缀缓存与 ACP 续接
 - [会话设计](docs/session_design.md) — 模型选择、失败恢复、超限确认与存储
 - [桌面接口](docs/desktop_design.md) — Wails、开发桥接、重试迁移与草稿恢复
-- [Phase 4 总图](docs/harness_design_v2.md) · [P4.1 正式规范](docs/harness_p41_prompt.md) · [离线验收报告](docs/p41_final_fix_report.md)
+- [Phase 4 总图](docs/harness_design_v2.md) · [P4.1 正式规范](docs/harness_p41_prompt.md) · [P4.1 验收报告](docs/p41_final_fix_report.md)
+- [P4.2 上下文管理规范](docs/harness_p42_context.md) · [P4.2 完整实施与验收报告](docs/p42_acceptance_report.md)
 - [docs/fusion_discussion.md](docs/fusion_discussion.md) — Phase 7 `core/fusion` 待讨论架构草案（L1→L2/L3 编排与 Plan 完成逆亲和对抗终审）
 - [docs/HANDOFF.md](docs/HANDOFF.md) — 当前里程碑进度与跨机交接状态
 

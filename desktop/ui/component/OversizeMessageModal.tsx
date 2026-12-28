@@ -8,6 +8,7 @@ import type { LanguageCode } from "../bridge/types";
 export interface OversizeMessageModalProps {
   open: boolean;
   isRetry?: boolean;
+  compactOnly?: boolean;
   lang: LanguageCode;
   oversizeReason?: "tokens" | "bytes";
   estimatedTokens: number;
@@ -23,6 +24,7 @@ export interface OversizeMessageModalProps {
 export function OversizeMessageModal({
   open,
   isRetry,
+  compactOnly,
   lang,
   oversizeReason = "tokens",
   estimatedTokens,
@@ -34,7 +36,7 @@ export function OversizeMessageModal({
   onEdit,
   onSendAnyway,
 }: OversizeMessageModalProps) {
-  const backLabel = t(lang, isRetry ? "chat.oversize.retry_back_btn" : "chat.oversize.edit_btn");
+  const backLabel = t(lang, (compactOnly || isRetry) ? "chat.oversize.retry_back_btn" : "chat.oversize.edit_btn");
   const editBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
@@ -95,7 +97,7 @@ export function OversizeMessageModal({
               className="text-[14px] font-semibold"
               style={{ color: "var(--text-primary)" }}
             >
-              {t(lang, "chat.oversize.title")}
+              {t(lang, compactOnly ? "chat.compact.once_title" : "chat.oversize.title")}
             </h2>
           </div>
           <button
@@ -111,7 +113,7 @@ export function OversizeMessageModal({
 
         <div className="space-y-3 px-5 py-4 text-[12.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
           <p>
-            {oversizeReason === "bytes"
+            {compactOnly ? t(lang, "chat.compact.once_body") : oversizeReason === "bytes"
               ? t(lang, "chat.oversize.body_bytes", {
                   estimated: (estimatedBytes ?? 0).toLocaleString(),
                   limit: (limitBytes ?? 0).toLocaleString(),
@@ -165,7 +167,7 @@ export function OversizeMessageModal({
               color: "var(--text-primary)",
             }}
           >
-            {t(lang, "chat.oversize.send_anyway_btn")}
+            {t(lang, compactOnly ? "chat.compact.once_confirm" : "chat.oversize.send_anyway_btn")}
           </button>
         </div>
       </div>

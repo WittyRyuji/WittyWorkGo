@@ -1,6 +1,7 @@
 // Dual-transport bridge for Wails v3.1.0 native WebView2 IPC and optional --desktop-api dev loopback HTTP/SSE.
 import type {
   CodingPrefs,
+  CompactProgress,
   FusionGroupSpec,
   FusionModelSlot,
   FusionRoleBinding,
@@ -33,6 +34,7 @@ export const WITTY_KIND = {
   SESSION_TITLED: 2007,
   CAPSULE_COMPACT_START: 3003,
   CAPSULE_COMPACT_DONE: 3004,
+  CAPSULE_COMPACT_PROGRESS: 3007,
 } as const;
 
 export const BACKEND_EVENTS = {
@@ -61,7 +63,7 @@ export interface DesktopPrefsDTO {
   compactAt: number;
   maskAuto: boolean;
   maskKeep: number;
-  maskAt: number;
+  useLongContextThreshold: boolean;
   maxStepsEnabled: boolean;
   maxSteps: number;
   maxOpenSessions: number;
@@ -294,6 +296,7 @@ export interface ProviderModelConfigDTO {
   nativeId?: string;
   label: string;
   contextWindow: number;
+  longContextThreshold?: number;
   maxOutput: number;
   efforts?: string[];
   availableEfforts?: string[];
@@ -329,6 +332,7 @@ export interface ModelInfoDTO {
   providerName: string;
   kind: string;
   contextWindow: number;
+  longContextThreshold?: number;
   maxOutput: number;
   images: boolean;
   efforts?: string[];
@@ -466,6 +470,8 @@ export interface SessionCatalogDTO {
 }
 
 export interface WindowBlockDTO {
+  index?: string;
+  brief?: string;
   kind: string;
   text?: string;
   mimeType?: string;
@@ -506,6 +512,8 @@ export interface SendAckDTO {
   retryVersion?: string;
   cancelled?: boolean;
   needsOversizeConfirm?: boolean;
+  needsCompactConfirm?: boolean;
+  compactVersion?: string;
   oversizeReason?: "tokens" | "bytes";
   estimatedTokens?: number;
   limitTokens?: number;
@@ -591,6 +599,10 @@ export interface TokenLedgerDTO {
 }
 
 export interface SessionDetailDTO {
+  compactProgress?: CompactProgress;
+  physicalWindow?: number;
+  effectiveWindow?: number;
+  longContextThreshold?: number;
   catalog: SessionCatalogDTO;
   window: WindowPageDTO;
   usage: TokenLedgerDTO;
@@ -1207,6 +1219,7 @@ export const desktopApi = {
       permissionMode?: string;
       compactAuto?: boolean;
       compactAt?: number;
+      compactVersion?: string;
       forceSend?: boolean;
     }) => invokeGo<SendAckDTO>("wittycode/desktop/service.Session.Send", req),
     steer: (req: {
@@ -1223,6 +1236,7 @@ export const desktopApi = {
       permissionMode?: string;
       compactAuto?: boolean;
       compactAt?: number;
+      compactVersion?: string;
       forceSend?: boolean;
     }) => invokeGo<SendAckDTO>("wittycode/desktop/service.Session.Steer", req),
     retry: (req: {
@@ -1237,6 +1251,7 @@ export const desktopApi = {
       permissionMode?: string;
       compactAuto?: boolean;
       compactAt?: number;
+      compactVersion?: string;
       maxImageSide?: number;
     }) => invokeGo<SendAckDTO>("wittycode/desktop/service.Session.Retry", req),
     compact: (req: {

@@ -525,7 +525,7 @@ func encodeGeminiContents(messages []provider.Message, origin, nativeModel strin
 				}
 				respObj := map[string]any{"output": p.ToolResult.Output}
 				if p.ToolResult.IsError {
-					respObj["error"] = p.ToolResult.Output
+					respObj = map[string]any{"error": p.ToolResult.Output}
 				}
 				appendPart("user", geminiPart{
 					FunctionResponse: &geminiFunctionResponse{

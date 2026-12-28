@@ -456,6 +456,26 @@ export function applyDataWittyFrame(
   const nextSessions: SessionRecord[] = sessions.map((s): SessionRecord => {
     if (s.id !== sid) return s;
 
+    if (env.kind === WITTY_KIND.CAPSULE_COMPACT_START) {
+      userStoppedSessions.delete(sid);
+      return { ...s, compactSeq: env.seq, runState: "working", compactProgress: {
+        jobId: "", phase: "running", completed: 0, estimatedTotal: 0, resumable: false,
+      }};
+    }
+    if (env.kind === WITTY_KIND.CAPSULE_COMPACT_PROGRESS) {
+      const jobId = String(payload.jobId ?? "");
+      const phase = String(payload.phase ?? "");
+      if (!jobId || (env.seq > 0 && env.seq <= (s.compactSeq ?? 0)) ||
+        (s.compactProgress?.jobId && s.compactProgress.jobId !== jobId) ||
+        (userStoppedSessions.has(sid) && phase !== "paused")) return s;
+      const completed = Number(payload.completed ?? 0);
+      if (completed < (s.compactProgress?.completed ?? 0)) return s;
+      return { ...s, compactSeq: env.seq, runState: phase === "paused" ? "idle" : "working",
+        compactProgress: {jobId, phase, completed, estimatedTotal: Number(payload.estimatedTotal ?? 0),
+          resumable: Boolean(payload.resumable), attempt: Number(payload.attempt ?? 0),
+          reason: String(payload.reason ?? "")},
+      };
+    }
     if (env.kind === WITTY_KIND.SESSION_TURN_START) {
       userStoppedSessions.delete(sid);
       const turnModelId = String(payload.modelId ?? payload.ModelID ?? "").trim();
@@ -648,6 +668,8 @@ export function applyDataWittyFrame(
       const existingLoc = findExistingToolInBlocks(tel, callId);
       if (existingLoc) {
         const prevStep = existingLoc.blk.steps[existingLoc.idx]!;
+        const chunk = Number(tp.Chunk ?? 0);
+        if (chunk > 0 && chunk <= (prevStep.chunk ?? 0)) return s;
         const effectiveName = rawName || prevStep.name || "";
         const effectiveTitle = rawTitle && rawTitle !== "Tool" ? rawTitle : prevStep.title || rawTitle;
         const classified = classifyToolActivity(effectiveName, effectiveTitle);
@@ -662,7 +684,11 @@ export function applyDataWittyFrame(
           status: normStatus,
           durationMs: nextDuration,
           input: formattedInput || prevStep.input,
-          output: formattedOutput || prevStep.output,
+          toolIndex: String(tp.Index ?? prevStep.toolIndex ?? "") || undefined,
+          chunk: chunk || prevStep.chunk,
+          output: chunk > 0
+            ? ((prevStep.output ?? "") + String(tp.Output ?? "")).slice(-16384)
+            : formattedOutput || prevStep.output,
         };
         // Only settle non-tail activity blocks here; the live tail block stays open while the model continues thinking between steps.
         if (tel.blocks[tel.blocks.length - 1]?.id !== existingLoc.blk.id) {
@@ -682,7 +708,9 @@ export function applyDataWittyFrame(
           startedAt: nowMs,
           durationMs: isTerminal ? 100 : undefined,
           input: formattedInput || undefined,
-          output: formattedOutput || undefined,
+          output: tp.Chunk ? String(tp.Output ?? "").slice(-16384) : formattedOutput || undefined,
+          toolIndex: String(tp.Index ?? "") || undefined,
+          chunk: Number(tp.Chunk ?? 0) || undefined,
         });
         actBlk.durationMs = undefined;
       }
@@ -927,7 +955,7 @@ export function applyDataWittyFrame(
 
     if (env.kind === WITTY_KIND.MODEL_USAGE) {
       const usageObj = (payload.Usage ?? payload.usage ?? payload) as Record<string, unknown>;
-      const inTok = Number(usageObj.InputTokens ?? usageObj.inputTokens ?? 0);
+      const rawInput = Number(usageObj.InputTokens ?? usageObj.inputTokens ?? 0);
       const outTok = Number(usageObj.OutputTokens ?? usageObj.outputTokens ?? 0);
       const cachedTok = Number(usageObj.CachedTokens ?? usageObj.cachedTokens ?? 0);
       const rawCW = usageObj.CacheWriteTokens ?? usageObj.cacheWriteTokens;
@@ -936,7 +964,8 @@ export function applyDataWittyFrame(
       const ctxWin = Number(usageObj.ContextWindow ?? usageObj.contextWindow ?? 0);
 
       const tel = ensureTurnTelemetry(sid, nowMs);
-      const nextWindow = ctxWin > 0 ? ctxWin : s.contextWindowTokens || 128000;
+      const physicalWindow = s.physicalWindow || ctxWin || s.contextWindowTokens || 128000;
+      const nextWindow = s.windowCap ? Math.min(physicalWindow, s.windowCap) : physicalWindow;
 
       // Attribute live usage strictly to the concrete executed model ID (never "Fusion").
       const usageModelKey =
@@ -949,6 +978,10 @@ export function applyDataWittyFrame(
         ).trim() ||
         tel.modelId ||
         (s.model && s.model.trim().toLowerCase() !== "fusion" ? s.model.trim() : "");
+
+      // Native prompt totals include the cached subset. ACP sidecar counters are disjoint.
+      const nativeUsage = s.model !== "Fusion" && /^(api|gpt|grok):/i.test(usageModelKey);
+      const inTok = nativeUsage ? Math.max(0, rawInput - cachedTok - (cw ?? 0)) : rawInput;
 
       // Deduplicate repeated or monotonically cumulative MODEL_USAGE frames within the same inference call
       // (keyed by usageStepSeq incremented on MODEL_FINISHED — never stepIndex, so mid-turn permission prompts
@@ -1010,7 +1043,7 @@ export function applyDataWittyFrame(
       const used =
         ctxUsed > 0
           ? ctxUsed
-          : Math.max(s.contextUsedTokens, inTok + cachedTok + (cw ?? 0) + outTok);
+          : inTok + cachedTok + (cw ?? 0) + outTok;
       const pct =
         used > 0 ? Math.min(100, Math.max(1, Math.round((used / nextWindow) * 100))) : 0;
 
@@ -1287,6 +1320,8 @@ export function applyDataWittyFrame(
         const pct = Math.min(100, Math.max(0, Math.round((tokensAfter / win) * 100)));
         return {
           ...s,
+          compactProgress: undefined,
+          compactSeq: env.seq,
           contextUsedTokens: tokensAfter,
           contextPercent: pct,
           contextTokensLabel: `${pct}% · ${Math.round(tokensAfter / 1000)}K/${Math.round(win / 1000)}K`,

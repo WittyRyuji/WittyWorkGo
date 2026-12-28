@@ -84,16 +84,21 @@ type CreateSessionReq struct {
 // SessionDetailDTO returns hydrated 3-turn instant window, optional active or uncommitted HotCache, cumulative TokenLedger, and live state for one open session.
 // SessionDetailDTO 返回单条打开会话的 3 轮秒开窗口、可选进行中或未下沉热回合快照、累计 Token 账本与当前运行态。
 type SessionDetailDTO struct {
-	Catalog     SessionCatalogDTO        `json:"catalog"`
-	Window      capsule.WindowPage       `json:"window"`
-	Usage       session.TokenLedger      `json:"usage"`
-	ActiveTurn  *capsule.WindowTurn      `json:"activeTurn,omitempty"`
-	PendingTurn *session.PendingTurnView `json:"pendingTurn,omitempty"`
+	CompactProgress      *session.CompactProgress `json:"compactProgress,omitempty"`
+	PhysicalWindow       int                      `json:"physicalWindow,omitempty"`
+	LongContextThreshold int                      `json:"longContextThreshold,omitempty"`
+	EffectiveWindow      int                      `json:"effectiveWindow,omitempty"`
+	Catalog              SessionCatalogDTO        `json:"catalog"`
+	Window               capsule.WindowPage       `json:"window"`
+	Usage                session.TokenLedger      `json:"usage"`
+	ActiveTurn           *capsule.WindowTurn      `json:"activeTurn,omitempty"`
+	PendingTurn          *session.PendingTurnView `json:"pendingTurn,omitempty"`
 }
 
 // RetryTurnReq requests an in-place retry of the session's uncommitted failed or cancelled HotCache.
 // RetryTurnReq 请求原地重跑指定会话当前未下沉的失败或中断热回合（支持去附件纯文本重试、最新指令/压缩偏好、模型覆盖与权限档位）。
 type RetryTurnReq struct {
+	CompactVersion   string `json:"compactVersion,omitempty"`
 	PendingTurnID    string `json:"pendingTurnId"`
 	ForceSend        bool   `json:"forceSend,omitempty"`
 	RetryVersion     string `json:"retryVersion,omitempty"`
@@ -182,6 +187,8 @@ type AttachmentDTO struct {
 // SendTurnReq initiates one streaming turn on an open session.
 // SendTurnReq 发起单轮流式对话的输入文本、附件、引用片段、工作目录、可选覆盖模型、Fusion 会话模式、权限策略及超窗强制发送标志。
 type SendTurnReq struct {
+	CompactVersion  string `json:"compactVersion,omitempty"`
+	operation       string
 	SessionID       string           `json:"sid"`
 	Text            string           `json:"text"`
 	ClientMessageID string           `json:"clientMessageId,omitempty"`
@@ -203,6 +210,8 @@ type SendTurnReq struct {
 // or reports a synchronous pre-slot oversize confirmation prompt before mutating session state or compacting history.
 // SendAckDTO 确认本次发送已被槽位接收、已取消，或因单条消息超发送水位 L / ACP 字节上限而同步返回待用户确认的统计与非对话提示。
 type SendAckDTO struct {
+	NeedsCompactConfirm  bool     `json:"needsCompactConfirm,omitempty"`
+	CompactVersion       string   `json:"compactVersion,omitempty"`
 	RetryVersion         string   `json:"retryVersion,omitempty"`
 	SessionID            string   `json:"sid"`
 	Accepted             bool     `json:"accepted"`
@@ -675,8 +684,21 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 	}
 	resolvePrompt := s.buildHarnessPromptResolver(turnCtx, hdr, derivedWorkDir, req.Instructions, req.Text, req.Attachments, req.ContextChips, req.MaxImageSide, ffmpegPath)
 
+	prefs := s.loadPromptRuntimePrefs()
+	policy := contextPolicy(prefs)
+	if req.CompactAt == 0 {
+		req.CompactAt = prefs.CompactAt
+	}
+	if req.CompactAuto == nil {
+		req.CompactAuto = &prefs.CompactAuto
+	}
+	if req.ForceSend && req.CompactVersion != "" {
+		return SendAckDTO{}, session.ErrCompactConfirmation
+	}
 	autoCompactDisabled := req.CompactAuto != nil && !*req.CompactAuto
 	ov, err := sess.PreviewSend(turnCtx, session.SendRequest{
+		Policy: policy, CompactVersion: req.CompactVersion, Operation: req.operation, ClientMessageID: strings.TrimSpace(req.ClientMessageID),
+		AddedAttachments: prepParts.addedAttachments, AttachmentRefs: prepParts.attachmentRefs,
 		Target:              &effTarget,
 		Text:                req.Text,
 		Parts:               prepParts.parts,
@@ -689,6 +711,9 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 	})
 	if err != nil {
 		return SendAckDTO{}, err
+	}
+	if ov.CompactVersion != "" {
+		return SendAckDTO{SessionID: string(sid), NeedsCompactConfirm: true, CompactVersion: ov.CompactVersion}, nil
 	}
 	if ov.Reason != "" && !req.ForceSend {
 		largestName := ov.LargestAttachment
@@ -749,6 +774,7 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 
 	go func() {
 		initialReq := session.SendRequest{
+			Policy: policy, CompactVersion: req.CompactVersion, Operation: req.operation,
 			Text:                      req.Text,
 			Parts:                     prepParts.parts,
 			HasAttachments:            len(req.Attachments) > 0 || len(req.ContextChips) > 0,
@@ -885,7 +911,7 @@ func (s *Session) runTurnLoop(
 				}
 			}
 
-			if nextReq, nextTarget, ok := sess.TakePendingSteer(); ok {
+			if nextReq, nextTarget, ok := takeAfterCompaction(sess); ok {
 				nextReq.Target = nextTarget
 				runningSteer = true
 				curSteerReq = nextReq
@@ -906,7 +932,7 @@ func (s *Session) runTurnLoop(
 			return
 		}
 
-		if nextReq, nextTarget, ok := sess.TakePendingSteer(); ok {
+		if nextReq, nextTarget, ok := takeAfterCompaction(sess); ok {
 			nextReq.Target = nextTarget
 			runningSteer = true
 			curSteerReq = nextReq
@@ -969,8 +995,22 @@ func (s *Session) Steer(ctx context.Context, req SendTurnReq) (SendAckDTO, error
 	}
 	resolvePrompt := s.buildHarnessPromptResolver(turnCtx, hdr, derivedWorkDir, req.Instructions, req.Text, req.Attachments, req.ContextChips, req.MaxImageSide, ffmpegPath)
 
+	req.operation = "steer"
+	prefs := s.loadPromptRuntimePrefs()
+	policy := contextPolicy(prefs)
+	if req.CompactAt == 0 {
+		req.CompactAt = prefs.CompactAt
+	}
+	if req.CompactAuto == nil {
+		req.CompactAuto = &prefs.CompactAuto
+	}
+	if req.ForceSend && req.CompactVersion != "" {
+		return SendAckDTO{}, session.ErrCompactConfirmation
+	}
 	steerAutoCompactDisabled := req.CompactAuto != nil && !*req.CompactAuto
 	ov, err := sess.PreviewSend(turnCtx, session.SendRequest{
+		Policy: policy, CompactVersion: req.CompactVersion, Operation: req.operation, ClientMessageID: strings.TrimSpace(req.ClientMessageID),
+		AddedAttachments: prepParts.addedAttachments, AttachmentRefs: prepParts.attachmentRefs,
 		Target:              &effTarget,
 		Text:                req.Text,
 		Parts:               prepParts.parts,
@@ -983,6 +1023,9 @@ func (s *Session) Steer(ctx context.Context, req SendTurnReq) (SendAckDTO, error
 	})
 	if err != nil {
 		return SendAckDTO{}, err
+	}
+	if ov.CompactVersion != "" {
+		return SendAckDTO{SessionID: string(sid), NeedsCompactConfirm: true, CompactVersion: ov.CompactVersion}, nil
 	}
 	if ov.Reason != "" && !req.ForceSend {
 		largestName := ov.LargestAttachment
@@ -1055,6 +1098,7 @@ func (s *Session) Steer(ctx context.Context, req SendTurnReq) (SendAckDTO, error
 	// Defer authoritative attachment ID/reuse materialization to serial execution inside ResolvePrompt (D1)
 	// so queued steers A, B, A see each preceding turn's committed PromptState in exact FIFO order.
 	steerReq := session.SendRequest{
+		Policy: policy, CompactVersion: req.CompactVersion, Operation: req.operation,
 		Text:                      req.Text,
 		Parts:                     nil,
 		HasAttachments:            len(req.Attachments) > 0 || len(req.ContextChips) > 0,
@@ -1137,11 +1181,23 @@ func (s *Session) Retry(ctx context.Context, req RetryTurnReq) (SendAckDTO, erro
 		retryTargetPtr = &target
 	}
 	turnCtx := context.WithoutCancel(ctx)
+	prefs := s.loadPromptRuntimePrefs()
+	policy := contextPolicy(prefs)
+	if req.CompactAt == 0 {
+		req.CompactAt = prefs.CompactAt
+	}
+	if req.CompactAuto == nil {
+		req.CompactAuto = &prefs.CompactAuto
+	}
+	if req.ForceSend && req.CompactVersion != "" {
+		return SendAckDTO{}, session.ErrCompactConfirmation
+	}
 	autoCompactDisabled := req.CompactAuto != nil && !*req.CompactAuto
 	resolvePrompt := s.buildHarnessPromptResolver(
 		turnCtx, hdr, derivedWorkDir, req.Instructions, "", nil, nil, req.MaxImageSide, "",
 	)
 	retryOpts := session.RetryOptions{
+		Policy: policy, CompactVersion: req.CompactVersion,
 		PendingTurnID:       req.PendingTurnID,
 		SkipCompaction:      req.ForceSend,
 		PermissionMode:      strings.TrimSpace(req.PermissionMode),
@@ -1165,6 +1221,9 @@ func (s *Session) Retry(ctx context.Context, req RetryTurnReq) (SendAckDTO, erro
 	preview, err := sess.PreviewRetry(ctx, retryOpts)
 	if err != nil {
 		return SendAckDTO{}, err
+	}
+	if preview.CompactVersion != "" {
+		return SendAckDTO{SessionID: string(sid), NeedsCompactConfirm: true, CompactVersion: preview.CompactVersion}, nil
 	}
 	if preview.Reason != "" && !req.ForceSend {
 		return SendAckDTO{
@@ -1252,12 +1311,14 @@ func (s *Session) Compact(ctx context.Context, req CompactSessionReq) (CompactRe
 	coalescer := newDeltaCoalescer(s.coalesceWindow, func(env core.DataWitty) {
 		emitEvent(s.events, EventDataWitty, env)
 	})
+	prefs := s.loadPromptRuntimePrefs()
 	res, cErr := sess.CompactNow(ctx, session.CompactOptions{
+		Policy: contextPolicy(prefs), AutoCompactPercent: prefs.CompactAt, LookupModelCaps: s.lookupModelCapabilities,
 		ModelID: modelID,
 		Effort:  effort,
 	}, coalescer)
 	coalescer.Flush()
-	if nextReq, nextTarget, ok := sess.TakePendingSteer(); ok {
+	if nextReq, nextTarget, ok := takeAfterCompaction(sess); ok {
 		turnCtx := context.WithoutCancel(ctx)
 		nextReq.Target = nextTarget
 		nextCoalescer := newDeltaCoalescer(s.coalesceWindow, func(env core.DataWitty) {
@@ -1837,12 +1898,29 @@ func (s *Session) hydrateDetail(sess *session.Session) (SessionDetailDTO, error)
 		UpdatedAt:      hdr.UpdatedAt,
 		LastOpenedAt:   hdr.LastOpenedAt,
 	})
+	target := sess.EffectiveTargetRaw()
+	if target.ModelID == "" {
+		target.ModelID = hdr.ModelID
+	}
+	if target.ContextWindow == 0 {
+		target.ContextWindow = hdr.ContextWindow
+	}
+	if !target.CapsResolved {
+		target.Caps, _ = s.lookupModelCapabilities(target.ModelID)
+	}
+	prefs := s.loadPromptRuntimePrefs()
+	budget := session.ResolveWindowBudget(target, prefs.UseLongContextThreshold, prefs.CompactAt)
+	if strings.EqualFold(cat.ModelID, "Fusion") {
+		budget = session.WindowBudget{}
+	}
 	return SessionDetailDTO{
-		Catalog:     cat,
-		Window:      win,
-		Usage:       sess.Usage(),
-		ActiveTurn:  sess.ActiveTurn(),
-		PendingTurn: sess.PendingTurn(),
+		PhysicalWindow: budget.Raw, EffectiveWindow: budget.Window, LongContextThreshold: budget.Threshold,
+		CompactProgress: sess.CompressionProgress(),
+		Catalog:         cat,
+		Window:          win,
+		Usage:           sess.Usage(),
+		ActiveTurn:      sess.ActiveTurn(),
+		PendingTurn:     sess.PendingTurn(),
 	}, nil
 }
 
@@ -1992,3 +2070,18 @@ func (c *deltaCoalescer) flushLocked() {
 }
 
 //endregion -----------------------------------------------------------------
+
+// contextPolicy captures the optional masking and retry preferences at submission.
+// contextPolicy 固定本次请求使用的遮蔽、有效窗口和重试策略。
+func contextPolicy(p DesktopPrefsDTO) session.ContextPolicy {
+	return session.ContextPolicy{UseLongContextThreshold: p.UseLongContextThreshold, MaskDisabled: !p.MaskAuto, KeepTurns: &p.MaskKeep, Retries: &p.ReconnectLimit, Interval: time.Duration(p.ReconnectIntervalSec) * time.Second}
+}
+
+// takeAfterCompaction leaves pending messages untouched when the current request paused.
+// takeAfterCompaction 任务暂停时保留后续引导，不自动续发。
+func takeAfterCompaction(s *session.Session) (session.SendRequest, *session.SwitchTarget, bool) {
+	if p := s.CompressionProgress(); p != nil && p.Phase == "paused" {
+		return session.SendRequest{}, nil, false
+	}
+	return s.TakePendingSteer()
+}

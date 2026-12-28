@@ -981,7 +981,7 @@ func acpBlocksToProviderParts(blocks []acpContentBlock) []provider.Part {
 		case "image":
 			parts = append(parts, provider.Part{
 				Kind:  provider.PartImage,
-				Image: &provider.ImagePart{MimeType: b.MimeType},
+				Image: &provider.ImagePart{MimeType: b.MimeType, DataURL: "data:" + b.MimeType + ";base64," + b.Data},
 			})
 		}
 	}
@@ -997,7 +997,7 @@ func estimateACPBlocksTokens(blocks []acpContentBlock) int {
 	total := 4
 	for _, b := range blocks {
 		if b.Type == "image" {
-			total += 512
+			total += provider.EstimateImageTokens(&provider.ImagePart{DataURL: "data:" + b.MimeType + ";base64," + b.Data})
 			continue
 		}
 		if b.Type != "text" || b.Text == "" {

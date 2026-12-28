@@ -453,6 +453,19 @@ export function SessionsTab({
         />
       </SettingRow>
 
+      <SettingRow
+        label={lang === "zh-CN" ? "按模型长上下文阈值管理窗口" : "Use the model’s long-context threshold"}
+        hint={lang === "zh-CN"
+          ? "用模型提供的较小阈值显示窗口并计算压缩预算。未提供阈值的模型保持原窗口。"
+          : "Use the lower model threshold for usage and compression budgets when available."}
+      >
+        <ToggleSwitch
+          checked={prefs.useLongContextThreshold}
+          onChange={(useLongContextThreshold) => onChangePrefs({ useLongContextThreshold })}
+          ariaLabel="Use the model long-context threshold"
+        />
+      </SettingRow>
+
       {prefs.compactAuto && (
         <SettingRow
           label={lang === "zh-CN" ? "压缩触发阈值" : "Compact Threshold"}
@@ -470,11 +483,11 @@ export function SessionsTab({
       )}
 
       <SettingRow
-        label={lang === "zh-CN" ? "遮蔽旧工具输出 (P4+)" : "Mask Old Tool Outputs (P4+)"}
+        label={lang === "zh-CN" ? "精简旧工具参数与附件" : "Shorten older tool arguments and attachments"}
         hint={
           lang === "zh-CN"
-            ? "把更早轮次的大段工具输出替换为句柄编号，原文保留可按需读回。（配置已落盘，P4 工具链生效）"
-            : "Replaces large prior tool outputs with readable handles (saved now, active with P4 tool harness)."
+            ? "保留最近轮次原文。更早的大参数和可读附件保留定位信息，运行日志仅按需读取。"
+            : "Keep recent turns intact and reference older large arguments and readable attachments."
         }
       >
         <ToggleSwitch
@@ -495,19 +508,6 @@ export function SessionsTab({
               min={0}
               max={5}
               onChange={(maskKeep) => onChangePrefs({ maskKeep })}
-            />
-          </SettingRow>
-          <SettingRow
-            label={lang === "zh-CN" ? "遮蔽触发占比" : "Mask Trigger Ratio"}
-            hint={lang === "zh-CN" ? "5–90%，默认 50%。" : "5–90% of context window (default 50%)."}
-          >
-            <Stepper
-              value={prefs.maskAt}
-              min={5}
-              max={90}
-              step={5}
-              suffix="%"
-              onChange={(maskAt) => onChangePrefs({ maskAt })}
             />
           </SettingRow>
         </>

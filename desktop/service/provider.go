@@ -35,16 +35,17 @@ import (
 // ProviderModelConfigDTO describes one model row inside a BYOK API provider card.
 // ProviderModelConfigDTO 描述单个 BYOK API 提供商配置下的模型能力条目。
 type ProviderModelConfigDTO struct {
-	ID               string            `json:"id"`
-	NativeID         string            `json:"nativeId,omitempty"`
-	Label            string            `json:"label"`
-	ContextWindow    int               `json:"contextWindow"`
-	MaxOutput        int               `json:"maxOutput"`
-	Efforts          []string          `json:"efforts,omitempty"`
-	AvailableEfforts []string          `json:"availableEfforts,omitempty"`
-	DefaultReasoning string            `json:"defaultReasoning"`
-	SupportsImages   bool              `json:"supportsImages"`
-	EffortVariants   map[string]string `json:"effortVariants,omitempty"`
+	LongContextThreshold int               `json:"longContextThreshold,omitempty"`
+	ID                   string            `json:"id"`
+	NativeID             string            `json:"nativeId,omitempty"`
+	Label                string            `json:"label"`
+	ContextWindow        int               `json:"contextWindow"`
+	MaxOutput            int               `json:"maxOutput"`
+	Efforts              []string          `json:"efforts,omitempty"`
+	AvailableEfforts     []string          `json:"availableEfforts,omitempty"`
+	DefaultReasoning     string            `json:"defaultReasoning"`
+	SupportsImages       bool              `json:"supportsImages"`
+	EffortVariants       map[string]string `json:"effortVariants,omitempty"`
 }
 
 // ProviderSummaryDTO is the redacted provider card model returned to Settings -> Accounts & Models.
@@ -72,17 +73,18 @@ type ProviderSummaryDTO struct {
 // ModelInfoDTO mirrors provider.ModelInfo for the frontend model selector and effort picker.
 // ModelInfoDTO 将底层 provider.ModelInfo 投影为前端模型菜单与思考档位选择器结构。
 type ModelInfoDTO struct {
-	ID            string   `json:"id"`
-	NativeID      string   `json:"nativeId"`
-	DisplayName   string   `json:"displayName"`
-	ProviderID    string   `json:"providerId"`
-	ProviderName  string   `json:"providerName"`
-	Kind          string   `json:"kind"`
-	ContextWindow int      `json:"contextWindow"`
-	MaxOutput     int      `json:"maxOutput"`
-	Images        bool     `json:"images"`
-	Efforts       []string `json:"efforts,omitempty"`
-	DefaultEffort string   `json:"defaultEffort,omitempty"`
+	LongContextThreshold int      `json:"longContextThreshold,omitempty"`
+	ID                   string   `json:"id"`
+	NativeID             string   `json:"nativeId"`
+	DisplayName          string   `json:"displayName"`
+	ProviderID           string   `json:"providerId"`
+	ProviderName         string   `json:"providerName"`
+	Kind                 string   `json:"kind"`
+	ContextWindow        int      `json:"contextWindow"`
+	MaxOutput            int      `json:"maxOutput"`
+	Images               bool     `json:"images"`
+	Efforts              []string `json:"efforts,omitempty"`
+	DefaultEffort        string   `json:"defaultEffort,omitempty"`
 }
 
 // ModelCatalogDTO returns selectable models across all registered backends plus any non-fatal warnings.
@@ -458,7 +460,7 @@ func (p *Provider) ListModels(ctx context.Context, refresh bool) (ModelCatalogDT
 			ProviderID:    m.ProviderID,
 			ProviderName:  m.ProviderName,
 			Kind:          string(m.Kind),
-			ContextWindow: m.Caps.ContextWindow,
+			ContextWindow: m.Caps.ContextWindow, LongContextThreshold: m.Caps.LongContextThreshold,
 			MaxOutput:     m.Caps.MaxOutput,
 			Images:        m.Caps.Images,
 			Efforts:       efforts,
@@ -761,10 +763,10 @@ func (p *Provider) DiscoverModels(ctx context.Context, req DiscoverModelsReq) ([
 			}
 		}
 		out = append(out, ProviderModelConfigDTO{
-			ID:               m.NativeID,
-			NativeID:         m.NativeID,
-			Label:            label,
-			ContextWindow:    m.Caps.ContextWindow,
+			ID:            m.NativeID,
+			NativeID:      m.NativeID,
+			Label:         label,
+			ContextWindow: m.Caps.ContextWindow, LongContextThreshold: m.Caps.LongContextThreshold,
 			MaxOutput:        m.Caps.MaxOutput,
 			Efforts:          efforts,
 			AvailableEfforts: efforts,
@@ -883,16 +885,18 @@ func redactAPIProvider(g api.ProviderEntry) ProviderSummaryDTO {
 		if modelID == "" {
 			modelID = m.NativeModel
 		}
+		spec, _ := provider.LookupBuiltinSpec(m.NativeModel)
 		configs = append(configs, ProviderModelConfigDTO{
-			ID:               modelID,
-			NativeID:         m.NativeModel,
-			Label:            label,
-			ContextWindow:    m.MaxContextLimit,
-			MaxOutput:        m.MaxOutputTokens,
-			Efforts:          efforts,
-			AvailableEfforts: availEfforts,
-			DefaultReasoning: string(m.DefaultEffort),
-			SupportsImages:   m.SupportsImages,
+			LongContextThreshold: spec.LongContextThreshold,
+			ID:                   modelID,
+			NativeID:             m.NativeModel,
+			Label:                label,
+			ContextWindow:        m.MaxContextLimit,
+			MaxOutput:            m.MaxOutputTokens,
+			Efforts:              efforts,
+			AvailableEfforts:     availEfforts,
+			DefaultReasoning:     string(m.DefaultEffort),
+			SupportsImages:       m.SupportsImages,
 		})
 		if i == 0 {
 			switch {
@@ -1029,9 +1033,9 @@ func modelInfosToConfigs(models []provider.ModelInfo) []ProviderModelConfigDTO {
 			}
 		}
 		out = append(out, ProviderModelConfigDTO{
-			ID:               id,
-			Label:            label,
-			ContextWindow:    m.Caps.ContextWindow,
+			ID:            id,
+			Label:         label,
+			ContextWindow: m.Caps.ContextWindow, LongContextThreshold: m.Caps.LongContextThreshold,
 			MaxOutput:        m.Caps.MaxOutput,
 			Efforts:          efforts,
 			DefaultReasoning: string(m.Caps.DefaultEffort),

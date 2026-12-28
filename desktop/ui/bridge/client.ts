@@ -130,7 +130,7 @@ export const DEFAULT_RUNTIME_PREFS: RuntimePreferences = {
   compactAt: 85,
   maskAuto: true,
   maskKeep: 1,
-  maskAt: 50,
+  useLongContextThreshold: false,
   maxStepsEnabled: false,
   maxSteps: 80,
   maxOpenSessions: 8,

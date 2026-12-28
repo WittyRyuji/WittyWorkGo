@@ -65,6 +65,19 @@ CREATE TABLE IF NOT EXISTS records (
 	created_at   BIGINT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS tool_calls (
+    turn_seq INTEGER NOT NULL,
+    tool_index INTEGER NOT NULL,
+    call_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    record_seq INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    exit_code INTEGER,
+    summary TEXT,
+    PRIMARY KEY (turn_seq,tool_index)
+);
+CREATE TABLE IF NOT EXISTS index_versions (name TEXT PRIMARY KEY, version INTEGER NOT NULL);
+
 CREATE INDEX IF NOT EXISTS idx_records_turn  ON records (turn_seq DESC, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_records_shard ON records (shard_no, byte_offset);
 
@@ -547,6 +560,9 @@ func insertRecordTx(tx *sql.Tx, rec Record, ptr ShardPointer, searchable string)
 		return fmt.Errorf("insert record %d: %w", rec.Seq, err)
 	}
 
+	if err := indexCallsTx(tx, rec); err != nil {
+		return err
+	}
 	if strings.TrimSpace(searchable) != "" {
 		if _, err := tx.Exec(`DELETE FROM records_fts WHERE rowid = ?`, int64(rec.Seq)); err != nil {
 			return fmt.Errorf("delete fts row %d: %w", rec.Seq, err)
@@ -751,7 +767,7 @@ func (c *Capsule) RebuildIndex(ctx context.Context) (int, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.Exec(`DELETE FROM records`); err != nil {
+	if _, err := tx.Exec(`DELETE FROM tool_calls; DELETE FROM records`); err != nil {
 		return 0, fmt.Errorf("clear records: %w", err)
 	}
 	if _, err := tx.Exec(`DELETE FROM records_fts`); err != nil {
@@ -827,6 +843,9 @@ func (c *Capsule) RebuildIndex(ctx context.Context) (int, error) {
 		}
 	}
 
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO index_versions VALUES('calls',1)`); err != nil {
+		return 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit rebuild index tx: %w", err)
 	}

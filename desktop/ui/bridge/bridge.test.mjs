@@ -59,7 +59,7 @@ describe("bridge/mappers", () => {
       compactAt: 85,
       maskAuto: true,
       maskKeep: 1,
-      maskAt: 50,
+      useLongContextThreshold: false,
       maxStepsEnabled: false,
       maxSteps: 100,
       maxOpenSessions: 3,
@@ -2845,7 +2845,7 @@ describe("bridge/activitySteps (grouped collapsible Steps UI)", () => {
       compactAt: 85,
       maskAuto: true,
       maskKeep: 1,
-      maskAt: 50,
+      useLongContextThreshold: false,
       maxStepsEnabled: false,
       maxSteps: 80,
       maxOpenSessions: 8,
@@ -3351,5 +3351,50 @@ describe("PDF text-showing operators", () => {
         assert.equal(p.textContent,"first last");
       }
     }
+  });
+});
+
+describe("P4.2 budget, progress and local log events", () => {
+  const base = (id) => ({
+    id, model: "gpt:gpt-5.4", runState: "working", contextWindowTokens:272000,
+    physicalWindow:1050000, windowCap:272000, contextUsedTokens:90000,
+    usage:{input:0,output:0,cacheRead:0,cacheWrite:null,byModel:{}},
+    messages:[], speed:{tokensPerSecond:0}
+  });
+  const frame=(session,kind,payload,seq=1)=>applyDataWittyFrame([session],{sid:session.id,kind,ts:Date.now(),seq,payload},"")[0];
+  it("counts already cached tokens once and keeps the selected effective window",()=>{
+    const s =frame(base("win-42"),WITTY_KIND.MODEL_USAGE,{Usage:{InputTokens:15000,CachedTokens:12000,OutputTokens:1000,ContextWindow:1050000}});
+    assert.equal(s.contextWindowTokens,272000);
+    assert.equal(s.contextUsedTokens,16000);
+    assert.equal(s.usage.input,3000);
+    assert.equal(s.usage.cacheRead,12000);
+    const opened=mapGoSessionDetail({
+      catalog:{id:s.id, modelId:s.model, runState:"done"},window:{turns:[{turnSeq:1,usage:{InputTokens:15000,CachedTokens:12000,OutputTokens:1000,ContextWindow:1050000}}]},usage:{totalInput:15000,totalCached:12000,totalOutput:1000},physicalWindow:1050000,effectiveWindow:272000
+    },new Map(),"",s);
+    assert.equal(opened.contextWindowTokens,272000);
+    assert.equal(opened.contextUsedTokens,16000);
+    assert.equal(opened.usage.input,3000);
+  });
+  it("ignores stale progress and settles only the current job",()=>{
+    const P=WITTY_KIND.CAPSULE_COMPACT_PROGRESS;
+    let s=frame(base("cp-42"),WITTY_KIND.CAPSULE_COMPACT_START,{},1);
+    s=frame(s,P,{jobId:"x",completed:40,estimatedTotal:60,phase:"saved"},3);
+    s=frame(s,P,{jobId:"x",completed:39,phase:"running"},2);
+    s=frame(s,P,{jobId:"other",completed:99,phase:"running"},4);
+    assert.equal(s.compactProgress.completed,40);
+    s=frame(s,P,{jobId:"x",completed:40,phase:"paused",resumable:true},5);
+    assert.equal(s.runState,"idle");
+    s=frame(s,WITTY_KIND.CAPSULE_COMPACT_DONE,{tokensAfter:1234},6);
+    assert.equal(s.compactProgress,undefined);
+    assert.equal(s.contextUsedTokens,1234);
+  });
+  it("appends only new local stream chunks to one tool and preserves its index",()=>{
+    let s=frame(base("rt-42"),WITTY_KIND.MODEL_STARTED,{});
+    for(const [n,str] of [[1,"one"],[2,"two"],[2,"two"],[3,"end"]]){
+      s=frame(s,WITTY_KIND.MODEL_TOOL_PROGRESS,{Index:"T1.1",Chunk:n,CallID:"c1",Name:"git",Status:"running",Output:str},n+1);
+    }
+    const step=s.messages.at(-1).blocks.find(b=>b.kind==="activity").steps[0];
+    assert.equal(step.output,"onetwoend");
+    assert.equal(step.toolIndex,"T1.1");
   });
 });

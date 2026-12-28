@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -333,7 +334,7 @@ func (m *Manager) openFromDisk(ctx context.Context, sid core.SessionID) (*Sessio
 		_ = removeHotCacheFile(m.cfg.Local, sid)
 	}
 
-	return &Session{
+	opened := &Session{
 		mgr:   m,
 		sid:   sid,
 		cap:   capInst,
@@ -347,7 +348,10 @@ func (m *Manager) openFromDisk(ctx context.Context, sid core.SessionID) (*Sessio
 		ledger:            ledger,
 		hotCache:          recoveredHot,
 		hotCachePersisted: recoveredHot != nil,
-	}, nil
+	}
+	opened.restoreCompaction(ctx)
+	_ = opened.cleanRuntime(ctx, false)
+	return opened, nil
 }
 
 // List queries session/index.db for sidebar catalog entries matching filter.
@@ -460,7 +464,7 @@ func (m *Manager) Fork(ctx context.Context, srcSID core.SessionID, uptoTurnSeq u
 	for idx, tr := range turns {
 		cloned := tr
 		cloned.TurnSeq = uint32(idx + 1)
-		cloned.ContextMessages = capsule.BuildActiveContextMessages(cloned.Messages)
+		cloned.ContextMessages = capsule.TurnContext(cloned)
 		if _, _, err := dst.cap.AppendTurn(ctx, cloned); err != nil {
 			cleanupDst()
 			return nil, err
@@ -511,6 +515,20 @@ func (m *Manager) Delete(ctx context.Context, sid core.SessionID) error {
 		_ = sess.clearHotCacheFile()
 	} else {
 		_ = removeHotCacheFile(m.cfg.Local, sid)
+	}
+	dir, e := m.cfg.Local.SessionRuntime(sid)
+	if e != nil {
+		return e
+	}
+	if e = os.RemoveAll(dir); e != nil {
+		return e
+	}
+	path, e := m.cfg.Local.SessionCheckpoint(sid)
+	if e != nil {
+		return e
+	}
+	if e = os.Remove(path); e != nil && !os.IsNotExist(e) {
+		return e
 	}
 	return nil
 }

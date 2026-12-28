@@ -190,7 +190,7 @@ func (c *Capsule) catchUpCachesLocked() {
 				}
 			case RecordTurn:
 				if rec.Turn != nil && rec.Turn.TurnSeq > hdr.CompactionUpTo {
-					rebuilt = append(rebuilt, BuildActiveContextMessages(rec.Turn.Messages)...)
+					rebuilt = append(rebuilt, TurnContext(*rec.Turn)...)
 				}
 			}
 		}
@@ -244,7 +244,20 @@ func (c *Capsule) activeContextBehindCompactionLocked(hdr SessionHeader, ctxPath
 	if first.Role != provider.RoleUser || len(first.Parts) == 0 || first.Parts[0].Kind != provider.PartText {
 		return true
 	}
-	return strings.TrimSpace(first.Parts[0].Text) != expectedText
+	if strings.TrimSpace(first.Parts[0].Text) != expectedText {
+		return true
+	}
+	if rec.Compaction.CommitID != "" {
+		got, err := c.readCurrentContextLocked()
+		keep := rec.Compaction.KeptMessages
+		if err != nil || len(got) < 1+len(keep) {
+			return true
+		}
+		if len(keep) > 0 && MessageDigest(keep) != MessageDigest(got[1:1+len(keep)]) {
+			return true
+		}
+	}
+	return false
 }
 
 //endregion -----------------------------------------------------------------
@@ -469,7 +482,7 @@ func turnToWindowTurn(turn TurnRecord) WindowTurn {
 			}
 			if msg.Role == provider.RoleUser {
 				if block.Kind == "text" {
-					block.Text = CompactUserFileTagForWindow(block.Text)
+					DecorateFileBlock(&block)
 				}
 				wt.UserBlocks = append(wt.UserBlocks, block)
 			} else {
@@ -477,6 +490,7 @@ func turnToWindowTurn(turn TurnRecord) WindowTurn {
 			}
 		}
 	}
+	applyWindowIndex(&wt, &turn)
 	return wt
 }
 
@@ -683,3 +697,15 @@ func trimWindowPreview(raw string, limit int) string {
 }
 
 //endregion -----------------------------------------------------------------
+
+// DecorateFileBlock retains attachment identity before creating a short UI label.
+// DecorateFileBlock 在生成展示标签之前保留附件编号和简介。
+func DecorateFileBlock(block *WindowBlock) {
+	if tag := strings.TrimSpace(block.Text); strings.HasPrefix(tag, "<file ") {
+		if end := strings.IndexByte(tag, '>'); end > 0 {
+			block.Index = extractXMLAttr(tag[:end+1], "id")
+			block.Brief = extractXMLAttr(tag[:end+1], "brief")
+		}
+	}
+	block.Text = CompactUserFileTagForWindow(block.Text)
+}

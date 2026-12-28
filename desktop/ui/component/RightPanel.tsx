@@ -64,6 +64,7 @@ interface RightPanelProps {
   disabledModelEfforts?: Record<string, string[]>;
   compactAt: number;
   compactAuto: boolean;
+  useLongContextThreshold?: boolean;
   maxImageSide?: number;
   maxAttachmentMB?: number;
   workspaceMode: WorkspaceMode;
@@ -163,6 +164,7 @@ export function RightPanel({
   disabledModelEfforts,
   compactAt,
   compactAuto,
+  useLongContextThreshold,
   maxImageSide = 2048,
   maxAttachmentMB = 20,
   workspaceMode,
@@ -1157,6 +1159,7 @@ export function RightPanel({
               fusionConfig={fusionConfig}
               compactAt={compactAt}
               compactAuto={compactAuto}
+              useLongContextThreshold={useLongContextThreshold}
               maxImageSide={maxImageSide}
               maxAttachmentMB={maxAttachmentMB}
               compact

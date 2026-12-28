@@ -103,6 +103,8 @@ type PendingTurnView struct {
 // RetryOptions configures an in-place Retry of the session's current pending HotCache.
 // RetryOptions 配置原地重试当前未下沉失败/中断回合的参数（含去附件纯文本重试、模型覆盖与最新指令/压缩设置）。
 type RetryOptions struct {
+	Policy              ContextPolicy
+	CompactVersion      string
 	PendingTurnID       string
 	PermissionMode      string
 	ExpectedVersion     string // one-use authorization for this oversize request
@@ -578,7 +580,7 @@ func partsToUserWindowBlocks(parts []provider.Part) []capsule.WindowBlock {
 	blocks := partsToWindowBlocks(parts)
 	for i := range blocks {
 		if blocks[i].Kind == "text" {
-			blocks[i].Text = capsule.CompactUserFileTagForWindow(blocks[i].Text)
+			capsule.DecorateFileBlock(&blocks[i])
 		}
 	}
 	return blocks

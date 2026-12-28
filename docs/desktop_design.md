@@ -1,8 +1,8 @@
-# WittyWorkGo desktop shell and service contracts through P4.1
+# WittyWorkGo desktop shell and service contracts through P4.2
 
-> **Windows desktop · P4.1 offline acceptance complete · 2026-12-28**
+> **Windows desktop · P4.2 offline acceptance complete · 2026-12-28**
 > The native build targets Windows amd64 with Go 1.27, `CGO_ENABLED=0`, Wails v3.1.0 and WebView2. Other desktop platforms remain future work.
-> See [the acceptance report](p41_final_fix_report.md) for tested configurations and limitations.
+> See [P4.2 acceptance](p42_acceptance_report.md) for the Windows walkthrough and [P4.1 acceptance](p41_final_fix_report.md) for retry and attachment coverage.
 > Frozen Boundary: `package temp` stays **strictly frozen** (kept only as `--legacy` fallback until deleted cleanly at the end of Phase 7).
 
 ---
@@ -128,7 +128,7 @@ Owns `<DataRoot>/settings.json["desktop"]` atomic IO, `core/locale` (`SurfaceDes
 | `Bootstrap()` | — | `BootstrapDTO` | Single cold-start RPC returning `{ interface, prefs, locale, availableLanguages, dataLocalDir, version }` |
 | `LocaleBundle(lang string)` | `lang` (`"en-US"`, `"zh-CN"`, ...) | `LocaleBundleDTO { language, baseLanguage, entries[] }` | Served directly from embedded `core/locale` (`SurfaceDesktop`) |
 | `Interface()` / `UpdateInterface(patch)` / `ResetInterface()` / `ResetCorruptSettings()` | Partial `InterfacePatchDTO` | `DesktopInterfaceDTO` | Clamps `panelDensity ∈ [0.90, 1.00]`, `backgroundOpacity ∈ [0, 1.00]`, `backgroundBlur ∈ [0, 24]`, `rightWidth ∈ [340, 2400]`; `ResetCorruptSettings` backs up corrupt JSON and resets cleanly |
-| `RuntimePrefs()` / `UpdateRuntimePrefs(next)` | `DesktopPrefsDTO` | `DesktopPrefsDTO` | `personaMd`, `projectAgentsMd`, `globalAgentsMd` and `globalAgentsMdCleared` feed the server-side prompt resolver. Explicitly clearing global rules keeps them empty across restart. |
+| `RuntimePrefs()` / `UpdateRuntimePrefs(next)` | `DesktopPrefsDTO` | `DesktopPrefsDTO` | `personaMd`, `projectAgentsMd`, `globalAgentsMd` and `globalAgentsMdCleared` feed the server-side prompt resolver. Explicitly clearing global rules keeps them empty across restart. Session preferences also carry `useLongContextThreshold`, `compactAuto`, `compactAt`, `maskAuto` and `maskKeep`. |
 | `ImportWallpaper(sourcePath)` / `ClearWallpaper()` | Local image (`png/jpg/webp/gif`, `<= 16 MiB`) | `WallpaperDTO { url: "/wallpaper/<file>", bytes }` | Copies into `DataLocal.CacheWallpaperDir()`, served zero-copy via `AssetHandler` |
 | `ImportAvatar(sourcePath)` | Local image/GIF (`<= 16 MiB`) | `WallpaperDTO { url: "/avatar/<file>", bytes }` | Copies into `DataLocal.CacheAvatarDir()`, updates `defaultAgentAvatar` |
 | `CheckForUpdates()` | — | `UpdateStatusDTO` | Reserved online updater snapshot (`currentVersion`, `latestVersion`, `releaseUrl`) |
@@ -164,13 +164,13 @@ The desktop delegates turn ownership to `core/session`. The Wails and loopback d
 | :--- | :--- | :--- | :--- |
 | `ListCatalog(filter ListCatalogReq)` | `{ workspaceId?, projectId?, includeArchived?, limit? }` | `[]SessionCatalogDTO` | Reads the persisted catalog with live run state and permission overrides. The committed model and effort are authoritative. |
 | `Create(req CreateSessionReq)` | `{ title?, workspaceId?, projectId?, modelId, effort?, contextWindow? }` | `SessionDetailDTO` | Allocates `core.SessionID`, opens Capsule, returns initial hydrated session |
-| `Open(sid string)` | `sid` | `SessionDetailDTO` | Returns the catalog, window, usage, optional active turn and optional `pendingTurn` with its current identity and retry capabilities. |
+| `Open(sid string)` | `sid` | `SessionDetailDTO` | Returns the catalog, window, usage, optional active turn and optional `pendingTurn` with its current identity and retry capabilities. P4.2 also returns window budgets and any active or paused compression progress. |
 | `LoadPageBefore(req LoadPageReq)` | `{ sid, beforeTurnSeq, pageSize }` | `capsule.WindowPage` | Lazy 3-turn upward scroll pagination via `session_self.db` byte offsets |
 | `Rename(sid, title)` / `SetPinned(sid, pinned)` / `SetArchived(sid, archived)` / `SetProject(sid, pid)` / `Fork(sid)` / `Delete(sid)` | `sid` + value | `void` / `SessionDetailDTO` | Persists across `session.json` & `session/index.db` (tombstone delete, branch fork, and project binding) |
 | `SelectModel(req)` | `{ sid, modelId?, origin?, effort?, contextWindow?, permissionMode? }` | `void` | Persists the selection immediately. An effort-only call preserves the selected model and window. Execution switches lazily. |
 | `Send(req)` / `Steer(req)` | `SendTurnReq` with `sid`, `text`, optional `clientMessageId`, `attachments`, `contextChips` and turn options | `SendAckDTO` | Checks the projected input before reserving a slot or requesting a yield. A Steer may be queued. |
 | `Retry(req)` | `RetryTurnReq` with `sid`, `pendingTurnId`, optional `stripAttachments`, `retryVersion` and turn options | `SendAckDTO` | Reconstructs the identified pending input in place. The caller cannot supply replacement text, files or references. |
-| `Compact(req CompactSessionReq)` | `{ sid, modelId?, effort? }` | `CompactResultDTO` | Folds bulky tool outputs, runs target-model summary compaction into `[compacted_context]`, and resets stale remote ACP bindings |
+| `Compact(req CompactSessionReq)` | `{ sid, modelId?, effort? }` | `CompactResultDTO` | Explicit `/compact` on an idle session. Only a committed change invalidates the old ACP binding. Stop interrupts the current operation. |
 | `Cancel(sid, pendingClientIDs)` | `sid`, `pendingClientIDs?` | `CancelResultDTO { sid, unsentSteerIds }` | Returns the IDs of unsent steers in order. Only these queue entries are eligible for the existing cancel-and-return flow. |
 | `ResolveInteraction(req ResolveInteractionReq)` | `{ sid, callId, action, optionId?, scope?, answers? }` | `void` | Wakes blocked ACP `provider.InteractFunc` channel and seals cross-project allow rules into `<DataRoot>/auth/permissions.json` |
 | `IsFullAccessUnlocked()` / `UnlockFullAccess()` | — | `bool` / `void` | Queries or persists the one-time SecretBox-sealed `fullAccessUnlocked` authorization flag in `<DataRoot>/auth/permissions.json` required across all 6 Full-mode entry gates |
@@ -209,7 +209,7 @@ If the reply has `accepted=false` and `needsOversizeConfirm=true`, show `oversiz
 
 - `accepted=true` acknowledges admission or queueing. Use the event stream to learn whether the model started and whether the turn completed. Do not remove the error card on the RPC reply alone.
 - An absent or stale pending ID requires refreshing the session view. A stale confirmation requires a new ordinary preview. A retry that fails again creates a new pending identity. Never persist either identifier in a draft or derive one from `turnSeq`.
-- Shared options include `modelId`, `sessionModelId`, `effort`, `permissionMode`, `compactAuto`, `compactAt`, `maxImageSide` and `forceSend`. Send and Steer use the existing confirmation flow without a retry version. The storage limit, access checks and attachment validation still apply.
+- Send, Steer and Retry accept `compactAuto`, `compactAt` and the one-use `compactVersion` alongside model and turn options. An oversized input and a history-only window change use different confirmations. Attachment access checks and the physical record limit apply in both cases.
 - Check [session admission](session_design.md#p41-retry) and [input budgets](harness_p41_prompt.md#54-一条消息太大时同步预检询问) for the corresponding Go rules.
 
 #### Recovery in the composer
@@ -223,6 +223,26 @@ If the reply has `accepted=false` and `needsOversizeConfirm=true`, show `oversiz
 | Text-only retry starts | Use the server’s `retryText` and remove attachment and reference presentation. If execution rejects the attempt while the original is still pending, restore that original input. |
 
 [Draft recovery](../desktop/ui/bridge/composerDraftStore.ts) deduplicates rejected submissions by session and message ID in memory. The independent recovery control is local to the running UI. The persisted failed turn can be recovered after restart. A failed manual `/compact` retains its separate action.
+
+<a id="compact-confirmation"></a>
+
+### P4.2 · Window settings, confirmation and progress
+
+**Settings → Sessions.** `useLongContextThreshold` defaults to false. With this enabled, a valid model-specific `longContextThreshold` can lower the effective window. The catalog and persisted model choice keep their physical capacity. `Session.Open` exposes `physicalWindow`, `longContextThreshold`, `effectiveWindow` and optional `compactProgress`. Changing the setting alone does not start a billable call.
+
+The default `compactAt` is 85% of the effective window. `maskKeep` counts complete recent turns from 0 to 5. The old `maskAt` percentage is ignored. Optional projection of old arguments or attachments must preserve the evidence required by the current request.
+
+| Preview result | Desktop action | Confirmation |
+|---|---|---|
+| Input alone exceeds the limit | Offer editing or the existing explicit send action | `needsOversizeConfirm` and `forceSend`. Retry also requires `retryVersion` |
+| Auto-compaction is off and the selected smaller window requires history compaction | Offer **Back** or **Compact this time** | `needsCompactConfirm` and a single-use `compactVersion` |
+| Auto-compaction is on and history alone is over budget | Show progress and keep Stop available | Run all required segments without another prompt per segment |
+
+For one-time compaction, resubmit the same operation with the same input, target, client identity and options. Return the version from the preview with `forceSend` unset or false. Retry still requires `pendingTurnId`. A stale version, different request or reopened session requires a fresh preview. Back, close and Escape preserve the original draft and attachments or the original failed turn.
+
+The progress display uses `jobId`, `phase`, `completed`, `estimatedTotal`, `attempt`, `resumable` and `reason`. Stop follows the existing cancellation path. Return unsent Steers by ID, preserve the last valid checkpoint and avoid automatic resubmission. Opening a session restores progress without starting a model request. The summary checkpoint does not restore an unsent composer draft across a process restart.
+
+See [the session service](../desktop/service/session.go), [the turn hook](../desktop/ui/src/hooks/useTurnExecution.ts), [the reducer](../desktop/ui/bridge/streamReducer.ts) and [the context specification](harness_p42_context.md).
 
 ### 3.5 `service.Workspace` (`desktop/service/workspace.go`)
 
@@ -279,7 +299,10 @@ Instead of inventing a second event protocol, Phase 3 directly forwards Phase 2'
 
 - `KindSystemError` may carry `pendingTurnId`. The UI offers ordinary retry only for a recoverable card with a matching identity. `pendingRetry=true` signals that the attempted retry was rejected and the original pending turn remains available.
 - `KindSessionTurnStart` distinguishes retries via `retry` and `pendingTurnId`. For `stripAttachments=true` the payload includes `retryText`. [The reducer](../desktop/ui/bridge/streamReducer.ts) updates the matching message even when another bubble follows it.
-- [Window hydration](../desktop/ui/bridge/windowHydrator.ts) restores the ID onto the failed user message and the card. The outer `DataWitty` envelope and event numbers remain unchanged.
+- [Window hydration](../desktop/ui/bridge/windowHydrator.ts) restores the ID onto the failed user message and the card. Tool and attachment blocks may carry `index` and `brief`. The outer `DataWitty` envelope and existing numeric IDs are stable.
+- `1007` completes the model's tool-call arguments. `1008` reports local execution progress or ACP updates. Sequence local chunks by call and chunk number. Display output without appending the raw stream to the next model prompt.
+- `3003` starts compaction, `3007` reports progress or a pause and `3004` reports a committed snapshot. Reject stale work by session, job and sequence. A paused job keeps its completed count. An unchanged manual command must not report a remote reset.
+- The context ring uses reported root occupancy when available. Native input already includes cached tokens. For 15,000 input with 12,000 cached and 1,000 output, display 16,000 used and a breakdown of 3,000 ordinary input, 12,000 cache and 1,000 output. Keep ACP sidecar accounting and Fusion attribution separate.
 
 ## 5. Minimal Extensions to `core` (Zero Desktop Leakage)
 
@@ -302,6 +325,7 @@ Instead of inventing a second event protocol, Phase 3 directly forwards Phase 2'
 | **M3.3 · Frontend Bridge Cutover (`desktop/ui/bridge/`)** | Wire `desktop/ui/bridge/{client,events,streamReducer,windowHydrator,modelCatalog,personaCatalog}.ts` to live Wails v3 bindings (with graceful dev/mock fallback): real `Settings`, real project tree + PRO edit/save, real `DataWitty` streaming chat + lazy `A → B` model switching | End-to-end live native Windows smoke test: launch `.exe` → configure/verify provider → create session → stream real reply → switch model → edit & save file in PRO → verify real AAF `runtime.json` green service dot |
 | **M3.4 · Phase 3.5 Stabilization, 6D Audit & P0 Integrity Closure** | `HotCache`, `session.json` truth separation, Layer 1 `core/tool` & `core/safety`, ACP sidecar sub-agent model/token telemetry, `TokenLedger` `Sub*` conservation, modularization & `React.lazy`, 5-item P0 integrity/security remediation (`docs/p35_integrity_fix.md`: 4-stage oversize degrade, FIFO steer + Stop draft return, `workspace/default/` default project & `FullAccessUnlockModal`, ACP real command approval, strict SSE EOF + incomplete badges), full docs sync | All 7 strict gates (`scripts/verify_gates.ps1`), `go vet -tags desktop ./desktop/...`, 38/38 frontend tests, 18/18 pure-Go packages, 6-OS cross-compile & trimmed Windows `.exe` green |
 | **P4.1 · Prompt assembly and recovery** | Backend prompt resolver, persona and clearable rules, attachment extraction, oversize confirmation and identified retry | [Offline acceptance](p41_final_fix_report.md) |
+| **P4.2 · Context management** | Effective window, one-time permission, progress and Stop, checkpoint restoration and native cache accounting | [Offline acceptance](p42_acceptance_report.md) |
 
 ---
 

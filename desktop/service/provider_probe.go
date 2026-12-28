@@ -114,7 +114,7 @@ func (p *Provider) lookupModelCapabilities(modelID string) (provider.Capabilitie
 			}
 		}
 		return provider.Capabilities{
-			ContextWindow: cfg.ContextWindow,
+			ContextWindow: cfg.ContextWindow, LongContextThreshold: cfg.LongContextThreshold,
 			MaxOutput:     cfg.MaxOutput,
 			Images:        cfg.SupportsImages,
 			Tools:         true,

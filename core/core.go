@@ -138,6 +138,9 @@ const (
 	// KindCapsulePruned indicates bulky historical tool bodies were pruned while keeping receipts.
 	// KindCapsulePruned 表示历史冗余工具正文已裁剪且最小回执完整保留。
 	KindCapsulePruned WittyKind = 3006
+	// KindCapsuleCompactProgress reports saved segments, backoff and pauses.
+	// KindCapsuleCompactProgress 上报已保存的分段、退避和暂停。
+	KindCapsuleCompactProgress WittyKind = 3007
 )
 
 var (

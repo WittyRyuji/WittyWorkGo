@@ -566,14 +566,36 @@ func TestNativeReview(t *testing.T) {
 				e.send(sid, 6, "SHORT_FOLLOW_UP", att)
 				h, _ := e.hdr(sid).Header()
 				after := e.requests()
-				if len(after) != count+2 || !bytes.Contains(after[count].Body, []byte("Summarize the conversation above")) || h.CompactionUpTo == 0 {
-					t.Fatalf("expected summary then one question. delta=%d compact=%d", len(after)-count, h.CompactionUpTo)
+				// Each 32K summary has a 12.8K source budget. Keep every byte of the 95K fixture.
+				// 32K 模型需多段摘要，只有最后一次是正式请求，95K 测试正文需完整覆盖。
+				if len(after) != count+4 || h.CompactionUpTo == 0 {
+					t.Fatalf("expected 3 bounded summary segments and one question. delta=%d compact=%d", len(after)-count, h.CompactionUpTo)
 				}
-				raw := e.checkPath(sid, count+1)
+				var covered int
+				for j, r := range after[count : len(after)-1] {
+					if !strings.HasPrefix(r.Path, rt.prefix) || !bytes.Contains(r.Body, []byte("Summarize the conversation above")) || bytes.Contains(r.Body, []byte("SHORT_FOLLOW_UP")) || len(r.Body) > 100000 {
+						t.Fatalf("invalid summary %d: %s bytes=%d", j, r.Path, len(r.Body))
+					}
+					if j > 0 && !bytes.Contains(r.Body, []byte("[compacted_context]")) {
+						t.Fatalf("segment %d lost prior answer", j)
+					}
+					for _, run := range bytes.FieldsFunc(r.Body, func(r rune) bool { return r != 'j' }) {
+						if len(run) > 100 {
+							covered += len(run)
+						}
+					}
+				}
+				if covered != 95000 {
+					t.Fatalf("history coverage = %d", covered)
+				}
+				if h.PromptState == nil || h.PromptState.CompactionUpTo != h.CompactionUpTo {
+					t.Fatalf("opening revision drift: prompt=%v stored=%d", h.PromptState != nil, h.CompactionUpTo)
+				}
+				raw := e.checkPath(sid, len(after)-1)
 				if bytes.Count(raw, []byte("REINLINE_UNIQUE")) != 1 || !bytes.Contains(raw, []byte("SHORT_FOLLOW_UP")) {
 					t.Fatal("missing or duplicate body after compression")
 				}
-				t.Logf("%s summary=1 sent=1 body=1 upTo=%d", rt.label, h.CompactionUpTo)
+				t.Logf("%s summary=3 sent=1 body=1 upTo=%d", rt.label, h.CompactionUpTo)
 			})
 			t.Run("Rules", func(t *testing.T) {
 				e := newNativeEnv(t, rt)

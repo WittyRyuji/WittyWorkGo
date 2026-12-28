@@ -106,7 +106,6 @@ func DefaultDesktopPrefs() DesktopPrefsDTO {
 		CompactAt:                85,
 		MaskAuto:                 true,
 		MaskKeep:                 1,
-		MaskAt:                   50,
 		MaxStepsEnabled:          false,
 		MaxSteps:                 80,
 		MaxOpenSessions:          8,
@@ -301,8 +300,8 @@ func normalizeDesktopPrefs(p DesktopPrefsDTO) DesktopPrefsDTO {
 	if p.CompactAt < 50 || p.CompactAt > 95 {
 		p.CompactAt = def.CompactAt
 	}
-	if p.MaskAt < 5 || p.MaskAt > 90 {
-		p.MaskAt = def.MaskAt
+	if p.MaskKeep < 0 || p.MaskKeep > 5 {
+		p.MaskKeep = def.MaskKeep
 	}
 	if p.MaxOpenSessions < 1 || p.MaxOpenSessions > 16 {
 		p.MaxOpenSessions = def.MaxOpenSessions

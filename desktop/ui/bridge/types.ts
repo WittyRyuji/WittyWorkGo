@@ -149,6 +149,8 @@ export type ActivityCategory =
   | "other";
 
 export interface ActivityStep {
+  toolIndex?: string;
+  chunk?: number;
   id: string;
   kind: "thinking" | "tool";
   category?: ActivityCategory;
@@ -248,7 +250,22 @@ export interface SessionSpeed {
   generationTokensPerSecond: number | null;
 }
 
+export interface CompactProgress {
+  jobId: string;
+  phase: string;
+  completed: number;
+  estimatedTotal: number;
+  attempt?: number;
+  resumable: boolean;
+  reason?: string;
+}
+
 export interface SessionRecord {
+  compactProgress?: CompactProgress;
+  compactSeq?: number;
+  physicalWindow?: number;
+  longContextThreshold?: number;
+  windowCap?: number;
   id: string;
   title: string;
   project: string;
@@ -348,6 +365,7 @@ export interface ProviderModelConfig {
   nativeId?: string;
   label: string;
   contextWindow?: number;
+  longContextThreshold?: number;
   maxOutput?: number;
   efforts?: string[];
   availableEfforts?: string[];
@@ -523,7 +541,7 @@ export interface RuntimePreferences {
   compactAt: number; // 50..95
   maskAuto: boolean;
   maskKeep: number; // 0..5
-  maskAt: number; // 5..90
+  useLongContextThreshold: boolean;
   maxStepsEnabled: boolean; // Default OFF (false)
   maxSteps: number;
   maxOpenSessions: number; // 1..16

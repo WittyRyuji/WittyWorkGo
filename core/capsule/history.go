@@ -15,6 +15,7 @@ package capsule
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -62,6 +63,8 @@ type MaskResult struct {
 // CompactRequest configures one context compaction pass over current_context.jsonl.
 // CompactRequest 配置一次对 current_context.jsonl 执行的上下文摘要压缩参数。
 type CompactRequest struct {
+	CommitID           string
+	StepEnd            int
 	ModelID            string
 	Effort             provider.Effort
 	KeepRecentMessages int
@@ -154,8 +157,7 @@ func EstimateMessageTokens(msg provider.Message) int {
 				total += 8 + EstimateTokens(p.ToolResult.Name) + EstimateTokens(p.ToolResult.Output)
 			}
 		case provider.PartImage:
-			// Conservative baseline allowance for an attached image tile.
-			total += 512
+			total += provider.EstimateImageTokens(p.Image)
 		}
 	}
 	return total
@@ -250,7 +252,7 @@ func foldMessageForActiveContext(msg provider.Message, maxInlineToolTokens int) 
 	// Completed external ACP turns store paired ToolCall + ToolResult inside the same assistant message.
 	// Cold shards & current_window.jsonl already preserve every step; current_context.jsonl needs only
 	// a concise <=1 KiB manifest plus the full PartText conclusions so context stays small & prefix-cacheable.
-	if hasACPOrigin || (msg.Role == provider.RoleAssistant && toolCalls > 0 && toolResults > 0) {
+	if hasACPOrigin && toolResults > 0 {
 		var proseAndMedia []provider.Part
 		var toolNames []string
 		toolCounts := make(map[string]int)
@@ -402,10 +404,7 @@ func (c *Capsule) MaskOldToolResults(cfg MaskConfig) (MaskResult, error) {
 	if keep <= 0 {
 		keep = 6
 	}
-	minTokens := cfg.MinMaskTokens
-	if minTokens <= 0 {
-		minTokens = 256
-	}
+	minTokens := max(InlineToolTokenLimit+1, cfg.MinMaskTokens)
 
 	msgs, err := c.readCurrentContextLocked()
 	if err != nil {
@@ -512,12 +511,6 @@ func (c *Capsule) Compact(ctx context.Context, req CompactRequest, sum Summarize
 		c.mu.Unlock()
 		return CompactResult{}, err
 	}
-	hdr, err := c.idx.loadHeader()
-	if err != nil {
-		c.mu.Unlock()
-		return CompactResult{}, err
-	}
-	snapLastTurnSeq := hdr.LastTurnSeq
 	c.mu.Unlock()
 
 	splitAt, ok := ComputeCompactSplitIndex(msgs, req.KeepRecentMessages)
@@ -557,25 +550,79 @@ func (c *Capsule) Compact(ctx context.Context, req CompactRequest, sum Summarize
 			Text: "[compacted_context]\n" + summary,
 		}},
 	})
-	// Fold any completed ACP tool loops or >512-token tool outputs inside retained recent turns so Compact
+	// Fold any completed ACP tool loops or oversized tool outputs inside retained recent turns so Compact
 	// never leaves megabytes of stale tool dumps sitting in current_context.jsonl.
 	for _, rm := range recent {
-		foldedRecent, _ := foldMessageForActiveContext(rm, 512)
+		foldedRecent, _ := foldMessageForActiveContext(rm, InlineToolTokenLimit)
 		compactedMsgs = append(compactedMsgs, foldedRecent)
 	}
 	tokensAfter := EstimateMessagesTokens(compactedMsgs)
 
-	// Re-acquire lock and reload latest header so concurrent metadata updates are never clobbered.
+	return c.CommitContext(ctx, req, msgs, compactedMsgs, tokensBefore, tokensAfter)
+}
+
+// MessageDigest binds a plan to the exact original message sequence.
+// MessageDigest 将候选快照绑定到生成它的原始消息序列。
+func MessageDigest(msgs []provider.Message) [32]byte {
+	raw, _ := json.Marshal(msgs)
+	return sha256.Sum256(raw)
+}
+
+// CommitContext rejects stale candidates before writing any authoritative record.
+// CommitContext 在写入权威记录之前拒绝过期或已取消的候选结果。
+func (c *Capsule) CommitContext(ctx context.Context, req CompactRequest, source, compactedMsgs []provider.Message, tokensBefore, tokensAfter int) (CompactResult, error) {
+	if len(compactedMsgs) == 0 || SummaryText(compactedMsgs[0]) == "" {
+		return CompactResult{}, ErrInvalidConfig
+	}
+	summary := SummaryText(compactedMsgs[0])
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return CompactResult{}, ErrClosed
 	}
-	hdr, err = c.idx.loadHeader()
+	hdr, err := c.idx.loadHeader()
 	if err != nil {
 		return CompactResult{}, err
 	}
-
+	if hdr.DeletedAt != 0 {
+		return CompactResult{}, ErrClosed
+	}
+	snapLastTurnSeq := hdr.LastTurnSeq
+	current, err := c.readCurrentContextLocked()
+	if err != nil {
+		return CompactResult{}, err
+	}
+	if req.CommitID != "" {
+		if last, ok, e := c.idx.latestCompactionPointer(); e != nil {
+			return CompactResult{}, e
+		} else if ok {
+			prev, e := c.readRecordAtLocked(last)
+			if e != nil {
+				return CompactResult{}, e
+			}
+			if prev.Compaction != nil && prev.Compaction.CommitID == req.CommitID {
+				saved := append([]provider.Message{SummaryMessage(prev.Compaction.Summary)}, prev.Compaction.KeptMessages...)
+				if prev.Compaction.UpToTurnSeq != hdr.LastTurnSeq || MessageDigest(saved) != MessageDigest(compactedMsgs) {
+					return CompactResult{}, fmt.Errorf("stale or conflicting compaction replay")
+				}
+				if MessageDigest(current) != MessageDigest(saved) {
+					if MessageDigest(current) != MessageDigest(source) {
+						return CompactResult{}, fmt.Errorf("context changed before replay")
+					}
+					if e = c.writeCurrentContextLocked(compactedMsgs); e != nil {
+						return CompactResult{}, e
+					}
+				}
+				return CompactResult{Compacted: true, TokensBefore: tokensBefore, TokensAfter: tokensAfter, Summary: summary, Pointer: last}, nil
+			}
+		}
+	}
+	if MessageDigest(current) != MessageDigest(source) {
+		return CompactResult{}, fmt.Errorf("context changed during compaction")
+	}
+	if err := ctx.Err(); err != nil {
+		return CompactResult{}, err
+	}
 	now := time.Now().Unix()
 	nextSeq, err := c.idx.nextRecordSeq()
 	if err != nil {
@@ -585,24 +632,9 @@ func (c *Capsule) Compact(ctx context.Context, req CompactRequest, sum Summarize
 	if len(compactedMsgs) > 1 {
 		keptRecent = append([]provider.Message(nil), compactedMsgs[1:]...)
 	}
-	// Preserve any turns committed concurrently during the lock-free Summarizer call rather than wiping them.
-	if hdr.LastTurnSeq > snapLastTurnSeq {
-		if shards, sErr := c.listShardNumbersLocked(); sErr == nil {
-			for _, shardNo := range shards {
-				entries, scErr := c.scanShardFileLocked(shardNo)
-				if scErr != nil {
-					continue
-				}
-				for _, entry := range entries {
-					if entry.rec.Kind == RecordTurn && entry.rec.Turn != nil && entry.rec.Turn.TurnSeq > snapLastTurnSeq {
-						compactedMsgs = append(compactedMsgs, BuildActiveContextMessages(entry.rec.Turn.Messages)...)
-					}
-				}
-			}
-			tokensAfter = EstimateMessagesTokens(compactedMsgs)
-		}
-	}
 	compRec := &CompactionRecord{
+		CommitID:     req.CommitID,
+		StepEnd:      req.StepEnd,
 		UpToTurnSeq:  snapLastTurnSeq,
 		ModelID:      req.ModelID,
 		Effort:       req.Effort,
@@ -768,3 +800,18 @@ func extractExcerpt(text, query string, padRunes, maxRunes int) string {
 }
 
 //endregion -----------------------------------------------------------------
+
+// LastCompaction reads only the most recent committed summary record.
+// LastCompaction 按索引读取已提交的最新压缩记录。
+func (c *Capsule) LastCompaction() (CompactionRecord, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.closed {
+		if ptr, ok, err := c.idx.latestCompactionPointer(); err == nil && ok {
+			if rec, e := c.readRecordAtLocked(ptr); e == nil && rec.Compaction != nil {
+				return *rec.Compaction, true
+			}
+		}
+	}
+	return CompactionRecord{}, false
+}

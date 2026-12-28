@@ -1,6 +1,6 @@
-# core/provider 架构与线路契约 · P4.1
+# core/provider 架构与线路契约 · P4.2
 
-本设计严格遵守 [docs/go_style_guide.md](go_style_guide.md)：**单向无环依赖、零第三方 SDK（`CGO_ENABLED=0`）、强类型禁止内部 `map[string]any`、每包唯一 `<packageName>.go` 契约锚点 + 唯一 `<packageName>_test.go` 汇总单测、文件内 `// region ...` / `//endregion` 分区。**
+本设计遵守 [Go 工程规范](go_style_guide.md)。请求与消息结构保持厂商中立。会话层负责历史投影和可用预算，协议编码与用量解析由各线路适配。
 
 ---
 
@@ -50,6 +50,16 @@
 2. 档案、工作目录及前置消息数匹配时才尝试续接。协议按能力使用 `session/resume` 或 `session/load`，失败时可回退 `session/new`。续接只发送本轮增量。新建时使用最新开场和受限历史，筛除已吸收的更新，前言中的规则不重复计入本轮。
 3. `VisibleBodies` 只记录远端实际收到的可信正文摘要。对新建路径，仅将历史前言中实际保留的完整正文视为已提供。远端缺少正文时按可信引用补发并验真，资料不可用时在 `session/prompt` 前停止。读、写和落盘快照各自复制集合。512 项上限适用于侧车数据，不适用于该集合。
 4. 对可用的恢复与新建分支，分别取 token 和 UTF-8 字节最大值。没有有效分支时返回组装错误。执行阶段按真实分支再校验。会话层在压缩可能清除旧绑定时，还要预判压缩后按新会话补发的正文。详见[预算与重试](harness_p41_prompt.md)及[ACP 集成测试](../tests/harness_p41_test.go)。
+
+### 1.3 P4.2 窗口、摘要请求与工具回执
+
+- **窗口能力。** [模型发现](../core/provider/discovery.go)传递 `Capabilities.ContextWindow` 和 `LongContextThreshold`。会话根据用户偏好派生有效窗口，[桌面模型目录](../desktop/service/provider.go)保留原始值。不能把某个模型的 272K 阈值套到其他模型上。
+- **原生线路。** 默认摘要器使用目标模型与正常思考档位，通过 `Switcher.Stream` 发出独立摘要请求。普通请求携带仍可见的消息，已缓存输入在占用量中只计一次。Gemini 的失败回执仅放入 `functionResponse.response.error`，成功数据放入 `output`，同一结果不重复编码。
+- **ACP。** 默认摘要器用独立的 `RunAgent` 请求，`SessionID` 留空。[摘要输入装配](../core/session/compaction.go)把本段可见材料和上次累计摘要放在新一轮内容中，避免经过常规历史前言的尾部裁剪。普通续接仍使用既有远端会话和 `VisibleBodies` 判定。摘要失败或暂停不清绑定，成功提交后下一次按新历史重建。
+- **媒体估算。** [EstimateImageTokens](../core/provider/message.go)按编码图像的尺寸计算 512 像素分块，每块本地预留 512 token。无法取得尺寸时保留 512 token。ACP 的预估和实际发送复用同一估算函数，另行核对字节上限。
+- **调用关联。** 模型侧终态回执含 `tool`、`index`、`status` 及可用的 `exitCode`。协议仍遵守各后端的工具名与 ID 契约。后续 `recall` 追加新的调用，通过 `sourceIndex` 指向原回执。运行日志正文不默认进入请求。外部 ACP 代理内部的工具数据由对方管理。
+
+验证入口为 [P4.2 跨线路测试](../tests/harness_p42_test.go)、[图片预算测试](../core/provider/image_budget_test.go)和[验收报告](p42_acceptance_report.md)。离线测试检查请求内容与次数，不能证明供应商实际收费或缓存命中。
 
 ---
 

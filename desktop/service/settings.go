@@ -222,7 +222,7 @@ type DesktopPrefsDTO struct {
 	CompactAt                int                    `json:"compactAt"`
 	MaskAuto                 bool                   `json:"maskAuto"`
 	MaskKeep                 int                    `json:"maskKeep"`
-	MaskAt                   int                    `json:"maskAt"`
+	UseLongContextThreshold  bool                   `json:"useLongContextThreshold"`
 	MaxStepsEnabled          bool                   `json:"maxStepsEnabled"`
 	MaxSteps                 int                    `json:"maxSteps"`
 	MaxOpenSessions          int                    `json:"maxOpenSessions"`

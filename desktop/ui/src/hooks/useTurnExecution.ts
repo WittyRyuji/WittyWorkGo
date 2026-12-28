@@ -30,6 +30,7 @@ import type {
 } from "../../bridge/types";
 
 export interface OversizeTurnPrompt {
+  compactOnly?: boolean;
   sid: string;
   isSteer: boolean;
   isRetry?: boolean;
@@ -214,7 +215,7 @@ export function useTurnExecution({
             (m) => m.id === msgId && m.specialCard?.kind === "error" && m.specialCard.pendingTurn && m.specialCard.pendingTurnId === pendingTurnId,
           );
         };
-        const submitRetry = async (retryVersion?: string) => {
+        const submitRetry = async (retryVersion?: string, compactVersion?: string) => {
           if (retrying.current.has(sess.id) || !isPending()) return;
           retrying.current.add(sess.id);
           try {
@@ -222,19 +223,21 @@ export function useTurnExecution({
               ...options,
               forceSend: Boolean(retryVersion),
               retryVersion,
+              compactVersion,
             });
-            if (ack?.needsOversizeConfirm && ack.retryVersion && activeSid.current === sess.id && isPending()) {
+            if (((ack?.needsOversizeConfirm && ack.retryVersion) || (ack?.needsCompactConfirm && ack.compactVersion)) && activeSid.current === sess.id && isPending()) {
               let closed = false;
               const close = (send: boolean) => {
                 if (closed) return;
                 closed = true;
                 setOversizePrompt(null);
-                if (send && activeSid.current === sess.id) void submitRetry(ack.retryVersion);
+                if (send && activeSid.current === sess.id) void submitRetry(ack.retryVersion, ack.compactVersion);
               };
               setOversizePrompt({
                 sid: sess.id,
                 isSteer: false,
                 isRetry: true,
+                compactOnly: ack.needsCompactConfirm,
                 oversizeReason: ack.oversizeReason,
                 estimatedTokens: ack.estimatedTokens ?? 0,
                 limitTokens: ack.limitTokens ?? 0,
@@ -656,7 +659,7 @@ export function useTurnExecution({
       }
     };
 
-    const dispatchSteer = (forceSend = false) => {
+    const dispatchSteer = (forceSend = false, compactVersion?: string) => {
       void desktopApi.session
         .steer({
           sid,
@@ -673,6 +676,7 @@ export function useTurnExecution({
           compactAuto: prefsRef.current.compactAuto,
           compactAt: prefsRef.current.compactAt,
           forceSend: forceSend || undefined,
+          compactVersion,
         })
         .then((ack) => {
           if (ack?.cancelled) {
@@ -682,7 +686,7 @@ export function useTurnExecution({
           if (ack?.promptNotices && ack.promptNotices.length > 0) {
             onPromptNotices?.(ack.promptNotices);
           }
-          if (ack?.needsOversizeConfirm) {
+          if (ack?.needsOversizeConfirm || (ack?.needsCompactConfirm && ack.compactVersion)) {
             setSessions((prev) =>
               prev.map((s) =>
                 s.id === sid
@@ -690,9 +694,11 @@ export function useTurnExecution({
                   : s,
               ),
             );
+            let resolved = false;
             setOversizePrompt({
               sid,
               isSteer: true,
+              compactOnly: ack.needsCompactConfirm,
               oversizeReason: ack.oversizeReason,
               estimatedTokens: ack.estimatedTokens ?? 0,
               limitTokens: ack.limitTokens ?? 0,
@@ -701,10 +707,14 @@ export function useTurnExecution({
               largestAttachment: ack.largestAttachment,
               largestTokens: ack.largestTokens,
               onEdit: () => {
+                if (resolved) return;
+                resolved = true;
                 setOversizePrompt(null);
                 onRejectedMessage?.(sid, userMsg);
               },
               onSendAnyway: () => {
+                if (resolved) return;
+                resolved = true;
                 setOversizePrompt(null);
                 setSessions((prev) =>
                   prev.map((s) =>
@@ -713,7 +723,7 @@ export function useTurnExecution({
                       : s,
                   ),
                 );
-                dispatchSteer(true);
+                dispatchSteer(!ack.needsCompactConfirm, ack.compactVersion);
               },
             });
             return;
@@ -885,8 +895,8 @@ export function useTurnExecution({
                 ? `已完成上下文压缩：**${(res.tokensBefore ?? 0).toLocaleString()} → ${after.toLocaleString()} tokens**（活跃消息 ${res.activeMessages} 条）。完整原始记录保留在本地分片，已重置旧远端会话，下一轮将从精简上下文轻装续聊。`
                 : `Context compacted: **${(res.tokensBefore ?? 0).toLocaleString()} → ${after.toLocaleString()} tokens** (${res.activeMessages} active message(s)). Full verbatim history remains archived in local shards, and any stale remote ACP session has been reset.`
               : isZh
-                ? `当前活跃上下文已很精简（约 **${after.toLocaleString()} tokens**），已清理旧远端会话映射，无需进一步压缩。`
-                : `Active context is already compact (~**${after.toLocaleString()} tokens**); remote session binding has been reset cleanly.`;
+                ? `当前活跃上下文已很精简（约 **${after.toLocaleString()} tokens**），无需进一步压缩。`
+                : `Active context is already compact (~**${after.toLocaleString()} tokens**).`;
             setSessions((prev) =>
               prev.map((s) =>
                 s.id === sid
@@ -1102,7 +1112,7 @@ export function useTurnExecution({
           if (ack?.promptNotices && ack.promptNotices.length > 0) {
             onPromptNotices?.(ack.promptNotices);
           }
-          if (ack?.needsOversizeConfirm) {
+          if (ack?.needsOversizeConfirm || (ack?.needsCompactConfirm && ack.compactVersion)) {
             setSessions((prev) =>
               prev.map((s) =>
                 s.id === sid
@@ -1114,9 +1124,11 @@ export function useTurnExecution({
                   : s,
               ),
             );
+            let resolved = false;
             setOversizePrompt({
               sid,
               isSteer: false,
+              compactOnly: ack.needsCompactConfirm,
               oversizeReason: ack.oversizeReason,
               estimatedTokens: ack.estimatedTokens ?? 0,
               limitTokens: ack.limitTokens ?? 0,
@@ -1125,10 +1137,14 @@ export function useTurnExecution({
               largestAttachment: ack.largestAttachment,
               largestTokens: ack.largestTokens,
               onEdit: () => {
+                if (resolved) return;
+                resolved = true;
                 setOversizePrompt(null);
                 onRejectedMessage?.(sid, userMsg);
               },
               onSendAnyway: () => {
+                if (resolved) return;
+                resolved = true;
                 setOversizePrompt(null);
                 setSessions((prev) =>
                   prev.map((s) =>
@@ -1143,7 +1159,7 @@ export function useTurnExecution({
                   ),
                 );
                 void desktopApi.session
-                  .send({ ...sendPayload, forceSend: true })
+                  .send({ ...sendPayload, forceSend: !ack.needsCompactConfirm, compactVersion: ack.compactVersion })
                   .then((forcedAck) => {
                     if (forcedAck?.promptNotices && forcedAck.promptNotices.length > 0) {
                       onPromptNotices?.(forcedAck.promptNotices);
@@ -1319,7 +1335,7 @@ export function useTurnExecution({
     }
     for (const s of sessions) {
       if (
-        s.runState === "done" &&
+        s.runState === "done" && s.compactProgress?.phase !== "paused" &&
         (s.queuedMessages?.length ?? 0) > 0 &&
         !userStoppedRef.current.has(s.id) &&
         !drainingQueueSidRef.current.has(s.id)

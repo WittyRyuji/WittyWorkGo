@@ -377,6 +377,9 @@ export function useSessionCrud({
               model,
               effort: model === "Fusion" ? s.effort : nextEffort,
               contextWindowTokens: mc?.contextWindow || s.contextWindowTokens,
+              physicalWindow: mc?.contextWindow,
+              longContextThreshold: mc?.longContextThreshold,
+              windowCap: undefined,
               subtitle: `${displayModel}${s.project ? ` · ${s.project}` : ""}`,
             }
           : s,
