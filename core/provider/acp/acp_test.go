@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 
@@ -1036,6 +1037,56 @@ func TestDevinCLIMetadataAndVersionHelpers(t *testing.T) {
 	}
 }
 
+// TestRemoteBodySnapshots verifies isolation at publication, lookup, persistence and restart.
+// TestRemoteBodySnapshots 检查正文摘要在发布、查询、并发落盘与重启后的隔离。
+func TestRemoteBodySnapshots(t *testing.T) {
+	cfg := Config{RemoteSessionFile: filepath.Join(t.TempDir(), "sessions.json")}
+	h := New(cfg)
+	digest := strings.Repeat("a", 64)
+	unseen := strings.Repeat("b", 64)
+	input := map[string]bool{digest: true}
+	h.saveRemoteSession("sid", "agent", "/repo", "remote", 2, input)
+	delete(input, digest)
+	input[unseen] = true
+	check := func(host *Host) {
+		t.Helper()
+		st, ok := host.lookupRemoteSession("sid", "agent", "/repo", 2)
+		if !ok || !st.VisibleBodies[digest] || st.VisibleBodies[unseen] {
+			t.Errorf("published state changed: %+v", st)
+			return
+		}
+		delete(st.VisibleBodies, digest)
+	}
+	check(h)
+	check(h)
+	h.mu.RLock()
+	snap := h.snapshotSessionCacheLocked()
+	h.mu.RUnlock()
+	snap.Sessions["sid"].VisibleBodies[unseen] = true
+	check(h)
+	var wg sync.WaitGroup
+	for i := range 3 {
+		wg.Go(func() {
+			for range 4 {
+				switch i {
+				case 0:
+					check(h)
+				case 1:
+					h.saveRemoteSession("other", "agent", "/repo", "other-remote", 2, nil)
+				case 2:
+					h.persistSessionCache()
+				}
+			}
+		})
+	}
+	wg.Wait()
+	restarted := New(cfg)
+	check(restarted)
+	if st, ok := restarted.lookupRemoteSession("other", "agent", "/repo", 2); !ok || len(st.VisibleBodies) != 0 {
+		t.Fatal("legacy binding lost or received another session's evidence")
+	}
+}
+
 // TestACPPromptHistoryAndRemoteSessionMapping verifies cross-model history injection on fresh session/new,
 // zero duplication when resumed, and strict localSessionId -> remoteAcpSessionId isolation across switches.
 // TestACPPromptHistoryAndRemoteSessionMapping 验证新会话跨模型历史注入、恢复会话防重复注入及本地/远端会话 ID 严格隔离映射。
@@ -1093,13 +1144,14 @@ func TestACPPromptHistoryAndRemoteSessionMapping(t *testing.T) {
 	if _, ok := h.lookupRemoteSession("local-sid-1", "antigravity", "/repo", 0); ok {
 		t.Fatalf("empty host must not return a remote session")
 	}
-	h.saveRemoteSession("local-sid-1", "antigravity", "/repo", "remote-uuid-aaa", 2)
-	if rid, ok := h.lookupRemoteSession("local-sid-1", "antigravity", "/repo", 2); !ok || rid != "remote-uuid-aaa" {
-		t.Fatalf("same profile/cwd/count lookup = (%q, %v), want (remote-uuid-aaa, true)", rid, ok)
+	digest := strings.Repeat("a", 64)
+	h.saveRemoteSession("local-sid-1", "antigravity", "/repo", "remote-uuid-aaa", 2, map[string]bool{digest: true})
+	if rid, ok := h.lookupRemoteSession("local-sid-1", "antigravity", "/repo", 2); !ok || rid.RemoteID != "remote-uuid-aaa" {
+		t.Fatalf("same profile/cwd/count lookup = (%q, %v), want (remote-uuid-aaa, true)", rid.RemoteID, ok)
 	}
 	restarted := New(Config{RemoteSessionFile: cacheFile})
-	if rid, ok := restarted.lookupRemoteSession("local-sid-1", "antigravity", "/repo", 2); !ok || rid != "remote-uuid-aaa" {
-		t.Fatalf("restarted host must recover persisted remote ACP session binding, got (%q, %v)", rid, ok)
+	if rid, ok := restarted.lookupRemoteSession("local-sid-1", "antigravity", "/repo", 2); !ok || rid.RemoteID != "remote-uuid-aaa" || !rid.VisibleBodies[digest] {
+		t.Fatalf("restarted host must recover persisted remote ACP session binding, got (%q, %v)", rid.RemoteID, ok)
 	}
 	// Switching to another ACP profile or having an intervening non-ACP turn (priorMsgCount=4) MUST invalidate reuse.
 	if _, ok := h.lookupRemoteSession("local-sid-1", "devin", "/repo", 2); ok {
@@ -1257,7 +1309,7 @@ func TestACPHistoryPreambleByteBudgetAndFinalText(t *testing.T) {
 		{Role: provider.RoleAssistant, Parts: tools},
 	}
 	inst := strings.Repeat("系统指令 ", 200)
-	preamble := formatACPHistoryPreamble(inst, prior)
+	preamble := formatACPHistoryPreamble(inst, prior, nil, nil)
 	if !utf8.ValidString(preamble) {
 		t.Fatalf("preamble must be valid UTF-8")
 	}
@@ -1290,9 +1342,9 @@ func TestACPHistoryPreambleByteBudgetAndFinalText(t *testing.T) {
 	if !strings.Contains(preamble, "Tools used (40)") {
 		t.Fatalf("formatACPHistoryPreamble missing compact tool manifest: %q", preamble)
 	}
-	h.saveRemoteSession("sid-cwd", "antigravity", `D:\Repo\`, "remote-1", 4)
-	if rid, ok := h.lookupRemoteSession("sid-cwd", "antigravity", `D:\Repo`, 4); !ok || rid != "remote-1" {
-		t.Fatalf("lookupRemoteSession must normalize trailing slashes, got (%q, %v)", rid, ok)
+	h.saveRemoteSession("sid-cwd", "antigravity", `D:\Repo\`, "remote-1", 4, nil)
+	if rid, ok := h.lookupRemoteSession("sid-cwd", "antigravity", `D:\Repo`, 4); !ok || rid.RemoteID != "remote-1" {
+		t.Fatalf("lookupRemoteSession must normalize trailing slashes, got (%q, %v)", rid.RemoteID, ok)
 	}
 	if !isACPSessionInvalidError(fmt.Errorf("rpc: session not found")) || isACPSessionInvalidError(context.Canceled) {
 		t.Fatalf("isACPSessionInvalidError classification mismatch")
@@ -1809,6 +1861,203 @@ func TestAntigravitySidecarV6Hardening(t *testing.T) {
 	h2.saveSubagentTelemetry("33333333-4444-5555-6666-777777777777", truncPath, 700, acpSubagentSeatSnapshot{Steps: 6})
 	if got := h2.lookupTranscriptOffset(truncPath); got != 700 {
 		t.Fatalf("saveSubagentTelemetry failed to lower offset after truncation: got %d, want 700", got)
+	}
+}
+
+// TestIntegrityPermissionKeepsRealCommand verifies the approval layer receives rawInput.command, not just the title.
+// TestIntegrityPermissionKeepsRealCommand 验证审批层能拿到 rawInput.command，而不只是标题。
+func TestIntegrityPermissionKeepsRealCommand(t *testing.T) {
+	params := json.RawMessage(`{"sessionId":"s","toolCall":{"toolCallId":"c1","title":"Run cleanup script","kind":"execute","rawInput":{"command":"rm -rf src"}},"options":[{"optionId":"a","name":"Allow","kind":"allow_once"}]}`)
+	var seen provider.InteractionRequest
+	_, err := handleACPReverseRequest(context.Background(), "session/request_permission", params,
+		func(_ context.Context, ir provider.InteractionRequest) (provider.InteractionDecision, error) {
+			seen = ir
+			return provider.InteractionDecision{Action: provider.ActionDeny}, nil
+		}, nil)
+	if err != nil {
+		t.Fatalf("handleACPReverseRequest: %v", err)
+	}
+	if seen.Command != "rm -rf src" {
+		t.Errorf("seen.Command = %q, want %q", seen.Command, "rm -rf src")
+	}
+}
+
+// TestACPPermissionBackfillAndUpdatePreservation verifies runACPTurn backfills tool_call/tool_call_update rawInput, cwd, locations, and null-preserving updates into session/request_permission.
+// TestACPPermissionBackfillAndUpdatePreservation 验证 runACPTurn 完整流程下按 toolCallId 回填前置 tool_call、tool_call_update 更新及 null 保旧值语义。
+func TestACPPermissionBackfillAndUpdatePreservation(t *testing.T) {
+	// 1. Direct table backfill + update + null preservation + cwd/locations/diff paths extraction.
+	tbl := newACPToolCallTable()
+	tbl.recordUpdate(json.RawMessage(`{
+		"sessionId":"s1",
+		"update":{
+			"sessionUpdate":"tool_call",
+			"toolCallId":"tc-9",
+			"title":"Run cleanup script",
+			"kind":"execute",
+			"rawInput":{"command":["rm","-rf","src"],"cwd":"C:\\Outside"},
+			"locations":[{"path":"src/main.go","line":12}]
+		}
+	}`))
+	// tool_call_update changes command while title is null (must preserve original title) and adds diff content path.
+	tbl.recordUpdate(json.RawMessage(`{
+		"sessionId":"s1",
+		"update":{
+			"sessionUpdate":"tool_call_update",
+			"toolCallId":"tc-9",
+			"title":null,
+			"rawInput":{"command":"git push origin main","workingDirectory":"D:\\Other"},
+			"content":[{"type":"diff","path":"docs/readme.md"}]
+		}
+	}`))
+	var seen provider.InteractionRequest
+	_, err := handleACPReverseRequest(context.Background(), "session/request_permission",
+		json.RawMessage(`{"sessionId":"s1","toolCall":{"toolCallId":"tc-9"},"options":[{"optionId":"only_always","name":"Allow Always","kind":"allow_always"}]}`),
+		func(_ context.Context, ir provider.InteractionRequest) (provider.InteractionDecision, error) {
+			seen = ir
+			return provider.InteractionDecision{Action: provider.ActionApprove}, nil
+		}, tbl)
+	if err != nil {
+		t.Fatalf("handleACPReverseRequest: %v", err)
+	}
+	if seen.Title != "Run cleanup script" {
+		t.Fatalf("title after null update = %q, want original title", seen.Title)
+	}
+	if seen.Detail != "execute" {
+		t.Fatalf("kind = %q, want execute", seen.Detail)
+	}
+	if seen.Command != "git push origin main" {
+		t.Fatalf("updated command = %q, want %q", seen.Command, "git push origin main")
+	}
+	if len(seen.Paths) < 3 {
+		t.Fatalf("expected cwd + location + diff paths, got %v", seen.Paths)
+	}
+	// matchPermissionOption with ActionApprove must NOT silently pick allow_always when only allow_always exists.
+	onlyAlwaysReq := acpPermissionParams{
+		Options: []struct {
+			OptionID string `json:"optionId"`
+			Name     string `json:"name"`
+			Kind     string `json:"kind"`
+		}{
+			{OptionID: "opt-always", Name: "Always Allow", Kind: "allow_always"},
+			{OptionID: "opt-deny", Name: "Reject", Kind: "reject_once"},
+		},
+	}
+	if got := matchPermissionOption(onlyAlwaysReq, provider.ActionApprove); got != "" {
+		t.Fatalf("ActionApprove must not select allow_always, got %q", got)
+	}
+
+	// 2. Full runACPTurn pipe test: tool_call carries rawInput.command, permission request carries ONLY toolCallId.
+	clientR, serverW := io.Pipe()
+	serverR, clientW := io.Pipe()
+	go func() {
+		defer func() { _ = serverW.Close() }()
+		sc := bufio.NewScanner(serverR)
+		writeMsg := func(v any) {
+			b, _ := json.Marshal(v)
+			_, _ = serverW.Write(append(b, '\n'))
+		}
+		for sc.Scan() {
+			var msg struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			if json.Unmarshal(sc.Bytes(), &msg) != nil {
+				continue
+			}
+			switch msg.Method {
+			case "initialize":
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"protocolVersion": 1}})
+			case "session/new":
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"sessionId": "acp-backfill-1"}})
+			case "session/prompt":
+				writeMsg(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "acp-backfill-1",
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "tc-pipe-1",
+							"title":         "Run cleanup",
+							"kind":          "execute",
+							"rawInput":      map[string]any{"command": "rm -rf build"},
+						},
+					},
+				})
+				writeMsg(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      77,
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": "acp-backfill-1",
+						"toolCall":  map[string]any{"toolCallId": "tc-pipe-1"},
+						"options": []map[string]any{
+							{"optionId": "allow_1", "name": "Allow once", "kind": "allow_once"},
+							{"optionId": "deny_1", "name": "Reject", "kind": "reject_once"},
+						},
+					},
+				})
+				sc.Scan() // consume permission response
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"stopReason": "end_turn"}})
+				return
+			}
+		}
+	}()
+
+	host := New(Config{})
+	var pipeSeen provider.InteractionRequest
+	err = runACPTurn(
+		context.Background(),
+		host,
+		Profile{ID: "antigravity", ProtocolVersion: 1},
+		"",
+		clientR,
+		clientW,
+		provider.Request{WorkingDir: t.TempDir(), Messages: []provider.Message{{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "clean"}}}}},
+		func(provider.ModelData) error { return nil },
+		func(_ context.Context, ir provider.InteractionRequest) (provider.InteractionDecision, error) {
+			pipeSeen = ir
+			return provider.InteractionDecision{Action: provider.ActionDeny}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("runACPTurn: %v", err)
+	}
+	if pipeSeen.Command != "rm -rf build" || pipeSeen.Detail != "execute" || pipeSeen.Title != "Run cleanup" {
+		t.Fatalf("runACPTurn backfill mismatch: got %+v", pipeSeen)
+	}
+}
+
+// TestACPDeveloperUpdatePreservesResumeAndForwardsOnce verifies that mid-session RoleDeveloper updates
+// anchor countPriorACPMessages before the current turn's update block so session/resume stays valid and forward the update block once.
+// TestACPDeveloperUpdatePreservesResumeAndForwardsOnce 验证中途 RoleDeveloper 更新块不破坏 session/resume 消息游标且仅在当轮前置转发一次。
+func TestACPDeveloperUpdatePreservesResumeAndForwardsOnce(t *testing.T) {
+	turn2Msgs := []provider.Message{
+		{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "u1"}}},
+		{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "a1"}}},
+		{Role: provider.RoleDeveloper, Parts: []provider.Part{{Kind: provider.PartText, Text: "<prompt_update>updated rule</prompt_update>"}}},
+		{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "u2"}}},
+	}
+	if got := countPriorACPMessages(turn2Msgs); got != 2 {
+		t.Fatalf("countPriorACPMessages(turn2Msgs) = %d, want 2 (matching committed turn 1)", got)
+	}
+	blocks := buildACPPromptBlocks(provider.Request{
+		Instructions: "<persona>old</persona>",
+		Messages:     turn2Msgs,
+	}, false)
+	if len(blocks) != 2 || blocks[0].Text != "<prompt_update>updated rule</prompt_update>" || blocks[1].Text != "u2" {
+		t.Fatalf("resumed ACP prompt blocks = %+v, want [update, u2]", blocks)
+	}
+	turn3Msgs := append(append([]provider.Message(nil), turn2Msgs...),
+		provider.Message{Role: provider.RoleAssistant, Parts: []provider.Part{{Kind: provider.PartText, Text: "a2"}}},
+		provider.Message{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "u3"}}},
+	)
+	if got := countPriorACPMessages(turn3Msgs); got != 5 {
+		t.Fatalf("countPriorACPMessages(turn3Msgs) = %d, want 5 (matching len(turn2Msgs)+1)", got)
+	}
+	blocks3 := buildACPPromptBlocks(provider.Request{Messages: turn3Msgs}, false)
+	if len(blocks3) != 1 || blocks3[0].Text != "u3" {
+		t.Fatalf("turn 3 resumed ACP blocks = %+v, want [u3] only", blocks3)
 	}
 }
 

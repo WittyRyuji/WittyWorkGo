@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
+import { t } from "../bridge/locale";
 import { Upload } from "lucide-react";
 import type {
   AgentSeat,
   ChatAttachment,
+  ChatMessage,
   ComposerContextChip,
   LanguageCode,
   PermissionMode,
@@ -12,16 +14,19 @@ import type {
   SessionRecord,
 } from "../bridge/types";
 import {
+  clearSessionDraftEntry,
   evaluateFusionReadiness,
   formatAgentMentionHandle,
   formatContextWindowShort,
   getEffortsForModel,
   getModelAvailability,
   getModelDisplayLabel,
+  getSessionDraftEntry,
   isClaudeModelActiveInSession,
   modelMatchesKey,
   normalizeEffortKey,
   parseGoalCommand,
+  setSessionDraftEntry,
   type FusionConfigSlice,
 } from "../bridge/mappers";
 import { prepareComposerAttachments } from "./attachmentPrep";
@@ -47,6 +52,11 @@ interface ChatStreamProps {
   maxAttachmentMB?: number;
   compact?: boolean;
   liveBackend?: boolean;
+  fullAccessUnlocked?: boolean;
+  clearComposerTick?: number;
+  draftSyncTick?: number;
+  rejectedDrafts?: ChatMessage[];
+  onRecoverRejected?: (sid: string, id: string) => void;
   composerSeed?: string;
   onClearComposerSeed?: () => void;
   pendingContextChips?: ComposerContextChip[];
@@ -114,8 +124,6 @@ const MODEL_CATALOG: Array<{ id: string; provider: string }> = [
   { id: "DeepSeek R1", provider: "OpenAI-Compatible BYOK" },
 ];
 
-const sessionComposerDraftCache = new Map<string, { draft: string; attachments: ChatAttachment[] }>();
-
 export function ChatStream({
   lang,
   resolvedTheme,
@@ -132,6 +140,11 @@ export function ChatStream({
   maxAttachmentMB = 20,
   compact = false,
   liveBackend = false,
+  fullAccessUnlocked = true,
+  clearComposerTick = 0,
+  draftSyncTick = 0,
+  rejectedDrafts = [],
+  onRecoverRejected,
   composerSeed,
   onClearComposerSeed,
   pendingContextChips = [],
@@ -170,47 +183,43 @@ export function ChatStream({
     text: string;
     attachments: ChatAttachment[];
   }>(() => {
-    const cached = sessionComposerDraftCache.get(session.id);
+    const cached = getSessionDraftEntry(session.id);
     return {
       sid: session.id,
-      text: cached?.draft ?? "",
-      attachments: cached?.attachments ?? [],
+      text: cached.draft,
+      attachments: cached.attachments,
     };
   });
   const sessionIdRef = useRef<string>(session.id);
   sessionIdRef.current = session.id;
   useEffect(() => {
-    setDraftState((prev) => {
-      if (prev.sid === session.id) return prev;
-      const cached = sessionComposerDraftCache.get(session.id);
-      return {
-        sid: session.id,
-        text: cached?.draft ?? "",
-        attachments: cached?.attachments ?? [],
-      };
+    const cached = getSessionDraftEntry(session.id);
+    setDraftState({
+      sid: session.id,
+      text: cached.draft,
+      attachments: cached.attachments,
     });
-  }, [session.id]);
+  }, [session.id, draftSyncTick]);
   const draft =
     draftState.sid === session.id
       ? draftState.text
-      : (sessionComposerDraftCache.get(session.id)?.draft ?? "");
+      : getSessionDraftEntry(session.id).draft;
   const attachments =
     draftState.sid === session.id
       ? draftState.attachments
-      : (sessionComposerDraftCache.get(session.id)?.attachments ?? []);
+      : getSessionDraftEntry(session.id).attachments;
   const setDraft = useCallback((nextOrUpdater: string | ((prev: string) => string)) => {
     const sid = sessionIdRef.current;
     setDraftState((prev) => {
-      const baseText =
-        prev.sid === sid ? prev.text : (sessionComposerDraftCache.get(sid)?.draft ?? "");
-      const baseAtts =
-        prev.sid === sid ? prev.attachments : (sessionComposerDraftCache.get(sid)?.attachments ?? []);
+      const existing = getSessionDraftEntry(sid);
+      const baseText = prev.sid === sid ? prev.text : existing.draft;
+      const baseAtts = prev.sid === sid ? prev.attachments : existing.attachments;
       const nextText = typeof nextOrUpdater === "function" ? nextOrUpdater(baseText) : nextOrUpdater;
-      if (!nextText && baseAtts.length === 0) {
-        sessionComposerDraftCache.delete(sid);
-      } else {
-        sessionComposerDraftCache.set(sid, { draft: nextText, attachments: baseAtts });
-      }
+      setSessionDraftEntry(sid, {
+        draft: nextText,
+        attachments: baseAtts,
+        contextChips: existing.contextChips,
+      });
       return { sid, text: nextText, attachments: baseAtts };
     });
   }, []);
@@ -218,19 +227,16 @@ export function ChatStream({
     (nextOrUpdater: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[])) => {
       const sid = sessionIdRef.current;
       setDraftState((prev) => {
-        const baseText =
-          prev.sid === sid ? prev.text : (sessionComposerDraftCache.get(sid)?.draft ?? "");
-        const baseAtts =
-          prev.sid === sid
-            ? prev.attachments
-            : (sessionComposerDraftCache.get(sid)?.attachments ?? []);
+        const existing = getSessionDraftEntry(sid);
+        const baseText = prev.sid === sid ? prev.text : existing.draft;
+        const baseAtts = prev.sid === sid ? prev.attachments : existing.attachments;
         const nextAtts =
           typeof nextOrUpdater === "function" ? nextOrUpdater(baseAtts) : nextOrUpdater;
-        if (!baseText && nextAtts.length === 0) {
-          sessionComposerDraftCache.delete(sid);
-        } else {
-          sessionComposerDraftCache.set(sid, { draft: baseText, attachments: nextAtts });
-        }
+        setSessionDraftEntry(sid, {
+          draft: baseText,
+          attachments: nextAtts,
+          contextChips: existing.contextChips,
+        });
         return { sid, text: baseText, attachments: nextAtts };
       });
     },
@@ -966,12 +972,21 @@ export function ChatStream({
   };
 
   const clearComposerInputs = () => {
-    sessionComposerDraftCache.delete(session.id);
+    clearSessionDraftEntry(session.id);
     setDraft("");
     setAttachments([]);
     onClearContextChips?.();
     setOpenMenu(null);
   };
+
+  useEffect(() => {
+    if (!clearComposerTick) return;
+    clearSessionDraftEntry(session.id);
+    setDraft("");
+    setAttachments([]);
+    onClearContextChips?.();
+    setOpenMenu(null);
+  }, [clearComposerTick]);
 
   const submit = () => {
     if (sendBlocked) {
@@ -1088,7 +1103,7 @@ export function ChatStream({
       const existingCount =
         sessionIdRef.current === targetSid
           ? attachments.length
-          : (sessionComposerDraftCache.get(targetSid)?.attachments.length ?? 0);
+          : getSessionDraftEntry(targetSid).attachments.length;
       void prepareComposerAttachments(
         fileList,
         lang,
@@ -1100,21 +1115,25 @@ export function ChatStream({
           if (sessionIdRef.current === targetSid) {
             setAttachments((prev) => [...prev, ...accepted]);
           } else {
-            const cached = sessionComposerDraftCache.get(targetSid);
-            sessionComposerDraftCache.set(targetSid, {
-              draft: cached?.draft ?? "",
-              attachments: [...(cached?.attachments ?? []), ...accepted],
+            const cached = getSessionDraftEntry(targetSid);
+            setSessionDraftEntry(targetSid, {
+              draft: cached.draft,
+              attachments: [...cached.attachments, ...accepted],
+              contextChips: cached.contextChips,
             });
           }
         }
         if (sessionIdRef.current !== targetSid) {
           return;
         }
-        if (rejected.length > 0) {
-          const msg = rejected
-            .map((r) => `${r.name}: ${r.reason}`)
-            .join(lang === "zh-CN" ? "；" : "; ");
-          setAttachmentNotice(msg);
+        const noticeItems: string[] = [
+          ...rejected.map((r) => `${r.name}: ${r.reason}`),
+          ...accepted
+            .filter((a) => a.partial && a.partialReason)
+            .map((a) => `${a.name}: ${a.partialReason}`),
+        ];
+        if (noticeItems.length > 0) {
+          setAttachmentNotice(noticeItems.join(lang === "zh-CN" ? "；" : "; "));
         }
         // Re-anchor WebView2 / Windows TSF IME focus after attachment strip layout shift.
         requestAnimationFrame(() => {
@@ -1486,6 +1505,25 @@ export function ChatStream({
         onResolveSpecialCard={onResolveSpecialCard}
       />
 
+      {rejectedDrafts.length > 0 && (
+        <div className="mx-auto max-h-32 w-full max-w-3xl shrink-0 overflow-y-auto px-4" role="status">
+          {rejectedDrafts.map((msg) => (
+            <div key={msg.id} className="flex items-center gap-3 py-1 text-[12px]">
+              <span className="min-w-0 flex-1 truncate" style={{ color: "var(--text-secondary)" }}>
+                {t(lang, "chat.unsent.label")} · {msg.content || msg.attachments?.[0]?.name || msg.contextChips?.[0]?.filePath}
+              </span>
+              <button
+                type="button"
+                disabled={hasDraft || draft.length > 0}
+                className="calm-ctl shrink-0 rounded px-2 py-1 disabled:opacity-60"
+                onClick={() => onRecoverRejected?.(session.id, msg.id)}
+              >
+                {t(lang, hasDraft || draft.length ? "chat.unsent.busy" : "chat.unsent.restore")}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
       <ChatComposer
         lang={lang}
         resolvedTheme={resolvedTheme}
@@ -1556,6 +1594,7 @@ export function ChatStream({
         activeModelEfforts={activeModelEfforts}
         activeEffortKey={activeEffortKey}
         activePermission={activePermission}
+        fullAccessUnlocked={fullAccessUnlocked}
         onChangeProject={onChangeProject}
         isTurnBusy={isTurnBusy}
         hasDraft={hasDraft}

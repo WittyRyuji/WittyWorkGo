@@ -28,6 +28,7 @@ export * from "./activityExtractor";
 export * from "./personaCatalog";
 export * from "./windowHydrator";
 export * from "./streamReducer";
+export * from "./composerDraftStore";
 
 function normalizeFileLang(raw?: string, fileName = ""): WorkspaceFile["lang"] {
   const s = (raw || "").toLowerCase().trim();
@@ -128,7 +129,9 @@ export function mergeDesktopPrefsFromGo(
       dto.thinkingLanguage === "zh-CN" || dto.thinkingLanguage === "en-US"
         ? dto.thinkingLanguage
         : "auto",
+    personaMd: dto.personaMd ?? base.personaMd ?? "",
     globalAgentsMd: dto.globalAgentsMd ?? base.globalAgentsMd,
+    globalAgentsMdCleared: Boolean(dto.globalAgentsMdCleared),
     projectAgentsMd: dto.projectAgentsMd ?? base.projectAgentsMd,
     aafMode: dto.aafMode === "custom" ? "custom" : "auto",
     aafPath: dto.aafPath ?? base.aafPath,
@@ -209,7 +212,9 @@ export function toDesktopPrefsDTO(
     fusionMaxStepsAdaptive: prefs.fusionMaxStepsAdaptive,
     answerLanguage: prefs.answerLanguage,
     thinkingLanguage: prefs.thinkingLanguage,
+    personaMd: prefs.personaMd ?? "",
     globalAgentsMd: prefs.globalAgentsMd,
+    globalAgentsMdCleared: Boolean(prefs.globalAgentsMdCleared),
     projectAgentsMd: prefs.projectAgentsMd,
     aafEnabled,
     aafMode: prefs.aafMode,

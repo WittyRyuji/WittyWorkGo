@@ -185,7 +185,8 @@ func TestDeviceFlowSecretReloadAndProxyStream(t *testing.T) {
 	if gotHeaders.Get("Authorization") != "Bearer grok_access_refreshed" ||
 		gotHeaders.Get("X-XAI-Token-Auth") != ProxyTokenAuthValue ||
 		gotHeaders.Get("x-grok-client-version") != ProxyClientVersion ||
-		gotHeaders.Get("x-grok-model-override") != "grok-4.7" {
+		gotHeaders.Get("x-grok-model-override") != "grok-4.7" ||
+		gotHeaders.Get("x-grok-conv-id") != "sess_1" {
 		t.Fatalf("unexpected proxy headers: %v", gotHeaders)
 	}
 

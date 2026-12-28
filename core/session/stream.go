@@ -35,18 +35,23 @@ type StatePayload struct {
 // TurnStartPayload marks the start of one turn on KindSessionTurnStart, carrying optional clientMessageId for exact frontend ack matching.
 // TurnStartPayload 在 KindSessionTurnStart 事件上携带回合序号、目标模型、推理档位与前端消息匹配 ID。
 type TurnStartPayload struct {
-	TurnSeq         uint32          `json:"turnSeq"`
-	ModelID         string          `json:"modelId"`
-	Effort          provider.Effort `json:"effort,omitempty"`
-	ClientMessageID string          `json:"clientMessageId,omitempty"`
+	PendingTurnID    string          `json:"pendingTurnId,omitempty"`
+	RetryText        string          `json:"retryText,omitempty"`
+	TurnSeq          uint32          `json:"turnSeq"`
+	ModelID          string          `json:"modelId"`
+	Effort           provider.Effort `json:"effort,omitempty"`
+	ClientMessageID  string          `json:"clientMessageId,omitempty"`
+	Retry            bool            `json:"retry,omitempty"`
+	StripAttachments bool            `json:"stripAttachments,omitempty"`
 }
 
 // TurnDonePayload marks durable turn commit on KindSessionTurnDone.
-// TurnDonePayload 在 KindSessionTurnDone 事件上携带已落盘的回合序号、分片指针与本轮用量。
+// TurnDonePayload 在 KindSessionTurnDone 事件上携带已落盘的回合序号、分片指针、可选截断/过滤原因与本轮用量。
 type TurnDonePayload struct {
-	TurnSeq uint32               `json:"turnSeq"`
-	Pointer capsule.ShardPointer `json:"pointer"`
-	Usage   *provider.Usage      `json:"usage,omitempty"`
+	TurnSeq          uint32               `json:"turnSeq"`
+	Pointer          capsule.ShardPointer `json:"pointer"`
+	Usage            *provider.Usage      `json:"usage,omitempty"`
+	IncompleteReason string               `json:"incompleteReason,omitempty"`
 }
 
 // SwitchPayload reports a committed lazy A->B switch on KindSessionSwitched.
@@ -79,9 +84,20 @@ type CompactPayload struct {
 	TokensAfter  int             `json:"tokensAfter,omitempty"`
 }
 
-// ErrorPayload carries a non-sensitive diagnostic error string on KindSystemError.
-// ErrorPayload 在 KindSystemError 事件上携带错误摘要文本。
+// ErrorPayload carries a non-sensitive diagnostic error string and optional stable machine code on KindSystemError.
+// ErrorPayload 在 KindSystemError 事件上携带错误摘要文本及可选的稳定机器错误码。
 type ErrorPayload struct {
+	PendingTurnID   string `json:"pendingTurnId,omitempty"`
+	Code            string `json:"code,omitempty"`
+	Message         string `json:"message"`
+	ClientMessageID string `json:"clientMessageId,omitempty"`
+	PendingRetry    bool   `json:"pendingRetry,omitempty"`
+}
+
+// NoticePayload carries a non-fatal informational notice on KindSystemNotice without altering session runState.
+// NoticePayload 在 KindSystemNotice 事件上携带不改变会话运行状态的轻量提示信息。
+type NoticePayload struct {
+	Code    string `json:"code,omitempty"`
 	Message string `json:"message"`
 }
 

@@ -21,7 +21,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -256,42 +258,194 @@ type acpCancelParams struct {
 	SessionID string `json:"sessionId"`
 }
 
+// acpToolLocation represents one file location entry carried by ACP tool_call/tool_call_update or permission requests.
+// acpToolLocation 表示 ACP 工具调用更新或权限请求中的单个目标文件位置条目。
+type acpToolLocation struct {
+	Path string `json:"path"`
+	Line int    `json:"line,omitempty"`
+}
+
 // acpSessionUpdateParams decodes streaming session/update notifications from an ACP agent.
 // Content uses json.RawMessage because message/thought chunks encode an object while tool_call/tool_call_update encode an array.
 // acpSessionUpdateParams 解码外部 ACP 代理推送的 session/update 流式更新通知（Content 使用 json.RawMessage 以同时兼容文本块对象与工具输出数组）。
 type acpSessionUpdateParams struct {
 	SessionID string `json:"sessionId"`
 	Update    *struct {
-		SessionUpdate string          `json:"sessionUpdate"`
-		Content       json.RawMessage `json:"content,omitempty"`
-		Entries       json.RawMessage `json:"entries,omitempty"`
-		ToolCallID    string          `json:"toolCallId"`
-		Title         string          `json:"title"`
-		Kind          string          `json:"kind"`
-		Status        string          `json:"status"`
-		RawInput      json.RawMessage `json:"rawInput"`
-		RawOutput     json.RawMessage `json:"rawOutput"`
-		Used          int             `json:"used"`
-		Size          int             `json:"size"`
-		Usage         *acpUsageFields `json:"usage,omitempty"`
-		Meta          json.RawMessage `json:"_meta,omitempty"`
+		SessionUpdate string            `json:"sessionUpdate"`
+		Content       json.RawMessage   `json:"content,omitempty"`
+		Entries       json.RawMessage   `json:"entries,omitempty"`
+		Locations     []acpToolLocation `json:"locations,omitempty"`
+		ToolCallID    string            `json:"toolCallId"`
+		Name          string            `json:"name,omitempty"`
+		Title         string            `json:"title"`
+		Kind          string            `json:"kind"`
+		Status        string            `json:"status"`
+		RawInput      json.RawMessage   `json:"rawInput"`
+		RawOutput     json.RawMessage   `json:"rawOutput"`
+		Used          int               `json:"used"`
+		Size          int               `json:"size"`
+		Usage         *acpUsageFields   `json:"usage,omitempty"`
+		Meta          json.RawMessage   `json:"_meta,omitempty"`
 	} `json:"update"`
+}
+
+// acpPermissionToolCall decodes the optional toolCall fields inside session/request_permission.
+// Pointer/RawMessage fields distinguish omitted or null values (preserve prior state) from explicit overrides.
+// acpPermissionToolCall 解码 session/request_permission 中的可选 toolCall 字段，区分缺省/null（保留旧值）与显式覆盖。
+type acpPermissionToolCall struct {
+	ToolCallID string          `json:"toolCallId"`
+	Name       *string         `json:"name,omitempty"`
+	Title      *string         `json:"title,omitempty"`
+	Kind       *string         `json:"kind,omitempty"`
+	RawInput   json.RawMessage `json:"rawInput,omitempty"`
+	Locations  json.RawMessage `json:"locations,omitempty"`
+	Content    json.RawMessage `json:"content,omitempty"`
 }
 
 // acpPermissionParams decodes an incoming session/request_permission reverse RPC request.
 // acpPermissionParams 解码代理反向发起的 session/request_permission 审批请求。
 type acpPermissionParams struct {
-	SessionID string `json:"sessionId"`
-	ToolCall  *struct {
-		ToolCallID string `json:"toolCallId"`
-		Title      string `json:"title"`
-		Kind       string `json:"kind"`
-	} `json:"toolCall"`
-	Options []struct {
+	SessionID string                 `json:"sessionId"`
+	ToolCall  *acpPermissionToolCall `json:"toolCall"`
+	Options   []struct {
 		OptionID string `json:"optionId"`
 		Name     string `json:"name"`
 		Kind     string `json:"kind"`
 	} `json:"options"`
+}
+
+// acpToolCallState stores the merged latest known metadata for one toolCallId within a turn.
+// acpToolCallState 保存单个回合内按 toolCallId 累积合并后的最新工具调用元数据（供权限审批按 ID 回填真实命令与路径）。
+type acpToolCallState struct {
+	ToolCallID string
+	Name       string
+	Title      string
+	Kind       string
+	RawInput   json.RawMessage
+	Locations  []acpToolLocation
+	Content    json.RawMessage
+}
+
+// acpToolCallTable is a mutex-protected per-turn index of tool calls updated from session/update notifications.
+// acpToolCallTable 是带锁的单回合工具调用表，供 session/request_permission 按 toolCallId 回填前置 tool_call/tool_call_update 字段。
+type acpToolCallTable struct {
+	mu    sync.Mutex
+	calls map[string]*acpToolCallState
+}
+
+// newACPToolCallTable creates an empty per-turn tool call state index.
+// newACPToolCallTable 构造空的单回合工具调用状态表。
+func newACPToolCallTable() *acpToolCallTable {
+	return &acpToolCallTable{calls: make(map[string]*acpToolCallState)}
+}
+
+// isNonNullJSON reports whether raw contains a JSON value other than empty bytes or literal null.
+// isNonNullJSON 判断原始 JSON 片段是否为非空且非 null 的有效值。
+func isNonNullJSON(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed != "" && trimmed != "null"
+}
+
+// recordUpdate merges non-null tool_call / tool_call_update fields from a session/update notification into the table.
+// recordUpdate 将 session/update 通知中的 tool_call 或 tool_call_update 非空字段合并进工具调用表，缺省或 null 字段保持旧值。
+func (t *acpToolCallTable) recordUpdate(params json.RawMessage) {
+	if t == nil {
+		return
+	}
+	var env struct {
+		Update *struct {
+			SessionUpdate string          `json:"sessionUpdate"`
+			ToolCallID    string          `json:"toolCallId"`
+			Name          *string         `json:"name,omitempty"`
+			Title         *string         `json:"title,omitempty"`
+			Kind          *string         `json:"kind,omitempty"`
+			RawInput      json.RawMessage `json:"rawInput,omitempty"`
+			Locations     json.RawMessage `json:"locations,omitempty"`
+			Content       json.RawMessage `json:"content,omitempty"`
+		} `json:"update"`
+	}
+	if json.Unmarshal(params, &env) != nil || env.Update == nil {
+		return
+	}
+	u := env.Update
+	if u.SessionUpdate != "tool_call" && u.SessionUpdate != "tool_call_update" {
+		return
+	}
+	id := strings.TrimSpace(u.ToolCallID)
+	if id == "" {
+		return
+	}
+	t.mergeLocked(id, u.Name, u.Title, u.Kind, u.RawInput, u.Locations, u.Content)
+}
+
+// mergePermission overlays non-null fields from an incoming permission toolCall onto any recorded state and returns a snapshot copy.
+// mergePermission 用权限请求中显式给出的非 null 字段覆盖工具调用表中的既有状态，并返回合并后的完整快照副本。
+func (t *acpToolCallTable) mergePermission(tc *acpPermissionToolCall) acpToolCallState {
+	if tc == nil {
+		return acpToolCallState{}
+	}
+	id := strings.TrimSpace(tc.ToolCallID)
+	if t == nil {
+		tmp := newACPToolCallTable()
+		return tmp.mergeLocked(id, tc.Name, tc.Title, tc.Kind, tc.RawInput, tc.Locations, tc.Content)
+	}
+	return t.mergeLocked(id, tc.Name, tc.Title, tc.Kind, tc.RawInput, tc.Locations, tc.Content)
+}
+
+// mergeLocked applies non-null field overrides onto id (or returns an ephemeral merged state when id is empty).
+// mergeLocked 在持锁状态下将非 null 字段合并到指定 toolCallId，并返回深拷贝快照。
+func (t *acpToolCallTable) mergeLocked(
+	id string,
+	name, title, kind *string,
+	rawInput, rawLocations, content json.RawMessage,
+) acpToolCallState {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.calls == nil {
+		t.calls = make(map[string]*acpToolCallState)
+	}
+	var st *acpToolCallState
+	if id != "" {
+		st = t.calls[id]
+		if st == nil {
+			st = &acpToolCallState{ToolCallID: id}
+			t.calls[id] = st
+		}
+	} else {
+		st = &acpToolCallState{}
+	}
+	if name != nil {
+		st.Name = *name
+	}
+	if title != nil {
+		st.Title = *title
+	}
+	if kind != nil {
+		st.Kind = *kind
+	}
+	if isNonNullJSON(rawInput) {
+		st.RawInput = append(json.RawMessage(nil), rawInput...)
+	}
+	if isNonNullJSON(rawLocations) {
+		var locs []acpToolLocation
+		if json.Unmarshal(rawLocations, &locs) == nil {
+			st.Locations = locs
+		}
+	}
+	if isNonNullJSON(content) {
+		st.Content = append(json.RawMessage(nil), content...)
+	}
+	cp := *st
+	if len(st.RawInput) > 0 {
+		cp.RawInput = append(json.RawMessage(nil), st.RawInput...)
+	}
+	if len(st.Locations) > 0 {
+		cp.Locations = append([]acpToolLocation(nil), st.Locations...)
+	}
+	if len(st.Content) > 0 {
+		cp.Content = append(json.RawMessage(nil), st.Content...)
+	}
+	return cp
 }
 
 // acpPermissionReply encodes the standard ACP outcome sent back for session/request_permission.
@@ -332,6 +486,23 @@ func runACPTurn(
 	emit provider.EmitFunc,
 	onInteract provider.InteractFunc,
 ) error {
+	return runACPTurnWithOptions(ctx, h, profile, modelOverride, stdout, stdin, req, nil, emit, onInteract)
+}
+
+// runACPTurnWithOptions executes one full ACP turn with optional fresh-session fallback materials and pre-prompt budget guards.
+// runACPTurnWithOptions 在标准管道上执行 ACP 回合，并在真实远端分支确定后应用可选新建回退材料与发送前预算复核。
+func runACPTurnWithOptions(
+	ctx context.Context,
+	h *Host,
+	profile Profile,
+	modelOverride string,
+	stdout io.ReadCloser,
+	stdin io.WriteCloser,
+	req provider.Request,
+	opts *provider.AgentTurnOptions,
+	emit provider.EmitFunc,
+	onInteract provider.InteractFunc,
+) error {
 	origin := "acp:" + profile.ID
 	em := provider.NewEmitter(origin, emit)
 
@@ -339,6 +510,7 @@ func runACPTurn(
 	var emitErr error
 	var metrics acpTurnMetrics
 	var acceptUpdates atomic.Bool
+	toolCalls := newACPToolCallTable()
 	recordEmitErr := func(err error) {
 		if err != nil && emitErr == nil {
 			emitErr = err
@@ -349,6 +521,8 @@ func runACPTurn(
 		if method != "session/update" || !acceptUpdates.Load() {
 			return
 		}
+		// Always record tool_call / tool_call_update state BEFORE any emitErr early return so permission backfill never drops real commands.
+		toolCalls.recordUpdate(params)
 		var upd acpSessionUpdateParams
 		if json.Unmarshal(params, &upd) != nil || upd.Update == nil {
 			return
@@ -362,7 +536,7 @@ func runACPTurn(
 	}
 
 	onReverseReq := func(rCtx context.Context, method string, params json.RawMessage) (any, error) {
-		return handleACPReverseRequest(rCtx, method, params, onInteract)
+		return handleACPReverseRequest(rCtx, method, params, onInteract, toolCalls)
 	}
 
 	rpc := provider.NewRPCClient(stdout, stdin, onReverseReq, onNotify)
@@ -409,7 +583,9 @@ func runACPTurn(
 		strings.TrimSpace(string(initRes.AgentCapabilities.SessionCapabilities.Resume)) != "null"
 	canLoad := initRes.AgentCapabilities != nil && initRes.AgentCapabilities.LoadSession
 
-	if cachedRemoteID, ok := h.lookupRemoteSession(req.SessionID, profile.ID, cwd, priorMsgCount); ok {
+	cached, matched := h.lookupRemoteSession(req.SessionID, profile.ID, cwd, priorMsgCount)
+	if matched {
+		cachedRemoteID := cached.RemoteID
 		if canResume {
 			resCtx, resCancel := context.WithTimeout(ctx, h.initTimeout)
 			if rErr := rpc.Call(resCtx, "session/resume", acpSessionResumeParams{
@@ -506,6 +682,25 @@ func runACPTurn(
 		modCancel()
 	}
 
+	// Validate the actual branch before emitting a start event or recording a remote delivery.
+	// 在通知回合开始或登记远端投递前，按实际分支检查正文与预算。
+	prompt := assembleACPPromptBlocks(req, opts, !resumed, cached.VisibleBodies)
+	if prompt.err != nil {
+		if !resumed && matched {
+			h.clearRemoteSession(req.SessionID)
+		}
+		return prompt.err
+	}
+	if opts != nil && opts.EnforceBudget {
+		actualBytes := countACPBlocksUTF8Bytes(prompt.turn)
+		actualTok := estimateACPBlocksTokens(prompt.turn)
+		if (opts.MaxTurnBytes > 0 && actualBytes > opts.MaxTurnBytes) ||
+			(opts.MaxTurnTokens > 0 && actualTok > opts.MaxTurnTokens) {
+			return fmt.Errorf("%w: actual branch bytes=%d (limit %d) tokens=%d (limit %d)",
+				provider.ErrAgentTurnOversize, actualBytes, opts.MaxTurnBytes, actualTok, opts.MaxTurnTokens)
+		}
+	}
+
 	// Anchor Antigravity sidecar root transcript at pre-prompt EOF so resumed sessions count strictly this turn's new steps.
 	emitMu.Lock()
 	metrics.profileID = strings.ToLower(strings.TrimSpace(profile.ID))
@@ -538,14 +733,10 @@ func runACPTurn(
 		}
 	}()
 
-	// 3. Execute session/prompt and await turn completion.
-	// When opening a fresh session/new (e.g. cross-model switch into ACP or stateless CLI turn),
-	// prepend sanitized prior conversation history so the ACP agent sees the same-session context;
-	// skip history injection when session/load actually resumed native agent state to avoid duplication.
 	var promptRes acpPromptResult
 	promptErr := rpc.Call(ctx, "session/prompt", acpPromptParams{
 		SessionID: sessionID,
-		Prompt:    buildACPPromptBlocks(req, !resumed),
+		Prompt:    prompt.all,
 	}, &promptRes)
 	close(cancelDone)
 
@@ -566,7 +757,11 @@ func runACPTurn(
 		}
 		if isSteerCancel {
 			if sessionID != "" {
-				h.saveRemoteSession(req.SessionID, profile.ID, cwd, sessionID, priorMsgCount+2)
+				var previousBodies map[string]bool
+				if resumed {
+					previousBodies = cached.VisibleBodies
+				}
+				h.saveRemoteSession(req.SessionID, profile.ID, cwd, sessionID, len(req.Messages)+1, previousBodies)
 			}
 		} else if !resumed || isACPSessionInvalidError(promptErr) {
 			// Only drop the remote session binding when a fresh session/new never completed or the remote session itself is invalid.
@@ -576,7 +771,7 @@ func runACPTurn(
 		return wrapACPError(origin, true, "session/prompt", promptErr)
 	}
 	if sessionID != "" {
-		h.saveRemoteSession(req.SessionID, profile.ID, cwd, sessionID, priorMsgCount+2)
+		h.saveRemoteSession(req.SessionID, profile.ID, cwd, sessionID, len(req.Messages)+1, prompt.visible)
 	}
 
 	stopReason := strings.TrimSpace(promptRes.StopReason)
@@ -597,15 +792,34 @@ func runACPTurn(
 
 // region Prompt Block & History Assembly -----------------------------------
 
-// countPriorACPMessages returns the count of messages preceding the latest user message in msgs.
-// countPriorACPMessages 计算最新用户消息之前的历史消息条数，用于校验远端 ACP 会话是否与本地上下文同步。
-func countPriorACPMessages(msgs []provider.Message) int {
+// resolveACPTurnStart locates the latest RoleUser message and steps backward over any immediately preceding RoleDeveloper/RoleSystem update blocks belonging to the current turn.
+// resolveACPTurnStart 定位最新一条用户消息并向前回溯紧邻的前导 RoleDeveloper/RoleSystem 更新块，保证中途改规则不误判历史条数漂移。
+func resolveACPTurnStart(msgs []provider.Message) (int, int) {
+	lastUserIdx := -1
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if msgs[i].Role == provider.RoleUser {
-			return i
+			lastUserIdx = i
+			break
 		}
 	}
-	return 0
+	if lastUserIdx < 0 {
+		return -1, -1
+	}
+	turnStartIdx := lastUserIdx
+	for turnStartIdx > 0 && (msgs[turnStartIdx-1].Role == provider.RoleDeveloper || msgs[turnStartIdx-1].Role == provider.RoleSystem) {
+		turnStartIdx--
+	}
+	return turnStartIdx, lastUserIdx
+}
+
+// countPriorACPMessages returns the count of messages committed before the current turn (excluding current-turn leading developer update blocks).
+// countPriorACPMessages 计算本轮之前的已提交历史消息条数（跳过本轮紧邻的 RoleDeveloper 更新块），用于校验远端 ACP 会话是否可无损 session/resume。
+func countPriorACPMessages(msgs []provider.Message) int {
+	turnStartIdx, _ := resolveACPTurnStart(msgs)
+	if turnStartIdx < 0 {
+		return 0
+	}
+	return turnStartIdx
 }
 
 // ACP history preamble UTF-8 byte ceilings protecting stdin JSON-RPC framing from AGY's ~180 KiB truncation wall.
@@ -623,50 +837,298 @@ const (
 	maxACPHistoryImageBytes = 6 * 1024 * 1024
 )
 
-// buildACPPromptBlocks builds the ACP session/prompt content blocks from req.
-// When includeHistory is true (fresh session/new), prior turns in req.Messages and req.Instructions are
-// serialized once as a clean conversation transcript plus up to 6 recent historical images ahead of the latest user turn; resumed sessions send only the latest turn.
-// buildACPPromptBlocks 构造 ACP session/prompt 内容块；新会话（session/new）会自动附带同会话历史文本及近期历史原图块，已恢复会话仅发本轮最新输入以防重复膨胀。
+// buildACPPromptBlocks builds plain ACP requests without optional session state.
+// buildACPPromptBlocks 为没有附加会话状态的标准请求组装内容块。
 func buildACPPromptBlocks(req provider.Request, includeHistory bool) []acpContentBlock {
-	lastUserIdx := -1
-	for i := len(req.Messages) - 1; i >= 0; i-- {
-		if req.Messages[i].Role == provider.RoleUser {
-			lastUserIdx = i
-			break
-		}
-	}
+	return assembleACPPromptBlocks(req, nil, includeHistory, nil).all
+}
+
+// acpPrompt describes one candidate delivery. Only a successful prompt publishes its visible bodies.
+// acpPrompt 描述一个候选投递结果，仅在提问成功后提交正文可见性。
+type acpPrompt struct {
+	turn    []acpContentBlock
+	all     []acpContentBlock
+	visible map[string]bool
+	err     error
+}
+
+// assembleACPPromptBlocks projects the same remote state for preflight and delivery without mutating it.
+// assembleACPPromptBlocks 让预检和实际发送使用同一份远端状态，组装时不修改该状态。
+func assembleACPPromptBlocks(
+	req provider.Request,
+	opts *provider.AgentTurnOptions,
+	includeHistory bool,
+	known map[string]bool,
+) acpPrompt {
+	turnStartIdx, lastUserIdx := resolveACPTurnStart(req.Messages)
 	if lastUserIdx < 0 {
-		return nil
+		return acpPrompt{}
 	}
 
-	var blocks []acpContentBlock
-	if includeHistory {
-		history := req.Messages[:lastUserIdx]
-		if preamble := formatACPHistoryPreamble(req.Instructions, history); preamble != "" {
-			blocks = append(blocks, acpContentBlock{Type: "text", Text: preamble})
+	var allBlocks []acpContentBlock
+	var turnBlocks []acpContentBlock
+	visibleFullBodySHA := make(map[string]bool)
+	skipTurnAppUpdates := false
+	if !includeHistory {
+		maps.Copy(visibleFullBodySHA, known)
+	} else {
+		digests := make(map[int]string)
+		history := req.Messages[:turnStartIdx]
+		inst := req.Instructions
+		if opts != nil {
+			inst = opts.FreshInstructions
+			history = filterACPAbsorbedPromptUpdates(history, opts.AbsorbedHistoryCount)
+			skipTurnAppUpdates = true
+			maps.Copy(digests, opts.HistoryDigests)
+			for _, ref := range opts.AttachmentRefs {
+				if !ref.Partial && ref.ID > 0 {
+					digests[ref.ID] = ref.SHA256
+				}
+			}
+		}
+		if p := formatACPHistoryPreamble(inst, history, digests, visibleFullBodySHA); p != "" {
+			allBlocks = append(allBlocks, acpContentBlock{Type: "text", Text: p})
 		}
 		if histImages := extractRecentACPHistoryImageBlocks(history); len(histImages) > 0 {
-			blocks = append(blocks, acpContentBlock{
+			allBlocks = append(allBlocks, acpContentBlock{
 				Type: "text",
 				Text: fmt.Sprintf("[Attached %d recent image(s) from earlier turns in this session for visual reference]", len(histImages)),
 			})
-			blocks = append(blocks, histImages...)
+			allBlocks = append(allBlocks, histImages...)
 		}
 	}
 
-	for _, p := range req.Messages[lastUserIdx].Parts {
-		switch p.Kind {
-		case provider.PartText:
-			if p.Text != "" {
-				blocks = append(blocks, acpContentBlock{Type: "text", Text: p.Text})
-			}
-		case provider.PartImage:
-			if imgBlock, ok := encodeACPImageBlock(p.Image); ok {
-				blocks = append(blocks, imgBlock)
+	for i := turnStartIdx; i < lastUserIdx; i++ {
+		if skipTurnAppUpdates && isACPAppPromptUpdateMessage(req.Messages[i]) {
+			continue
+		}
+		for _, p := range req.Messages[i].Parts {
+			if p.Kind == provider.PartText && strings.TrimSpace(p.Text) != "" {
+				blk := acpContentBlock{Type: "text", Text: p.Text}
+				turnBlocks = append(turnBlocks, blk)
+				allBlocks = append(allBlocks, blk)
 			}
 		}
 	}
-	return blocks
+
+	userParts := req.Messages[lastUserIdx].Parts
+	var freshParts []provider.Part
+	refByIdx := make(map[int]provider.AgentAttachmentPartRef)
+	if opts != nil {
+		freshParts = opts.FreshUserParts
+		for _, r := range opts.AttachmentRefs {
+			refByIdx[r.PartIndex] = r
+		}
+	}
+
+	for pi, p := range userParts {
+		ref, hasTrustedRef := refByIdx[pi]
+		if hasTrustedRef && !ref.Partial && ref.SHA256 != "" && p.Kind == provider.PartText {
+			if isCompleteInlineFileTag(p.Text) {
+				visibleFullBodySHA[ref.SHA256] = true
+			} else if _, _, reused := parseReusedFileTag(p.Text); reused && !visibleFullBodySHA[ref.SHA256] {
+				repl, ok := matchFreshUserPartExact(freshParts, pi, ref)
+				if !ok {
+					return acpPrompt{err: fmt.Errorf("attachment %s (id=%d) unavailable for this ACP session, please re-attach it", ref.Name, ref.ID)}
+				}
+				p = repl
+				visibleFullBodySHA[ref.SHA256] = true
+			}
+		}
+
+		switch p.Kind {
+		case provider.PartText:
+			if p.Text != "" {
+				blk := acpContentBlock{Type: "text", Text: p.Text}
+				turnBlocks = append(turnBlocks, blk)
+				allBlocks = append(allBlocks, blk)
+			}
+		case provider.PartImage:
+			if imgBlock, ok := encodeACPImageBlock(p.Image); ok {
+				turnBlocks = append(turnBlocks, imgBlock)
+				allBlocks = append(allBlocks, imgBlock)
+			}
+		}
+	}
+	return acpPrompt{turn: turnBlocks, all: allBlocks, visible: visibleFullBodySHA}
+}
+
+// countACPBlocksUTF8Bytes sums UTF-8 byte length of all text blocks in blocks.
+// countACPBlocksUTF8Bytes 统计一组 ACP 内容块中全部文本块的 UTF-8 字节总数。
+func countACPBlocksUTF8Bytes(blocks []acpContentBlock) int {
+	total := 0
+	for _, b := range blocks {
+		if b.Type == "text" {
+			total += len(b.Text)
+		}
+	}
+	return total
+}
+
+// acpBlocksToProviderParts converts ACP content blocks back into neutral provider.Parts for uniform token estimation.
+// acpBlocksToProviderParts 将 ACP 内容块转为中立 provider.Part，供上层统一使用 capsule.EstimateMessagesTokens 计量。
+func acpBlocksToProviderParts(blocks []acpContentBlock) []provider.Part {
+	if len(blocks) == 0 {
+		return nil
+	}
+	parts := make([]provider.Part, 0, len(blocks))
+	for _, b := range blocks {
+		switch b.Type {
+		case "text":
+			if b.Text != "" {
+				parts = append(parts, provider.Part{Kind: provider.PartText, Text: b.Text})
+			}
+		case "image":
+			parts = append(parts, provider.Part{
+				Kind:  provider.PartImage,
+				Image: &provider.ImagePart{MimeType: b.MimeType},
+			})
+		}
+	}
+	return parts
+}
+
+// estimateACPBlocksTokens mirrors capsule.EstimateTokens conservatively for execution-time Layer 1 budget guards without importing core/capsule.
+// estimateACPBlocksTokens 在 Layer 1 无反向依赖的前提下镜像保守 Token 估算，供发送前预算复核使用。
+func estimateACPBlocksTokens(blocks []acpContentBlock) int {
+	if len(blocks) == 0 {
+		return 0
+	}
+	total := 4
+	for _, b := range blocks {
+		if b.Type == "image" {
+			total += 512
+			continue
+		}
+		if b.Type != "text" || b.Text == "" {
+			continue
+		}
+		ascii, nonASCII := 0, 0
+		for _, r := range b.Text {
+			if r < utf8.RuneSelf {
+				ascii++
+			} else {
+				nonASCII++
+			}
+		}
+		total += (ascii+3)/4 + (nonASCII*3+1)/2
+	}
+	return total
+}
+
+// isCompleteInlineFileTag reports whether text is a complete non-reused <file ...>...</file> block.
+// isCompleteInlineFileTag 判断文本块是否为完整的非复用内联附件正文块。
+func isCompleteInlineFileTag(text string) bool {
+	tr := strings.TrimSpace(text)
+	if !strings.HasPrefix(tr, "<file ") || !strings.HasSuffix(tr, "</file>") {
+		return false
+	}
+	end := strings.IndexByte(tr, '>')
+	if end < 0 {
+		return false
+	}
+	openTag := tr[:end+1]
+	return !strings.HasSuffix(openTag, "/>") && !strings.Contains(openTag, `reused="true"`)
+}
+
+// recordRetainedBodies counts only complete, registered user parts in the actual retained transcript.
+// recordRetainedBodies 仅登记实际保留的历史中完整且能匹配已知摘要的用户附件块。
+func recordRetainedBodies(
+	parts []provider.Part,
+	retained string,
+	digests map[int]string,
+	visible map[string]bool,
+) {
+	if len(digests) == 0 {
+		return
+	}
+	for _, part := range parts {
+		if part.Kind != provider.PartText || !isCompleteInlineFileTag(part.Text) {
+			continue
+		}
+		text := strings.TrimSpace(part.Text)
+		head, _, _ := strings.Cut(text, ">")
+		id, err := strconv.Atoi(extractTagAttr(head, "id"))
+		digest := digests[id]
+		if err != nil || id <= 0 || len(digest) != 64 || extractTagAttr(head, "partial") == "true" ||
+			extractTagAttr(head, "sha256") != digest[:16] || !strings.Contains(retained, text) {
+			continue
+		}
+		visible[digest] = true
+	}
+}
+
+// matchFreshUserPartExact locates the inline-expanded fallback part for trusted ref at partIndex without ever substituting another attachment's filename (P1-2).
+// matchFreshUserPartExact 按可信下标与完整摘要定位补发正文块，绝不把另一份不同文件名的附件张冠李戴覆盖当前位置。
+func matchFreshUserPartExact(freshParts []provider.Part, partIndex int, ref provider.AgentAttachmentPartRef) (provider.Part, bool) {
+	if partIndex >= 0 && partIndex < len(freshParts) && freshParts[partIndex].Kind == provider.PartText {
+		txt := freshParts[partIndex].Text
+		if isCompleteInlineFileTag(txt) &&
+			strings.Contains(txt, fmt.Sprintf(`id="%d"`, ref.ID)) &&
+			(len(ref.SHA256) < 16 || strings.Contains(txt, `sha256="`+ref.SHA256[:16]+`"`)) {
+			return freshParts[partIndex], true
+		}
+	}
+	return provider.Part{}, false
+}
+
+// isACPAppPromptUpdateMessage reports whether msg is a harness-emitted RoleDeveloper <prompt_update> message.
+// isACPAppPromptUpdateMessage 判断消息是否为应用层发出的 RoleDeveloper <prompt_update> 更新块（绝不误伤用户正文或无关开发者消息）。
+func isACPAppPromptUpdateMessage(msg provider.Message) bool {
+	if msg.Role != provider.RoleDeveloper {
+		return false
+	}
+	for _, p := range msg.Parts {
+		if p.Kind == provider.PartText {
+			tr := strings.TrimSpace(p.Text)
+			if strings.HasPrefix(tr, "<prompt_update>") && strings.HasSuffix(tr, "</prompt_update>") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// filterACPAbsorbedPromptUpdates drops superseded app <prompt_update> messages before absorbedLen when opening a fresh session/new.
+// filterACPAbsorbedPromptUpdates 在 ACP 新建会话（session/new）使用最新完整开场块时，过滤已被吸收的旧应用更新块，避免新旧规则冲突。
+func filterACPAbsorbedPromptUpdates(history []provider.Message, absorbedLen int) []provider.Message {
+	if absorbedLen <= 0 || len(history) == 0 {
+		return history
+	}
+	out := make([]provider.Message, 0, len(history))
+	for i, m := range history {
+		if i < absorbedLen && isACPAppPromptUpdateMessage(m) {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// parseReusedFileTag checks whether text is a self-closing <file id="..." ... reused="true" /> tag and extracts id and sha256 attribute values.
+// parseReusedFileTag 识别自闭合附件复用标签并提取其中的 id 与 sha256 属性。
+func parseReusedFileTag(text string) (string, string, bool) {
+	tr := strings.TrimSpace(text)
+	if !strings.HasPrefix(tr, "<file ") || !strings.HasSuffix(tr, "/>") || !strings.Contains(tr, `reused="true"`) {
+		return "", "", false
+	}
+	return extractTagAttr(tr, "id"), extractTagAttr(tr, "sha256"), true
+}
+
+// extractTagAttr reads the value of attr="..." from an XML-like opening tag string.
+// extractTagAttr 从类 XML 开标签文本中提取指定双引号属性值。
+func extractTagAttr(tag, attr string) string {
+	needle := attr + `="`
+	idx := strings.Index(tag, needle)
+	if idx < 0 {
+		return ""
+	}
+	rest := tag[idx+len(needle):]
+	end := strings.IndexByte(rest, '"')
+	if end < 0 {
+		return ""
+	}
+	return rest[:end]
 }
 
 // encodeACPImageBlock converts one provider.ImagePart into an ACP base64 image content block.
@@ -738,15 +1200,21 @@ func extractRecentACPHistoryImageBlocks(history []provider.Message) []acpContent
 // formatACPHistoryPreamble renders session instructions and prior same-session messages into a UTF-8 byte-bounded neutral transcript for a fresh ACP session.
 // Deducts instructions length from maxACPHistoryTotalBytes and keeps newest messages (and tail prose on single-message overflow) so current user prompts are never truncated.
 // formatACPHistoryPreamble 按 UTF-8 字节上限（扣除指令长度）渲染历史转录文本，优先保留最新轮次及单轮尾部正文结论，杜绝突破 ACP 180 KB 截断线。
-func formatACPHistoryPreamble(instructions string, history []provider.Message) string {
+func formatACPHistoryPreamble(
+	instructions string,
+	history []provider.Message,
+	digests map[int]string,
+	visible map[string]bool,
+) string {
 	inst := strings.TrimSpace(instructions)
 	histBudget := maxACPHistoryTotalBytes - len(inst) - 256
 	if histBudget < 8*1024 {
 		histBudget = 8 * 1024
 	}
 	type renderedMsg struct {
-		text  string
-		bytes int
+		text      string
+		bytes     int
+		userParts []provider.Part
 	}
 	rendered := make([]renderedMsg, 0, len(history))
 	for _, msg := range history {
@@ -758,13 +1226,19 @@ func formatACPHistoryPreamble(instructions string, history []provider.Message) s
 		switch msg.Role {
 		case provider.RoleSystem:
 			roleLabel = "System"
+		case provider.RoleDeveloper:
+			roleLabel = "Developer"
 		case provider.RoleAssistant:
 			roleLabel = "Assistant"
 		case provider.RoleTool:
 			roleLabel = "Tool"
 		}
 		entry := "[" + roleLabel + "]\n" + body + "\n\n"
-		rendered = append(rendered, renderedMsg{text: entry, bytes: len(entry)})
+		renderedEntry := renderedMsg{text: entry, bytes: len(entry)}
+		if msg.Role == provider.RoleUser {
+			renderedEntry.userParts = msg.Parts
+		}
+		rendered = append(rendered, renderedEntry)
 	}
 	// Walk backwards so recent turns always fit inside the UTF-8 byte budget; older turns are omitted cleanly with a marker.
 	usedBytes := 0
@@ -781,14 +1255,13 @@ func formatACPHistoryPreamble(instructions string, history []provider.Message) s
 		histBuf.WriteString(fmt.Sprintf("[... %d earlier message(s) omitted to stay within ACP context transfer budget ...]\n\n", startIdx))
 	}
 	for i := startIdx; i < len(rendered); i++ {
+		retained := rendered[i].text
 		if i == startIdx && rendered[i].bytes > histBudget {
-			// Preserve the TAIL of a single oversized message so the assistant's final PartText conclusion survives instead of early tool dumps.
 			histBuf.WriteString("[... earlier portion truncated ...]\n")
-			histBuf.WriteString(trimACPTailUTF8Bytes(rendered[i].text, histBudget))
-			histBuf.WriteString("\n\n")
-			continue
+			retained = trimACPTailUTF8Bytes(retained, histBudget) + "\n\n"
 		}
-		histBuf.WriteString(rendered[i].text)
+		histBuf.WriteString(retained)
+		recordRetainedBodies(rendered[i].userParts, retained, digests, visible)
 	}
 	histText := strings.TrimSpace(histBuf.String())
 	if inst == "" && histText == "" {

@@ -144,9 +144,24 @@ func (p *Provider) lookupModelCapabilities(modelID string) (provider.Capabilitie
 		}
 	}
 	if p.api != nil && strings.HasPrefix(strings.ToLower(want), "api:") {
+		_, wantTail, _ := strings.Cut(want, ":")
 		if list, err := p.api.Models(context.Background()); err == nil {
 			for _, mi := range list {
 				if strings.EqualFold(strings.TrimSpace(mi.ID), want) {
+					return mi.Caps, true
+				}
+			}
+			// Mirror api.Client.lookupModel shorthand matching: api:<customID> or api:<nativeModel>.
+			for _, mi := range list {
+				id := strings.TrimSpace(mi.ID)
+				customTail := ""
+				if strings.HasPrefix(strings.ToLower(id), "api:") {
+					if _, afterProv, ok := strings.Cut(id[4:], ":"); ok {
+						customTail = afterProv
+					}
+				}
+				if (customTail != "" && strings.EqualFold(customTail, wantTail)) ||
+					strings.EqualFold(strings.TrimSpace(mi.NativeID), wantTail) {
 					return mi.Caps, true
 				}
 			}

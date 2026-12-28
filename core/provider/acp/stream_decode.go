@@ -699,13 +699,168 @@ func estimateACPTokens(runes int) int {
 	return est
 }
 
-// handleACPReverseRequest delegates permission prompts and user questions upward to core/session via onInteract.
-// handleACPReverseRequest 将代理反向发起的权限审批与提问直接委托给上层 core/session（缺省安全拒绝）。
+// extractACPCommand extracts the real shell command string from rawInput (command/cmd/CommandLine/commandLine, string or string[], plus optional args).
+// extractACPCommand 从 rawInput 中提取真实待执行命令（兼容 command/cmd/CommandLine/commandLine 字符串或数组及附加 args 字段）。
+func extractACPCommand(rawInput json.RawMessage) string {
+	if !isNonNullJSON(rawInput) {
+		return ""
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(rawInput, &obj) != nil || len(obj) == 0 {
+		return ""
+	}
+	formatArgList := func(raw json.RawMessage) string {
+		if !isNonNullJSON(raw) {
+			return ""
+		}
+		var single string
+		if json.Unmarshal(raw, &single) == nil {
+			return strings.TrimSpace(single)
+		}
+		var arr []string
+		if json.Unmarshal(raw, &arr) == nil && len(arr) > 0 {
+			parts := make([]string, 0, len(arr))
+			for _, item := range arr {
+				s := strings.TrimSpace(item)
+				if s == "" {
+					continue
+				}
+				if strings.ContainsAny(s, " \t") && !strings.HasPrefix(s, `"`) && !strings.HasPrefix(s, `'`) {
+					s = `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+				}
+				parts = append(parts, s)
+			}
+			return strings.Join(parts, " ")
+		}
+		return ""
+	}
+	extractFromMap := func(m map[string]json.RawMessage) string {
+		for _, key := range []string{"command", "cmd", "CommandLine", "commandLine"} {
+			if raw, ok := m[key]; ok {
+				cmd := formatArgList(raw)
+				if cmd == "" {
+					continue
+				}
+				if argsRaw, hasArgs := m["args"]; hasArgs {
+					if extra := formatArgList(argsRaw); extra != "" {
+						cmd += " " + extra
+					}
+				}
+				return cmd
+			}
+		}
+		return ""
+	}
+	if cmd := extractFromMap(obj); cmd != "" {
+		return cmd
+	}
+	for _, nestedKey := range []string{"input", "arguments", "params"} {
+		if nestedRaw, ok := obj[nestedKey]; ok && isNonNullJSON(nestedRaw) {
+			var nested map[string]json.RawMessage
+			if json.Unmarshal(nestedRaw, &nested) == nil {
+				if cmd := extractFromMap(nested); cmd != "" {
+					return cmd
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// extractACPPaths collects target file paths and working directories (cwd/workingDirectory) from rawInput, locations, and diff content.
+// extractACPPaths 从 rawInput（含 cwd/workingDirectory）、locations 数组与 diff 内容块中提取去重后的目标路径列表。
+func extractACPPaths(rawInput json.RawMessage, locations []acpToolLocation, content json.RawMessage) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(p string) {
+		clean := strings.TrimSpace(p)
+		if clean == "" {
+			return
+		}
+		key := strings.ToLower(clean)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, clean)
+	}
+	collectRawValue := func(raw json.RawMessage) {
+		if !isNonNullJSON(raw) {
+			return
+		}
+		var single string
+		if json.Unmarshal(raw, &single) == nil {
+			add(single)
+			return
+		}
+		var arr []string
+		if json.Unmarshal(raw, &arr) == nil {
+			for _, s := range arr {
+				add(s)
+			}
+		}
+	}
+	collectFromMap := func(m map[string]json.RawMessage) {
+		pathKeys := []string{
+			"path", "Path", "file_path", "filePath", "target_file", "targetFile",
+			"source_path", "sourcePath", "dest_path", "destPath", "destination",
+			"cwd", "workingDirectory", "working_directory", "workdir", "directory", "dir",
+			"paths", "files",
+		}
+		for _, k := range pathKeys {
+			if raw, ok := m[k]; ok {
+				collectRawValue(raw)
+			}
+		}
+	}
+	if isNonNullJSON(rawInput) {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(rawInput, &obj) == nil {
+			collectFromMap(obj)
+			for _, nestedKey := range []string{"input", "arguments", "params"} {
+				if nestedRaw, ok := obj[nestedKey]; ok && isNonNullJSON(nestedRaw) {
+					var nested map[string]json.RawMessage
+					if json.Unmarshal(nestedRaw, &nested) == nil {
+						collectFromMap(nested)
+					}
+				}
+			}
+		}
+	}
+	for _, loc := range locations {
+		add(loc.Path)
+	}
+	if isNonNullJSON(content) {
+		var arr []struct {
+			Type string `json:"type"`
+			Path string `json:"path"`
+		}
+		if json.Unmarshal(content, &arr) == nil {
+			for _, item := range arr {
+				add(item.Path)
+			}
+		} else {
+			var single struct {
+				Type string `json:"type"`
+				Path string `json:"path"`
+			}
+			if json.Unmarshal(content, &single) == nil {
+				add(single.Path)
+			}
+		}
+	}
+	return out
+}
+
+// handleACPReverseRequest delegates permission prompts and user questions upward to core/session via onInteract,
+// backfilling toolCall metadata from toolCalls when session/request_permission carries only toolCallId or partial fields.
+// handleACPReverseRequest 将代理反向发起的权限审批与提问委托给上层 core/session，并按 toolCallId 从工具调用表回填真实命令、路径与原始入参。
 func handleACPReverseRequest(
 	ctx context.Context,
 	method string,
 	params json.RawMessage,
 	onInteract provider.InteractFunc,
+	toolCalls *acpToolCallTable,
 ) (any, error) {
 	switch method {
 	case "session/request_permission":
@@ -722,15 +877,25 @@ func handleACPReverseRequest(
 
 		ir := provider.InteractionRequest{Kind: provider.InteractionPermission}
 		if req.ToolCall != nil {
-			ir.CallID = req.ToolCall.ToolCallID
-			ir.Title = req.ToolCall.Title
-			ir.Detail = req.ToolCall.Kind
+			merged := toolCalls.mergePermission(req.ToolCall)
+			ir.CallID = merged.ToolCallID
+			ir.Title = merged.Title
+			if strings.TrimSpace(ir.Title) == "" {
+				ir.Title = merged.Name
+			}
+			ir.Detail = merged.Kind
+			ir.Command = extractACPCommand(merged.RawInput)
+			ir.Paths = extractACPPaths(merged.RawInput, merged.Locations, merged.Content)
+			if isNonNullJSON(merged.RawInput) {
+				ir.RawInput = strings.TrimSpace(string(merged.RawInput))
+			}
 		}
 		for _, opt := range req.Options {
 			ir.Options = append(ir.Options, provider.InteractionOption{
 				ID:          opt.OptionID,
 				Label:       opt.Name,
 				Description: opt.Kind,
+				Kind:        opt.Kind,
 			})
 		}
 
@@ -776,46 +941,98 @@ func handleACPReverseRequest(
 }
 
 // matchPermissionOption selects the closest ACP optionId matching core/session's approve/deny action.
-// matchPermissionOption 当上层未显式给出 optionId 时，按批准/拒绝动作匹配最贴近的 ACP 选项 ID（兼容缺省 Kind 的代理实现）。
+// ActionApprove never silently falls back onto allow_always options; it selects allow_once or a neutral allow option without "always".
+// matchPermissionOption 在上层未显式给出 optionId 时按动作匹配 ACP 选项 ID，且普通允许（ActionApprove）绝不静默误选 allow_always。
 func matchPermissionOption(req acpPermissionParams, action provider.InteractionAction) string {
-	wantPrefixes := []string{"reject"}
-	fallbackWords := []string{"reject", "deny", "cancel"}
+	isRejectOpt := func(kind, id, name string) bool {
+		k := strings.ToLower(strings.TrimSpace(kind))
+		if strings.HasPrefix(k, "reject") {
+			return true
+		}
+		sig := strings.ToLower(strings.TrimSpace(k + " " + id + " " + name))
+		return strings.Contains(sig, "reject") || strings.Contains(sig, "deny") ||
+			strings.Contains(sig, "cancel") || strings.Contains(sig, "refuse") ||
+			strings.Contains(sig, "拒绝") || strings.Contains(sig, "取消")
+	}
+	isAlwaysOpt := func(kind, id, name string) bool {
+		k := strings.ToLower(strings.TrimSpace(kind))
+		if k == "allow_always" {
+			return true
+		}
+		if k != "" {
+			return false
+		}
+		sig := strings.ToLower(strings.TrimSpace(id + " " + name))
+		return strings.Contains(sig, "always")
+	}
+
 	switch action {
 	case provider.ActionApproveAlways:
-		wantPrefixes = []string{"allow_always", "allow"}
-		fallbackWords = []string{"always", "allow", "approve", "accept"}
+		for _, opt := range req.Options {
+			if strings.ToLower(strings.TrimSpace(opt.Kind)) == "allow_always" {
+				return opt.OptionID
+			}
+		}
+		for _, opt := range req.Options {
+			if !isRejectOpt(opt.Kind, opt.OptionID, opt.Name) && isAlwaysOpt(opt.Kind, opt.OptionID, opt.Name) {
+				return opt.OptionID
+			}
+		}
+		for _, opt := range req.Options {
+			if !isRejectOpt(opt.Kind, opt.OptionID, opt.Name) && strings.TrimSpace(opt.OptionID) != "" {
+				return opt.OptionID
+			}
+		}
 	case provider.ActionApprove:
-		wantPrefixes = []string{"allow_once", "allow"}
-		fallbackWords = []string{"allow_once", "allow", "approve", "accept"}
-	case provider.ActionDeny:
-		wantPrefixes = []string{"reject_once", "reject"}
-		fallbackWords = []string{"reject_once", "reject", "deny", "cancel"}
-	}
-	for _, pref := range wantPrefixes {
+		// 1. Explicit allow_once kind.
 		for _, opt := range req.Options {
-			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(opt.Kind)), pref) {
+			if strings.ToLower(strings.TrimSpace(opt.Kind)) == "allow_once" {
 				return opt.OptionID
 			}
 		}
-	}
-	for _, word := range fallbackWords {
+		// 2. When kind is omitted, prefer explicit "once" allow options and skip "always".
 		for _, opt := range req.Options {
+			if isRejectOpt(opt.Kind, opt.OptionID, opt.Name) || isAlwaysOpt(opt.Kind, opt.OptionID, opt.Name) {
+				continue
+			}
 			sig := strings.ToLower(strings.TrimSpace(opt.OptionID + " " + opt.Name))
-			if strings.Contains(sig, word) {
+			if strings.Contains(sig, "once") {
 				return opt.OptionID
 			}
 		}
-	}
-	// When the user explicitly approved and the agent supplied non-standard/localized option names,
-	// select the first non-rejection option instead of silently converting user approval into cancellation.
-	if action == provider.ActionApprove || action == provider.ActionApproveAlways {
+		// 3. Neutral allow options without kind or "always" marker.
 		for _, opt := range req.Options {
-			sig := strings.ToLower(strings.TrimSpace(opt.Kind + " " + opt.OptionID + " " + opt.Name))
-			if strings.Contains(sig, "reject") || strings.Contains(sig, "deny") || strings.Contains(sig, "cancel") || strings.Contains(sig, "refuse") || strings.Contains(sig, "拒绝") || strings.Contains(sig, "取消") {
+			if isRejectOpt(opt.Kind, opt.OptionID, opt.Name) || isAlwaysOpt(opt.Kind, opt.OptionID, opt.Name) {
+				continue
+			}
+			sig := strings.ToLower(strings.TrimSpace(opt.OptionID + " " + opt.Name))
+			if strings.Contains(sig, "allow") || strings.Contains(sig, "approve") || strings.Contains(sig, "accept") {
+				return opt.OptionID
+			}
+		}
+		// 4. First non-reject, non-always option (handles localized option names).
+		for _, opt := range req.Options {
+			if isRejectOpt(opt.Kind, opt.OptionID, opt.Name) || isAlwaysOpt(opt.Kind, opt.OptionID, opt.Name) {
 				continue
 			}
 			if strings.TrimSpace(opt.OptionID) != "" {
 				return opt.OptionID
+			}
+		}
+	case provider.ActionDeny:
+		for _, pref := range []string{"reject_once", "reject"} {
+			for _, opt := range req.Options {
+				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(opt.Kind)), pref) {
+					return opt.OptionID
+				}
+			}
+		}
+		for _, word := range []string{"reject_once", "reject", "deny", "cancel"} {
+			for _, opt := range req.Options {
+				sig := strings.ToLower(strings.TrimSpace(opt.OptionID + " " + opt.Name))
+				if strings.Contains(sig, word) {
+					return opt.OptionID
+				}
 			}
 		}
 	}

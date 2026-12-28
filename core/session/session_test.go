@@ -16,9 +16,11 @@ package session
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -837,7 +839,7 @@ func TestHotCacheRecoveryDualRetryCloseSyncAndCap(t *testing.T) {
 	}
 
 	// 2. In-place Retry (StripAttachments=true) sends ONLY plain text, succeeds, deletes hot_cache.json, and commits 1 turn.
-	if err := reopened.Retry(ctx, RetryOptions{
+	if err := reopened.Retry(ctx, RetryOptions{PendingTurnID: reopened.PendingTurn().PendingTurnID,
 		StripAttachments: true,
 		ModelID:          "gpt:gpt-5",
 	}, nil); err != nil {
@@ -900,7 +902,7 @@ func TestHotCacheRecoveryDualRetryCloseSyncAndCap(t *testing.T) {
 	if pvErr := reopened.PendingTurn(); pvErr == nil || pvErr.Turn.Status != TurnStatusError || !pvErr.HasAttachments {
 		t.Fatalf("expected error PendingTurn with attachments, got %+v", pvErr)
 	}
-	if err := reopened.Retry(ctx, RetryOptions{StripAttachments: false}, nil); err != nil {
+	if err := reopened.Retry(ctx, RetryOptions{PendingTurnID: reopened.PendingTurn().PendingTurnID, StripAttachments: false}, nil); err != nil {
 		t.Fatalf("Retry(StripAttachments=false): %v", err)
 	}
 	retryReq := flakyBe.requests[len(flakyBe.requests)-1]
@@ -1410,7 +1412,7 @@ func TestHotCacheMemoryCapTruncationNoPanic(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 	err = sess.Send(ctx, SendRequest{
-		Parts: []provider.Part{{Kind: provider.PartText, Text: strings.Repeat("u", MaxHotCacheBytes)}},
+		Parts: []provider.Part{{Kind: provider.PartText, Text: strings.Repeat("u", MaxHotCacheBytes-64*1024-minHotOutputBudgetBytes)}},
 	}, nil)
 	if err == nil || !strings.Contains(err.Error(), "memory cap") {
 		t.Fatalf("Send err = %v, want turn memory cap error", err)
@@ -1816,4 +1818,755 @@ func TestLedgerSubModelsConservationAndRootContextIsolation(t *testing.T) {
 	}
 }
 
+// newIntegritySession opens a session backed by fb inside an isolated data root.
+// newIntegritySession 在隔离数据目录中创建由 fb 驱动的会话。
+func newIntegritySession(t *testing.T, fb *fakeStreamBackend) (*core.DataLocal, *Session) {
+	t.Helper()
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDataLocal: %v", err)
+	}
+	sw := provider.NewSwitcher()
+	sw.RegisterStream("gpt", fb)
+	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+	sess, err := mgr.Create(context.Background(), CreateOptions{Title: "Integrity", ModelID: "gpt:gpt-5"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	return dl, sess
+}
+
+// TestEffortOnlySurvivesOlderRequest keeps an older request's effort local to that request.
+// TestEffortOnlySurvivesOlderRequest 验证旧请求按原档位执行，但不能覆盖新选择。
+func TestEffortOnlySurvivesOlderRequest(t *testing.T) {
+	ctx := context.Background()
+	fb := &fakeStreamBackend{}
+	_, s := newIntegritySession(t, fb)
+	first := s.BindRequestTarget(SwitchTarget{ModelID: "gpt:gpt-5", Effort: provider.EffortLow})
+	if err := s.SelectAndPersistModel(ctx, SwitchTarget{Effort: provider.EffortHigh}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Send(ctx, SendRequest{Text: "already queued", Target: &first}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Send(ctx, SendRequest{Text: "next"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	hdr, err := s.Header()
+	if err != nil || hdr.Effort != provider.EffortHigh {
+		t.Errorf("earlier request overwrote header effort: %q, %v", hdr.Effort, err)
+	}
+	if len(fb.requests) != 2 || fb.requests[0].Effort != provider.EffortLow ||
+		fb.requests[1].Effort != provider.EffortHigh {
+		t.Fatal("expected low then high", fb.requests)
+	}
+}
+
+// TestRetryPreviewLimits compares exact limits with one extra token or UTF-8 byte on the pending input.
+// TestRetryPreviewLimits 验证待重试输入在恰好等于上限和多一个 token 或字节时的判定。
+func TestRetryPreviewLimits(t *testing.T) {
+	fb := &fakeStreamBackend{}
+	_, sess := newIntegritySession(t, fb)
+	sess.mgr.cfg.Switcher.RegisterAgent("acp", &fakeAgentBackend{})
+	ctx := context.Background()
+	for _, tc := range []struct {
+		model  string
+		window int
+		length int
+		reason string
+	}{
+		{"gpt:gpt-5", 32000, (27200 - 4) * 4, "tokens"},
+		{"acp:fake", 128000, 163840, "bytes"},
+	} {
+		opts := RetryOptions{Target: &SwitchTarget{ModelID: tc.model, ContextWindow: tc.window}}
+		sess.hotCache = &HotCache{Status: "failed", Text: strings.Repeat("x", tc.length)}
+		opts.PendingTurnID = sess.PendingTurn().PendingTurnID
+		p, err := sess.PreviewRetry(ctx, opts)
+		if err != nil || p.Reason != "" {
+			t.Fatalf("at %s limit: %+v %v", tc.reason, p, err)
+		}
+		sess.hotCache.Text += "x"
+		p, err = sess.PreviewRetry(ctx, opts)
+		if err != nil || p.Reason != tc.reason {
+			t.Fatalf("over %s limit: %+v %v", tc.reason, p, err)
+		}
+		if err := sess.Retry(ctx, opts, nil); !errors.Is(err, ErrTurnOversize) || sess.hotCache == nil {
+			t.Fatal("late rejection lost pending turn", err)
+		}
+	}
+	sess.hotCache = &HotCache{Status: "failed", Text: strings.Repeat("x", int(sess.maxUserMessageBytes())+1)}
+	if err := sess.Retry(ctx, RetryOptions{
+		PendingTurnID:  sess.PendingTurn().PendingTurnID,
+		SkipCompaction: true,
+	}, nil); !errors.Is(err, ErrMessageTooLarge) {
+		t.Fatal("forced retry bypassed physical limit", err)
+	}
+	if sess.hotCache == nil || fb.count() != 0 {
+		t.Fatal("size rejection overwrote the pending turn or sent a request")
+	}
+}
+
+// TestAgentBranchMeasurements distinguishes failed, unavailable and valid payloads.
+// TestAgentBranchMeasurements 区分不可达、组装失败与有效分支，独立取字节与 token 峰值。
+func TestAgentBranchMeasurements(t *testing.T) {
+	missing := errors.New("missing fresh body")
+	resumeFailed := errors.New("missing resumed body")
+	est := provider.AgentPayloadEstimate{
+		FreshError:      missing,
+		ResumeTurnParts: []provider.Part{{Kind: provider.PartText, Text: "中"}},
+		ResumeNewBytes:  3,
+	}
+	if _, _, err := measureAgentBranches(est); !errors.Is(err, missing) {
+		t.Fatalf("unreachable resume hid fresh error: %v", err)
+	}
+	est.CanResume = true
+	if tok, n, err := measureAgentBranches(est); err != nil || tok != 6 || n != 3 {
+		t.Fatal("valid resume rejected", tok, n, err)
+	}
+	est.ResumeError = resumeFailed
+	if _, _, err := measureAgentBranches(est); !errors.Is(err, missing) || !errors.Is(err, resumeFailed) {
+		t.Fatal("lost branch errors", err)
+	}
+	est.FreshError = nil
+	est.FreshTurnParts = []provider.Part{{Kind: provider.PartText, Text: "test"}}
+	est.FreshNewBytes = 4
+	if tok, n, err := measureAgentBranches(est); err != nil || tok != 5 || n != 4 {
+		t.Fatal("invalid resume affected fresh estimate", tok, n, err)
+	}
+	est.ResumeError = nil
+	if tok, n, err := measureAgentBranches(est); err != nil || tok != 6 || n != 4 {
+		t.Fatal("expected independent maxima", tok, n, err)
+	}
+}
+
+// integrityImage builds an n-byte image part carrying both Data and DataURL, as attachment_prep does.
+// integrityImage 按 attachment_prep 的方式构造同时带 Data 与 DataURL 的 n 字节图片分片。
+func integrityImage(n int) provider.Part {
+	raw := make([]byte, n)
+	for i := range raw {
+		raw[i] = byte(i*7 + i>>8)
+	}
+	return provider.Part{Kind: provider.PartImage, Image: &provider.ImagePart{
+		MimeType: "image/png",
+		Data:     raw,
+		DataURL:  "data:image/png;base64," + base64.StdEncoding.EncodeToString(raw),
+	}}
+}
+
+// TestIntegrityLargeImages verifies two 3.3 MB images commit and leave the session usable.
+// TestIntegrityLargeImages 验证两张 3.3 MB 图片可以落盘，且会话随后仍可用。
+func TestIntegrityLargeImages(t *testing.T) {
+	fb := &fakeStreamBackend{}
+	_, sess := newIntegritySession(t, fb)
+	err := sess.Send(context.Background(), SendRequest{
+		Parts:          []provider.Part{{Kind: provider.PartText, Text: "look"}, integrityImage(3_300_000), integrityImage(3_300_000)},
+		HasAttachments: true,
+	}, nil)
+	if err != nil {
+		t.Errorf("image turn: %v", err)
+	}
+	if err := sess.Send(context.Background(), SendRequest{Text: "next"}, nil); err != nil {
+		t.Errorf("follow-up turn: %v", err)
+	}
+	if got := fb.count(); got != 2 {
+		t.Errorf("model calls = %d, want 2", got)
+	}
+}
+
+// TestIntegrityEscapedOutput verifies output that expands during JSON encoding never blocks later turns.
+// TestIntegrityEscapedOutput 验证 JSON 编码后膨胀的输出不会阻塞后续回合。
+func TestIntegrityEscapedOutput(t *testing.T) {
+	fb := &fakeStreamBackend{}
+	fb.onStream = func(_ context.Context, _ provider.Request, emit provider.EmitFunc) error {
+		text := "ok"
+		if fb.count() == 1 {
+			text = strings.Repeat("<", 3*1024*1024)
+		}
+		_ = emit(provider.ModelData{Kind: provider.DataStarted})
+		if err := emit(provider.ModelData{Kind: provider.DataTextDelta, Text: text}); err != nil {
+			return err
+		}
+		return emit(provider.ModelData{Kind: provider.DataFinished})
+	}
+	_, sess := newIntegritySession(t, fb)
+	// The first turn may legitimately end with a truncation error.
+	_ = sess.Send(context.Background(), SendRequest{Text: "html"}, nil)
+	if err := sess.Send(context.Background(), SendRequest{Text: "next"}, nil); err != nil {
+		t.Errorf("follow-up turn: %v", err)
+	}
+	if got := fb.count(); got != 2 {
+		t.Errorf("model calls = %d, want 2", got)
+	}
+}
+
+// TestIntegrityLegacyOversizedHotCache verifies sessions already stuck on disk recover and keep the user's text.
+// TestIntegrityLegacyOversizedHotCache 验证磁盘上已卡死的旧会话可以恢复，并保留用户文字。
+func TestIntegrityLegacyOversizedHotCache(t *testing.T) {
+	for _, images := range []int{2, 4} {
+		fb := &fakeStreamBackend{}
+		var sawLegacy bool
+		fb.onStream = func(_ context.Context, req provider.Request, emit provider.EmitFunc) error {
+			for _, m := range req.Messages {
+				for _, p := range m.Parts {
+					sawLegacy = sawLegacy || strings.Contains(p.Text, "legacy question")
+				}
+			}
+			_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "ok"})
+			return emit(provider.ModelData{Kind: provider.DataFinished})
+		}
+		dl, sess := newIntegritySession(t, fb)
+		parts := []map[string]any{{"Kind": "text", "Text": "legacy question"}}
+		for range images {
+			img := integrityImage(3_300_000).Image
+			parts = append(parts, map[string]any{"Kind": "image", "Image": map[string]any{
+				"DataURL": img.DataURL, "MimeType": img.MimeType, "Data": img.Data,
+			}})
+		}
+		raw, err := json.Marshal(map[string]any{
+			"turnSeq": 1, "status": "error", "errorText": "too large", "modelId": "gpt:gpt-5",
+			"text": "legacy question", "userParts": parts, "hasAttachments": true, "createdAt": 1, "updatedAt": 1,
+		})
+		if err != nil {
+			t.Fatalf("marshal legacy hot cache: %v", err)
+		}
+		path, err := dl.SessionHotCache(sess.ID())
+		if err != nil {
+			t.Fatalf("SessionHotCache: %v", err)
+		}
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatalf("write legacy hot cache: %v", err)
+		}
+		if err := sess.Send(context.Background(), SendRequest{Text: "after upgrade"}, nil); err != nil {
+			t.Errorf("images=%d: %v", images, err)
+		}
+		if !sawLegacy {
+			t.Errorf("images=%d: legacy user text did not reach the model", images)
+		}
+	}
+}
+
+// TestIntegrityOversizedMessage verifies an unsendable message is rejected before the model call without side effects.
+// TestIntegrityOversizedMessage 验证超限消息在调用模型前被拒绝，且没有副作用。
+func TestIntegrityOversizedMessage(t *testing.T) {
+	fb := &fakeStreamBackend{}
+	dl, sess := newIntegritySession(t, fb)
+	parts := []provider.Part{{Kind: provider.PartText, Text: "too big"}}
+	for range 4 {
+		parts = append(parts, integrityImage(4_000_000))
+	}
+	if err := sess.Send(context.Background(), SendRequest{Parts: parts, HasAttachments: true}, nil); err == nil {
+		t.Error("oversized message was accepted")
+	}
+	if got := fb.count(); got != 0 {
+		t.Errorf("model calls = %d, want 0", got)
+	}
+	path, err := dl.SessionHotCache(sess.ID())
+	if err != nil {
+		t.Fatalf("SessionHotCache: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("hot_cache.json must not exist, stat err = %v", err)
+	}
+	if err := sess.Send(context.Background(), SendRequest{Text: "next"}, nil); err != nil {
+		t.Errorf("follow-up turn: %v", err)
+	}
+}
+
+// TestJSONEncodedLenMatchesStdlib verifies jsonEncodedLen matches len(json.Marshal(s))-2 across all ASCII bytes, HTML escapes, U+2028/2029, and invalid UTF-8.
+// TestJSONEncodedLenMatchesStdlib 验证 jsonEncodedLen 对全部 ASCII、控制符、HTML 字符、行分隔符及非法 UTF-8 均与 encoding/json 逐字节一致。
+func TestJSONEncodedLenMatchesStdlib(t *testing.T) {
+	samples := []string{
+		"",
+		"plain ascii 123",
+		`quotes " and \ backslashes`,
+		"controls \x00\x01\x07\x08\t\n\x0b\x0c\r\x1f",
+		"<script>&amp;</script>",
+		"sep \u2028 and \u2029 中文 🚀",
+		string([]byte{0xff, 0xfe, 0x80, 'a', 0xc3, 0x28, '<', 0x00, 0xed, 0xa0, 0x80}),
+	}
+	var allBytes []byte
+	for i := 0; i < 256; i++ {
+		allBytes = append(allBytes, byte(i))
+	}
+	samples = append(samples, string(allBytes))
+
+	for i, s := range samples {
+		marshaled, err := json.Marshal(s)
+		if err != nil {
+			t.Fatalf("sample %d json.Marshal: %v", i, err)
+		}
+		want := len(marshaled) - 2
+		if got := jsonEncodedLen(s); got != want {
+			t.Fatalf("sample %d: jsonEncodedLen = %d, want %d (marshaled=%q)", i, got, want, string(marshaled))
+		}
+	}
+}
+
+// TestOversizedMessagePreservesPriorFailedTurn verifies rejecting an oversized Send leaves an earlier failed HotCache intact for Retry,
+// and sinking a legacy oversized text-only hot_cache.json preserves hot_cache_oversize.json on disk and emits KindSystemNotice.
+// TestOversizedMessagePreservesPriorFailedTurn 验证拦截超大消息不会破坏前序待重试失败回合，且超限旧用户文本降级时保留 hot_cache_oversize.json 并发出通知。
+func TestOversizedMessagePreservesPriorFailedTurn(t *testing.T) {
+	fb := &fakeStreamBackend{}
+	failFirst := true
+	fb.onStream = func(_ context.Context, _ provider.Request, emit provider.EmitFunc) error {
+		if failFirst {
+			failFirst = false
+			return errors.New("upstream blip")
+		}
+		_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "recovered"})
+		return emit(provider.ModelData{Kind: provider.DataFinished})
+	}
+	dl, sess := newIntegritySession(t, fb)
+
+	// 1. Seed a failed pending turn.
+	if err := sess.Send(context.Background(), SendRequest{Text: "original failed turn"}, nil); err == nil {
+		t.Fatal("expected initial turn failure")
+	}
+
+	// 2. Oversized Send must fail pre-check without touching pending failed turn.
+	bigParts := []provider.Part{{Kind: provider.PartText, Text: "huge"}}
+	for range 4 {
+		bigParts = append(bigParts, integrityImage(4_000_000))
+	}
+	if err := sess.Send(context.Background(), SendRequest{Parts: bigParts, HasAttachments: true}, nil); !errors.Is(err, ErrMessageTooLarge) {
+		t.Fatalf("oversized Send err = %v, want ErrMessageTooLarge", err)
+	}
+	if got := fb.count(); got != 1 {
+		t.Fatalf("model calls after rejected oversized Send = %d, want 1", got)
+	}
+
+	// 3. Retry must still rerun the original failed turn cleanly.
+	if err := sess.Retry(context.Background(), RetryOptions{PendingTurnID: sess.PendingTurn().PendingTurnID}, nil); err != nil {
+		t.Fatalf("Retry after rejected oversized Send: %v", err)
+	}
+	if got := fb.count(); got != 2 {
+		t.Fatalf("model calls after Retry = %d, want 2", got)
+	}
+
+	// 4. Legacy user text itself exceeding hard shard cap must preserve hot_cache_oversize.json and emit KindSystemNotice.
+	hotPath, _ := dl.SessionHotCache(sess.ID())
+	oversizePath, _ := dl.SessionHotCacheOversize(sess.ID())
+	hugeText := strings.Repeat("<", 3*1024*1024) // 18 MiB JSON-encoded
+	rawLegacy, _ := json.Marshal(HotCache{
+		TurnSeq:   99,
+		Status:    TurnStatusError,
+		ModelID:   "gpt:gpt-5",
+		Text:      hugeText,
+		UserParts: []provider.Part{{Kind: provider.PartText, Text: hugeText}},
+		CreatedAt: 1,
+		UpdatedAt: 1,
+	})
+	if err := os.WriteFile(hotPath, rawLegacy, 0o600); err != nil {
+		t.Fatalf("write legacy huge text hot_cache: %v", err)
+	}
+	var sawNotice bool
+	if err := sess.Send(context.Background(), SendRequest{Text: "after huge text"}, core.DataEmitterFunc(func(_ context.Context, env core.DataWitty) error {
+		if env.Kind == core.KindSystemNotice {
+			sawNotice = true
+		}
+		return nil
+	})); err != nil {
+		t.Fatalf("Send after legacy huge text: %v", err)
+	}
+	if !sawNotice {
+		t.Fatal("expected KindSystemNotice when oversized legacy hot_cache was degraded")
+	}
+	if _, err := os.Stat(oversizePath); err != nil {
+		t.Fatalf("expected hot_cache_oversize.json preserved, stat err = %v", err)
+	}
+}
+
+// TestIntegrityPrematureEOFAndIncompleteReasonPersistence verifies cut-stream recovery, max_output persistence across reopen, legacy shard read, and Compact summary truncation guards.
+// TestIntegrityPrematureEOFAndIncompleteReasonPersistence 验证断流留热回合可重试、max_output 跨重启持久化、旧分片兼容以及 Compact 拒绝断流/截断摘要。
+func TestIntegrityPrematureEOFAndIncompleteReasonPersistence(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Cut stream through full Session.Send -> partial text in hot_cache.json, 0 turns in shard, Retry commits 1 clean turn.
+	fb := &fakeStreamBackend{}
+	fb.onStream = func(_ context.Context, _ provider.Request, emit provider.EmitFunc) error {
+		_ = emit(provider.ModelData{Kind: provider.DataStarted})
+		if fb.count() == 1 {
+			_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "halfway answer"})
+			return provider.NetworkError("gpt", true, io.ErrUnexpectedEOF)
+		}
+		_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "complete answer"})
+		return emit(provider.ModelData{Kind: provider.DataFinished, Finish: &provider.FinishInfo{StopReason: "stop"}})
+	}
+	dl, sess := newIntegritySession(t, fb)
+	if err := sess.Send(ctx, SendRequest{Text: "hello"}, nil); err == nil {
+		t.Fatal("cut stream must return error")
+	}
+	hotPath, _ := dl.SessionHotCache(sess.ID())
+	hotBytes, err := os.ReadFile(hotPath)
+	if err != nil || !strings.Contains(string(hotBytes), "halfway answer") {
+		t.Fatalf("expected partial text in hot_cache.json, got (%q, %v)", string(hotBytes), err)
+	}
+	if win, err := sess.LoadWindow(); err != nil || len(win.Turns) != 0 {
+		t.Fatalf("failed cut stream must not commit to shard, turns=%d err=%v", len(win.Turns), err)
+	}
+	if err := sess.Retry(ctx, RetryOptions{PendingTurnID: sess.PendingTurn().PendingTurnID}, nil); err != nil {
+		t.Fatalf("Retry after cut stream: %v", err)
+	}
+	if win, err := sess.LoadWindow(); err != nil || len(win.Turns) != 1 || win.Turns[0].IncompleteReason != "" {
+		t.Fatalf("after Retry expected 1 clean turn, got turns=%+v err=%v", win.Turns, err)
+	}
+
+	// 2. length / max_output_tokens / MAX_TOKENS commit with IncompleteReason="max_output" and survive session reopen.
+	for _, rawReason := range []string{"length", "max_output_tokens", "MAX_TOKENS"} {
+		reasonFB := &fakeStreamBackend{}
+		rCopy := rawReason
+		reasonFB.onStream = func(_ context.Context, _ provider.Request, emit provider.EmitFunc) error {
+			_ = emit(provider.ModelData{Kind: provider.DataStarted})
+			_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "truncated reply"})
+			return emit(provider.ModelData{Kind: provider.DataFinished, Finish: &provider.FinishInfo{StopReason: rCopy}})
+		}
+		rDL, rSess := newIntegritySession(t, reasonFB)
+		var doneReason string
+		if err := rSess.Send(ctx, SendRequest{Text: "long prompt"}, core.DataEmitterFunc(func(_ context.Context, env core.DataWitty) error {
+			if env.Kind == core.KindSessionTurnDone {
+				if p, ok := env.Payload.(TurnDonePayload); ok {
+					doneReason = p.IncompleteReason
+				}
+			}
+			return nil
+		})); err != nil {
+			t.Fatalf("reason=%s Send: %v", rawReason, err)
+		}
+		if doneReason != "max_output" {
+			t.Fatalf("reason=%s TurnDonePayload.IncompleteReason = %q, want max_output", rawReason, doneReason)
+		}
+		// Reopen session via fresh Manager and confirm IncompleteReason persisted in current_window.jsonl & shard.
+		sw2 := provider.NewSwitcher()
+		sw2.RegisterStream("gpt", reasonFB)
+		mgr2, err := NewManager(ManagerConfig{Local: rDL, Switcher: sw2})
+		if err != nil {
+			t.Fatalf("reopen manager: %v", err)
+		}
+		reopened, err := mgr2.Open(ctx, rSess.ID())
+		if err != nil {
+			_ = mgr2.Close()
+			t.Fatalf("reopen session: %v", err)
+		}
+		win2, err := reopened.LoadWindow()
+		_ = mgr2.Close()
+		if err != nil || len(win2.Turns) != 1 || win2.Turns[0].IncompleteReason != "max_output" {
+			t.Fatalf("reason=%s reopened window = %+v (err=%v), want IncompleteReason=max_output", rawReason, win2.Turns, err)
+		}
+	}
+
+	// 3. Legacy shard JSON lacking incompleteReason reads cleanly with empty IncompleteReason.
+	var legacyTurn capsule.TurnRecord
+	if err := json.Unmarshal([]byte(`{"turnSeq":1,"status":"completed","messages":[{"role":"user","parts":[{"kind":"text","text":"old"}]}],"createdAt":1}`), &legacyTurn); err != nil {
+		t.Fatalf("unmarshal legacy turn: %v", err)
+	}
+	if legacyTurn.IncompleteReason != "" {
+		t.Fatalf("legacy turn IncompleteReason = %q, want empty", legacyTurn.IncompleteReason)
+	}
+
+	// 4. Compact hitting premature EOF OR max_output must return error and keep current_context.jsonl byte-identical.
+	for _, tc := range []struct {
+		name     string
+		onStream func(context.Context, provider.Request, provider.EmitFunc) error
+	}{
+		{
+			name: "compact cut stream",
+			onStream: func(_ context.Context, _ provider.Request, emit provider.EmitFunc) error {
+				_ = emit(provider.ModelData{Kind: provider.DataStarted})
+				_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "half summary"})
+				return provider.NetworkError("gpt", true, io.ErrUnexpectedEOF)
+			},
+		},
+		{
+			name: "compact max_output truncated",
+			onStream: func(_ context.Context, _ provider.Request, emit provider.EmitFunc) error {
+				_ = emit(provider.ModelData{Kind: provider.DataStarted})
+				_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "truncated summary"})
+				return emit(provider.ModelData{Kind: provider.DataFinished, Finish: &provider.FinishInfo{StopReason: "length"}})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cFB := &fakeStreamBackend{}
+			cDL, cSess := newIntegritySession(t, cFB)
+			// Seed 2 normal turns so Compact has context to summarize.
+			if err := cSess.Send(ctx, SendRequest{Text: "turn one"}, nil); err != nil {
+				t.Fatalf("seed turn 1: %v", err)
+			}
+			if err := cSess.Send(ctx, SendRequest{Text: "turn two"}, nil); err != nil {
+				t.Fatalf("seed turn 2: %v", err)
+			}
+			ctxPath, _ := cDL.SessionCurrentContext(cSess.ID())
+			beforeBytes, err := os.ReadFile(ctxPath)
+			if err != nil {
+				t.Fatalf("read current_context before compact: %v", err)
+			}
+			cFB.onStream = tc.onStream
+			if _, err := cSess.CompactNow(ctx, CompactOptions{}, nil); err == nil {
+				t.Fatalf("%s: Compact must return error when summary is incomplete", tc.name)
+			}
+			afterBytes, err := os.ReadFile(ctxPath)
+			if err != nil {
+				t.Fatalf("read current_context after compact: %v", err)
+			}
+			if string(beforeBytes) != string(afterBytes) {
+				t.Fatalf("%s: current_context.jsonl was mutated on failed compact", tc.name)
+			}
+		})
+	}
+}
+
+// TestPromptResolverAndAttachmentFirstTitle verifies PromptResolver reassembles on compaction, commits PromptState only on durable turn commit,
+// preserves RoleDeveloper updates ahead of user messages, and derives session title from user prose rather than prepended <file> tags.
+// TestPromptResolverAndAttachmentFirstTitle 验证 PromptResolver 在压缩后触发重组、仅回合提交时落盘 PromptState、在用户消息前保留 RoleDeveloper 更新块，且自动标题跳过前置 <file> 标签。
+func TestPromptResolverAndAttachmentFirstTitle(t *testing.T) {
+	ctx := context.Background()
+	var captured []provider.Request
+	failSecond := true
+	fb := &fakeStreamBackend{
+		onStream: func(_ context.Context, req provider.Request, emit provider.EmitFunc) error {
+			captured = append(captured, req)
+			if len(captured) == 2 && failSecond {
+				failSecond = false
+				return errors.New("transient error")
+			}
+			_ = emit(provider.ModelData{Kind: provider.DataStarted})
+			_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "ok"})
+			return emit(provider.ModelData{Kind: provider.DataFinished, Finish: &provider.FinishInfo{StopReason: "stop"}})
+		},
+	}
+	_, sess := newIntegritySession(t, fb)
+	if err := sess.Capsule().UpdateHeader(func(h *capsule.SessionHeader) { h.Title = "" }); err != nil {
+		t.Fatalf("clear title: %v", err)
+	}
+
+	makeResolver := func(ruleVer string) PromptResolver {
+		return func(rc PromptResolveContext) PromptResolution {
+			if rc.PriorPrompt == nil || rc.Compacted || rc.Switched {
+				return PromptResolution{
+					Instructions: "<base>v1</base><global_rules>" + ruleVer + "</global_rules>",
+					NextState: &capsule.PromptState{
+						OpeningBlock:   "<base>v1</base><global_rules>" + ruleVer + "</global_rules>",
+						ModelID:        rc.TargetModelID,
+						CompactionUpTo: rc.CompactionUpTo,
+						SegmentHashes:  map[string]string{"global_rules": ruleVer},
+					},
+				}
+			}
+			if rc.PriorPrompt.SegmentHashes["global_rules"] != ruleVer {
+				next := capsule.ClonePromptState(rc.PriorPrompt)
+				next.SegmentHashes["global_rules"] = ruleVer
+				return PromptResolution{
+					Instructions:    rc.PriorPrompt.OpeningBlock,
+					DeveloperUpdate: "<prompt_update><global_rules>" + ruleVer + "</global_rules></prompt_update>",
+					NextState:       next,
+				}
+			}
+			return PromptResolution{
+				Instructions: rc.PriorPrompt.OpeningBlock,
+				NextState:    capsule.ClonePromptState(rc.PriorPrompt),
+			}
+		}
+	}
+
+	// Turn 1 with attachment-first parts: auto-title must pick user's question, not "<file id=...".
+	filePart := `<file id="1" name="app.log" path="C:\tmp\app.log" sha256="0123456789abcdef" bytes="128" lines="3" brief="log">hello</file>`
+	if err := sess.Send(ctx, SendRequest{
+		Text: "explain the crash",
+		Parts: []provider.Part{
+			{Kind: provider.PartText, Text: filePart},
+			{Kind: provider.PartText, Text: "explain the crash"},
+		},
+		HasAttachments: true,
+		ResolvePrompt:  makeResolver("r1"),
+	}, nil); err != nil {
+		t.Fatalf("Turn 1 Send: %v", err)
+	}
+	hdr1, err := sess.Header()
+	if err != nil || hdr1.Title != "explain the crash" {
+		t.Fatalf("Turn 1 Title = (%q, %v), want %q", hdr1.Title, err, "explain the crash")
+	}
+	if hdr1.PromptState == nil || hdr1.PromptState.SegmentHashes["global_rules"] != "r1" {
+		t.Fatalf("Turn 1 PromptState = %+v, want r1", hdr1.PromptState)
+	}
+
+	// Turn 2 with edited rule fails -> PromptState in session.json must remain "r1" so Retry still sends <prompt_update>!
+	if err := sess.Send(ctx, SendRequest{
+		Text:          "second question",
+		ResolvePrompt: makeResolver("r2"),
+	}, nil); err == nil {
+		t.Fatal("expected Turn 2 failure")
+	}
+	hdrAfterFail, _ := sess.Header()
+	if hdrAfterFail.PromptState == nil || hdrAfterFail.PromptState.SegmentHashes["global_rules"] != "r1" {
+		t.Fatalf("failed Turn 2 mutated committed PromptState: %+v", hdrAfterFail.PromptState)
+	}
+
+	// Retry Turn 2 -> succeeds and sends RoleDeveloper <prompt_update> right before RoleUser.
+	if err := sess.Retry(ctx, RetryOptions{PendingTurnID: sess.PendingTurn().PendingTurnID, ResolvePrompt: makeResolver("r2")}, nil); err != nil {
+		t.Fatalf("Turn 2 Retry: %v", err)
+	}
+	if len(captured) != 3 {
+		t.Fatalf("captured requests = %d, want 3", len(captured))
+	}
+	retryReq := captured[2]
+	if retryReq.Instructions != "<base>v1</base><global_rules>r1</global_rules>" {
+		t.Fatalf("retry opening block mutated: %q", retryReq.Instructions)
+	}
+	if len(retryReq.Messages) < 2 || retryReq.Messages[len(retryReq.Messages)-2].Role != provider.RoleDeveloper {
+		t.Fatalf("expected RoleDeveloper update before RoleUser, got %+v", retryReq.Messages)
+	}
+	hdr2, _ := sess.Header()
+	if hdr2.PromptState == nil || hdr2.PromptState.SegmentHashes["global_rules"] != "r2" {
+		t.Fatalf("committed PromptState after Retry = %+v, want r2", hdr2.PromptState)
+	}
+}
+
 //endregion -----------------------------------------------------------------
+
+func TestRetryRequiresExplicitPendingID(t *testing.T) {
+	ctx := context.Background()
+	fb := &fakeStreamBackend{}
+	_, s := newIntegritySession(t, fb)
+	s.hotCache = &HotCache{Status: "failed", Text: "A", TurnSeq: 1}
+	if err := s.Retry(ctx, RetryOptions{}, nil); !errors.Is(err, ErrNoPendingTurn) || fb.count() != 0 {
+		t.Fatalf("unbound retry must not send A, err=%v requests=%d", err, fb.count())
+	}
+}
+
+func TestBoundModelThenEffortOnlySelection(t *testing.T) {
+	ctx := context.Background()
+	fb := &fakeStreamBackend{}
+	_, s := newIntegritySession(t, fb)
+	queued := s.BindRequestTarget(SwitchTarget{ModelID: "gpt:other", Effort: provider.EffortLow, ContextWindow: 64000})
+	if err := s.SelectAndPersistModel(ctx, SwitchTarget{Effort: provider.EffortHigh}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Send(ctx, SendRequest{Text: "queued", Target: &queued}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if r := fb.requests[0]; r.ModelID != "gpt:other" || r.Effort != provider.EffortLow {
+		t.Fatal("bound request changed", r)
+	}
+	for _, step := range []string{"before", "after"} {
+		if step == "after" {
+			mgr, sid := s.mgr, s.ID()
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reloaded, err := mgr.Open(ctx, sid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s = reloaded
+		}
+		h, _ := s.Header()
+		next := s.EffectiveTargetRaw()
+		if h.ModelID != "gpt:gpt-5" || next.ModelID != h.ModelID || next.Effort != provider.EffortHigh || h.Effort != next.Effort {
+			t.Fatalf("%s reopen: header %s/%s next %s/%s", step, h.ModelID, h.Effort, next.ModelID, next.Effort)
+		}
+		if err := s.Send(ctx, SendRequest{Text: "implicit"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if r := fb.requests[len(fb.requests)-1]; r.ModelID != h.ModelID || r.Effort != h.Effort {
+			t.Fatal("implicit request", r)
+		}
+	}
+}
+
+func TestRetryPermitIdentityAndRace(t *testing.T) {
+	ctx := context.Background()
+	fb := &fakeStreamBackend{}
+	_, s := newIntegritySession(t, fb)
+	_, other := newIntegritySession(t, fb)
+	s.hotCache = &HotCache{Status: "error", TurnSeq: 1, Text: strings.Repeat("x", 115000)}
+	other.hotCache = cloneHotCache(s.hotCache)
+	id := s.PendingTurn().PendingTurnID
+	opts := RetryOptions{PendingTurnID: id, Target: &SwitchTarget{ModelID: "gpt:gpt-5", ContextWindow: 32000, Effort: provider.EffortLow}}
+	if _, err := other.PreviewRetry(ctx, opts); !errors.Is(err, ErrNoPendingTurn) {
+		t.Fatalf("cross-session ID: %v", err)
+	}
+	if err := other.Retry(ctx, opts, nil); !errors.Is(err, ErrNoPendingTurn) {
+		t.Fatalf("cross-session retry: %v", err)
+	}
+	ask, err := s.PreviewRetry(ctx, opts)
+	if err != nil || ask.Version == "" || ask.Reason != "tokens" {
+		t.Fatal(ask, err)
+	}
+	opts.SkipCompaction = true
+	opts.ExpectedVersion = ask.Version
+	for _, change := range []string{"effort", "model", "window", "instructions", "permission", "version", "compactAt", "strip"} {
+		changed := opts
+		target := *opts.Target
+		changed.Target = &target
+		switch change {
+		case "effort":
+			target.Effort = provider.EffortHigh
+		case "model":
+			target.ModelID = "gpt:different"
+		case "window":
+			target.ContextWindow = 128000
+		case "instructions":
+			changed.HasInstructions = true
+			changed.Instructions = "revised"
+		case "permission":
+			changed.PermissionMode = "ask"
+		case "version":
+			changed.ExpectedVersion = ""
+		case "compactAt":
+			changed.AutoCompactPercent = 75
+		case "strip":
+			changed.StripAttachments = true
+		}
+		if err := s.Retry(ctx, changed, nil); !errors.Is(err, ErrRetryConfirmation) || fb.count() != 0 {
+			t.Fatalf("%s changed but err=%v requests=%d", change, err, fb.count())
+		}
+	}
+	if err := s.SelectAndPersistModel(ctx, SwitchTarget{Effort: provider.EffortHigh}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Retry(ctx, opts, nil); !errors.Is(err, ErrRetryConfirmation) {
+		t.Fatalf("old approval after selection: %v", err)
+	}
+	opts.Target.Effort = provider.EffortHigh
+	opts.SkipCompaction = false
+	opts.ExpectedVersion = ""
+	ask, err = s.PreviewRetry(ctx, opts)
+	if err != nil || ask.Version == "" {
+		t.Fatal(ask, err)
+	}
+	opts.SkipCompaction = true
+	opts.ExpectedVersion = ask.Version
+	// Start two competing retries against the same one-use approval.
+	// 两个重试携带同一个确认版本，竞争唯一的执行槽。
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { <-start; results <- s.Retry(ctx, opts, nil) }()
+	}
+	close(start)
+	a, b := <-results, <-results
+	if (a == nil) == (b == nil) || fb.count() != 1 || s.PendingTurn() != nil {
+		t.Fatalf("duplicate confirmation: %v %v, streams=%d", a, b, fb.count())
+	}
+}
+
+func TestRetryRejectsReferenceOnlyPlainText(t *testing.T) {
+	ctx := context.Background()
+	fb := &fakeStreamBackend{}
+	_, s := newIntegritySession(t, fb)
+	s.hotCache = &HotCache{Status: "error", HasAttachments: true, UserParts: []provider.Part{
+		{Kind: provider.PartText, Text: "[Ref a.go] referenced text"},
+	}}
+	pending := s.PendingTurn()
+	if pending.CanRetryText {
+		t.Fatal("reference-only input must have no plain retry action")
+	}
+	opts := RetryOptions{PendingTurnID: pending.PendingTurnID, StripAttachments: true}
+	if err := s.Retry(ctx, opts, nil); !errors.Is(err, ErrEmptyInput) || fb.count() != 0 {
+		t.Fatal(err)
+	}
+}

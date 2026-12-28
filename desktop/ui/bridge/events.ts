@@ -85,7 +85,9 @@ export interface DesktopPrefsDTO {
   fusionMaxStepsAdaptive: boolean;
   answerLanguage: string;
   thinkingLanguage: string;
+  personaMd?: string;
   globalAgentsMd: string;
+  globalAgentsMdCleared?: boolean;
   projectAgentsMd?: Record<string, string>;
   aafEnabled: boolean;
   aafMode: string;
@@ -119,6 +121,7 @@ export interface BootstrapDTO {
   availableLanguages: string[];
   dataLocalDir: string;
   version: string;
+  fullAccessUnlocked?: boolean;
   windowMaximized?: boolean;
   settingsCorrupt?: boolean;
   settingsError?: string;
@@ -473,13 +476,44 @@ export interface WindowBlockDTO {
   isError?: boolean;
 }
 
+export interface SendContextChipDTO {
+  kind: string;
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  lang: string;
+  snippet: string;
+}
+
 export interface SendAttachmentDTO {
   name: string;
   mimeType?: string;
   sizeLabel?: string;
+  sourcePath?: string;
+  rawBase64?: string;
+  origBytes?: number;
+  sha256?: string;
   dataUrl?: string;
   frames?: Array<{ label: string; dataUrl: string }>;
   textContent?: string;
+  partial?: boolean;
+  partialReason?: string;
+}
+
+export interface SendAckDTO {
+  sid: string;
+  accepted: boolean;
+  retryVersion?: string;
+  cancelled?: boolean;
+  needsOversizeConfirm?: boolean;
+  oversizeReason?: "tokens" | "bytes";
+  estimatedTokens?: number;
+  limitTokens?: number;
+  estimatedBytes?: number;
+  limitBytes?: number;
+  largestAttachment?: string;
+  largestTokens?: number;
+  promptNotices?: string[];
 }
 
 export interface ModelUsageDTO {
@@ -513,6 +547,7 @@ export interface WindowTurnDTO {
   effort?: string;
   status?: string;
   errorText?: string;
+  incompleteReason?: string;
   userBlocks?: WindowBlockDTO[];
   assistantBlocks?: WindowBlockDTO[];
   usage?: ProviderUsageDTO;
@@ -520,6 +555,7 @@ export interface WindowTurnDTO {
 }
 
 export interface PendingTurnViewDTO {
+  pendingTurnId: string;
   turn: WindowTurnDTO;
   hasAttachments: boolean;
   canRetryText: boolean;
@@ -577,7 +613,13 @@ export interface InteractionEventDTO {
   kind: string;
   title: string;
   detail?: string;
-  options?: Array<{ id: string; label: string; description?: string }>;
+  command?: string;
+  paths?: string[];
+  rawInput?: string;
+  options?: Array<{ id: string; label: string; description?: string; kind?: string }>;
+  privateZoneWarning?: boolean;
+  disableRemember?: boolean;
+  alwaysOnlyWarning?: boolean;
 }
 
 export interface BackendEventHandlers {
@@ -1156,8 +1198,8 @@ export const desktopApi = {
       text: string;
       clientMessageId?: string;
       attachments?: SendAttachmentDTO[];
+      contextChips?: SendContextChipDTO[];
       maxImageSide?: number;
-      instructions?: string;
       workingDir?: string;
       modelId?: string;
       sessionModelId?: string;
@@ -1165,14 +1207,15 @@ export const desktopApi = {
       permissionMode?: string;
       compactAuto?: boolean;
       compactAt?: number;
-    }) => invokeGo<{ sid: string; accepted: boolean }>("wittycode/desktop/service.Session.Send", req),
+      forceSend?: boolean;
+    }) => invokeGo<SendAckDTO>("wittycode/desktop/service.Session.Send", req),
     steer: (req: {
       sid: string;
       text: string;
       clientMessageId?: string;
       attachments?: SendAttachmentDTO[];
+      contextChips?: SendContextChipDTO[];
       maxImageSide?: number;
-      instructions?: string;
       workingDir?: string;
       modelId?: string;
       sessionModelId?: string;
@@ -1180,19 +1223,22 @@ export const desktopApi = {
       permissionMode?: string;
       compactAuto?: boolean;
       compactAt?: number;
-    }) => invokeGo<{ sid: string; accepted: boolean }>("wittycode/desktop/service.Session.Steer", req),
+      forceSend?: boolean;
+    }) => invokeGo<SendAckDTO>("wittycode/desktop/service.Session.Steer", req),
     retry: (req: {
       sid: string;
+      pendingTurnId: string;
       stripAttachments?: boolean;
+      forceSend?: boolean;
+      retryVersion?: string;
       modelId?: string;
       sessionModelId?: string;
       effort?: string;
       permissionMode?: string;
-      instructions?: string;
       compactAuto?: boolean;
       compactAt?: number;
       maxImageSide?: number;
-    }) => invokeGo<{ sid: string; accepted: boolean }>("wittycode/desktop/service.Session.Retry", req),
+    }) => invokeGo<SendAckDTO>("wittycode/desktop/service.Session.Retry", req),
     compact: (req: {
       sid: string;
       modelId?: string;
@@ -1205,8 +1251,12 @@ export const desktopApi = {
         tokensAfter: number;
         activeMessages: number;
       }>("wittycode/desktop/service.Session.Compact", req),
-    cancel: (sid: string) =>
-      invokeGo<void>("wittycode/desktop/service.Session.Cancel", sid),
+    cancel: (sid: string, pendingClientIds?: string[]) =>
+      invokeGo<{ sid: string; unsentSteerIds: string[] }>(
+        "wittycode/desktop/service.Session.Cancel",
+        sid,
+        pendingClientIds ?? [],
+      ),
     resolveInteraction: (req: {
       sid: string;
       callId: string;
@@ -1215,6 +1265,10 @@ export const desktopApi = {
       scope?: "once" | "session" | "all_projects";
       answers?: Record<string, string>;
     }) => invokeGo<void>("wittycode/desktop/service.Session.ResolveInteraction", req),
+    isFullAccessUnlocked: () =>
+      invokeGo<boolean>("wittycode/desktop/service.Session.IsFullAccessUnlocked"),
+    unlockFullAccess: () =>
+      invokeGo<void>("wittycode/desktop/service.Session.UnlockFullAccess"),
   },
   workspace: {
     listWorkspaces: () =>

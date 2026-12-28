@@ -19,17 +19,24 @@ import {
 } from "../bridge/client";
 import {
   getFirstReachableModel,
+  createRejectedDrafts,
+  getSessionDraftEntry,
   hydrateInterfaceFromGo,
   mapDefaultPermissionToMode,
   mergeDesktopPrefsFromGo,
   resolveEffectiveDefaultModel,
   resolvePreferredEffortForModel,
+  returnSteersToSessionDraftCache,
+  setSessionDraftEntry,
   toDesktopPrefsDTO,
 } from "../bridge/mappers";
 import type {
   AgentSeat,
+  ChatAttachment,
+  ChatMessage,
   ComposerContextChip,
   InterfaceSettings,
+  PermissionMode,
   ProviderSummary,
   RuntimePreferences,
   SessionRecord,
@@ -49,6 +56,8 @@ import {
 import { useFusionRoster } from "./hooks/useFusionRoster";
 import { useRightPaneModules } from "./hooks/useRightPaneModules";
 import { NewProjectModal } from "../component/NewProjectModal";
+import { FullAccessUnlockModal } from "../component/FullAccessUnlockModal";
+import { OversizeMessageModal } from "../component/OversizeMessageModal";
 import { GlobalWindowChromeOverlays } from "../component/GlobalEditContextMenu";
 import { useProviderCatalog } from "./hooks/useProviderCatalog";
 import { useWorkspaceExplorer } from "./hooks/useWorkspaceExplorer";
@@ -290,6 +299,16 @@ export function App() {
   // Live Go backend metadata (populated only when running in Wails v3 or --desktop-api mode)
   const [appVersion, setAppVersion] = useState<string>("0.1.0-alpha");
   const [dataLocalDir, setDataLocalDir] = useState<string>("");
+  const [fullAccessUnlocked, setFullAccessUnlocked] = useState<boolean>(() => !liveBackend);
+  const fullAccessUnlockedRef = useRef<boolean>(fullAccessUnlocked);
+  fullAccessUnlockedRef.current = fullAccessUnlocked;
+  const [fullUnlockPrompt, setFullUnlockPrompt] = useState<{
+    busy: boolean;
+    error: string;
+  } | null>(null);
+  const fullUnlockActionRef = useRef<(() => void) | null>(null);
+  const [clearComposerTick, setClearComposerTick] = useState(0);
+  const [draftSyncTick, setDraftSyncTick] = useState(0);
   const [aafStatus, setAafStatus] = useState<AafStatusDTO | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusDTO | null>(() => {
     if (!(import.meta as ImportMeta & { env?: { DEV?: boolean } }).env?.DEV) return null;
@@ -346,8 +365,23 @@ export function App() {
   const sessionsRef = useRef<SessionRecord[]>(sessions);
   sessionsRef.current = sessions;
 
+  const updateActiveSessionContextChips = useCallback(
+    (updater: (prev: ComposerContextChip[]) => ComposerContextChip[]) => {
+      const sid = activeSessionIdRef.current;
+      setPendingContextChips((prev) => {
+        const next = updater(prev);
+        if (sid) {
+          const cur = getSessionDraftEntry(sid);
+          setSessionDraftEntry(sid, { ...cur, contextChips: next });
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
   const handleAttachContextChip = (chip: ComposerContextChip) => {
-    setPendingContextChips((prev) => {
+    updateActiveSessionContextChips((prev) => {
       const existsIdx = prev.findIndex(
         (c) =>
           c.kind === chip.kind &&
@@ -369,6 +403,55 @@ export function App() {
     }
     setFocusComposerTick((n) => n + 1);
   };
+
+  useEffect(() => {
+    const cached = getSessionDraftEntry(activeSessionId);
+    setPendingContextChips(cached.contextChips);
+  }, [activeSessionId]);
+
+  const [promptNotices, setPromptNotices] = useState<string[]>([]);
+  const promptNoticeTimerRef = useRef<number>(0);
+  const handlePromptNotices = useCallback((notices: string[]) => {
+    const clean = notices.map((n) => n.trim()).filter(Boolean);
+    if (clean.length === 0) return;
+    setPromptNotices(clean);
+    if (promptNoticeTimerRef.current) window.clearTimeout(promptNoticeTimerRef.current);
+    promptNoticeTimerRef.current = window.setTimeout(() => {
+      promptNoticeTimerRef.current = 0;
+      setPromptNotices([]);
+    }, 7000);
+  }, []);
+
+  const [rejectedDrafts] = useState(createRejectedDrafts);
+  useEffect(() => {
+    rejectedDrafts.prune(new Set(sessions.map((s) => s.id)));
+  }, [rejectedDrafts, sessions]);
+
+  const syncReturnedInput = useCallback((sid: string) => {
+    if (sid !== activeSessionIdRef.current) return;
+    setPendingContextChips(getSessionDraftEntry(sid).contextChips);
+    setDraftSyncTick((n) => n + 1);
+  }, []);
+
+  const handleRejectedMessage = useCallback((sid: string, msg: ChatMessage) => {
+    rejectedDrafts.reject(sid, msg);
+    syncReturnedInput(sid);
+  }, [rejectedDrafts, syncReturnedInput]);
+
+  const recoverRejectedMessage = (sid: string, id: string) => {
+    if (sid === activeSessionIdRef.current && rejectedDrafts.recover(sid, id)) {
+      syncReturnedInput(sid);
+      setFocusComposerTick((n) => n + 1);
+    }
+  };
+
+  const handleReturnSteersToDraft = useCallback((targetSid: string, returned: ChatMessage[]) => {
+    const merged = returnSteersToSessionDraftCache(targetSid, returned);
+    if (targetSid === activeSessionIdRef.current) {
+      setPendingContextChips(merged.contextChips);
+      setDraftSyncTick((n) => n + 1);
+    }
+  }, []);
 
   // Sync Windows native taskbar red notification count badge strictly to sessions requiring user intervention (asking / error).
   const taskbarAttentionCount = useMemo(
@@ -484,7 +567,30 @@ export function App() {
     }
   };
 
-  const updatePrefs = (patch: Partial<RuntimePreferences>) => {
+  const requestFullAccessUnlock = useCallback((onUnlocked: () => void) => {
+    fullUnlockActionRef.current = onUnlocked;
+    setFullUnlockPrompt({ busy: false, error: "" });
+  }, []);
+
+  const handleConfirmFullUnlock = useCallback(async () => {
+    setFullUnlockPrompt((prev) => (prev ? { ...prev, busy: true, error: "" } : null));
+    try {
+      if (liveBackend) {
+        await desktopApi.session.unlockFullAccess();
+      }
+      fullAccessUnlockedRef.current = true;
+      setFullAccessUnlocked(true);
+      const action = fullUnlockActionRef.current;
+      fullUnlockActionRef.current = null;
+      setFullUnlockPrompt(null);
+      action?.();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setFullUnlockPrompt((prev) => (prev ? { ...prev, busy: false, error: msg } : null));
+    }
+  }, [liveBackend]);
+
+  const applyPrefsUpdate = (patch: Partial<RuntimePreferences>) => {
     const merged = { ...prefsRef.current, ...patch };
     const next = liveBackend ? merged : saveRuntimePrefs(merged);
     prefsRef.current = next;
@@ -543,6 +649,19 @@ export function App() {
         }),
       );
     }
+  };
+
+  const updatePrefs = (patch: Partial<RuntimePreferences>) => {
+    if (
+      patch.defaultPermission === "full" &&
+      prefsRef.current.defaultPermission !== "full" &&
+      liveBackend &&
+      !fullAccessUnlockedRef.current
+    ) {
+      requestFullAccessUnlock(() => applyPrefsUpdate(patch));
+      return;
+    }
+    applyPrefsUpdate(patch);
   };
 
   const {
@@ -691,6 +810,7 @@ export function App() {
     handleSendQueuedNow,
     handleSendMessage,
     handleApproveDiff,
+    oversizePrompt,
   } = useTurnExecution({
     liveBackend,
     settings,
@@ -714,6 +834,9 @@ export function App() {
     setSessionRightModules,
     setSessionRightActiveTab,
     rememberLastSession,
+    onRejectedMessage: handleRejectedMessage,
+    onReturnSteersToDraft: handleReturnSteersToDraft,
+    onPromptNotices: handlePromptNotices,
   });
 
   useLiveBootstrap({
@@ -727,12 +850,15 @@ export function App() {
     settingsRef,
     prefsRef,
     providersRef,
+    sessionsRef,
+    onRejectedMessage: handleRejectedMessage,
     liveSessionIdsRef,
     sessionOpenSeqRef,
     projectNameByIdRef,
     draftManualOverrideRef,
     setAppVersion,
     setDataLocalDir,
+    setFullAccessUnlocked,
     setSettings,
     setWindowMaximized,
     setSettingsAlert,
@@ -747,6 +873,50 @@ export function App() {
     refreshLiveProjects,
     refreshLocalExtensions,
   });
+
+  const applySessionPermission = (sid: string, permissionMode: PermissionMode) => {
+    if (sid === "draft-session") {
+      draftManualOverrideRef.current.permission = true;
+    }
+    setSessions((prev) =>
+      prev.map((s) => (s.id === sid ? { ...s, permissionMode } : s)),
+    );
+    if (liveBackend && liveSessionIdsRef.current.has(sid)) {
+      void desktopApi.session
+        .selectModel({ sid, modelId: "", permissionMode })
+        .catch(() => {});
+    }
+  };
+
+  const handleChangeSessionPermission = (permissionMode: PermissionMode) => {
+    const sid = activeSession.id;
+    if (permissionMode === "full-access" && liveBackend && !fullAccessUnlockedRef.current) {
+      requestFullAccessUnlock(() => applySessionPermission(sid, "full-access"));
+      return;
+    }
+    applySessionPermission(sid, permissionMode);
+  };
+
+  const handleSendMessageGuarded = (
+    text: string,
+    attachments?: ChatAttachment[],
+    contextChips?: ComposerContextChip[],
+  ): boolean | void => {
+    if (
+      activeSession.permissionMode === "full-access" &&
+      liveBackend &&
+      !fullAccessUnlockedRef.current
+    ) {
+      requestFullAccessUnlock(() => {
+        const res = handleSendMessage(text, attachments, contextChips);
+        if (res !== false) {
+          setClearComposerTick((n) => n + 1);
+        }
+      });
+      return false;
+    }
+    return handleSendMessage(text, attachments, contextChips);
+  };
 
   const openSettingsAt = (pageId: SettingsPageId = "appearance") => {
     setSettingsPage(pageId);
@@ -1235,6 +1405,13 @@ export function App() {
                 error: "",
               })
             }
+            onRevealDefaultProject={
+              liveBackend
+                ? () => {
+                    void desktopApi.window.revealPath("project", "defa-ult0").catch(() => {});
+                  }
+                : undefined
+            }
             onRemoveProject={(projectId) => {
               if (liveBackend) {
                 void desktopApi.workspace
@@ -1370,13 +1547,18 @@ export function App() {
                 maxImageSide={prefs.maxImageSide ?? 2048}
                 maxAttachmentMB={prefs.maxAttachmentMB ?? 20}
                 liveBackend={liveBackend}
+                fullAccessUnlocked={fullAccessUnlocked}
+                clearComposerTick={clearComposerTick}
+                draftSyncTick={draftSyncTick}
+                rejectedDrafts={rejectedDrafts.list(activeSession.id)}
+                onRecoverRejected={recoverRejectedMessage}
                 composerSeed={composerSeed}
                 onClearComposerSeed={() => setComposerSeed("")}
                 pendingContextChips={pendingContextChips}
                 onRemoveContextChip={(id) =>
-                  setPendingContextChips((prev) => prev.filter((c) => c.id !== id))
+                  updateActiveSessionContextChips((prev) => prev.filter((c) => c.id !== id))
                 }
-                onClearContextChips={() => setPendingContextChips([])}
+                onClearContextChips={() => updateActiveSessionContextChips(() => [])}
                 focusComposerTick={focusComposerTick}
                 followUpMode={prefs.followUpMode}
                 onAttachContextChip={handleAttachContextChip}
@@ -1408,7 +1590,7 @@ export function App() {
                     ),
                   )
                 }
-                onSendMessage={handleSendMessage}
+                onSendMessage={handleSendMessageGuarded}
                 onLoadOlderHistory={() => handleLoadOlderHistory(activeSession.id)}
                 onApproveDiff={handleApproveDiff}
                 onOpenFileReview={(path) => {
@@ -1431,20 +1613,7 @@ export function App() {
                 onRefreshProviders={liveBackend ? () => refreshLiveProviders(true) : undefined}
                 onChangeModel={handleChangeSessionModel}
                 onChangeEffort={handleChangeSessionEffort}
-                onChangePermission={(permissionMode) => {
-                  const sid = activeSession.id;
-                  if (sid === "draft-session") {
-                    draftManualOverrideRef.current.permission = true;
-                  }
-                  setSessions((prev) =>
-                    prev.map((s) => (s.id === sid ? { ...s, permissionMode } : s)),
-                  );
-                  if (liveBackend && liveSessionIdsRef.current.has(sid)) {
-                    void desktopApi.session
-                      .selectModel({ sid, modelId: "", permissionMode })
-                      .catch(() => {});
-                  }
-                }}
+                onChangePermission={handleChangeSessionPermission}
                 onChangeProject={(projectId, projectName) =>
                   handleChangeSessionProject(activeSession.id, projectId, projectName)
                 }
@@ -1537,13 +1706,18 @@ export function App() {
                 providers={providers}
                 liveBackend={liveBackend}
                 isNativeWails={isNativeWails}
+                fullAccessUnlocked={fullAccessUnlocked}
+                clearComposerTick={clearComposerTick}
+                draftSyncTick={draftSyncTick}
+                rejectedDrafts={rejectedDrafts.list(activeSession.id)}
+                onRecoverRejected={recoverRejectedMessage}
                 composerSeed={composerSeed}
                 onClearComposerSeed={() => setComposerSeed("")}
                 pendingContextChips={pendingContextChips}
                 onRemoveContextChip={(id) =>
-                  setPendingContextChips((prev) => prev.filter((c) => c.id !== id))
+                  updateActiveSessionContextChips((prev) => prev.filter((c) => c.id !== id))
                 }
-                onClearContextChips={() => setPendingContextChips([])}
+                onClearContextChips={() => updateActiveSessionContextChips(() => [])}
                 focusComposerTick={focusComposerTick}
                 followUpMode={prefs.followUpMode}
                 onAttachContextChip={handleAttachContextChip}
@@ -1600,26 +1774,13 @@ export function App() {
                 onOpenProviderSettings={() => openSettingsAt("providers")}
                 onOpenFusionSettings={() => openSettingsAt("fusion")}
                 onRefreshProviders={liveBackend ? () => refreshLiveProviders(true) : undefined}
-                onSendMessage={handleSendMessage}
+                onSendMessage={handleSendMessageGuarded}
                 onLoadOlderHistory={() => handleLoadOlderHistory(activeSession.id)}
                 onApproveDiff={handleApproveDiff}
                 onResolveSpecialCard={handleResolveSpecialCard}
                 onChangeModel={handleChangeSessionModel}
                 onChangeEffort={handleChangeSessionEffort}
-                onChangePermission={(permissionMode) => {
-                  const sid = activeSession.id;
-                  if (sid === "draft-session") {
-                    draftManualOverrideRef.current.permission = true;
-                  }
-                  setSessions((prev) =>
-                    prev.map((s) => (s.id === sid ? { ...s, permissionMode } : s)),
-                  );
-                  if (liveBackend && liveSessionIdsRef.current.has(sid)) {
-                    void desktopApi.session
-                      .selectModel({ sid, modelId: "", permissionMode })
-                      .catch(() => {});
-                  }
-                }}
+                onChangePermission={handleChangeSessionPermission}
                 onChangeProject={(projectId, projectName) =>
                   handleChangeSessionProject(activeSession.id, projectId, projectName)
                 }
@@ -1655,6 +1816,7 @@ export function App() {
                   settingsOpen ||
                     paletteOpen ||
                     projectModal ||
+                    fullUnlockPrompt ||
                     globalCtxMenu ||
                     irisPopoverOpen,
                 )}
@@ -1740,6 +1902,61 @@ export function App() {
         joinProjectPath={joinProjectPath}
         handleSubmitProjectModal={handleSubmitProjectModal}
       />
+      <FullAccessUnlockModal
+        open={Boolean(fullUnlockPrompt)}
+        lang={settings.language}
+        busy={Boolean(fullUnlockPrompt?.busy)}
+        error={fullUnlockPrompt?.error || ""}
+        onCancel={() => {
+          if (!fullUnlockPrompt?.busy) {
+            fullUnlockActionRef.current = null;
+            setFullUnlockPrompt(null);
+          }
+        }}
+        onConfirm={handleConfirmFullUnlock}
+      />
+      <OversizeMessageModal
+        open={Boolean(oversizePrompt)}
+        isRetry={oversizePrompt?.isRetry}
+        lang={settings.language}
+        oversizeReason={oversizePrompt?.oversizeReason}
+        estimatedTokens={oversizePrompt?.estimatedTokens ?? 0}
+        limitTokens={oversizePrompt?.limitTokens ?? 0}
+        estimatedBytes={oversizePrompt?.estimatedBytes}
+        limitBytes={oversizePrompt?.limitBytes}
+        largestAttachment={oversizePrompt?.largestAttachment}
+        largestTokens={oversizePrompt?.largestTokens}
+        onEdit={() => oversizePrompt?.onEdit()}
+        onSendAnyway={() => oversizePrompt?.onSendAnyway()}
+      />
+      {promptNotices.length > 0 && (
+        <div
+          role="status"
+          className="fixed bottom-4 right-4 z-[240] max-w-[420px] rounded-[10px] border px-3.5 py-2.5 text-[11.5px] leading-snug shadow-lg"
+          style={{
+            background: "var(--bg-card)",
+            borderColor: "var(--status-warn)",
+            color: "var(--text-primary)",
+          }}
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1">
+              {promptNotices.map((msg, idx) => (
+                <div key={idx}>{msg}</div>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => setPromptNotices([])}
+              className="calm-ctl shrink-0 cursor-pointer rounded px-1 text-[11px]"
+              style={{ color: "var(--text-muted)" }}
+              aria-label="Dismiss"
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
       {paletteOpen && (
         <LazyErrorBoundary
           resetKey={paletteOpen ? "open" : "closed"}

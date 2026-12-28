@@ -30,6 +30,10 @@ const (
 	// base62Alphabet defines the case-sensitive alphabet for cloud UserID values.
 	// base62Alphabet 定义用于云端 UserID 的区分大小写 Base62 字符集。
 	base62Alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+	// DefaultProjectID is the reserved ProjectID for the shared built-in default project (<DataRoot>/workspace/default).
+	// DefaultProjectID 是内置默认项目（<DataRoot>/workspace/default）的保留项目 ID，绝不会由随机生成器重复抽中。
+	DefaultProjectID ProjectID = "defa-ult0"
 )
 
 // SessionID is a 12-character lowercase Base36 identifier formatted as "xxxx-xxxx-xxxx".
@@ -65,14 +69,19 @@ func NewSessionID() (SessionID, error) {
 	return SessionID(raw[0:4] + "-" + raw[4:8] + "-" + raw[8:12]), nil
 }
 
-// NewProjectID generates a cryptographically random ProjectID ("xxxx-xxxx").
-// NewProjectID 使用密码学安全随机数生成新的物理项目 ID（"xxxx-xxxx"）。
+// NewProjectID generates a cryptographically random ProjectID ("xxxx-xxxx"), redrawing if it collides with DefaultProjectID.
+// NewProjectID 使用密码学安全随机数生成新的物理项目 ID（"xxxx-xxxx"），若命中保留默认项目 ID 则自动重抽。
 func NewProjectID() (ProjectID, error) {
-	raw, err := randomAlphabet(base36Alphabet, 8)
-	if err != nil {
-		return "", fmt.Errorf("new project id: %w", err)
+	for {
+		raw, err := randomAlphabet(base36Alphabet, 8)
+		if err != nil {
+			return "", fmt.Errorf("new project id: %w", err)
+		}
+		id := ProjectID(raw[0:4] + "-" + raw[4:8])
+		if id != DefaultProjectID {
+			return id, nil
+		}
 	}
-	return ProjectID(raw[0:4] + "-" + raw[4:8]), nil
 }
 
 // NewWorkspaceID generates a cryptographically random WorkspaceID ("xxxx-xxxx").

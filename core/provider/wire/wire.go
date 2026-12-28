@@ -106,22 +106,75 @@ func mergeExtraArgs(encoded []byte, extra json.RawMessage) ([]byte, error) {
 	return json.Marshal(base)
 }
 
-// collectSystemText merges req.Instructions with any leading system/developer messages.
-// collectSystemText 将 req.Instructions 与消息列表中的系统/开发者指令合并为单段文本。
-func collectSystemText(instructions string, messages []provider.Message) string {
-	var parts []string
+// splitLeadingSystemAndDialogue extracts req.Instructions plus leading pre-dialogue system/developer messages into systemHead,
+// while folding any mid-conversation system/developer updates in-place onto the following user message to keep prefix caches intact.
+// splitLeadingSystemAndDialogue 仅提取 req.Instructions 及对话开始前的前导系统消息作为头部系统提示，将对话中途的 RoleDeveloper 更新块就地并入尾部用户消息以保住前缀缓存。
+func splitLeadingSystemAndDialogue(instructions string, messages []provider.Message) (string, []provider.Message) {
+	var sysParts []string
 	if s := strings.TrimSpace(instructions); s != "" {
-		parts = append(parts, s)
+		sysParts = append(sysParts, s)
 	}
+	dialogue := make([]provider.Message, 0, len(messages))
+	dialogueStarted := false
+	var pendingUpdates []string
+
+	flushPendingStandalone := func() {
+		if len(pendingUpdates) == 0 {
+			return
+		}
+		dialogue = append(dialogue, provider.Message{
+			Role: provider.RoleUser,
+			Parts: []provider.Part{{
+				Kind: provider.PartText,
+				Text: strings.Join(pendingUpdates, "\n\n"),
+			}},
+		})
+		pendingUpdates = nil
+	}
+
 	for _, m := range messages {
-		if m.Role != provider.RoleSystem && m.Role != provider.RoleDeveloper {
+		isSys := m.Role == provider.RoleSystem || m.Role == provider.RoleDeveloper
+		if !dialogueStarted && isSys {
+			if text := strings.TrimSpace(joinTextParts(m.Parts)); text != "" {
+				sysParts = append(sysParts, text)
+			}
 			continue
 		}
-		if text := joinTextParts(m.Parts); text != "" {
-			parts = append(parts, text)
+		dialogueStarted = true
+		if isSys {
+			if text := strings.TrimSpace(joinTextParts(m.Parts)); text != "" {
+				pendingUpdates = append(pendingUpdates, text)
+			}
+			continue
 		}
+		if m.Role == provider.RoleUser && len(pendingUpdates) > 0 {
+			prefixText := strings.Join(pendingUpdates, "\n\n")
+			pendingUpdates = nil
+			mergedParts := make([]provider.Part, 0, len(m.Parts)+1)
+			if len(m.Parts) > 0 && m.Parts[0].Kind == provider.PartText {
+				mergedParts = append(mergedParts, provider.Part{
+					Kind: provider.PartText,
+					Text: prefixText + "\n\n" + m.Parts[0].Text,
+				})
+				mergedParts = append(mergedParts, m.Parts[1:]...)
+			} else {
+				mergedParts = append(mergedParts, provider.Part{
+					Kind: provider.PartText,
+					Text: prefixText,
+				})
+				mergedParts = append(mergedParts, m.Parts...)
+			}
+			dialogue = append(dialogue, provider.Message{
+				Role:  m.Role,
+				Parts: mergedParts,
+			})
+			continue
+		}
+		flushPendingStandalone()
+		dialogue = append(dialogue, m)
 	}
-	return strings.Join(parts, "\n\n")
+	flushPendingStandalone()
+	return strings.Join(sysParts, "\n\n"), dialogue
 }
 
 // joinTextParts concatenates all PartText elements in parts.

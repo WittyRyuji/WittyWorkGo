@@ -130,6 +130,7 @@ export interface ChatComposerProps {
   activeModelEfforts: string[];
   activeEffortKey: string;
   activePermission: PermissionOptionSpec;
+  fullAccessUnlocked?: boolean;
   onChangeProject?: (projectId: string, projectName: string) => void;
   isTurnBusy: boolean;
   hasDraft: boolean;
@@ -209,6 +210,7 @@ export function ChatComposer({
   activeModelEfforts,
   activeEffortKey,
   activePermission,
+  fullAccessUnlocked = true,
   onChangeProject,
   isTurnBusy,
   hasDraft,
@@ -1057,7 +1059,7 @@ export function ChatComposer({
                   background: openMenu === "permission" ? "var(--accent-tint)" : "var(--bg-card-soft)",
                   borderColor: openMenu === "permission" ? "var(--border-active)" : "var(--border)",
                   color:
-                    activePermission.id === "full-access"
+                    activePermission.id === "full-access" && fullAccessUnlocked
                       ? "#D97706"
                       : openMenu === "permission"
                         ? "var(--accent-ink)"
@@ -1065,7 +1067,13 @@ export function ChatComposer({
                 }}
               >
                 <Shield className="h-3 w-3 shrink-0 opacity-80" />
-                <span>{lang === "zh-CN" ? activePermission.zhLabel : activePermission.label}</span>
+                <span>
+                  {activePermission.id === "full-access" && !fullAccessUnlocked
+                    ? t(lang, "chat.perm.auto_full_locked")
+                    : lang === "zh-CN"
+                      ? activePermission.zhLabel
+                      : activePermission.label}
+                </span>
                 <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
               </button>
 
@@ -1089,7 +1097,7 @@ export function ChatComposer({
                 >
                   <Folder className="h-3 w-3 shrink-0 opacity-80" />
                   <span className="truncate">
-                    {session.project || (lang === "zh-CN" ? "未关联项目" : "No Project")}
+                    {session.project || t(lang, "sidebar.default_project")}
                   </span>
                   <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
                 </button>

@@ -204,9 +204,22 @@ func EncodeResponsesRequest(opts Options, req provider.Request) ([]byte, error) 
 	})
 
 	inputs := encodeResponsesInput(sanitized, origin)
+	topInstructions := strings.TrimSpace(req.Instructions)
+	if req.Shape.CacheDeveloperInstructions && topInstructions != "" {
+		devHead := responsesMessageItem{
+			Type: "message",
+			Role: "developer",
+			Content: []responsesContentPart{{
+				Type: "input_text",
+				Text: topInstructions,
+			}},
+		}
+		inputs = append([]any{devHead}, inputs...)
+		topInstructions = ""
+	}
 	payload := responsesRequest{
 		Model:           opts.NativeModel,
-		Instructions:    strings.TrimSpace(req.Instructions),
+		Instructions:    topInstructions,
 		Input:           inputs,
 		Store:           false,
 		Stream:          true,
@@ -270,13 +283,17 @@ func DecodeResponsesSSE(
 ) error {
 	em := provider.NewEmitter(origin, emit)
 	var responseID string
+	terminal := false
 
 	for {
 		frame, err := reader.Next(ctx)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				if !terminal {
+					return provider.NetworkError(providerName, em.Started(), io.ErrUnexpectedEOF)
+				}
 				if !em.Finished() {
-					return em.Finish(provider.FinishInfo{ResponseID: responseID, StopReason: "eof"})
+					return em.Finish(provider.FinishInfo{ResponseID: responseID, StopReason: "stop"})
 				}
 				return nil
 			}
@@ -284,7 +301,11 @@ func DecodeResponsesSSE(
 		}
 
 		dataText := strings.TrimSpace(string(frame.Data))
-		if dataText == "" || dataText == "[DONE]" {
+		if dataText == "" {
+			continue
+		}
+		if dataText == "[DONE]" {
+			terminal = true
 			continue
 		}
 
@@ -294,6 +315,10 @@ func DecodeResponsesSSE(
 		}
 		if ev.Type == "" {
 			ev.Type = frame.Event
+		}
+		switch ev.Type {
+		case "response.completed", "response.incomplete", "response.failed":
+			terminal = true
 		}
 
 		if err := applyResponsesEvent(&ev, providerName, origin, &responseID, em); err != nil {
@@ -468,8 +493,8 @@ func applyResponsesEvent(
 				info.ResponseID = ev.Response.ID
 			}
 			if ev.Response.IncompleteDetails != nil {
-				info.Incomplete = ev.Response.IncompleteDetails.Reason
 				info.StopReason = ev.Response.IncompleteDetails.Reason
+				info.Incomplete = provider.NormalizeIncompleteReason(ev.Response.IncompleteDetails.Reason, ev.Response.IncompleteDetails.Reason)
 			}
 			if ev.Response.Usage != nil {
 				u := provider.Usage{
@@ -485,6 +510,9 @@ func applyResponsesEvent(
 				}
 				em.SetUsage(u)
 			}
+		}
+		if ev.Type == "response.incomplete" && info.Incomplete == "" {
+			info.Incomplete = "other"
 		}
 		return em.Finish(info)
 

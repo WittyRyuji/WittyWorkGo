@@ -2,8 +2,16 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  applyCancelUnsentSteers,
   applyDataWittyFrame,
   applyInteractionEvent,
+  canRetryErrorCard,
+  createRejectedDrafts,
+  clearSessionDraftEntry,
+  getSessionDraftEntry,
+  mergeReturnedSteersIntoDraft,
+  returnSteersToSessionDraftCache,
+  setSessionDraftEntry,
   buildUnifiedModelOptions,
   classifyToolActivity,
   detectPreviewFileKind,
@@ -20,12 +28,14 @@ import {
   settleRuntimeAgents,
   splitInlineThinkTags,
   summarizeActivitySteps,
+  toDesktopPrefsDTO,
   upsertRuntimeSubAgentFromTool,
 } from "./mappers.ts";
 import { WITTY_KIND } from "./events.ts";
 import { sanitizeMarkdownHtml } from "../component/sanitizeHtml.ts";
 import { DEFAULT_RUNTIME_PREFS } from "./client.ts";
 import { getLocaleCatalog, parseLocaleMarkdown, t } from "./locale.ts";
+import { decodeTextBytesForPreview, prepareComposerAttachments } from "../component/attachmentPrep.ts";
 
 describe("bridge/mappers", () => {
   it("normalizes defaultPermission cleanly across legacy and canonical ask/auto/full values", () => {
@@ -150,6 +160,7 @@ describe("bridge/mappers", () => {
         window: { turns: [], hasMore: false, oldestTurnSeq: 0 },
         usage: { totalInput: 0, totalOutput: 0, totalCached: 0, totalCacheWrite: 0 },
         pendingTurn: {
+          pendingTurnId: "from-disk",
           turn: {
             turnSeq: 1,
             modelId: "gpt:gpt-5",
@@ -168,6 +179,8 @@ describe("bridge/mappers", () => {
     );
     const errMsg = sess.messages.find((m) => m.specialCard?.kind === "error");
     assert.ok(errMsg, "pendingTurn must hydrate an error card");
+    assert.equal(errMsg.specialCard.pendingTurnId, "from-disk");
+    assert.equal(sess.messages[0].pendingTurnId, "from-disk");
     assert.equal(errMsg.specialCard?.hasAttachments, true);
     assert.equal(errMsg.specialCard?.canRetryText, true);
     assert.equal(errMsg.specialCard?.pendingTurn, true);
@@ -382,6 +395,67 @@ describe("bridge/mappers", () => {
     assert.equal(sessions[0].messages[3].streaming, false);
     assert.equal(sessions[0].messages[3].content, "All clear.");
     assert.equal(sessions[0].messages[3].stepIndex, 2);
+  });
+
+  it("keeps a queued Steer after the error card and restores the failed turn's attachment flag", () => {
+    const sid = "sess-steer-error";
+    let sessions = [
+      {
+        id: sid,
+        title: "Steer Error",
+        projectId: "",
+        projectName: "",
+        model: "gpt:gpt-5",
+        mode: "standard",
+        runState: "working",
+        updatedAgo: "now",
+        contextPercent: 0,
+        contextUsedTokens: 0,
+        contextWindowTokens: 128000,
+        contextTokensLabel: "0%",
+        lastTps: 0,
+        speed: { tokensPerSecond: 0, outputTokens: 0, modelSeconds: 0, firstTokenSeconds: null, generationTokensPerSecond: null },
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: null, byModel: {}, modelDetails: {} },
+        messages: [
+          { id: "u1", role: "user", timestamp: "01:40", content: "Run checks", deliveryState: "delivered", attachments: [{ name: "a.png" }] },
+        ],
+        changes: [],
+        plan: [],
+        todos: [],
+        openTabs: [],
+      },
+    ];
+    const apply = (kind, seq, payload) => {
+      sessions = applyDataWittyFrame(sessions, { sid, seq, kind, ts: "2026-12-20T01:40:01Z", payload }, "./image/iris_closeup.png");
+    };
+    apply(WITTY_KIND.SESSION_TURN_START, 1, { modelId: "gpt:gpt-5", clientMessageId: "u1" });
+    apply(WITTY_KIND.MODEL_STARTED, 2, {});
+    apply(WITTY_KIND.MODEL_TEXT_DELTA, 3, { Text: "partial" });
+    sessions = [
+      {
+        ...sessions[0],
+        messages: [
+          ...sessions[0].messages,
+          { id: "u2", role: "user", timestamp: "01:41", content: "steer", deliveryState: "sending", steeringPending: true },
+        ],
+      },
+    ];
+
+    apply(WITTY_KIND.SYSTEM_ERROR, 4, { message: "connection reset", pendingTurnId: "p1" });
+    const afterError = sessions[0].messages;
+    assert.equal(afterError.length, 4);
+    assert.equal(afterError[2].specialCard?.kind, "error", "error card must sit above the queued steer");
+    assert.equal(afterError[2].specialCard?.hasAttachments, true, "attachments belong to the failed turn, not the steer");
+    assert.equal(afterError[3].id, "u2");
+    assert.equal(afterError[3].steeringPending, true);
+
+    apply(WITTY_KIND.SESSION_TURN_START, 5, { modelId: "gpt:gpt-5", clientMessageId: "u2" });
+    apply(WITTY_KIND.MODEL_STARTED, 6, {});
+    apply(WITTY_KIND.MODEL_TEXT_DELTA, 7, { Text: "second" });
+    const afterSteer = sessions[0].messages;
+    assert.equal(afterSteer[2].specialCard?.pendingTurn, false, "a committed failed turn is no longer retryable");
+    assert.equal(afterSteer[3].deliveryState, "delivered");
+    assert.equal(afterSteer[4].content, "second");
   });
 });
 
@@ -2509,5 +2583,773 @@ describe("bridge/activitySteps (grouped collapsible Steps UI)", () => {
 
     const parsed = parseLocaleMarkdown('# comment\n\nsample.key: "Hello \\"Iris\\" {n}"\n');
     assert.equal(parsed["sample.key"], 'Hello "Iris" {n}');
+  });
+
+  it("maps structured ACP permission command, paths, rawInput, privateZoneWarning, and alwaysOnlyWarning onto SpecialMessageCard", () => {
+    const sid = "sess-perm-card";
+    const baseSessions = [
+      {
+        id: sid,
+        title: "Perm Mapping",
+        projectId: "",
+        projectName: "",
+        model: "acp:antigravity:gemini-4",
+        mode: "standard",
+        runState: "working",
+        updatedAgo: "now",
+        contextPercent: 0,
+        contextUsedTokens: 0,
+        contextWindowTokens: 128000,
+        contextTokensLabel: "0%",
+        lastTps: 0,
+        speed: { tokensPerSecond: 0, outputTokens: 0, modelSeconds: 0, firstTokenSeconds: 0, generationTokensPerSecond: 0 },
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: null, byModel: {}, modelDetails: {} },
+        messages: [],
+        changes: [],
+        plan: [],
+        todos: [],
+        openTabs: [],
+      },
+    ];
+    const next = applyInteractionEvent(
+      baseSessions,
+      {
+        sid,
+        callId: "call-perm-acp",
+        kind: "permission",
+        title: "Run cleanup script",
+        detail: "execute",
+        command: "rm -rf src && echo done",
+        paths: ["C:\\Outside\\secret.txt", "src/main.go"],
+        rawInput: '{"command":"rm -rf src && echo done","cwd":"C:\\\\Outside"}',
+        privateZoneWarning: true,
+        disableRemember: true,
+        alwaysOnlyWarning: true,
+        options: [
+          { id: "opt_always", label: "Allow always", description: "allow_always", kind: "allow_always" },
+          { id: "opt_deny", label: "Reject", description: "reject_once", kind: "reject_once" },
+        ],
+      },
+      "./image/iris_closeup.png",
+    );
+    const card = next[0].messages[0].specialCard;
+    assert.equal(card.kind, "permission");
+    assert.equal(card.title, "Run cleanup script");
+    assert.equal(card.command, "rm -rf src && echo done");
+    assert.deepEqual(card.paths, ["C:\\Outside\\secret.txt", "src/main.go"]);
+    assert.equal(card.rawInput, '{"command":"rm -rf src && echo done","cwd":"C:\\\\Outside"}');
+    assert.equal(card.privateZoneWarning, true);
+    assert.equal(card.disableRemember, true);
+    assert.equal(card.alwaysOnlyWarning, true);
+    assert.equal(card.options[0].kind, "allow_always");
+  });
+
+  it("propagates incompleteReason on SESSION_TURN_DONE and preserves it when hydrating persisted WindowTurns", () => {
+    const sid = "sess-trunc";
+    let sessions = [
+      {
+        id: sid,
+        title: "Trunc",
+        projectId: "",
+        projectName: "",
+        model: "gpt:gpt-5",
+        mode: "standard",
+        runState: "working",
+        updatedAgo: "now",
+        contextPercent: 0,
+        contextUsedTokens: 0,
+        contextWindowTokens: 128000,
+        contextTokensLabel: "0%",
+        lastTps: 0,
+        speed: { tokensPerSecond: 0, outputTokens: 0, modelSeconds: 0, firstTokenSeconds: 0, generationTokensPerSecond: 0 },
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: null, byModel: {}, modelDetails: {} },
+        messages: [{ id: "u1", role: "user", timestamp: "01:40", content: "write essay", deliveryState: "delivered" }],
+        changes: [],
+        plan: [],
+        todos: [],
+        openTabs: [],
+      },
+    ];
+    sessions = applyDataWittyFrame(
+      sessions,
+      { sid, seq: 1, kind: WITTY_KIND.SESSION_TURN_START, ts: "2026-12-23T01:40:00Z", payload: { modelId: "gpt:gpt-5", clientMessageId: "u1" } },
+      "./image/iris_closeup.png",
+    );
+    sessions = applyDataWittyFrame(
+      sessions,
+      { sid, seq: 2, kind: WITTY_KIND.MODEL_TEXT_DELTA, ts: "2026-12-23T01:40:01Z", payload: { Text: "partial essay" } },
+      "./image/iris_closeup.png",
+    );
+    sessions = applyDataWittyFrame(
+      sessions,
+      { sid, seq: 3, kind: WITTY_KIND.SESSION_TURN_DONE, ts: "2026-12-23T01:40:02Z", payload: { turnSeq: 1, incompleteReason: "max_output" } },
+      "./image/iris_closeup.png",
+    );
+    assert.equal(sessions[0].messages[1].incompleteReason, "max_output");
+
+    const hydrated = mapGoSessionDetail(
+      {
+        catalog: { id: sid, title: "Trunc", modelId: "gpt:gpt-5", turnCount: 1, runState: "done", updatedAt: 1 },
+        window: {
+          turns: [
+            {
+              turnSeq: 1,
+              modelId: "gpt:gpt-5",
+              status: "completed",
+              incompleteReason: "max_output",
+              userBlocks: [{ kind: "text", text: "write essay" }],
+              assistantBlocks: [{ kind: "text", text: "partial essay" }],
+              createdAt: 1,
+            },
+          ],
+          hasMore: false,
+          oldestTurnSeq: 1,
+        },
+        usage: { totalInput: 10, totalOutput: 20, totalCached: 0, totalCacheWrite: 0 },
+      },
+      new Map(),
+      "./image/iris_closeup.png",
+    );
+    assert.equal(hydrated.messages[1].incompleteReason, "max_output");
+  });
+
+  it("returns unsent steers on Stop ahead of existing draft, strips blob URLs, keeps started steers, and isolates cross-session switches", () => {
+    const sidA = "sess-stop-a";
+    const sidB = "sess-stop-b";
+    clearSessionDraftEntry(sidA);
+    clearSessionDraftEntry(sidB);
+
+    const existingChip = {
+      id: "chip-existing",
+      kind: "quote",
+      filePath: "a.go",
+      fileName: "a.go",
+      lang: "go",
+      startLine: 1,
+      endLine: 3,
+      snippet: "existing",
+    };
+    const steerChip = {
+      id: "chip-steer",
+      kind: "ask",
+      filePath: "b.go",
+      fileName: "b.go",
+      lang: "go",
+      startLine: 10,
+      endLine: 12,
+      snippet: "steer snippet",
+    };
+    setSessionDraftEntry(sidA, {
+      draft: "existing draft",
+      attachments: [{ name: "draft.txt", sizeLabel: "1 KB", textContent: "keep" }],
+      contextChips: [existingChip],
+    });
+    setSessionDraftEntry(sidB, {
+      draft: "session B untouched",
+      attachments: [],
+      contextChips: [],
+    });
+
+    const msgs = [
+      { id: "u1", role: "user", authorName: "You", timestamp: "01:00", content: "turn 1", deliveryState: "delivered" },
+      { id: "u-started", role: "user", authorName: "You", timestamp: "01:01", content: "already started steer", deliveryState: "delivered" },
+      {
+        id: "u-s1",
+        role: "user",
+        authorName: "You",
+        timestamp: "01:02",
+        content: "first unsent steer",
+        deliveryState: "sending",
+        steeringPending: true,
+        attachments: [
+          {
+            name: "shot.png",
+            sizeLabel: "20 KB",
+            mimeType: "image/png",
+            previewUrl: "blob:http://localhost/revoked-uuid",
+            dataUrl: "data:image/png;base64,AAAA",
+          },
+        ],
+        contextChips: [steerChip],
+      },
+      {
+        id: "u-s2",
+        role: "user",
+        authorName: "You",
+        timestamp: "01:03",
+        content: "ship release cleanly",
+        goalMode: true,
+        goalState: "active",
+        deliveryState: "sending",
+        steeringPending: true,
+      },
+    ];
+
+    // Backend reports only u-s1 and u-s2 were unsent; u-started already started so it stays in transcript!
+    const { nextMessages, returned } = applyCancelUnsentSteers(msgs, ["u-s1", "u-s2"]);
+    assert.deepEqual(
+      nextMessages.map((m) => m.id),
+      ["u1", "u-started"],
+      "started steer must remain in conversation while unsent steers are removed",
+    );
+    assert.deepEqual(
+      returned.map((m) => m.id),
+      ["u-s1", "u-s2"],
+    );
+
+    // Even if user already switched to sidB before Cancel resolved, returning steers writes strictly to sidA's cache.
+    const mergedA = returnSteersToSessionDraftCache(sidA, returned);
+    assert.equal(mergedA.draft, "first unsent steer\n\n/goal ship release cleanly\n\nexisting draft");
+    assert.equal(mergedA.attachments.length, 2);
+    assert.equal(mergedA.attachments[0].name, "shot.png");
+    assert.equal(mergedA.attachments[0].previewUrl, undefined, "revoked blob: previewUrl must be stripped");
+    assert.equal(mergedA.attachments[0].dataUrl, "data:image/png;base64,AAAA");
+    assert.equal(mergedA.attachments[1].name, "draft.txt");
+    assert.deepEqual(
+      mergedA.contextChips.map((c) => c.id),
+      ["chip-steer", "chip-existing"],
+    );
+
+    // Session B's composer draft must be 100% untouched.
+    assert.equal(getSessionDraftEntry(sidB).draft, "session B untouched");
+
+    // Empty unsent list leaves existing draft and messages untouched.
+    const noOp = mergeReturnedSteersIntoDraft([], getSessionDraftEntry(sidB));
+    assert.equal(noOp.draft, "session B untouched");
+
+    clearSessionDraftEntry(sidA);
+    clearSessionDraftEntry(sidB);
+  });
+
+  it("maps P4.1 personaMd and globalAgentsMdCleared round-trip between DesktopPrefsDTO and RuntimePreferences", () => {
+    const mapped = mergeDesktopPrefsFromGo(DEFAULT_RUNTIME_PREFS, {
+      answerLanguage: "zh-CN",
+      thinkingLanguage: "auto",
+      personaMd: "You are Iris.",
+      globalAgentsMd: "",
+      globalAgentsMdCleared: true,
+      projectAgentsMd: { "p1a2-b3c4": "project rule" },
+      aafEnabled: true,
+      aafMode: "auto",
+      aafPath: "",
+      defaultAgentName: "Iris",
+      defaultAgentAvatar: "",
+      defaultModel: "",
+      defaultEffort: "medium",
+      defaultPermission: "auto",
+      startupBehavior: "blank-new",
+      followUpMode: "queue",
+      maxImageSide: 2048,
+      maxAttachmentMB: 20,
+      compactAuto: true,
+      compactAt: 85,
+      maskAuto: true,
+      maskKeep: 1,
+      maskAt: 50,
+      maxStepsEnabled: false,
+      maxSteps: 80,
+      maxOpenSessions: 8,
+      reconnectIntervalSec: 5,
+      reconnectLimit: 3,
+      soundEnabled: true,
+      soundQuestion: "",
+      soundComplete: "",
+      soundError: "",
+      fusionMain: { model: "", effort: "high" },
+      fusionWorkers: [],
+      fusionLights: [],
+      fusionGroups: [],
+      fusionRoleBindings: [],
+      fusionPreference: 65,
+      fusionMaxSeconds: 600,
+      fusionMaxSecondsAdaptive: true,
+      fusionMinSteps: 4,
+      fusionMinStepsAdaptive: true,
+      fusionMaxSteps: 40,
+      fusionMaxStepsAdaptive: true,
+      storageMaxGiB: 8,
+      storageAlertAt: 80,
+      storageFullPolicy: "stop",
+      storageShares: { history: 60, dump: 15, cache: 15, index: 10 },
+      cleanTempCache: true,
+      cleanRebuildableIndex: true,
+      hiddenModels: [],
+      shortcuts: [],
+    });
+    assert.equal(mapped.personaMd, "You are Iris.");
+    assert.equal(mapped.globalAgentsMd, "");
+    assert.equal(mapped.globalAgentsMdCleared, true);
+
+    const back = toDesktopPrefsDTO(mapped, true);
+    assert.equal(back.personaMd, "You are Iris.");
+    assert.equal(back.globalAgentsMd, "");
+    assert.equal(back.globalAgentsMdCleared, true);
+  });
+
+  it("applies the same PDF byte checks to literal, octal and hex strings before hashing", async () => {
+    const { deflateSync } = await import("node:zlib");
+    const pdf = (body, compressed = false) => {
+      const raw = Buffer.from(body, "latin1");
+      const data = compressed ? deflateSync(raw) : raw;
+      const filter = compressed ? "/Filter /FlateDecode " : "";
+      return new File([
+        "%PDF-1.4\n1 0 obj\n<< " + filter + "/Length " + data.length + " >>\nstream\n",
+        data, "\nendstream\nendobj\n%%EOF",
+      ], "sample.pdf", { type: "application/pdf" });
+    };
+    for (const compressed of [false, true]) {
+      const parse = (s) => prepareComposerAttachments([pdf(s, compressed)], "en-US", 0, 2048, 20);
+      for (const bad of ["(A\\000B)", "(A\x00B)", "<410042>", "(A\\377B)", "(A\xffB)", "<41ff42>",
+                         "(\\b)", "(\\f)", "(\\177)", "<FEFF0000>", "(\\376\\377\\000)"]) {
+        const { accepted } = await parse("(before) Tj " + bad + " Tj (after) Tj");
+        assert.equal(accepted.length, 1, bad);
+        assert.equal(accepted[0].partial, true, bad);
+        assert.equal(accepted[0].textContent, "before after", bad);
+        const array = await parse("[(left) " + bad + " 10 (right)] TJ");
+        assert.equal(array.accepted[0].partial, true, bad);
+        assert.equal(array.accepted[0].textContent, "leftright", bad);
+      }
+      for (const empty of ["(\\000) Tj", "(\x00) Tj", "<00> Tj", "[(\\377)] TJ"]) {
+        const result = await parse(empty);
+        assert.equal(result.accepted.length, 0, empty);
+        assert.equal(result.rejected.length, 1, empty);
+      }
+      for (const [literal, hex, expected] of [
+        ["(a\\tb\\nc\\rd)", "<6109620a630d64>", "a\tb\nc\rd"],
+        ["(\\376\\377\\116\\055\\145\\207)", "<FEFF4E2D6587>", "中文"],
+        ["(\\377\\376\\055\\116\\207\\145)", "<FFFE2D4E8765>", "中文"],
+      ]) {
+        const a = (await parse(literal + " Tj")).accepted[0];
+        const b = (await parse(hex + " Tj")).accepted[0];
+        assert.equal(a.textContent, expected);
+        assert.equal(a.sha256, b.sha256);
+        assert.ok(!a.partial && !b.partial);
+      }
+    }
+  });
+
+  it("decodes GB18030 preview cleanly, distinguishes 8.4MB logs differing by 1 middle byte, handles UTF-16/emoji/scanned PDF, and formats ACP byte oversize copy (C1/C3/E3)", async () => {
+    // C3: GB18030 sample "中文报告\npanic: tail_err" must preview cleanly without replacement characters.
+    const gbBytes = new Uint8Array([0xd6, 0xd0, 0xce, 0xc4, 0xb1, 0xa8, 0xb8, 0xe6, 0x0a, 0x70, 0x61, 0x6e, 0x69, 0x63]);
+    const gbPreview = decodeTextBytesForPreview(gbBytes);
+    assert.equal(gbPreview.text.includes("中文报告"), true, `expected GB18030 Chinese preview, got: ${gbPreview.text}`);
+    assert.equal(gbPreview.text.includes("\uFFFD"), false, "GB18030 preview must not contain mojibake replacement chars");
+
+    const gbFile = new File([gbBytes], "report.log", { type: "text/plain" });
+    const gbRes = await prepareComposerAttachments([gbFile], "zh-CN", 0, 2048, 20);
+    assert.equal(gbRes.accepted.length, 1);
+    assert.equal(gbRes.accepted[0].textContent?.includes("中文报告"), true);
+    assert.equal(gbRes.accepted[0].sha256?.length, 64);
+
+    // UTF-16LE + non-BMP emoji log preview.
+    const u16Bytes = new Uint8Array([0xff, 0xfe, 0x48, 0x00, 0x69, 0x00]);
+    const u16Res = await prepareComposerAttachments([new File([u16Bytes], "u16.txt")], "en-US", 0, 2048, 20);
+    assert.equal(u16Res.accepted.length, 1);
+    assert.equal(u16Res.accepted[0].textContent, "Hi");
+
+    const emojiLog = new File(["🚀".repeat(100) + "\ntail_ok"], "emoji.log", { type: "text/plain" });
+    const emojiRes = await prepareComposerAttachments([emojiLog], "en-US", 0, 2048, 20);
+    assert.equal(emojiRes.accepted.length, 1);
+    assert.equal(emojiRes.accepted[0].textContent?.endsWith("tail_ok"), true);
+
+    // C1: Two 8,388,609-byte logs identical at head and tail, differing by 1 middle byte, must get distinct SHA-256 and full rawBase64.
+    const size = 8_388_609;
+    const logA = new Uint8Array(size);
+    const logB = new Uint8Array(size);
+    logA.fill(0x61); // 'a'
+    logB.fill(0x61);
+    logB[Math.floor(size / 2)] = 0x62; // 'b' in the middle
+    const resAB = await prepareComposerAttachments(
+      [new File([logA], "a.log"), new File([logB], "b.log")],
+      "en-US",
+      0,
+      2048,
+      20,
+    );
+    assert.equal(resAB.accepted.length, 2);
+    assert.notEqual(resAB.accepted[0].sha256, resAB.accepted[1].sha256, "two 8.4MB logs differing in middle must have distinct SHA-256");
+    assert.notEqual(resAB.accepted[0].rawBase64, resAB.accepted[1].rawBase64, "frontend must not slice away middle bytes before sending to backend");
+
+    // Scanned PDF (no extractable Tj/TJ text) must be rejected with clear screenshot hint.
+    const scannedPdf = new File([new TextEncoder().encode("%PDF-1.4\n%%EOF\n")], "scan.pdf", { type: "application/pdf" });
+    const pdfRes = await prepareComposerAttachments([scannedPdf], "zh-CN", 0, 2048, 20);
+    assert.equal(pdfRes.accepted.length, 0);
+    assert.equal(pdfRes.rejected.length, 1);
+    assert.equal(pdfRes.rejected[0].reason.includes("截图"), true);
+
+    // E3: ACP byte-ceiling oversize copy formats exact byte counts in both EN and ZH.
+    assert.equal(
+      t("en-US", "chat.oversize.body_bytes", { estimated: "165,000", limit: "163,840" }).includes("165,000"),
+      true,
+    );
+    assert.equal(
+      t("zh-CN", "chat.oversize.body_bytes", { estimated: "165,000", limit: "163,840" }).includes("163,840"),
+      true,
+    );
+
+    // R5: Two 21-page PDFs (20 pages x 60 lines x 100 ASCII chars + page 21 LAST_PAGE_A vs LAST_PAGE_B) must NOT stop at 120k chars.
+    const buildTestPdf = (pageCount, lastPageMarker) => {
+      const chunks = ["%PDF-1.4\n"];
+      const line100 = "X".repeat(100);
+      const body60 = Array.from({ length: 60 }, () => `(${line100}) Tj`).join("\n");
+      for (let p = 1; p <= pageCount; p++) {
+        const content = p === pageCount ? `(${lastPageMarker}) Tj` : body60;
+        chunks.push(`${p} 0 obj\n<< /Length ${content.length} >>\nstream\n${content}\nendstream\nendobj\n`);
+      }
+      chunks.push("%%EOF\n");
+      return new TextEncoder().encode(chunks.join(""));
+    };
+    const pdf21A = new File([buildTestPdf(21, "LAST_PAGE_A")], "report_a.pdf", { type: "application/pdf" });
+    const pdf21B = new File([buildTestPdf(21, "LAST_PAGE_B")], "report_b.pdf", { type: "application/pdf" });
+    const pdf21Res = await prepareComposerAttachments([pdf21A, pdf21B], "en-US", 0, 2048, 20);
+    assert.equal(pdf21Res.accepted.length, 2);
+    assert.equal(pdf21Res.accepted[0].partial, undefined);
+    assert.equal(pdf21Res.accepted[1].partial, undefined);
+    assert.equal(pdf21Res.accepted[0].textContent?.includes("LAST_PAGE_A"), true, "21-page PDF A must retain trailing page");
+    assert.equal(pdf21Res.accepted[1].textContent?.includes("LAST_PAGE_B"), true, "21-page PDF B must retain trailing page");
+    assert.notEqual(pdf21Res.accepted[0].sha256, pdf21Res.accepted[1].sha256, "21-page PDFs differing on page 21 must have distinct SHA-256");
+
+    // R5 control: 3-page PDFs remain distinguishable, and >160-stream PDF reports partial extraction with localized scope.
+    const pdf3A = new File([buildTestPdf(3, "P3_A")], "p3a.pdf", { type: "application/pdf" });
+    const pdf3B = new File([buildTestPdf(3, "P3_B")], "p3b.pdf", { type: "application/pdf" });
+    const pdf3Res = await prepareComposerAttachments([pdf3A, pdf3B], "en-US", 0, 2048, 20);
+    assert.equal(pdf3Res.accepted.length, 2);
+    assert.notEqual(pdf3Res.accepted[0].sha256, pdf3Res.accepted[1].sha256);
+
+    const pdf170 = new File([buildTestPdf(170, "PAGE_170_OMITTED")], "huge170.pdf", { type: "application/pdf" });
+    const pdf170Res = await prepareComposerAttachments([pdf170], "zh-CN", 0, 2048, 20);
+    assert.equal(pdf170Res.accepted.length, 1);
+    assert.equal(pdf170Res.accepted[0].partial, true, ">160-stream PDF must be marked partial");
+    assert.equal(pdf170Res.accepted[0].partialReason?.includes("160/170"), true);
+    assert.equal(pdf170Res.accepted[0].sizeLabel.includes("部分提取"), true);
+
+    // S6: Shift-JIS Japanese & XML-declared Big5 bytes (matching core/tool/tool_test.go) must decode identically to backend DetectAndDecode.
+    // Shift_JIS bytes for "これは日本語のShift_JISテストファイルです。かなと漢字を含みます。"
+    const sjisBytes = new Uint8Array([
+      0x82, 0xb1, 0x82, 0xea, 0x82, 0xcd, 0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea, 0x82, 0xcc,
+      0x53, 0x68, 0x69, 0x66, 0x74, 0x5f, 0x4a, 0x49, 0x53,
+      0x83, 0x65, 0x83, 0x58, 0x83, 0x67, 0x83, 0x74, 0x83, 0x40, 0x83, 0x43, 0x83, 0x8b,
+      0x82, 0xc5, 0x82, 0xb7, 0x81, 0x42, 0x82, 0xa9, 0x82, 0xc8, 0x82, 0xc6, 0x8a, 0xbf,
+      0x8e, 0x9a, 0x82, 0xf0, 0x8a, 0xdc, 0x82, 0xdd, 0x82, 0xdc, 0x82, 0xb7, 0x81, 0x42,
+    ]);
+    const sjisDec = decodeTextBytesForPreview(sjisBytes);
+    assert.equal(sjisDec.encoding, "shift_jis");
+    assert.equal(sjisDec.text, "これは日本語のShift_JISテストファイルです。かなと漢字を含みます。");
+
+    // Big5 bytes for '<?xml version="1.0" encoding="big5"?>\n<root>繁體中文測試內容</root>\n'
+    const big5Prefix = new TextEncoder().encode('<?xml version="1.0" encoding="big5"?>\n<root>');
+    const big5Body = new Uint8Array([
+      0xc1, 0x63, 0xc5, 0xe9, 0xa4, 0xa4, 0xa4, 0xe5, 0xb4, 0xfa, 0xb8, 0xd5, 0xa4, 0xba, 0xae, 0x65,
+    ]);
+    const big5Suffix = new TextEncoder().encode("</root>\n");
+    const big5Bytes = new Uint8Array(big5Prefix.length + big5Body.length + big5Suffix.length);
+    big5Bytes.set(big5Prefix, 0);
+    big5Bytes.set(big5Body, big5Prefix.length);
+    big5Bytes.set(big5Suffix, big5Prefix.length + big5Body.length);
+    const big5Dec = decodeTextBytesForPreview(big5Bytes);
+    assert.equal(big5Dec.encoding, "big5");
+    assert.equal(big5Dec.text, '<?xml version="1.0" encoding="big5"?>\n<root>繁體中文測試內容</root>\n');
+
+    // R3/R1 reducer: ERR_MESSAGE_TOO_LARGE / ERR_TURN_OVERSIZE with clientMessageId removes the rejected queued steer bubble & disables PendingRetry.
+    const r3Sess = {
+      id: "s-r3",
+      title: "R3 Session",
+      model: "api:m1",
+      effort: "medium",
+      permissionMode: "ask",
+      runState: "working",
+      updatedAgo: "now",
+      contextPercent: 10,
+      contextUsedTokens: 1000,
+      contextWindowTokens: 128000,
+      usage: { input: 0, output: 0, byModel: {} },
+      messages: [
+        { id: "u1", role: "user", authorName: "You", timestamp: "12:00", content: "hi" },
+        { id: "u-steer-big", role: "user", authorName: "You", timestamp: "12:01", content: "too big", steeringPending: true, deliveryState: "sending" },
+      ],
+    };
+    const r3After = applyDataWittyFrame(
+      [r3Sess],
+      {
+        kind: WITTY_KIND.SYSTEM_ERROR,
+        sid: "s-r3",
+        seq: 99,
+        ts: Date.now(),
+        payload: { code: "ERR_TURN_OVERSIZE", message: "oversize after wait", clientMessageId: "u-steer-big" },
+      },
+      "./avatar.png",
+    )[0];
+    assert.equal(r3After.messages.some((m) => m.id === "u-steer-big"), false, "rejected queued steer bubble must be removed");
+    const r3ErrCard = r3After.messages.find((m) => m.specialCard?.kind === "error");
+    assert.equal(r3ErrCard?.specialCard?.pendingTurn, false);
+    assert.equal(canRetryErrorCard(r3ErrCard.specialCard), false);
+    assert.equal(canRetryErrorCard({ kind: "error", code: "ERR_TURN_OVERSIZE" }), false);
+    assert.equal(canRetryErrorCard({ kind: "error", code: "ERR_COMPACT_FAILED", pendingTurn: false }), true);
+    assert.equal(canRetryErrorCard({ kind: "error", code: "ERR_MESSAGE_TOO_LARGE", pendingTurn: true }), false);
+    assert.equal(canRetryErrorCard({ kind: "error", code: "ERR_MESSAGE_TOO_LARGE", pendingTurn: true, pendingTurnId: "p" }), true);
+    // Retry leaves the old turn untouched until turn_start. Even a late ACP rejection restores the full input.
+    const pending = {
+      ...r3Sess,
+      runState: "error",
+      speed: { tokensPerSecond: 0 },
+      messages: [
+        { ...r3Sess.messages[0], pendingTurnId: "p", attachments: [{ name: "a.txt" }], contextChips: [{ path: "refs" }] },
+        { id: "err-1", role: "assistant", failed: true, specialCard: { kind: "error", pendingTurn: true, pendingTurnId: "p" } },
+        r3Sess.messages[1],
+      ],
+    };
+    const frame = (s, kind, payload) => applyDataWittyFrame(
+      [s], { kind, sid: s.id, seq: 100, ts: Date.now(), payload }, "./avatar.png",
+    )[0];
+    const limit = { code: "ERR_TURN_OVERSIZE", message: "current branch too large", pendingRetry: true, pendingTurnId: "p" };
+    for (const afterStart of [false, true]) {
+      let view = pending;
+      if (afterStart) {
+        view = frame(view, WITTY_KIND.SESSION_TURN_START, { retry: true, pendingTurnId: "p", stripAttachments: true, retryText: "hi" });
+        assert.deepEqual(view.messages.map((m) => m.id), ["u1", "u-steer-big"]);
+        assert.equal(view.messages[0].attachments, undefined);
+        view = frame(view, WITTY_KIND.MODEL_STARTED, {});
+      }
+      view = frame(view, WITTY_KIND.SYSTEM_ERROR, limit);
+      assert.equal(view.messages.length, 3);
+      assert.deepEqual(view.messages[0], pending.messages[0]);
+      assert.equal(view.messages[1].specialCard.pendingTurn, true);
+      assert.equal(canRetryErrorCard(view.messages[1].specialCard), true);
+      assert.equal(view.messages[1].specialCard.hasAttachments, true);
+      assert.equal(view.messages[2].steeringPending, true);
+      view = frame(view, WITTY_KIND.SESSION_TURN_START, { retry: true, pendingTurnId: "p" });
+      assert.deepEqual(view.messages[0].attachments, pending.messages[0].attachments);
+      assert.equal(view.messages[0].deliveryState, "sending");
+      frame(view, WITTY_KIND.SESSION_TURN_DONE, {});
+    const hydrated = {
+      ...pending,
+      messages: [
+        { id: "label", role: "user", pendingTurnId: "p", content: "[Attached file: keep.txt]" },
+        { id: "retry", role: "assistant", specialCard: {
+          kind: "error", pendingTurn: true, pendingTurnId: "p", hasAttachments: true, canRetryText: false,
+        } },
+      ],
+    };
+    const reloaded = frame(hydrated, WITTY_KIND.SESSION_TURN_START, { retry: true, pendingTurnId: "p" });
+    const retained = frame(reloaded, WITTY_KIND.SYSTEM_ERROR, limit).messages[1].specialCard;
+    assert.equal(retained.hasAttachments, true);
+    assert.equal(retained.canRetryText, false);
+    assert.equal(canRetryErrorCard(retained), true);
+    }
+
+    // P1-6: Compressed /FlateDecode (zlib level 6 with 0x78 0x9C header) 2-page PDFs differing only on page 2 must preserve trailing page & distinct SHA-256;
+    // corrupt or unsupported compressed streams must report partial=true (never falsely complete).
+    const { deflateSync } = await import("node:zlib");
+    const buildCompressedTwoPagePdf = (page2PayloadBytes, filterDecl = "/Filter /FlateDecode ") => {
+      const enc = new TextEncoder();
+      const p1 = enc.encode(
+        "%PDF-1.4\n1 0 obj\n<< /Length 16 >>\nstream\n(first page) Tj\nendstream\nendobj\n" +
+          `2 0 obj\n<< ${filterDecl}/Length ${page2PayloadBytes.length} >>\nstream\n`,
+      );
+      const p3 = enc.encode("\nendstream\nendobj\n%%EOF\n");
+      const merged = new Uint8Array(p1.length + page2PayloadBytes.length + p3.length);
+      merged.set(p1, 0);
+      merged.set(page2PayloadBytes, p1.length);
+      merged.set(p3, p1.length + page2PayloadBytes.length);
+      return merged;
+    };
+    const flateA = new Uint8Array(deflateSync(Buffer.from("(LAST_PAGE_A) Tj"), { level: 6 }));
+    const flateB = new Uint8Array(deflateSync(Buffer.from("(LAST_PAGE_B) Tj"), { level: 6 }));
+    assert.equal(flateA[0], 0x78);
+    assert.equal(flateA[1], 0x9c, "zlib level-6 header must contain 0x9C byte");
+    const compRes = await prepareComposerAttachments(
+      [
+        new File([buildCompressedTwoPagePdf(flateA)], "comp_a.pdf", { type: "application/pdf" }),
+        new File([buildCompressedTwoPagePdf(flateB)], "comp_b.pdf", { type: "application/pdf" }),
+      ],
+      "en-US",
+      0,
+      2048,
+      20,
+    );
+    assert.equal(compRes.accepted.length, 2);
+    assert.equal(compRes.accepted[0].partial, undefined);
+    assert.equal(compRes.accepted[1].partial, undefined);
+    assert.equal(compRes.accepted[0].textContent?.includes("first page"), true);
+    assert.equal(compRes.accepted[0].textContent?.includes("LAST_PAGE_A"), true, "P1-6 compressed PDF A lost page 2 LAST_PAGE_A");
+    assert.equal(compRes.accepted[1].textContent?.includes("LAST_PAGE_B"), true, "P1-6 compressed PDF B lost page 2 LAST_PAGE_B");
+    assert.notEqual(compRes.accepted[0].sha256, compRes.accepted[1].sha256, "P1-6 compressed PDFs differing on page 2 must have distinct SHA-256");
+
+    // A PDF hex string is text too, both in Tj and in a mixed TJ array.
+    for (const compressed of [false, true]) {
+      const pdf = (op, name) => {
+        const bytes = Buffer.from("BT " + op + " ET");
+        const doc = buildCompressedTwoPagePdf(
+          compressed ? deflateSync(bytes) : bytes,
+          compressed ? "/Filter /FlateDecode " : "",
+        );
+        return new File([doc], name, { type: "application/pdf" });
+      };
+      const result = await prepareComposerAttachments([
+        pdf("<4C4153545F50 4147455F41> Tj", "hex-a.pdf"),
+        pdf("<4C4153545F504147455F42> Tj", "hex-b.pdf"),
+        pdf("[(LAST_) 20 <50414745> (_C)] TJ", "mixed.pdf"),
+        pdf("<FEFF4E2D6587> Tj", "unicode.pdf"),
+        pdf("<0041FF> Tj", "unknown-encoding.pdf"),
+      ], "en-US", 0, 2048, 20);
+      assert.equal(result.accepted.length, 5);
+      const [a, b, mixed, unicode, unknown] = result.accepted;
+      assert.match(a.textContent, /LAST_PAGE_A/);
+      assert.match(b.textContent, /LAST_PAGE_B/);
+      assert.notEqual(a.sha256, b.sha256);
+      assert.match(mixed.textContent, /LAST_PAGE_C/);
+      assert.match(unicode.textContent, /中文/);
+      assert.equal(unknown.partial, true);
+      assert.ok(unknown.partialReason);
+
+      const variants = await prepareComposerAttachments([
+        pdf("(Hello (world)) Tj", "balanced-a.pdf"),
+        pdf("(Hello (there)) Tj", "balanced-b.pdf"),
+        pdf("(Hello \\(world\\)) Tj", "escaped.pdf"),
+        pdf("(Hello \\050world\\051) Tj", "octal.pdf"),
+        pdf("[(a]b)] TJ", "bracket.pdf"),
+        pdf("[(a] TJ b) 10 <21>] TJ", "embedded.pdf"),
+        pdf("(ok) Tj (unclosed Tj", "broken.pdf"),
+        pdf("[(first) /Unexpected (last)] TJ", "bad-array.pdf"),
+      ], "en-US", 0, 2048, 20);
+      assert.equal(variants.accepted.length, 8);
+      const [left, right, escaped, octal, bracket, embedded, broken, badArray] = variants.accepted;
+      assert.match(left.textContent, /Hello \(world\)/);
+      assert.match(right.textContent, /Hello \(there\)/);
+      assert.notEqual(left.sha256, right.sha256);
+      assert.equal(escaped.textContent, left.textContent);
+      assert.equal(octal.textContent, left.textContent);
+      assert.match(bracket.textContent, /a\]b/);
+      assert.match(embedded.textContent, /a\] TJ b!/);
+      for (const f of variants.accepted.slice(0, 6)) assert.ok(!f.partial);
+      assert.match(broken.textContent, /ok/);
+      assert.ok(broken.partial && broken.partialReason);
+      assert.ok(badArray.partial && badArray.partialReason);
+      assert.match(broken.partialReason, /text may be missing/);
+      assert.doesNotMatch(badArray.partialReason, /limit reached/);
+    }
+    const truncatedStream = new File([
+      "%PDF-1.4\nstream\n(ok) Tj\nendstream\nstream\n(lost) Tj",
+    ], "incomplete.pdf", { type: "application/pdf" });
+    const damaged = await prepareComposerAttachments([truncatedStream], "zh-CN", 0, 2048, 20);
+    assert.match(damaged.accepted[0].partialReason, /可能缺少文字/);
+    assert.match(damaged.accepted[0].partialReason, /1\/2/);
+
+    // Corrupt /FlateDecode stream on page 2 (while page 1 is plaintext) must report partial=true.
+    const corruptFlate = new Uint8Array([0x78, 0x9c, 0xff, 0xff, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+    const corruptRes = await prepareComposerAttachments(
+      [new File([buildCompressedTwoPagePdf(corruptFlate)], "corrupt.pdf", { type: "application/pdf" })],
+      "en-US",
+      0,
+      2048,
+      20,
+    );
+    assert.equal(corruptRes.accepted.length, 1);
+    assert.equal(corruptRes.accepted[0].partial, true, "P1-6 corrupt compressed stream must be marked partial");
+
+    // Unsupported /LZWDecode filter on page 2 must report partial=true.
+    const lzwRes = await prepareComposerAttachments(
+      [new File([buildCompressedTwoPagePdf(new Uint8Array([0x80, 0x01, 0x02]), "/Filter /LZWDecode ")], "lzw.pdf", { type: "application/pdf" })],
+      "en-US",
+      0,
+      2048,
+      20,
+    );
+    assert.equal(lzwRes.accepted.length, 1);
+    assert.equal(lzwRes.accepted[0].partial, true, "P1-6 unsupported /LZWDecode stream must be marked partial");
+  });
+});
+
+describe("Pending turn identity", () => {
+  it("restores unsent input once, never replaces text, attachments or references in another draft", () => {
+    const empty = { draft: "", attachments: [], contextChips: [] };
+    const sid = "recover";
+    for (const other of [null, {draft:"C"}, {attachments:[{name:"C.txt"}]}, {contextChips:[{id:"C"}]}]) {
+      const store = createRejectedDrafts();
+      const current = { ...empty, ...other };
+      const msg = { id:"b", content:"B", attachments:[{name:"B.txt"}], contextChips:[{id:"B"}] };
+      setSessionDraftEntry(sid, current);
+      store.reject(sid, msg);
+      store.reject(sid, { ...msg });
+      assert.equal(store.list(sid).length, other ? 1 : 0);
+      if (other) {
+        assert.equal(store.recover("elsewhere", msg.id), false);
+        assert.equal(store.recover(sid, msg.id), false);
+        assert.deepEqual(getSessionDraftEntry(sid), current);
+        clearSessionDraftEntry(sid);
+        assert.equal(store.recover(sid, msg.id), true);
+      }
+      assert.deepEqual(getSessionDraftEntry(sid), {draft:"B",attachments:msg.attachments,contextChips:msg.contextChips});
+      assert.equal(store.recover(sid, msg.id), false);
+      clearSessionDraftEntry(sid);
+      store.reject(sid, { ...msg });
+      assert.deepEqual(getSessionDraftEntry(sid), empty);
+      store.reject("other", { ...msg });
+      assert.equal(getSessionDraftEntry("other").draft, "B");
+      clearSessionDraftEntry("other");
+    }
+  });
+
+  it("routes a retry to A even when B is the last bubble, and strips hydrated labels and chips", () => {
+    const sid = "ab";
+    const a = { id:"A", role:"user", content:"[Attached file: a.txt] TEXT", contextChips:[{id:"a"}], pendingTurnId:"id-A" };
+    const b = { id:"B", role:"user", content:"unsent", deliveryState:"failed" };
+    const error = { kind:"error", pendingTurn:true, pendingTurnId:"id-A" };
+    const rejected = { kind:"error", code:"ERR_SEND_FAILED" };
+    assert.equal(canRetryErrorCard(rejected),false);
+    const base = {id:sid, speed:{tokensPerSecond:0}, messages:[a, {id:"cardA",role:"assistant",specialCard:error}, b,
+      {id:"cardB",role:"assistant",specialCard:rejected}]};
+    let seq = 0;
+    const frame = (s,kind,payload) => applyDataWittyFrame([s],{sid,kind,payload,ts:Date.now(),seq:++seq},"")[0];
+    const start = {retry:true, stripAttachments:true, retryText:"TEXT"};
+    assert.deepEqual(frame(base,WITTY_KIND.SESSION_TURN_START,{...start,pendingTurnId:"wrong"}).messages,base.messages);
+    let s = frame(base,WITTY_KIND.SESSION_TURN_START,{...start,pendingTurnId:"id-A"});
+    s = frame(s,WITTY_KIND.MODEL_STARTED,{});
+    s = frame(s,WITTY_KIND.SESSION_TURN_DONE,{});
+    assert.equal(s.messages[0].content, "TEXT");
+    assert.equal(s.messages[0].contextChips, undefined);
+    assert.equal(s.messages[0].deliveryState,"delivered");
+    assert.deepEqual(s.messages.find(m=>m.id==="B"),b);
+    assert.ok(!s.messages.find(m=>m.id==="cardA"));
+    assert.ok(s.messages.find(m=>m.id==="cardB"));
+  });
+});
+
+describe("PDF text-showing operators", () => {
+  it("extracts quote-only, mixed and last-stream text and excludes numeric spacing operands", async () => {
+    const { deflateSync } = await import("node:zlib");
+    const pdf = (texts, compressed) => {
+      const blocks = ["%PDF-1.4\n"];
+      for (const [index,content] of texts.entries()) {
+        const input = Buffer.from("BT " + content + " ET", "latin1");
+        const data = compressed ? deflateSync(input) : input;
+        blocks.push((index+1) + " 0 obj\n<< " + (compressed ? "/Filter /FlateDecode " : "") +
+          "/Length " + data.length + " >>\nstream\n", data, "\nendstream\nendobj\n");
+      }
+      return new File([...blocks, "%%EOF"], "quotes.pdf", {type:"application/pdf"});
+    };
+    for (const compressed of [false,true]) {
+      const parse = async (...texts) => {
+        const result = await prepareComposerAttachments([pdf(texts, compressed)], "en-US", 0, 2048, 20);
+        assert.equal(result.accepted.length,1,JSON.stringify(result.rejected));
+        return result.accepted[0];
+      };
+      for (const op of [`(TAIL_A) '`, `-1.5 +.3 (TAIL_A) "`]) {
+        const a = await parse("(FIRST) Tj", op);
+        const b = await parse("(FIRST) Tj", op.replace("A)", "B)"));
+        assert.equal(a.textContent, "FIRST\nTAIL_A");
+        assert.notEqual(a.sha256,b.sha256);
+        assert.ok(!a.partial && !b.partial);
+        assert.equal((await parse(op)).textContent,"TAIL_A");
+      }
+      const mixed = await parse(`(a ' ") Tj % (ignored) '\n[(b)] TJ (c)' 0 0 <64>"`);
+      assert.equal(mixed.textContent,`a ' " b c d`);
+      assert.ok(!mixed.partial);
+      for (const bad of [`0 (oops) "`,`(\\000) '`,`0 0 <ff> "`]) {
+        const p = await parse("(first) Tj "+bad+" (last) Tj");
+        assert.equal(p.partial,true);
+        assert.equal(p.textContent,"first last");
+      }
+    }
   });
 });

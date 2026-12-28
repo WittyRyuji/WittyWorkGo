@@ -31,6 +31,7 @@ import { formatClock, normalizeRunState } from "./windowHydrator";
 interface LiveTurnTelemetry {
   startedAt: number;
   turnSeq?: number;
+  retry?: { user: ChatMessage; card?: ChatMessage["specialCard"]; strip: boolean };
   modelId?: string;
   clientMessageId?: string;
   firstTextAt?: number;
@@ -64,11 +65,18 @@ interface LiveTurnTelemetry {
   >;
 }
 
+// Only a server-issued pending ID can identify the recoverable input. Compact has its own action.
+export function canRetryErrorCard(card: ChatMessage["specialCard"]): boolean {
+  if (card?.kind !== "error") return false;
+  if (card.code === "ERR_COMPACT_FAILED") return true;
+  return card.pendingTurn === true && Boolean(card.pendingTurnId);
+}
+
 const liveTurnTelemetryMap = new Map<string, LiveTurnTelemetry>();
 const userStoppedSessions = new Set<string>();
 
 export function clearLiveTurnTelemetry(sid: string, markStopped = false): void {
-  liveTurnTelemetryMap.delete(sid);
+  if (!markStopped || !liveTurnTelemetryMap.get(sid)?.retry) liveTurnTelemetryMap.delete(sid);
   if (markStopped) {
     userStoppedSessions.add(sid);
   } else {
@@ -453,9 +461,44 @@ export function applyDataWittyFrame(
       const turnModelId = String(payload.modelId ?? payload.ModelID ?? "").trim();
       const clientMessageId = String(payload.clientMessageId ?? payload.ClientMessageID ?? "").trim();
       const startTurnSeq = Number(payload.turnSeq ?? payload.TurnSeq ?? 0) || undefined;
-      liveTurnTelemetryMap.set(sid, createEmptyTelemetry(nowMs, turnModelId, clientMessageId, startTurnSeq));
+      const telemetry = createEmptyTelemetry(nowMs, turnModelId, clientMessageId, startTurnSeq);
+      liveTurnTelemetryMap.set(sid, telemetry);
+      if (payload.retry ?? payload.Retry) {
+        const id = String(payload.pendingTurnId ?? payload.PendingTurnID ?? "");
+        const user = id && s.messages.find((m) => m.role === "user" && m.pendingTurnId === id);
+        if (!user) return s;
+        const idx = s.messages.indexOf(user);
+        const strip = Boolean(payload.stripAttachments ?? payload.StripAttachments);
+        const cardIndex = s.messages.findIndex((m, i) =>
+          i > idx && m.specialCard?.kind === "error" && m.specialCard.pendingTurnId === id,
+        );
+        const card = s.messages[cardIndex]?.specialCard;
+        telemetry.retry = { user, card, strip };
+        telemetry.clientMessageId = user.id;
+        const messages = s.messages.filter((m, i) =>
+          i !== cardIndex && !(i > idx && i < cardIndex && m.role === "assistant" && m.failed && !m.specialCard),
+        );
+        messages[idx] = {
+          ...user,
+          deliveryState: "sending",
+          ...(strip ? {
+            content: String(payload.retryText ?? payload.RetryText ?? user.content),
+            attachments: undefined,
+            contextChips: undefined,
+          } : {}),
+        };
+        return { ...s, runState: "working", updatedAgo: "now", messages };
+      }
+      // A new turn starting sinks any earlier failed turn into Capsule, so earlier non-compact error cards are no longer retryable.
+      const settledErrors = s.messages.map((m) =>
+        m.specialCard?.kind === "error" &&
+        m.specialCard.code !== "ERR_COMPACT_FAILED" &&
+        m.specialCard.pendingTurn !== false
+          ? { ...m, specialCard: { ...m.specialCard, pendingTurn: false } }
+          : m,
+      );
       const msgs = markLatestSendingUserMessage(
-        s.messages,
+        settledErrors,
         { steeringPending: false },
         clientMessageId || undefined,
       );
@@ -484,7 +527,10 @@ export function applyDataWittyFrame(
       const clientMessageId = prevTel?.clientMessageId;
       liveTurnTelemetryMap.set(
         sid,
-        createEmptyTelemetry(nowMs, startedModelId, clientMessageId, prevTel?.turnSeq),
+        {
+          ...createEmptyTelemetry(nowMs, startedModelId, clientMessageId, prevTel?.turnSeq),
+          retry: prevTel?.retry,
+        },
       );
       const deliveredClock = formatClock(env.ts);
       const frozen = freezeStreamingAssistantMessages(s.messages, nowMs, deliveredClock);
@@ -1158,6 +1204,8 @@ export function applyDataWittyFrame(
       }
       const doneTurnSeq =
         Number(payload.turnSeq ?? payload.TurnSeq ?? 0) || tel?.turnSeq || undefined;
+      const incompleteReason =
+        String(payload.incompleteReason ?? payload.IncompleteReason ?? "").trim() || undefined;
       const deliveredClock = formatClock(env.ts);
       const stepTurnMs = tel ? Math.max(100, nowMs - tel.stepStartedAt) : undefined;
       // Only inspect trailing user bubbles after the last assistant message so stale failed historical bubbles never lock runState="working".
@@ -1170,6 +1218,53 @@ export function applyDataWittyFrame(
           break;
         }
       }
+      let attachedIncomplete = false;
+      const nextMessages = s.messages.map((m) => {
+        if (m.role === "user" && m.goalMode && m.goalState === "active") {
+          return { ...m, goalState: "completed" as const };
+        }
+        if (!m.streaming) return m;
+        attachedIncomplete = true;
+        const ownElapsedMs = m.thoughtStartedAt
+          ? Math.max(100, nowMs - m.thoughtStartedAt)
+          : stepTurnMs;
+        return {
+          ...m,
+          turnSeq: doneTurnSeq ?? m.turnSeq,
+          streaming: false,
+          deliveryState: "delivered" as const,
+          backendConfirmed: true,
+          timestamp: deliveredClock,
+          incompleteReason: incompleteReason ?? m.incompleteReason,
+          activitySteps: finalizeActivitySteps(m.activitySteps, nowMs, "done"),
+          blocks: finalizeMessageBlocks(m.blocks, nowMs, "done"),
+          thoughtDurationMs:
+            m.failed || m.specialCard?.kind === "error"
+              ? undefined
+              : m.thoughtDurationMs ??
+                finalStepReasonMs ??
+                (m.content.trim().length > 0 || Boolean(m.thoughtTrace?.length) || Boolean(m.activitySteps?.length)
+                  ? ownElapsedMs
+                  : undefined),
+          tokens: finalSpeed.outputTokens || m.tokens,
+          tps: finalSpeed.tokensPerSecond || m.tps,
+        };
+      });
+      if (incompleteReason && !attachedIncomplete) {
+        nextMessages.push({
+          id: `${sid}-t${doneTurnSeq ?? env.seq}-a`,
+          turnSeq: doneTurnSeq,
+          role: "assistant",
+          authorName: "Iris",
+          modelName: s.model,
+          avatarUrl,
+          timestamp: deliveredClock,
+          deliveryState: "delivered",
+          backendConfirmed: true,
+          content: "",
+          incompleteReason,
+        });
+      }
       return {
         ...s,
         turnCount:
@@ -1180,35 +1275,7 @@ export function applyDataWittyFrame(
         updatedAgo: "now",
         lastTps: finalSpeed.tokensPerSecond || s.lastTps,
         speed: finalSpeed,
-        messages: s.messages.map((m) => {
-          if (m.role === "user" && m.goalMode && m.goalState === "active") {
-            return { ...m, goalState: "completed" as const };
-          }
-          if (!m.streaming) return m;
-          const ownElapsedMs = m.thoughtStartedAt
-            ? Math.max(100, nowMs - m.thoughtStartedAt)
-            : stepTurnMs;
-          return {
-            ...m,
-            turnSeq: doneTurnSeq ?? m.turnSeq,
-            streaming: false,
-            deliveryState: "delivered",
-            backendConfirmed: true,
-            timestamp: deliveredClock,
-            activitySteps: finalizeActivitySteps(m.activitySteps, nowMs, "done"),
-            blocks: finalizeMessageBlocks(m.blocks, nowMs, "done"),
-            thoughtDurationMs:
-              m.failed || m.specialCard?.kind === "error"
-                ? undefined
-                : m.thoughtDurationMs ??
-                  finalStepReasonMs ??
-                  (m.content.trim().length > 0 || Boolean(m.thoughtTrace?.length) || Boolean(m.activitySteps?.length)
-                    ? ownElapsedMs
-                    : undefined),
-            tokens: finalSpeed.outputTokens || m.tokens,
-            tps: finalSpeed.tokensPerSecond || m.tps,
-          };
-        }),
+        messages: nextMessages,
       };
     }
 
@@ -1228,66 +1295,137 @@ export function applyDataWittyFrame(
       return s;
     }
 
-    if (env.kind === WITTY_KIND.SYSTEM_ERROR) {
-      userStoppedSessions.delete(sid);
-      liveTurnTelemetryMap.delete(sid);
-      const msgText = String(payload.message ?? payload.Message ?? "Provider error");
-      const lastUser = [...s.messages].reverse().find((m) => m.role === "user");
-      const hasAttachments = Boolean(lastUser?.attachments && lastUser.attachments.length > 0);
-      const canRetryText = Boolean((lastUser?.content || "").trim().length > 0);
-      const isCancelled =
-        /\b(context canceled|context cancelled|user cancel|cancelled by user|canceled by user|turn cancel|aborted by user)\b|^cancel(?:led|ed)?$/i.test(
-          msgText.trim(),
-        );
+    if (env.kind === WITTY_KIND.SYSTEM_NOTICE) {
+      const noticeText = String(payload.message ?? payload.Message ?? "").trim();
+      const noticeCode = String(payload.code ?? payload.Code ?? "NOTICE").trim();
+      if (!noticeText) return s;
+      const noticeId = `notice-${sid}-${env.seq}`;
+      if (s.messages.some((m) => m.id === noticeId)) return s;
       return {
         ...s,
-        runState: isCancelled ? "idle" : "error",
-        runtimeAgents: settleRuntimeAgents(s.runtimeAgents, isCancelled ? "idle" : "error"),
-        activeGoal: null,
-        subtitle: [formatTelemetryModelName(s.model) || s.model, msgText].filter(Boolean).join(" · "),
         messages: [
-          ...markLatestSendingUserMessage(
-            s.messages.map((m) => {
-              if (m.streaming) {
-                const term = isCancelled ? "cancelled" : "error";
-                return {
-                  ...m,
-                  streaming: false,
-                  failed: true,
-                  deliveryState: "failed" as const,
-                  thoughtDurationMs: undefined,
-                  activitySteps: finalizeActivitySteps(m.activitySteps, nowMs, term),
-                  blocks: finalizeMessageBlocks(m.blocks, nowMs, term),
-                };
-              }
-              if (m.role === "user" && m.goalMode && m.goalState === "active") {
-                return { ...m, goalState: "failed" as const };
-              }
-              return m;
-            }),
-            { deliveryState: "failed", steeringPending: false },
-          ),
+          ...s.messages,
           {
-            id: `err-${sid}-${env.seq}`,
+            id: noticeId,
             role: "assistant",
             authorName: "Iris",
             modelName: s.model,
             avatarUrl,
             timestamp: formatClock(env.ts),
-            deliveryState: "failed",
-            failed: true,
+            deliveryState: "delivered",
             content: "",
             specialCard: {
-              kind: "error",
-              code: isCancelled ? "ERR_TURN_CANCELLED" : "ERR_SESSION_RUNTIME",
-              title: isCancelled ? "Turn Interrupted" : "Runtime Error",
-              body: msgText,
-              hasAttachments,
-              canRetryText,
-              pendingTurn: true,
+              kind: "notice",
+              code: noticeCode,
+              title: "System Notice",
+              body: noticeText,
             },
           },
         ],
+      };
+    }
+
+    if (env.kind === WITTY_KIND.SYSTEM_ERROR) {
+      userStoppedSessions.delete(sid);
+      // ACP can reject the actual branch after initialization. Restore the pending input in that case.
+      const pendingRetry = Boolean(payload.pendingRetry ?? payload.PendingRetry);
+      const pendingId = String(payload.pendingTurnId ?? payload.PendingTurnID ?? "");
+      const tel = liveTurnTelemetryMap.get(sid);
+      const retry = tel?.retry;
+      const retryUser = pendingRetry && retry?.user;
+      liveTurnTelemetryMap.delete(sid);
+      const messages = retryUser ? s.messages.map((m) => m.id === retryUser.id ? retryUser : m) : s.messages;
+      const msgText = String(payload.message ?? payload.Message ?? "Provider error");
+      const rawCode = String(payload.code ?? payload.Code ?? "").trim();
+      const errClientMsgId = String(payload.clientMessageId ?? payload.ClientMessageID ?? "").trim();
+      const failedId = errClientMsgId || retry?.user.id || tel?.clientMessageId;
+      const lastUser = messages.find((m) => m.role === "user" &&
+        (pendingRetry ? !!pendingId && m.pendingTurnId === pendingId : m.id === failedId));
+      const priorCard = pendingRetry
+        ? retry?.card ?? messages.find((m) => m.specialCard?.kind === "error" && m.specialCard.pendingTurnId === pendingId)?.specialCard
+        : retry?.strip ? undefined : retry?.card;
+      const hasAttachments = priorCard?.hasAttachments ?? Boolean(lastUser?.attachments?.length || lastUser?.contextChips?.length);
+      const canRetryText = priorCard?.canRetryText ?? Boolean(lastUser?.content.trim());
+      const isCancelled =
+        rawCode === "ERR_TURN_CANCELLED" ||
+        /\b(context canceled|context cancelled|user cancel|cancelled by user|canceled by user|turn cancel|aborted by user)\b|^cancel(?:led|ed)?$/i.test(
+          msgText.trim(),
+        );
+      const errCode = rawCode || (isCancelled ? "ERR_TURN_CANCELLED" : "ERR_SESSION_RUNTIME");
+      const isUnexecutableTurnErr = !pendingRetry &&
+        ((!pendingId && !!errClientMsgId) || errCode === "ERR_MESSAGE_TOO_LARGE" || errCode === "ERR_TURN_OVERSIZE");
+      const allowPendingRetry = !!pendingId && !!lastUser && !isUnexecutableTurnErr;
+      const baseMsgs = messages.filter((m) => {
+        if (isUnexecutableTurnErr && errClientMsgId && m.id === errClientMsgId) return false;
+        if (allowPendingRetry && m.specialCard?.kind === "error" && m.specialCard.pendingTurnId === pendingId) return false;
+        return true;
+      });
+      const updatedMsgs = baseMsgs.map((m): ChatMessage => {
+        if (m === lastUser && allowPendingRetry) {
+          if (pendingRetry) return m;
+          return { ...m, pendingTurnId: pendingId, deliveryState: "failed", steeringPending: false,
+            goalState: m.goalMode ? "failed" : m.goalState };
+        }
+        if (m.streaming) {
+          const term = isCancelled ? "cancelled" : "error";
+          return {
+            ...m,
+            streaming: false,
+            failed: true,
+            deliveryState: "failed" as const,
+            thoughtDurationMs: undefined,
+            activitySteps: finalizeActivitySteps(m.activitySteps, nowMs, term),
+            blocks: finalizeMessageBlocks(m.blocks, nowMs, term),
+          };
+        }
+        if (m.role === "user" && !m.steeringPending && m.goalMode && m.goalState === "active") {
+          return { ...m, goalState: "failed" as const };
+        }
+        return m;
+      });
+      const errCardMsg: ChatMessage = {
+        id: `err-${sid}-${env.seq}`,
+        role: "assistant",
+        authorName: "Iris",
+        modelName: s.model,
+        avatarUrl,
+        timestamp: formatClock(env.ts),
+        deliveryState: "failed",
+        failed: true,
+        content: "",
+        specialCard: {
+          kind: "error",
+          code: errCode,
+          title: isCancelled ? "Turn Interrupted" : "Runtime Error",
+          body: msgText,
+          hasAttachments: allowPendingRetry ? hasAttachments : false,
+          canRetryText: allowPendingRetry ? canRetryText : false,
+          pendingTurn: allowPendingRetry,
+          pendingTurnId: allowPendingRetry ? pendingId : undefined,
+        },
+      };
+      // Insert the error card strictly BEFORE the first trailing steeringPending user bubble so queued steers stay below it.
+      const firstPendingSteerIdx = updatedMsgs.findIndex(
+        (m) => m.role === "user" && Boolean(m.steeringPending),
+      );
+      const nextMsgs =
+        firstPendingSteerIdx >= 0
+          ? [
+              ...updatedMsgs.slice(0, firstPendingSteerIdx),
+              errCardMsg,
+              ...updatedMsgs.slice(firstPendingSteerIdx),
+            ]
+          : [...updatedMsgs, errCardMsg];
+      return {
+        ...s,
+        runState: firstPendingSteerIdx >= 0 ? "working" : isCancelled ? "idle" : "error",
+        runtimeAgents: settleRuntimeAgents(
+          s.runtimeAgents,
+          isCancelled ? "idle" : "error",
+        ),
+        activeGoal: null,
+        subtitle: [formatTelemetryModelName(s.model) || s.model, msgText].filter(Boolean).join(" · "),
+        messages: nextMsgs,
       };
     }
 
@@ -1339,10 +1477,17 @@ export function applyInteractionEvent(
             callId: ev.callId,
             title: ev.title || "Action Confirmation",
             body: ev.detail || "",
+            command: ev.command || undefined,
+            paths: ev.paths && ev.paths.length > 0 ? ev.paths : undefined,
+            rawInput: ev.rawInput || undefined,
+            privateZoneWarning: Boolean(ev.privateZoneWarning),
+            disableRemember: Boolean(ev.disableRemember),
+            alwaysOnlyWarning: Boolean(ev.alwaysOnlyWarning),
             options: (ev.options ?? []).map((o) => ({
               id: o.id,
               label: o.label,
               hint: o.description,
+              kind: o.kind,
             })),
           },
         },

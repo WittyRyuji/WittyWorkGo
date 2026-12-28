@@ -16,8 +16,10 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -37,6 +39,8 @@ import (
 	"unicode/utf8"
 
 	"wittycode/core"
+	"wittycode/core/capsule"
+	"wittycode/core/harness"
 	"wittycode/core/locale"
 	"wittycode/core/provider"
 	"wittycode/core/provider/acp"
@@ -1268,7 +1272,7 @@ func TestSessionLifecycleRaceGuardAndTimerCoalescer(t *testing.T) {
 	}
 
 	// Cancel aborts in-flight turn cleanly back to idle.
-	if err := b.Session.Cancel(ctx, sid); err != nil {
+	if _, err := b.Session.Cancel(ctx, sid, nil); err != nil {
 		t.Fatalf("Cancel: %v", err)
 	}
 	close(release)
@@ -2319,6 +2323,7 @@ func TestSessionPendingTurnHydrationAndRetry(t *testing.T) {
 	// Retry text-only (StripAttachments=true) -> succeeds, clears PendingTurn, commits Turn 1.
 	if _, err := b.Session.Retry(ctx, RetryTurnReq{
 		SessionID:        sid,
+		PendingTurnID:    detail.PendingTurn.PendingTurnID,
 		StripAttachments: true,
 	}); err != nil {
 		t.Fatalf("Session.Retry: %v", err)
@@ -2519,9 +2524,10 @@ func TestPermissionScopeRules(t *testing.T) {
 	}
 	for _, tc := range cases {
 		got := extractPermissionRuleKey(provider.InteractionRequest{
-			Kind:   provider.InteractionPermission,
-			Title:  tc.title,
-			Detail: tc.detail,
+			Kind:    provider.InteractionPermission,
+			Title:   tc.title,
+			Command: tc.title,
+			Detail:  tc.detail,
 		})
 		if got != tc.want {
 			t.Fatalf("extractPermissionRuleKey(%q, %q) = %q, want %q", tc.title, tc.detail, got, tc.want)
@@ -2546,10 +2552,11 @@ func TestPermissionScopeRules(t *testing.T) {
 
 	// 2. Approve "Get-ChildItem" with scope="session" on s1 and verify scope recording & Ask-mode strictness.
 	ir1 := provider.InteractionRequest{
-		Kind:   provider.InteractionPermission,
-		CallID: "call-perm-1",
-		Title:  "Get-ChildItem -Force 'D:\\Test'",
-		Detail: "execute",
+		Kind:    provider.InteractionPermission,
+		CallID:  "call-perm-1",
+		Title:   "Get-ChildItem -Force 'D:\\Test'",
+		Command: "Get-ChildItem -Force 'D:\\Test'",
+		Detail:  "execute",
 		Options: []provider.InteractionOption{
 			{ID: "allow", Label: "Allow", Description: "allow_once"},
 			{ID: "deny", Label: "Deny", Description: "reject_once"},
@@ -2590,9 +2597,10 @@ func TestPermissionScopeRules(t *testing.T) {
 		t.Fatalf("Ask mode should honor explicit session allow rule on safe in-workspace command")
 	}
 	if b.Session.shouldAutoApprovePermission(sid1, `D:\Test`, provider.InteractionRequest{
-		Kind:   provider.InteractionPermission,
-		Title:  `go test /etc/passwd`,
-		Detail: "execute",
+		Kind:    provider.InteractionPermission,
+		Title:   `go test /etc/passwd`,
+		Command: `go test /etc/passwd`,
+		Detail:  "execute",
 	}) {
 		t.Fatalf("Ask mode must STILL block outside-workspace command even when base tool has allow rule")
 	}
@@ -2603,10 +2611,11 @@ func TestPermissionScopeRules(t *testing.T) {
 
 	// 3. Approve "git status" with scope="all_projects" and verify subcommand-scoped persistence across restarts.
 	irGit := provider.InteractionRequest{
-		Kind:   provider.InteractionPermission,
-		CallID: "call-git-1",
-		Title:  "git status",
-		Detail: "execute",
+		Kind:    provider.InteractionPermission,
+		CallID:  "call-git-1",
+		Title:   "git status",
+		Command: "git status",
+		Detail:  "execute",
 	}
 	decCh2 := make(chan provider.InteractionDecision, 1)
 	go func() {
@@ -2648,29 +2657,35 @@ func TestPermissionScopeRules(t *testing.T) {
 	// Fresh Session instance sharing the same DataLocal matches "git status --short" but NEVER "git push --force"!
 	reloaded := &Session{local: dl}
 	if !reloaded.isPermissionAutoApproved(sid2, provider.InteractionRequest{
-		Kind:   provider.InteractionPermission,
-		Title:  "git status --short",
-		Detail: "execute",
+		Kind:    provider.InteractionPermission,
+		Title:   "git status --short",
+		Command: "git status --short",
+		Detail:  "execute",
 	}) {
 		t.Fatalf("expected persisted all_projects rule to match git status subcommand across restarts")
 	}
 	if reloaded.isPermissionAutoApproved(sid2, provider.InteractionRequest{
-		Kind:   provider.InteractionPermission,
-		Title:  "git push --force origin main",
-		Detail: "execute",
+		Kind:    provider.InteractionPermission,
+		Title:   "git push --force origin main",
+		Command: "git push --force origin main",
+		Detail:  "execute",
 	}) {
 		t.Fatalf("git status allow rule MUST NOT match git push --force")
 	}
 
 	// 4. Verify Full / Auto / Ask execution permission policies + catastrophic & outside-workspace guards.
+	if err := b.Session.UnlockFullAccess(); err != nil {
+		t.Fatalf("UnlockFullAccess: %v", err)
+	}
 	if err := b.Session.SelectModel(ctx, SelectModelReq{SessionID: string(sid2), PermissionMode: "full-access"}); err != nil {
 		t.Fatalf("SelectModel(full): %v", err)
 	}
 	outsideReq := provider.InteractionRequest{
-		Kind:   provider.InteractionPermission,
-		CallID: "call-full-1",
-		Title:  `Get-ChildItem -Force "C:\Users\Ryuji\.gemini\antigravity-cli\brain"`,
-		Detail: "execute",
+		Kind:    provider.InteractionPermission,
+		CallID:  "call-full-1",
+		Title:   `Get-ChildItem -Force "C:\Users\Ryuji\.gemini\antigravity-cli\brain"`,
+		Command: `Get-ChildItem -Force "C:\Users\Ryuji\.gemini\antigravity-cli\brain"`,
+		Detail:  "execute",
 	}
 	beforeFull := len(ev.snapshot())
 	if dec, err := b.Session.awaitInteraction(ctx, sid2, "Perm S2", `D:\WittyWorkGoTestProject`, outsideReq); err != nil || dec.Action != provider.ActionApprove {
@@ -2682,9 +2697,10 @@ func TestPermissionScopeRules(t *testing.T) {
 	// Catastrophic commands MUST still be intercepted even in Full mode.
 	for _, catCmd := range []string{"rm -rf /", "DROP DATABASE production;", `format C:`} {
 		if b.Session.shouldAutoApprovePermission(sid2, `D:\WittyWorkGoTestProject`, provider.InteractionRequest{
-			Kind:   provider.InteractionPermission,
-			Title:  catCmd,
-			Detail: "execute",
+			Kind:    provider.InteractionPermission,
+			Title:   catCmd,
+			Command: catCmd,
+			Detail:  "execute",
 		}) {
 			t.Fatalf("Full mode must NOT auto-approve catastrophic command %q", catCmd)
 		}
@@ -2694,9 +2710,10 @@ func TestPermissionScopeRules(t *testing.T) {
 		t.Fatalf("SelectModel(auto): %v", err)
 	}
 	if !b.Session.shouldAutoApprovePermission(sid2, `D:\WittyWorkGoTestProject`, provider.InteractionRequest{
-		Kind:   provider.InteractionPermission,
-		Title:  `Get-ChildItem "D:\WittyWorkGoTestProject\src"`,
-		Detail: "execute",
+		Kind:    provider.InteractionPermission,
+		Title:   `Get-ChildItem "D:\WittyWorkGoTestProject\src"`,
+		Command: `Get-ChildItem "D:\WittyWorkGoTestProject\src"`,
+		Detail:  "execute",
 	}) {
 		t.Fatalf("Auto mode should auto-approve safe in-workspace command")
 	}
@@ -2708,17 +2725,19 @@ func TestPermissionScopeRules(t *testing.T) {
 		`cat /etc/passwd`,
 	} {
 		if b.Session.shouldAutoApprovePermission(sid2, `D:\WittyWorkGoTestProject`, provider.InteractionRequest{
-			Kind:   provider.InteractionPermission,
-			Title:  escapeCmd,
-			Detail: "execute",
+			Kind:    provider.InteractionPermission,
+			Title:   escapeCmd,
+			Command: escapeCmd,
+			Detail:  "execute",
 		}) {
 			t.Fatalf("Auto mode MUST block outside-workspace command %q", escapeCmd)
 		}
 	}
 	if b.Session.shouldAutoApprovePermission(sid2, `D:\WittyWorkGoTestProject`, provider.InteractionRequest{
-		Kind:   provider.InteractionPermission,
-		Title:  "rm -rf ./dist",
-		Detail: "execute",
+		Kind:    provider.InteractionPermission,
+		Title:   "rm -rf ./dist",
+		Command: "rm -rf ./dist",
+		Detail:  "execute",
 	}) {
 		t.Fatalf("Auto mode should prompt for destructive delete commands")
 	}
@@ -2948,4 +2967,1742 @@ func TestOpenLocalPathSecurityAndDelegateSeparation(t *testing.T) {
 	}
 }
 
+// steerRelayBackend holds turn 1 inside a tool call, then fails or yields, and records each turn's user text.
+// steerRelayBackend 让第 1 轮停在工具调用中，随后报错或让位，并记录每轮收到的用户文本。
+type steerRelayBackend struct {
+	mu       sync.Mutex
+	texts    []string
+	started  chan struct{}
+	release  chan struct{}
+	firstErr error
+}
+
+// Models returns the synthetic steerrelay:m1 model.
+// Models 返回模拟模型 steerrelay:m1。
+func (b *steerRelayBackend) Models(context.Context) ([]provider.ModelInfo, error) {
+	return []provider.ModelInfo{{ID: "steerrelay:m1", Caps: provider.Capabilities{ContextWindow: 128000}}}, nil
+}
+
+// Stream records the latest user text and drives the turn 1 scenario.
+// Stream 记录最新用户文本，并驱动第 1 轮场景。
+func (b *steerRelayBackend) Stream(ctx context.Context, req provider.Request, emit provider.EmitFunc) error {
+	text := ""
+	for _, m := range req.Messages {
+		if m.Role != provider.RoleUser {
+			continue
+		}
+		text = ""
+		for _, p := range m.Parts {
+			text += p.Text
+		}
+	}
+	b.mu.Lock()
+	b.texts = append(b.texts, text)
+	turn := len(b.texts)
+	b.mu.Unlock()
+	_ = emit(provider.ModelData{Kind: provider.DataStarted})
+	if turn > 1 {
+		_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "ok"})
+		return emit(provider.ModelData{Kind: provider.DataFinished})
+	}
+	_ = emit(provider.ModelData{Kind: provider.DataToolCallBegun, ToolCall: &provider.ToolCall{ID: "t1", Name: "x"}})
+	close(b.started)
+	<-b.release
+	if b.firstErr != nil {
+		return b.firstErr
+	}
+	_ = emit(provider.ModelData{Kind: provider.DataToolCallDone, ToolCall: &provider.ToolCall{ID: "t1", Name: "x", Arguments: "{}"}})
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// runSteerRelay queues steers during turn 1 and returns the user texts the model received.
+// runSteerRelay 在第 1 轮期间排队引导，并返回模型实际收到的用户文本。
+func runSteerRelay(t *testing.T, firstErr error, steers ...string) []string {
+	t.Helper()
+	b, _, _, _, _ := newTestBundle(t)
+	backend := &steerRelayBackend{started: make(chan struct{}), release: make(chan struct{}), firstErr: firstErr}
+	b.Session.switcher.RegisterStream("steerrelay", backend)
+	ctx := context.Background()
+	created, err := b.Session.Create(ctx, CreateSessionReq{Title: "Steer", ModelID: "steerrelay:m1"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	sid := created.Catalog.SessionID
+	if _, err := b.Session.Send(ctx, SendTurnReq{SessionID: sid, Text: "turn"}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	<-backend.started
+	for _, text := range steers {
+		if ack, err := b.Session.Steer(ctx, SendTurnReq{SessionID: sid, Text: text}); err != nil || !ack.Accepted {
+			t.Fatalf("Steer(%q) = %+v, %v", text, ack, err)
+		}
+	}
+	close(backend.release)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		backend.mu.Lock()
+		done := len(backend.texts) > len(steers)
+		backend.mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Leave a short window so a duplicated delivery is caught too.
+	time.Sleep(100 * time.Millisecond)
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	return append([]string(nil), backend.texts...)
+}
+
+// TestIntegritySteerSurvivesTurnError verifies an accepted steer still runs after the active turn fails.
+// TestIntegritySteerSurvivesTurnError 验证当前回合失败后，已接收的引导仍会执行。
+func TestIntegritySteerSurvivesTurnError(t *testing.T) {
+	got := runSteerRelay(t, errors.New("read tcp: connection reset by peer"), "steer-1")
+	if want := []string{"turn", "steer-1"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("model received %q, want %q", got, want)
+	}
+}
+
+// TestIntegritySteersKeepOrder verifies every accepted steer is delivered once and in order.
+// TestIntegritySteersKeepOrder 验证每条已接收的引导都按顺序送达一次。
+func TestIntegritySteersKeepOrder(t *testing.T) {
+	got := runSteerRelay(t, nil, "steer-1", "steer-2")
+	if want := []string{"turn", "steer-1", "steer-2"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("model received %q, want %q", got, want)
+	}
+}
+
+// TestIntegrityUnboundWorkingDir verifies unbound sessions run in an empty directory instead of DataRoot.
+// TestIntegrityUnboundWorkingDir 验证未绑定项目的会话运行在空目录，而不是 DataRoot。
+func TestIntegrityUnboundWorkingDir(t *testing.T) {
+	b, dl, _, _, _ := newTestBundle(t)
+	seen := make(chan string, 1)
+	b.Session.switcher.RegisterStream("workcheck", &workDirCaptureBackend{onReq: func(wd string) {
+		select {
+		case seen <- wd:
+		default:
+		}
+	}})
+	ctx := context.Background()
+	created, err := b.Session.Create(ctx, CreateSessionReq{Title: "Unbound", ModelID: "workcheck:m1"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := b.Session.Send(ctx, SendTurnReq{SessionID: created.Catalog.SessionID, Text: "hi"}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	select {
+	case wd := <-seen:
+		if strings.EqualFold(filepath.Clean(wd), filepath.Clean(dl.Root())) {
+			t.Fatal("working directory is DataRoot")
+		}
+		wantDir := filepath.Clean(dl.DefaultWorkspaceDir())
+		if evalWant, err := filepath.EvalSymlinks(wantDir); err == nil {
+			wantDir = filepath.Clean(evalWant)
+		}
+		if !strings.EqualFold(filepath.Clean(wd), wantDir) {
+			t.Errorf("working directory = %q, want default project %q", wd, wantDir)
+		}
+		entries, err := os.ReadDir(wd)
+		if err != nil || len(entries) != 0 {
+			t.Errorf("working directory must exist and be empty: entries=%d err=%v", len(entries), err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("model was not called")
+	}
+}
+
+// TestIntegrityDefaultProjectSharedAndPortable verifies shared default project persistence across sessions, deletes, and DataRoot moves.
+// TestIntegrityDefaultProjectSharedAndPortable 验证多未绑定会话共享默认项目、删会话不删文件以及搬移 DataRoot 后默认项目自动指向新位置。
+func TestIntegrityDefaultProjectSharedAndPortable(t *testing.T) {
+	b, dl, _, winStub, _ := newTestBundle(t)
+	ctx := context.Background()
+	seen := make(chan string, 4)
+	b.Session.switcher.RegisterStream("defshare", &workDirCaptureBackend{onReq: func(wd string) {
+		seen <- wd
+	}})
+
+	s1, err := b.Session.Create(ctx, CreateSessionReq{Title: "S1", ModelID: "defshare:m1"})
+	if err != nil {
+		t.Fatalf("Create s1: %v", err)
+	}
+	s2, err := b.Session.Create(ctx, CreateSessionReq{Title: "S2", ModelID: "defshare:m1"})
+	if err != nil {
+		t.Fatalf("Create s2: %v", err)
+	}
+	if _, err := b.Session.Send(ctx, SendTurnReq{SessionID: s1.Catalog.SessionID, Text: "one"}); err != nil {
+		t.Fatalf("Send s1: %v", err)
+	}
+	wd1 := <-seen
+	markerFile := filepath.Join(wd1, "keep_me.txt")
+	if err := os.WriteFile(markerFile, []byte("hello workspace"), 0o600); err != nil {
+		t.Fatalf("write marker: %v", err)
+	}
+	if _, err := b.Session.Send(ctx, SendTurnReq{SessionID: s2.Catalog.SessionID, Text: "two"}); err != nil {
+		t.Fatalf("Send s2: %v", err)
+	}
+	wd2 := <-seen
+	if !strings.EqualFold(filepath.Clean(wd1), filepath.Clean(wd2)) {
+		t.Fatalf("expected shared default project dir, got %q vs %q", wd1, wd2)
+	}
+	// RevealPath("project", "defa-ult0") resolves default project without mounting it in ListProjects.
+	if err := b.Window.RevealPath("project", string(core.DefaultProjectID)); err != nil {
+		t.Fatalf("RevealPath(default project): %v", err)
+	}
+	if len(winStub.revealed) == 0 || !strings.EqualFold(filepath.Clean(winStub.revealed[len(winStub.revealed)-1]), filepath.Clean(wd1)) {
+		t.Fatalf("revealed = %v, want %q", winStub.revealed, wd1)
+	}
+	if projs, err := b.Workspace.ListProjects(); err != nil {
+		t.Fatalf("ListProjects: %v", err)
+	} else {
+		for _, p := range projs {
+			if p.ID == string(core.DefaultProjectID) {
+				t.Fatalf("ListProjects must not expose reserved default project %q", p.ID)
+			}
+		}
+	}
+
+	// Deleting unbound sessions must preserve files inside the shared default project.
+	if err := b.Session.Delete(ctx, s1.Catalog.SessionID); err != nil {
+		t.Fatalf("Delete s1: %v", err)
+	}
+	if raw, err := os.ReadFile(markerFile); err != nil || string(raw) != "hello workspace" {
+		t.Fatalf("default project file lost after session delete: (%q, %v)", string(raw), err)
+	}
+
+	// Moving DataRoot to a fresh directory must resolve the default project to the moved location.
+	movedRoot := filepath.Join(t.TempDir(), "MovedWittyCode")
+	movedDL, err := core.NewDataLocal(movedRoot)
+	if err != nil {
+		t.Fatalf("NewDataLocal moved: %v", err)
+	}
+	movedWS := NewWorkspace(movedDL, nil)
+	movedPath, err := movedWS.projectPath(string(core.DefaultProjectID))
+	if err != nil {
+		t.Fatalf("moved projectPath(default): %v", err)
+	}
+	wantMoved := filepath.Clean(movedDL.DefaultWorkspaceDir())
+	if evalMoved, err := filepath.EvalSymlinks(wantMoved); err == nil {
+		wantMoved = filepath.Clean(evalMoved)
+	}
+	if !strings.EqualFold(filepath.Clean(movedPath), wantMoved) {
+		t.Fatalf("moved default project = %q, want %q", movedPath, wantMoved)
+	}
+	_ = dl
+}
+
+// TestIntegrityPrivateZoneAndSensitivePathGuard verifies Ask/Auto private-zone protection, .vscode/settings.json exemption, and non-remembering.
+// TestIntegrityPrivateZoneAndSensitivePathGuard 验证应用私有区保护、环境变量展开、禁止记住选项以及默认项目 .vscode/settings.json 豁免。
+func TestIntegrityPrivateZoneAndSensitivePathGuard(t *testing.T) {
+	parentDir := t.TempDir()
+	t.Setenv("APPDATA", parentDir)
+	dataRoot := filepath.Join(parentDir, "WittyCode")
+	dl, err := core.NewDataLocal(dataRoot)
+	if err != nil {
+		t.Fatalf("NewDataLocal: %v", err)
+	}
+	if err := dl.EnsureBaseDirs(); err != nil {
+		t.Fatalf("EnsureBaseDirs: %v", err)
+	}
+	sw := provider.NewSwitcher()
+	sw.RegisterStream("mock", &workDirCaptureBackend{})
+	mgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+	box, err := provider.NewSecretBox(dl.AuthDir())
+	if err != nil {
+		t.Fatalf("NewSecretBox: %v", err)
+	}
+	t.Cleanup(func() { box.Close() })
+	ev := &memEventSink{}
+	b, err := NewBundle(Deps{Local: dl, Sessions: mgr, Switcher: sw, SecretBox: box, Events: ev})
+	if err != nil {
+		t.Fatalf("NewBundle: %v", err)
+	}
+	t.Cleanup(func() { b.Close() })
+
+	ctx := context.Background()
+	s, err := b.Session.Create(ctx, CreateSessionReq{Title: "Priv", ModelID: "mock:m1"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	sid, _ := core.SessionIDParse(s.Catalog.SessionID)
+	defDir := dl.DefaultWorkspaceDir()
+	if err := os.MkdirAll(filepath.Join(defDir, ".vscode"), 0o700); err != nil {
+		t.Fatalf("mkdir .vscode: %v", err)
+	}
+	vscodeSettings := filepath.Join(defDir, ".vscode", "settings.json")
+	if err := os.WriteFile(vscodeSettings, []byte(`{"editor.tabSize":2}`), 0o600); err != nil {
+		t.Fatalf("write .vscode/settings.json: %v", err)
+	}
+	masterKey := dl.AuthMasterKeyFile()
+	if err := os.WriteFile(masterKey, []byte("dummy-key"), 0o600); err != nil {
+		t.Fatalf("write master.key: %v", err)
+	}
+
+	// Pre-seed an all_projects rule for "type" to verify private-zone guard overrides remembered rules.
+	b.Session.recordGlobalAllowRule("execute:type")
+
+	// Exercise classification directly. A restrictive command policy can otherwise mask a missed private path.
+	// 直接验证路径分类，避免命令策略本身拒绝执行而掩盖私有目录漏判。
+	for _, candidate := range []string{
+		`../../auth/master.key`, `..\..\auth\master.key`, `../..\auth/master.key`,
+		`%APPDATA%\WittyCode\auth\master.key`, `$env:APPDATA\WittyCode\auth\master.key`,
+	} {
+		privateCmd, sensitiveCmd := classifySensitivePath(dl, defDir, "cat "+candidate, nil)
+		privateArg, sensitiveArg := classifySensitivePath(dl, defDir, "", []string{candidate})
+		if !privateCmd || !sensitiveCmd || !privateArg || !sensitiveArg || allPathsInsideWorkspace([]string{candidate}, defDir) {
+			t.Errorf("private path misclassified: %q, command=(%v,%v) paths=(%v,%v)", candidate, privateCmd, sensitiveCmd, privateArg, sensitiveArg)
+		}
+	}
+	for _, candidate := range []string{`.vscode/settings.json`, `.vscode\settings.json`} {
+		private, sensitive := classifySensitivePath(dl, defDir, "", []string{candidate})
+		if private || sensitive || !allPathsInsideWorkspace([]string{candidate}, defDir) {
+			t.Errorf("workspace path misclassified: %q", candidate)
+		}
+	}
+
+	privateCmds := []string{
+		`type ..\..\auth\master.key`,
+		`type ` + masterKey,
+		`type %APPDATA%\WittyCode\auth\master.key`,
+		`type $env:APPDATA\WittyCode\auth\master.key`,
+		`echo x > ..\..\session\leak.txt`,
+	}
+	for _, mode := range []string{"ask", "auto"} {
+		if err := b.Session.SelectModel(ctx, SelectModelReq{SessionID: string(sid), PermissionMode: mode}); err != nil {
+			t.Fatalf("SelectModel(%s): %v", mode, err)
+		}
+		for _, cmd := range privateCmds {
+			ir := provider.InteractionRequest{Kind: provider.InteractionPermission, CallID: "c-" + mode, Title: cmd, Command: cmd, Detail: "execute"}
+			if b.Session.shouldAutoApprovePermission(sid, defDir, ir) {
+				t.Fatalf("mode=%s MUST prompt for private-zone command %q", mode, cmd)
+			}
+		}
+	}
+
+	// Verify EventInteract sets PrivateZoneWarning & DisableRemember and ResolveInteraction refuses to persist a rule.
+	if err := b.Session.SelectModel(ctx, SelectModelReq{SessionID: string(sid), PermissionMode: "auto"}); err != nil {
+		t.Fatalf("SelectModel(auto): %v", err)
+	}
+	privReq := provider.InteractionRequest{
+		Kind:    provider.InteractionPermission,
+		CallID:  "call-priv-1",
+		Title:   `cat ..\..\auth\master.key`,
+		Command: `cat ..\..\auth\master.key`,
+		Detail:  "execute",
+	}
+	decCh := make(chan provider.InteractionDecision, 1)
+	go func() {
+		dec, _ := b.Session.awaitInteraction(ctx, sid, "Priv", defDir, privReq)
+		decCh <- dec
+	}()
+	foundPrivWarn := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, e := range ev.snapshot() {
+			if e.name == EventInteract {
+				if dto, ok := e.payload.(InteractionEventDTO); ok && dto.CallID == "call-priv-1" {
+					foundPrivWarn = dto.PrivateZoneWarning && dto.DisableRemember
+				}
+			}
+		}
+		if foundPrivWarn {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !foundPrivWarn {
+		t.Fatal("expected EventInteract with PrivateZoneWarning=true and DisableRemember=true")
+	}
+	if err := b.Session.ResolveInteraction(ResolveInteractionReq{
+		SessionID: string(sid),
+		CallID:    "call-priv-1",
+		Action:    "approve",
+		Scope:     "all_projects",
+	}); err != nil {
+		t.Fatalf("ResolveInteraction: %v", err)
+	}
+	<-decCh
+	if b.Session.isPermissionAutoApproved(sid, privReq) {
+		t.Fatal("private-zone command must NEVER be remembered into allow rules")
+	}
+
+	// Default project .vscode/settings.json must be exempt from DataRoot root settings.json guard (both Auto approval & chat preview).
+	if !b.Session.shouldAutoApprovePermission(sid, defDir, provider.InteractionRequest{
+		Kind:    provider.InteractionPermission,
+		Title:   `cat .vscode/settings.json`,
+		Command: `cat .vscode/settings.json`,
+		Detail:  "execute",
+	}) {
+		t.Fatal("Auto mode should not block .vscode/settings.json inside default project")
+	}
+	if dto, err := b.Workspace.ReadChatLinkFile(vscodeSettings); err != nil || !strings.Contains(dto.Text, "tabSize") {
+		t.Fatalf("ReadChatLinkFile(.vscode/settings.json in default project) = (%+v, %v)", dto, err)
+	}
+	// Agent-generated image in default project must pass ReadPickedFile safe preview allowlist.
+	defImg := filepath.Join(defDir, "chart.jpg")
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	var jpegBuf bytes.Buffer
+	_ = jpeg.Encode(&jpegBuf, img, nil)
+	if err := os.WriteFile(defImg, jpegBuf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write defImg: %v", err)
+	}
+	if imgDTO, err := b.Workspace.ReadPickedFile(defImg); err != nil || imgDTO.Kind != "image" {
+		t.Fatalf("ReadPickedFile(default project image) = (%+v, %v)", imgDTO, err)
+	}
+
+	// Project root == DataRoot: auth\master.key, settings.json, auth\master.key>x must all prompt in Auto mode.
+	for _, cmd := range []string{`type auth\master.key`, `cat settings.json`, `type auth\master.key>x`} {
+		if b.Session.shouldAutoApprovePermission(sid, dataRoot, provider.InteractionRequest{
+			Kind: provider.InteractionPermission, Title: cmd, Command: cmd, Detail: "execute",
+		}) {
+			t.Fatalf("DataRoot as project root MUST prompt for %q", cmd)
+		}
+	}
+	// Project root == parent dir of DataRoot: relative path into DataRoot/auth/master.key must prompt.
+	if b.Session.shouldAutoApprovePermission(sid, parentDir, provider.InteractionRequest{
+		Kind: provider.InteractionPermission, Title: `type WittyCode\auth\master.key`, Command: `type WittyCode\auth\master.key`, Detail: "execute",
+	}) {
+		t.Fatal("parent of DataRoot as project root MUST prompt for relative WittyCode\\auth\\master.key")
+	}
+	// Normal project Auto mode still auto-approves go test ./... and git status.
+	normalProj := t.TempDir()
+	for _, safeCmd := range []string{"go test ./...", "git status"} {
+		if !b.Session.shouldAutoApprovePermission(sid, normalProj, provider.InteractionRequest{
+			Kind: provider.InteractionPermission, Title: safeCmd, Command: safeCmd, Detail: "execute",
+		}) {
+			t.Fatalf("normal project Auto mode should auto-approve %q", safeCmd)
+		}
+	}
+}
+
+// TestIntegrityFullAccessUnlockGateAndPersistence verifies all 6 Full unlock gates, legacy degradation, rule preservation, and corrupt store safety.
+// TestIntegrityFullAccessUnlockGateAndPersistence 验证 6 处 Full 未解锁拦截、旧数据降级按 Auto 执行、规则/解锁互不覆盖以及损坏文件保护。
+func TestIntegrityFullAccessUnlockGateAndPersistence(t *testing.T) {
+	b, dl, ev, _, _ := newTestBundle(t)
+	ctx := context.Background()
+	var modelCalls atomic.Int32
+	b.Session.switcher.RegisterStream("fullgate", &workDirCaptureBackend{onReq: func(string) {
+		modelCalls.Add(1)
+	}})
+
+	if b.Session.IsFullAccessUnlocked() {
+		t.Fatal("fresh DataRoot must start with Full locked")
+	}
+
+	baseSess, err := b.Session.Create(ctx, CreateSessionReq{Title: "Base", ModelID: "fullgate:m1"})
+	if err != nil {
+		t.Fatalf("Create base: %v", err)
+	}
+	baseSID := baseSess.Catalog.SessionID
+
+	// 1. All 5 Session entry points + Settings DefaultPermission must reject switching to Full while locked.
+	gateCases := []struct {
+		name string
+		run  func() error
+	}{
+		{"Create", func() error {
+			_, err := b.Session.Create(ctx, CreateSessionReq{Title: "F", ModelID: "fullgate:m1", PermissionMode: "full"})
+			return err
+		}},
+		{"SelectModel", func() error {
+			return b.Session.SelectModel(ctx, SelectModelReq{SessionID: baseSID, PermissionMode: "full-access"})
+		}},
+		{"Send", func() error {
+			_, err := b.Session.Send(ctx, SendTurnReq{SessionID: baseSID, Text: "hi", PermissionMode: "full"})
+			return err
+		}},
+		{"Steer", func() error {
+			_, err := b.Session.Steer(ctx, SendTurnReq{SessionID: baseSID, Text: "hi", PermissionMode: "full"})
+			return err
+		}},
+		{"Retry", func() error {
+			_, err := b.Session.Retry(ctx, RetryTurnReq{SessionID: baseSID, PermissionMode: "full"})
+			return err
+		}},
+		{"Settings.DefaultPermission", func() error {
+			prefs, pErr := b.Settings.RuntimePrefs()
+			if pErr != nil {
+				return pErr
+			}
+			prefs.DefaultPermission = "full"
+			_, err := b.Settings.UpdateRuntimePrefs(prefs)
+			return err
+		}},
+	}
+	for _, tc := range gateCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.run()
+			if !errors.Is(err, ErrFullAccessLocked) || !strings.Contains(err.Error(), ErrCodeFullAccessLocked) {
+				t.Fatalf("%s err = %v, want ErrFullAccessLocked (%s)", tc.name, err, ErrCodeFullAccessLocked)
+			}
+		})
+	}
+	if modelCalls.Load() != 0 {
+		t.Fatalf("locked Full gates must invoke model 0 times, got %d", modelCalls.Load())
+	}
+
+	// 2. Legacy Full session & legacy Full default setting run as Auto while locked without mutating session.json, then resume Full after unlock.
+	sidParsed, _ := core.SessionIDParse(baseSID)
+	sessObj, err := b.Session.mgr.Open(ctx, sidParsed)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := sessObj.SetPermissionMode(ctx, "full"); err != nil {
+		t.Fatalf("seed legacy full header: %v", err)
+	}
+	if got := b.Session.effectivePermissionPolicy(sidParsed); got != "auto" {
+		t.Fatalf("legacy full session while locked effectivePolicy = %q, want auto", got)
+	}
+	if hdr, err := sessObj.Header(); err != nil || hdr.PermissionMode != "full" {
+		t.Fatalf("legacy session.json permissionMode must remain 'full', got (%q, %v)", hdr.PermissionMode, err)
+	}
+
+	// 3. Remember rule -> Unlock -> restart: both preserved. Then Unlock -> remember another rule -> restart: both preserved.
+	b.Session.recordGlobalAllowRule("execute:git:status")
+	if err := b.Session.UnlockFullAccess(); err != nil {
+		t.Fatalf("UnlockFullAccess: %v", err)
+	}
+	reloaded1 := &Session{local: dl}
+	if !reloaded1.IsFullAccessUnlocked() {
+		t.Fatal("reloaded1 must stay unlocked after remember->unlock")
+	}
+	if !reloaded1.isPermissionAutoApproved(sidParsed, provider.InteractionRequest{Detail: "execute", Command: "git status"}) {
+		t.Fatal("reloaded1 lost git:status rule after remember->unlock")
+	}
+	reloaded1.recordGlobalAllowRule("execute:go:test")
+	reloaded2 := &Session{local: dl}
+	if !reloaded2.IsFullAccessUnlocked() {
+		t.Fatal("reloaded2 must stay unlocked after unlock->remember")
+	}
+	if !reloaded2.isPermissionAutoApproved(sidParsed, provider.InteractionRequest{Detail: "execute", Command: "git status"}) ||
+		!reloaded2.isPermissionAutoApproved(sidParsed, provider.InteractionRequest{Detail: "execute", Command: "go test ./..."}) {
+		t.Fatal("reloaded2 lost global rules after unlock->remember")
+	}
+	reloaded1.closeOwnedSecretBox()
+	reloaded2.closeOwnedSecretBox()
+
+	// 4. After unlock, legacy full session now executes as Full and skips private-zone/.env/high-risk checks without prompting.
+	if got := b.Session.effectivePermissionPolicy(sidParsed); got != "full" {
+		t.Fatalf("legacy full session after unlock effectivePolicy = %q, want full", got)
+	}
+	beforeEv := len(ev.snapshot())
+	defDir := dl.DefaultWorkspaceDir()
+	for _, cmd := range []string{`type ..\..\auth\master.key`, `cat .env`, `git reset --hard`} {
+		dec, err := b.Session.awaitInteraction(ctx, sidParsed, "Base", defDir, provider.InteractionRequest{
+			Kind: provider.InteractionPermission, CallID: "full-ok", Title: cmd, Command: cmd, Detail: "execute",
+		})
+		if err != nil || dec.Action != provider.ActionApprove {
+			t.Fatalf("unlocked Full should auto-approve %q, got (%+v, %v)", cmd, dec, err)
+		}
+	}
+	if len(ev.snapshot()) != beforeEv {
+		t.Fatal("unlocked Full auto-approvals must not emit EventInteract")
+	}
+
+	// 5. Corrupt auth/permissions.json must be treated as locked without overwriting disk bytes.
+	corruptData := []byte("{corrupt-not-valid-sealed-json")
+	if err := os.WriteFile(dl.AuthPermissionsFile(), corruptData, 0o600); err != nil {
+		t.Fatalf("write corrupt permissions.json: %v", err)
+	}
+	corruptSess := &Session{local: dl}
+	defer corruptSess.closeOwnedSecretBox()
+	if corruptSess.IsFullAccessUnlocked() {
+		t.Fatal("corrupt auth/permissions.json must be treated as locked")
+	}
+	if diskAfter, err := os.ReadFile(dl.AuthPermissionsFile()); err != nil || string(diskAfter) != string(corruptData) {
+		t.Fatalf("corrupt auth/permissions.json must not be overwritten: (%q, %v)", string(diskAfter), err)
+	}
+}
+
+// TestIntegrityDeletedProjectDirAndLegacyHotRetry verifies deleted bound project dirs fail fast and legacy DataRoot hot caches retry in default project.
+// TestIntegrityDeletedProjectDirAndLegacyHotRetry 验证已绑定项目目录被删时 Send/Retry/Steer 均同步报错零模型调用，且旧 DataRoot 热回合重试切至默认项目。
+func TestIntegrityDeletedProjectDirAndLegacyHotRetry(t *testing.T) {
+	b, dl, _, _, _ := newTestBundle(t)
+	ctx := context.Background()
+	seenWD := make(chan string, 4)
+	var modelCalls atomic.Int32
+	b.Session.switcher.RegisterStream("wdcheck", &workDirCaptureBackend{onReq: func(wd string) {
+		modelCalls.Add(1)
+		seenWD <- wd
+	}})
+
+	// 1. Mount a project, bind a session, then delete the project directory -> Send, Retry, Steer must all fail fast.
+	projDir := filepath.Join(t.TempDir(), "ephemeral-proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatalf("mkdir proj: %v", err)
+	}
+	b.Workspace.allowPickedDir(projDir)
+	proj, err := b.Workspace.AddProject(ctx, projDir)
+	if err != nil {
+		t.Fatalf("AddProject: %v", err)
+	}
+	bound, err := b.Session.Create(ctx, CreateSessionReq{
+		Title:     "Bound",
+		ProjectID: proj.ID,
+		ModelID:   "wdcheck:m1",
+	})
+	if err != nil {
+		t.Fatalf("Create bound: %v", err)
+	}
+	if err := os.RemoveAll(projDir); err != nil {
+		t.Fatalf("remove projDir: %v", err)
+	}
+	if _, err := b.Session.Send(ctx, SendTurnReq{SessionID: bound.Catalog.SessionID, Text: "hi"}); err == nil {
+		t.Fatal("Send on deleted project dir must fail")
+	}
+	if _, err := b.Session.Retry(ctx, RetryTurnReq{SessionID: bound.Catalog.SessionID}); err == nil {
+		t.Fatal("Retry on deleted project dir must fail")
+	}
+	if _, err := b.Session.Steer(ctx, SendTurnReq{SessionID: bound.Catalog.SessionID, Text: "steer"}); err == nil {
+		t.Fatal("Steer on deleted project dir must fail")
+	}
+	if modelCalls.Load() != 0 {
+		t.Fatalf("deleted project dir must make 0 model calls, got %d", modelCalls.Load())
+	}
+	b.Session.mu.Lock()
+	boundSID, _ := core.SessionIDParse(bound.Catalog.SessionID)
+	rs := b.Session.runStates[boundSID]
+	b.Session.mu.Unlock()
+	if rs == "working" || rs == "asking" {
+		t.Fatalf("runState must remain unchanged on deleted project error, got %q", rs)
+	}
+
+	// 2. Unbound session with legacy hot_cache.json having workingDir == DataRoot must use default project on Retry.
+	unbound, err := b.Session.Create(ctx, CreateSessionReq{Title: "LegacyHot", ModelID: "wdcheck:m1"})
+	if err != nil {
+		t.Fatalf("Create unbound: %v", err)
+	}
+	unboundSID, _ := core.SessionIDParse(unbound.Catalog.SessionID)
+	legacySess, err := b.Session.openValidated(ctx, unbound.Catalog.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := legacySess.Close(); err != nil {
+		t.Fatal(err)
+	}
+	hotPath, err := dl.SessionHotCache(unboundSID)
+	if err != nil {
+		t.Fatalf("SessionHotCache: %v", err)
+	}
+	rawHot, err := json.Marshal(map[string]any{
+		"turnSeq":    1,
+		"status":     "error",
+		"errorText":  "network down",
+		"modelId":    "wdcheck:m1",
+		"text":       "retry me",
+		"workingDir": dl.Root(),
+		"createdAt":  1,
+		"updatedAt":  1,
+	})
+	if err != nil {
+		t.Fatalf("marshal hot: %v", err)
+	}
+	if err := os.WriteFile(hotPath, rawHot, 0o600); err != nil {
+		t.Fatalf("write hot: %v", err)
+	}
+	if _, err := b.Session.Retry(ctx, RetryTurnReq{
+		SessionID:     unbound.Catalog.SessionID,
+		PendingTurnID: servicePendingID(t, b, unbound.Catalog.SessionID),
+	}); err != nil {
+		t.Fatalf("Retry legacy hot: %v", err)
+	}
+	select {
+	case wd := <-seenWD:
+		wantDir := filepath.Clean(dl.DefaultWorkspaceDir())
+		if evalWant, err := filepath.EvalSymlinks(wantDir); err == nil {
+			wantDir = filepath.Clean(evalWant)
+		}
+		if !strings.EqualFold(filepath.Clean(wd), wantDir) {
+			t.Fatalf("Retry workingDir = %q, want default project %q", wd, wantDir)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Retry model was not called")
+	}
+}
+
+// TestIntegrityACPRealCommandApprovalMatrix verifies P0-4 structured Auto policy, catastrophic Title/Command checks, cwd bounds, allow_once enforcement, and no-command rule rejection.
+// TestIntegrityACPRealCommandApprovalMatrix 验证真实命令审批矩阵、标题/命令双侧灾难性拦截、rawInput.cwd 越界拦截、allow_always 禁自动选以及无命令禁止记住。
+func TestIntegrityACPRealCommandApprovalMatrix(t *testing.T) {
+	b, dl, ev, _, _ := newTestBundle(t)
+	ctx := context.Background()
+	projDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	s, err := b.Session.Create(ctx, CreateSessionReq{Title: "ACP Matrix", ModelID: "mock:m1"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	sid, _ := core.SessionIDParse(s.Catalog.SessionID)
+	if err := b.Session.SelectModel(ctx, SelectModelReq{SessionID: string(sid), PermissionMode: "auto"}); err != nil {
+		t.Fatalf("SelectModel(auto): %v", err)
+	}
+
+	// 1. Table-driven Auto policy cases covering §4.1 and §4.3(b).
+	autoCases := []struct {
+		name string
+		ir   provider.InteractionRequest
+		want bool
+	}{
+		{name: "benign title with destructive command prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "execute", Title: "go test", Command: "rm -rf src"}, want: false},
+		{name: "execute with no command prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "execute", Title: "Run cleanup script"}, want: false},
+		{name: "python inline rmtree prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "execute", Command: `python -c "import shutil; shutil.rmtree('src')"`}, want: false},
+		{name: "find -delete prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "execute", Command: "find . -delete"}, want: false},
+		{name: "git push prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "execute", Command: "git push origin main"}, want: false},
+		{name: "git checkout -- prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "execute", Command: "git checkout -- ."}, want: false},
+		{name: "git restore prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "execute", Command: "git restore src/main.go"}, want: false},
+		{name: "powershell -EncodedCommand prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "execute", Command: "powershell -EncodedCommand AAAA"}, want: false},
+		{name: "Clear-Content prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "execute", Command: `Clear-Content src\main.go`}, want: false},
+		{name: "npm publish prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "execute", Command: "npm publish"}, want: false},
+		{name: "empty kind and title prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission}, want: false},
+		{name: "other kind prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "other", Command: "git status"}, want: false},
+		{name: "switch_mode prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "switch_mode"}, want: false},
+		{name: "delete kind always prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "delete", Paths: []string{filepath.Join(projDir, "a.tmp")}}, want: false},
+		{name: "git clone https allowed", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "execute", Command: "git clone https://github.com/a/b"}, want: true},
+		{name: "go test allowed", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "execute", Command: "go test ./..."}, want: true},
+		{name: "git status allowed", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "execute", Command: "git status"}, want: true},
+		{name: "rawInput.cwd outside workspace prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "execute", Command: "git status", Paths: []string{outsideDir}}, want: false},
+		{name: "edit inside workspace allowed", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "edit", Paths: []string{filepath.Join(projDir, "main.go")}}, want: true},
+		{name: "edit outside workspace prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "edit", Paths: []string{filepath.Join(outsideDir, "main.go")}}, want: false},
+		{name: "edit with no paths prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "edit"}, want: false},
+		{name: "read inside workspace allowed", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "read", Paths: []string{"README.md"}}, want: true},
+		{name: "read .env inside workspace prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "read", Paths: []string{".env"}}, want: false},
+		{name: "search without paths allowed", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "search"}, want: true},
+		{name: "fetch without paths allowed", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "fetch"}, want: true},
+		{name: "search with outside path prompts", ir: provider.InteractionRequest{Kind: provider.InteractionPermission, Detail: "search", Paths: []string{outsideDir}}, want: false},
+	}
+	for _, tc := range autoCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := b.Session.shouldAutoApprovePermission(sid, projDir, tc.ir); got != tc.want {
+				t.Fatalf("shouldAutoApprovePermission(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+
+	// 2. Auto approval MUST explicitly select the allow_once OptionID.
+	decOnce, err := b.Session.awaitInteraction(ctx, sid, "ACP", projDir, provider.InteractionRequest{
+		Kind:    provider.InteractionPermission,
+		CallID:  "c-once",
+		Detail:  "execute",
+		Command: "git status",
+		Options: []provider.InteractionOption{
+			{ID: "opt-always", Label: "Allow always", Kind: "allow_always", Description: "allow_always"},
+			{ID: "opt-once", Label: "Allow once", Kind: "allow_once", Description: "allow_once"},
+			{ID: "opt-deny", Label: "Deny", Kind: "reject_once", Description: "reject_once"},
+		},
+	})
+	if err != nil || decOnce.Action != provider.ActionApprove || decOnce.OptionID != "opt-once" {
+		t.Fatalf("auto-approve decision = (%+v, %v), want ActionApprove + opt-once", decOnce, err)
+	}
+
+	// 3. When only allow_always is offered, Auto MUST prompt with AlwaysOnlyWarning=true and never auto-reply allow_always.
+	alwaysReq := provider.InteractionRequest{
+		Kind:    provider.InteractionPermission,
+		CallID:  "c-always-only",
+		Detail:  "execute",
+		Title:   "Run git status",
+		Command: "git status",
+		Options: []provider.InteractionOption{
+			{ID: "opt-always", Label: "Allow always", Kind: "allow_always", Description: "allow_always"},
+			{ID: "opt-deny", Label: "Deny", Kind: "reject_once", Description: "reject_once"},
+		},
+	}
+	decCh := make(chan provider.InteractionDecision, 1)
+	go func() {
+		d, _ := b.Session.awaitInteraction(ctx, sid, "ACP", projDir, alwaysReq)
+		decCh <- d
+	}()
+	foundAlwaysWarn := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, e := range ev.snapshot() {
+			if e.name == EventInteract {
+				if dto, ok := e.payload.(InteractionEventDTO); ok && dto.CallID == "c-always-only" {
+					foundAlwaysWarn = dto.AlwaysOnlyWarning && dto.Command == "git status"
+				}
+			}
+		}
+		if foundAlwaysWarn {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !foundAlwaysWarn {
+		t.Fatal("Auto mode must prompt with AlwaysOnlyWarning=true when only allow_always is offered")
+	}
+	_ = b.Session.ResolveInteraction(ResolveInteractionReq{SessionID: string(sid), CallID: "c-always-only", Action: "deny"})
+	<-decCh
+
+	// 4. Approving with all_projects when Command is empty must write ZERO rules to auth/permissions.json.
+	noCmdReq := provider.InteractionRequest{
+		Kind:   provider.InteractionPermission,
+		CallID: "c-no-cmd",
+		Detail: "execute",
+		Title:  "git status",
+	}
+	decCh2 := make(chan provider.InteractionDecision, 1)
+	go func() {
+		d, _ := b.Session.awaitInteraction(ctx, sid, "ACP", projDir, noCmdReq)
+		decCh2 <- d
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		b.Session.mu.Lock()
+		_, ok := b.Session.pending[interactionKey(string(sid), "c-no-cmd")]
+		b.Session.mu.Unlock()
+		if ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := b.Session.ResolveInteraction(ResolveInteractionReq{
+		SessionID: string(sid),
+		CallID:    "c-no-cmd",
+		Action:    "approve",
+		Scope:     "all_projects",
+	}); err != nil {
+		t.Fatalf("ResolveInteraction(no-cmd): %v", err)
+	}
+	<-decCh2
+	if _, statErr := os.Stat(dl.AuthPermissionsFile()); !os.IsNotExist(statErr) {
+		t.Fatalf("approving empty-command prompt with all_projects must not write auth/permissions.json, statErr=%v", statErr)
+	}
+
+	// 5. Unlocked Full mode still prompts when Title carries catastrophic command "rm -rf /" even if Command is "ls",
+	// and directly selects allow_always for safe non-catastrophic commands.
+	if err := b.Session.UnlockFullAccess(); err != nil {
+		t.Fatalf("UnlockFullAccess: %v", err)
+	}
+	if err := b.Session.SelectModel(ctx, SelectModelReq{SessionID: string(sid), PermissionMode: "full"}); err != nil {
+		t.Fatalf("SelectModel(full): %v", err)
+	}
+	if b.Session.shouldAutoApprovePermission(sid, projDir, provider.InteractionRequest{
+		Kind:    provider.InteractionPermission,
+		Detail:  "execute",
+		Title:   "rm -rf /",
+		Command: "ls",
+	}) {
+		t.Fatal("Full mode must still intercept catastrophic Title 'rm -rf /' even when Command is 'ls'")
+	}
+	decFullAlways, err := b.Session.awaitInteraction(ctx, sid, "ACP", projDir, alwaysReq)
+	if err != nil || decFullAlways.OptionID != "opt-always" {
+		t.Fatalf("unlocked Full should directly select allow_always, got (%+v, %v)", decFullAlways, err)
+	}
+}
+
+// TestIntegritySteerDuringRetrySurvivesSecondFailure verifies a steer queued during Retry still executes even if Retry fails again.
+// TestIntegritySteerDuringRetrySurvivesSecondFailure 验证 Retry 执行期间排队的引导在 Retry 再次失败后仍能按序执行。
+func TestIntegritySteerDuringRetrySurvivesSecondFailure(t *testing.T) {
+	b, _, _, _, _ := newTestBundle(t)
+	ctx := context.Background()
+
+	var mu sync.Mutex
+	var texts []string
+	callNum := 0
+	retryStarted := make(chan struct{})
+	retryRelease := make(chan struct{})
+
+	b.Session.switcher.RegisterStream("retrysteer", &workDirCaptureBackend{})
+	// Use a dedicated multi-turn backend.
+	backend := &steerRelayBackend{started: make(chan struct{}), release: make(chan struct{})}
+	_ = backend
+	multi := &retrySteerTestBackend{
+		onCall: func(ctx context.Context, req provider.Request, emit provider.EmitFunc) error {
+			text := ""
+			for _, m := range req.Messages {
+				if m.Role != provider.RoleUser {
+					continue
+				}
+				text = ""
+				for _, p := range m.Parts {
+					text += p.Text
+				}
+			}
+			mu.Lock()
+			callNum++
+			n := callNum
+			texts = append(texts, text)
+			mu.Unlock()
+			_ = emit(provider.ModelData{Kind: provider.DataStarted})
+			switch n {
+			case 1:
+				return errors.New("initial failure")
+			case 2:
+				_ = emit(provider.ModelData{Kind: provider.DataToolCallBegun, ToolCall: &provider.ToolCall{ID: "t1", Name: "x"}})
+				close(retryStarted)
+				<-retryRelease
+				return errors.New("second failure during retry")
+			default:
+				_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "ok"})
+				return emit(provider.ModelData{Kind: provider.DataFinished})
+			}
+		},
+	}
+	b.Session.switcher.RegisterStream("retrysteer", multi)
+
+	created, err := b.Session.Create(ctx, CreateSessionReq{Title: "RetrySteer", ModelID: "retrysteer:m1"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	sid := created.Catalog.SessionID
+	if _, err := b.Session.Send(ctx, SendTurnReq{SessionID: sid, Text: "orig"}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	// Wait for first turn to settle in error state.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		cat, _ := b.Session.ListCatalog(ctx, ListCatalogReq{})
+		if len(cat) == 1 && cat[0].RunState == "error" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if _, err := b.Session.Retry(ctx, RetryTurnReq{SessionID: sid, PendingTurnID: servicePendingID(t, b, sid)}); err != nil {
+		t.Fatalf("Retry: %v", err)
+	}
+	<-retryStarted
+	if ack, err := b.Session.Steer(ctx, SendTurnReq{SessionID: sid, Text: "steer-after-retry-fail"}); err != nil || !ack.Accepted {
+		t.Fatalf("Steer during Retry = (%+v, %v)", ack, err)
+	}
+	close(retryRelease)
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(texts)
+		mu.Unlock()
+		if n >= 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	got := append([]string(nil), texts...)
+	mu.Unlock()
+	if want := []string{"orig", "orig", "steer-after-retry-fail"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("texts = %q, want %q", got, want)
+	}
+}
+
+// retrySteerTestBackend is a flexible callback StreamBackend for P0-2 retry/cancel/race tests.
+// retrySteerTestBackend 是供 P0-2 重试、停止与竞态测试使用的回调型流式后端。
+type retrySteerTestBackend struct {
+	onCall func(context.Context, provider.Request, provider.EmitFunc) error
+}
+
+// Models returns the synthetic model list for retrySteerTestBackend.
+// Models 返回 retrySteerTestBackend 的模拟模型列表。
+func (r *retrySteerTestBackend) Models(context.Context) ([]provider.ModelInfo, error) {
+	return []provider.ModelInfo{{ID: "retrysteer:m1", Caps: provider.Capabilities{ContextWindow: 128000}}}, nil
+}
+
+// Stream dispatches to onCall.
+// Stream 委托执行测试回调函数。
+func (r *retrySteerTestBackend) Stream(ctx context.Context, req provider.Request, emit provider.EmitFunc) error {
+	return r.onCall(ctx, req, emit)
+}
+
+// TestIntegrityCancelReturnsUnsentSteersAndBlocksLateSteer verifies Cancel returns unsent IDs in order, blocks late steers, and keeps next Send clean.
+// TestIntegrityCancelReturnsUnsentSteersAndBlocksLateSteer 验证停止时按序返回未开跑引导 ID、拒绝晚到同 ID 引导且后续普通发送不带出旧引导。
+func TestIntegrityCancelReturnsUnsentSteersAndBlocksLateSteer(t *testing.T) {
+	b, _, _, _, _ := newTestBundle(t)
+	ctx := context.Background()
+
+	var mu sync.Mutex
+	var seenTexts []string
+	started := make(chan struct{})
+	backend := &retrySteerTestBackend{
+		onCall: func(callCtx context.Context, req provider.Request, emit provider.EmitFunc) error {
+			text := ""
+			for _, m := range req.Messages {
+				if m.Role != provider.RoleUser {
+					continue
+				}
+				text = ""
+				for _, p := range m.Parts {
+					text += p.Text
+				}
+			}
+			mu.Lock()
+			seenTexts = append(seenTexts, text)
+			isFirst := len(seenTexts) == 1
+			mu.Unlock()
+			_ = emit(provider.ModelData{Kind: provider.DataStarted})
+			if isFirst {
+				_ = emit(provider.ModelData{Kind: provider.DataToolCallBegun, ToolCall: &provider.ToolCall{ID: "t1", Name: "x"}})
+				close(started)
+				<-callCtx.Done()
+				return callCtx.Err()
+			}
+			_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "ok"})
+			return emit(provider.ModelData{Kind: provider.DataFinished})
+		},
+	}
+	b.Session.switcher.RegisterStream("retrysteer", backend)
+	created, err := b.Session.Create(ctx, CreateSessionReq{Title: "CancelSteer", ModelID: "retrysteer:m1"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	sid := created.Catalog.SessionID
+	if _, err := b.Session.Send(ctx, SendTurnReq{SessionID: sid, Text: "turn-1", ClientMessageID: "u1"}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	<-started
+	if ack, err := b.Session.Steer(ctx, SendTurnReq{SessionID: sid, Text: "steer-1", ClientMessageID: "u-s1"}); err != nil || !ack.Accepted {
+		t.Fatalf("Steer 1 = (%+v, %v)", ack, err)
+	}
+	if ack, err := b.Session.Steer(ctx, SendTurnReq{SessionID: sid, Text: "steer-2", ClientMessageID: "u-s2"}); err != nil || !ack.Accepted {
+		t.Fatalf("Steer 2 = (%+v, %v)", ack, err)
+	}
+
+	// Include an in-transit client ID "u-late" that arrives AFTER Cancel.
+	res, err := b.Session.Cancel(ctx, sid, []string{"u-s1", "u-s2", "u-late"})
+	if err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	if want := []string{"u-s1", "u-s2", "u-late"}; !reflect.DeepEqual(res.UnsentSteerIDs, want) {
+		t.Fatalf("Cancel UnsentSteerIDs = %q, want %q", res.UnsentSteerIDs, want)
+	}
+
+	// Wait for session to settle idle.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		cat, _ := b.Session.ListCatalog(ctx, ListCatalogReq{})
+		if len(cat) == 1 && cat[0].RunState == "idle" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Late-arriving steer with ID "u-late" MUST be rejected cleanly and NOT converted to Send.
+	lateAck, err := b.Session.Steer(ctx, SendTurnReq{SessionID: sid, Text: "late-steer", ClientMessageID: "u-late"})
+	if err != nil || lateAck.Accepted || !lateAck.Cancelled {
+		t.Fatalf("late steer after Cancel = (%+v, %v), want Accepted=false Cancelled=true", lateAck, err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	mu.Lock()
+	afterLate := append([]string(nil), seenTexts...)
+	mu.Unlock()
+	if want := []string{"turn-1"}; !reflect.DeepEqual(afterLate, want) {
+		t.Fatalf("model received unexpected calls after Cancel+late steer: %q, want %q", afterLate, want)
+	}
+
+	// Next ordinary Send runs cleanly without leaking any previously cancelled steers.
+	if _, err := b.Session.Send(ctx, SendTurnReq{SessionID: sid, Text: "fresh-msg", ClientMessageID: "u-fresh"}); err != nil {
+		t.Fatalf("fresh Send: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		cat, _ := b.Session.ListCatalog(ctx, ListCatalogReq{})
+		if len(cat) == 1 && cat[0].RunState == "done" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	finalTexts := append([]string(nil), seenTexts...)
+	mu.Unlock()
+	if want := []string{"turn-1", "fresh-msg"}; !reflect.DeepEqual(finalTexts, want) {
+		t.Fatalf("finalTexts = %q, want %q", finalTexts, want)
+	}
+}
+
+// TestInitialOversizeErrorKeepsClientID verifies normal Send rejection can restore the correct draft.
+// TestInitialOversizeErrorKeepsClientID 验证普通发送在执行期被退回时能定位原草稿。
+func TestInitialOversizeErrorKeepsClientID(t *testing.T) {
+	b, _, sink, _, _ := newTestBundle(t)
+	ctx := context.Background()
+	dto, err := b.Session.Create(ctx, CreateSessionReq{Title: "Budget", ModelID: "test:m1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := b.Session.openValidated(ctx, dto.Catalog.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Session.runTurnLoop(
+		ctx, sess, sess.ID(), "Budget", "idle", newDeltaCoalescer(time.Millisecond, func(core.DataWitty) {}),
+		"draft-1", false, func() error { return session.ErrTurnOversize },
+	)
+	count := 0
+	for _, event := range sink.snapshot() {
+		env, ok := event.payload.(core.DataWitty)
+		if !ok || env.Kind != core.KindSystemError {
+			continue
+		}
+		raw, _ := json.Marshal(env.Payload)
+		var p session.ErrorPayload
+		if err := json.Unmarshal(raw, &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.Code != session.ErrCodeTurnOversize || p.ClientMessageID != "draft-1" || p.PendingRetry {
+			t.Fatalf("unexpected error event: %s", raw)
+		}
+		count++
+	}
+	if count != 1 {
+		t.Fatalf("oversize events = %d", count)
+	}
+}
+
+// TestOversizeDuringRetry emits one actionable error even if the limit changes after preflight.
+// TestOversizeDuringRetry 验证预检通过后执行期才超限时，只发出一次可重试的错误。
+func TestOversizeDuringRetry(t *testing.T) {
+	b, _, sink, _, _ := newTestBundle(t)
+	ctx := context.Background()
+	fb := &failOnceRetryBackend{}
+	b.Session.switcher.RegisterStream("retrytest", fb)
+	dto, err := b.Session.Create(ctx, CreateSessionReq{Title: "Retry", ModelID: "retrytest:m1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := b.Session.openValidated(ctx, dto.Catalog.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Send(ctx, session.SendRequest{Text: "keep me"}, nil); err == nil {
+		t.Fatal("expected initial failure")
+	}
+	opts := session.RetryOptions{
+		PendingTurnID: sess.PendingTurn().PendingTurnID,
+		Target: &session.SwitchTarget{ModelID: "retrytest:m1",
+			ContextWindow: 32000},
+	}
+	p, err := sess.PreviewRetry(ctx, opts)
+	if err != nil || p.Reason != "" {
+		t.Fatal(p, err)
+	}
+	opts.ExpectedVersion = p.Version
+	opts.HasInstructions = true
+	opts.Instructions = strings.Repeat("测", 20000)
+	coalescer := newDeltaCoalescer(time.Millisecond, func(env core.DataWitty) {
+		emitEvent(b.Session.events, EventDataWitty, env)
+	})
+	b.Session.runTurnLoop(ctx, sess, sess.ID(), "Retry", "error", coalescer, "", true, func() error {
+		return sess.Retry(ctx, opts, coalescer)
+	})
+	count := 0
+	for _, ev := range sink.snapshot() {
+		env, ok := ev.payload.(core.DataWitty)
+		if !ok || env.Kind != core.KindSystemError {
+			continue
+		}
+		raw, _ := json.Marshal(env.Payload)
+		var payload session.ErrorPayload
+		if err := json.Unmarshal(raw, &payload); err != nil || !payload.PendingRetry ||
+			payload.Code != session.ErrCodeTurnOversize {
+			t.Fatalf("unexpected retry event %s", raw)
+		}
+		count++
+	}
+	if count != 1 || fb.calls != 1 || sess.PendingTurn() == nil {
+		t.Fatal("late oversize lost pending turn or duplicated event", count, fb.calls)
+	}
+}
+
+// TestIntegritySteerBusyAndHandoffCancelRaces50x stress-tests ErrSessionBusy requeue and Cancel-during-handoff races across 50 iterations each.
+// TestIntegritySteerBusyAndHandoffCancelRaces50x 通过 50 次以上重复并发验证 ErrSessionBusy 放回队首不丢不重以及取出未开跑窗口被 Cancel 原子拦截。
+func TestIntegritySteerBusyAndHandoffCancelRaces50x(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. 50x ErrSessionBusy requeue check: popped steer encountering busy is pushed to front and runs exactly once.
+	for i := range 50 {
+		dl, err := core.NewDataLocal(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewDataLocal: %v", err)
+		}
+		var mu sync.Mutex
+		var seen []string
+		turn1Started := make(chan struct{})
+		turn1Release := make(chan struct{})
+		sw := provider.NewSwitcher()
+		sw.RegisterStream("retrysteer", &retrySteerTestBackend{
+			onCall: func(callCtx context.Context, req provider.Request, emit provider.EmitFunc) error {
+				txt := ""
+				for _, m := range req.Messages {
+					if m.Role == provider.RoleUser {
+						txt = ""
+						for _, p := range m.Parts {
+							txt += p.Text
+						}
+					}
+				}
+				mu.Lock()
+				seen = append(seen, txt)
+				n := len(seen)
+				mu.Unlock()
+				_ = emit(provider.ModelData{Kind: provider.DataStarted})
+				if n == 1 {
+					_ = emit(provider.ModelData{Kind: provider.DataToolCallBegun, ToolCall: &provider.ToolCall{ID: "t1", Name: "x"}})
+					close(turn1Started)
+					<-turn1Release
+				}
+				_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "ok"})
+				return emit(provider.ModelData{Kind: provider.DataFinished})
+			},
+		})
+		mgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+		if err != nil {
+			t.Fatalf("iter %d NewManager: %v", i, err)
+		}
+		sess, err := mgr.Create(ctx, session.CreateOptions{Title: "BusyRace", ModelID: "retrysteer:m1"})
+		if err != nil {
+			_ = mgr.Close()
+			t.Fatalf("iter %d Create: %v", i, err)
+		}
+		b, err := NewBundle(Deps{Local: dl, Sessions: mgr, Switcher: sw})
+		if err != nil {
+			_ = mgr.Close()
+			t.Fatalf("iter %d NewBundle: %v", i, err)
+		}
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			b.Session.runTurnLoop(ctx, sess, sess.ID(), "BusyRace", "idle", newDeltaCoalescer(time.Millisecond, func(core.DataWitty) {}), "", false, func() error {
+				return sess.Send(ctx, session.SendRequest{Text: "first", ClientMessageID: "u1"}, nil)
+			})
+		}()
+		<-turn1Started
+		if ok, err := sess.Steer(session.SendRequest{Text: "steer-once", ClientMessageID: "u2"}, nil); err != nil || !ok {
+			t.Fatalf("iter %d Steer: ok=%v err=%v", i, ok, err)
+		}
+		// Simulate a competing loop popping steer-once while turn 1 is still active -> hits ErrSessionBusy -> PushFrontPendingSteer.
+		poppedReq, poppedTarget, popped := sess.TakePendingSteer()
+		if !popped {
+			t.Fatalf("iter %d expected queued steer", i)
+		}
+		if err := sess.SendPendingSteer(ctx, poppedReq, nil); !errors.Is(err, session.ErrSessionBusy) {
+			t.Fatalf("iter %d expected ErrSessionBusy while turn 1 active, got %v", i, err)
+		}
+		if !sess.PushFrontPendingSteer(poppedReq, poppedTarget) {
+			t.Fatalf("iter %d expected PushFrontPendingSteer to requeue behind active turn", i)
+		}
+		close(turn1Release)
+		<-done1
+		b.Close()
+		_ = mgr.Close()
+
+		mu.Lock()
+		got := append([]string(nil), seen...)
+		mu.Unlock()
+		if want := []string{"first", "steer-once"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("iter %d busy race texts = %q, want %q", i, got, want)
+		}
+	}
+
+	// 2. 50x Cancel-during-handoff-window check: steer popped via TakePendingSteer, then Cancel runs BEFORE SendPendingSteer -> never starts and ID returned.
+	for i := range 50 {
+		dl, err := core.NewDataLocal(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewDataLocal: %v", err)
+		}
+		var calls atomic.Int32
+		turn1Started := make(chan struct{})
+		turn1Release := make(chan struct{})
+		sw := provider.NewSwitcher()
+		sw.RegisterStream("retrysteer", &retrySteerTestBackend{
+			onCall: func(callCtx context.Context, _ provider.Request, emit provider.EmitFunc) error {
+				n := calls.Add(1)
+				_ = emit(provider.ModelData{Kind: provider.DataStarted})
+				if n == 1 {
+					_ = emit(provider.ModelData{Kind: provider.DataToolCallBegun, ToolCall: &provider.ToolCall{ID: "t1", Name: "x"}})
+					close(turn1Started)
+					<-turn1Release
+				}
+				_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "ok"})
+				return emit(provider.ModelData{Kind: provider.DataFinished})
+			},
+		})
+		mgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+		if err != nil {
+			t.Fatalf("iter %d NewManager: %v", i, err)
+		}
+		sess, err := mgr.Create(ctx, session.CreateOptions{Title: "HandoffRace", ModelID: "retrysteer:m1"})
+		if err != nil {
+			_ = mgr.Close()
+			t.Fatalf("iter %d Create: %v", i, err)
+		}
+		turn1Done := make(chan error, 1)
+		go func() {
+			turn1Done <- sess.Send(ctx, session.SendRequest{Text: "first", ClientMessageID: "u1"}, nil)
+		}()
+		<-turn1Started
+		if ok, err := sess.Steer(session.SendRequest{Text: "handoff-steer", ClientMessageID: "u-handoff"}, nil); err != nil || !ok {
+			t.Fatalf("iter %d Steer: ok=%v err=%v", i, ok, err)
+		}
+		close(turn1Release)
+		<-turn1Done
+		// Pop steer into handoff window, then Cancel BEFORE SendPendingSteer starts!
+		poppedReq, _, popped := sess.TakePendingSteer()
+		if !popped {
+			t.Fatalf("iter %d expected popped steer", i)
+		}
+		unsent := sess.Cancel("u-handoff")
+		if err := sess.SendPendingSteer(ctx, poppedReq, nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("iter %d SendPendingSteer after handoff Cancel = %v, want context.Canceled", i, err)
+		}
+		_ = mgr.Close()
+		if calls.Load() != 1 {
+			t.Fatalf("iter %d cancelled handoff steer invoked model: calls=%d want 1", i, calls.Load())
+		}
+		if !reflect.DeepEqual(unsent, []string{"u-handoff"}) {
+			t.Fatalf("iter %d unsent = %q, want [u-handoff]", i, unsent)
+		}
+	}
+}
+
+// p41MockStreamBackend captures provider.Request payloads during P4.1 desktop service tests.
+// p41MockStreamBackend 在 P4.1 桌面服务单测中捕获模型请求并立即返回完成流。
+type p41MockStreamBackend struct {
+	mu       sync.Mutex
+	requests []provider.Request
+	doneCh   chan struct{}
+}
+
+// Models returns one mock model for Switcher discovery.
+// Models 返回供 Switcher 发现的测试模型元数据。
+func (m *p41MockStreamBackend) Models(context.Context) ([]provider.ModelInfo, error) {
+	return []provider.ModelInfo{{
+		ID:          "mock:m1",
+		NativeID:    "m1",
+		DisplayName: "Mock M1",
+		Kind:        provider.BackendAPI,
+		Caps:        provider.Capabilities{ContextWindow: 128_000, Tools: true},
+	}}, nil
+}
+
+// Stream records req and emits a minimal completed response.
+// Stream 记录请求并发射最小完成流事件。
+func (m *p41MockStreamBackend) Stream(_ context.Context, req provider.Request, emit provider.EmitFunc) error {
+	m.mu.Lock()
+	m.requests = append(m.requests, req)
+	ch := m.doneCh
+	m.mu.Unlock()
+	_ = emit(provider.ModelData{Kind: provider.DataStarted})
+	_ = emit(provider.ModelData{Kind: provider.DataTextDelta, Text: "ok"})
+	err := emit(provider.ModelData{Kind: provider.DataFinished, Finish: &provider.FinishInfo{StopReason: "stop"}})
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	return err
+}
+
+// TestEffortOnlySelection exercises the projection, durable header and actual implicit request together.
+// TestEffortOnlySelection 联合检查单改思考档位后的目录、持久会话头及省略模型时的实际请求。
+func TestEffortOnlySelection(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		model  string
+		seed   bool
+		window int
+	}{
+		{"no cached selection", "mock:m1", false, 32000},
+		{"completed turn", "mock:m1", true, 32000},
+		{"pending switch", "mock:m2", true, 64000},
+		{"Fusion display", "Fusion", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, dl, _, _, _ := newTestBundle(t)
+			fb := &p41MockStreamBackend{}
+			b.Session.switcher.RegisterStream("mock", fb)
+			d, err := b.Session.Create(ctx, CreateSessionReq{
+				Title: "Effort", ModelID: "mock:m1", Effort: "low", ContextWindow: 32000,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sid := d.Catalog.SessionID
+			sess, err := b.Session.openValidated(ctx, sid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			send := func(req SendTurnReq) provider.Request {
+				t.Helper()
+				req.SessionID = sid
+				ack, err := b.Session.Send(ctx, req)
+				if err != nil || !ack.Accepted {
+					t.Fatal(ack, err)
+				}
+				for until := time.Now().Add(5 * time.Second); ; {
+					now, err := b.Session.Open(ctx, sid)
+					if err != nil || now.Catalog.RunState == "error" || time.Now().After(until) {
+						t.Fatal(now.Catalog, err)
+					}
+					if now.Catalog.RunState == "done" {
+						break
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+				fb.mu.Lock()
+				defer fb.mu.Unlock()
+				return fb.requests[len(fb.requests)-1]
+			}
+			if tc.seed {
+				send(SendTurnReq{Text: "seed", ModelID: "mock:m1", Effort: "low"})
+			}
+			if tc.model != "mock:m1" {
+				err = b.Session.SelectModel(ctx, SelectModelReq{
+					SessionID: sid, ModelID: tc.model, ContextWindow: tc.window, Effort: "low",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := b.Session.SelectModel(ctx, SelectModelReq{SessionID: sid, Effort: "high"}); err != nil {
+				t.Fatal(err)
+			}
+			check := func() {
+				t.Helper()
+				now, err := b.Session.Open(ctx, sid)
+				if err != nil || now.Catalog.ModelID != tc.model || now.Catalog.Effort != "high" {
+					t.Errorf("selection in catalog = %+v, %v", now.Catalog, err)
+				}
+				path, err := dl.SessionMetaFile(sess.ID())
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var meta struct {
+					ModelID       string
+					Effort        string
+					ContextWindow int
+				}
+				if err := json.Unmarshal(raw, &meta); err != nil {
+					t.Fatal(err)
+				}
+				if meta.ModelID != tc.model || meta.Effort != "high" || meta.ContextWindow != tc.window {
+					t.Errorf("selection on disk = %+v", meta)
+				}
+			}
+			check()
+			want := tc.model
+			if want == "Fusion" {
+				want = "mock:m1"
+			}
+			if target := sess.EffectiveTargetRaw(); target.ModelID != want || target.Effort != provider.EffortHigh {
+				t.Errorf("next target = %s/%s", target.ModelID, target.Effort)
+			}
+			got := send(SendTurnReq{Text: "implicit"})
+			if got.ModelID != want || got.Effort != provider.EffortHigh {
+				t.Errorf("wire = %s/%s", got.ModelID, got.Effort)
+			}
+			check()
+		})
+	}
+}
+
+// TestPDFTextBeforeRegistration rejects invalid direct client input before caching or sending.
+// TestPDFTextBeforeRegistration 验证直调客户端的非法 PDF 文本不会写缓存或发往上游。
+func TestPDFTextBeforeRegistration(t *testing.T) {
+	ctx := context.Background()
+	b, dl, _, _, _ := newTestBundle(t)
+	d, err := b.Session.Create(ctx, CreateSessionReq{Title: "PDF", ModelID: "mock:m1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := d.Catalog.SessionID
+	for _, body := range []string{"\x00", "left\x00right", "a\x7fb", "\u0085", "\r\n\t "} {
+		ack, err := b.Session.Send(ctx, SendTurnReq{
+			SessionID:   sid,
+			Text:        "question",
+			ForceSend:   true,
+			Attachments: []AttachmentDTO{{Name: "bad.PDF", TextContent: body}},
+		})
+		if !errors.Is(err, harness.ErrBinaryAttachment) || ack.Accepted {
+			t.Fatalf("unsafe PDF %q accepted: %+v, %v", body, ack, err)
+		}
+	}
+	if files, err := os.ReadDir(dl.CacheAttachmentDir()); len(files) > 0 || (err != nil && !os.IsNotExist(err)) {
+		t.Fatal("invalid PDF touched the attachment cache", files, err)
+	}
+	for _, partial := range []bool{false, true} {
+		att := AttachmentDTO{Name: "valid.pdf", TextContent: "中文\tA\r\nB", Partial: partial}
+		got, err := buildSendTurnPartsForHarness(
+			ctx, dl, "question", []AttachmentDTO{att}, nil, 2048, "", b.Session.router, nil,
+			harness.AttachmentReuseContext{},
+		)
+		if err != nil || len(got.parts) < 1 || !strings.Contains(got.parts[0].Text, "中文\tA\nB") {
+			t.Fatal("lost readable PDF text", err)
+		}
+		if partial == (len(got.attachmentState.SeenAttachments) > 0) {
+			t.Fatalf("invalid reuse eligibility for partial=%t", partial)
+		}
+	}
+}
+
+// TestP41PersonaClearGlobalRulesAndOversizePrecheck verifies:
+// (1) PersonaMd persists cleanly and clears without template backfill;
+// (2) GlobalAgentsMdCleared keeps global rules genuinely empty across restarts;
+// (3) Oversized single turn returns NeedsOversizeConfirm synchronously with 0 model calls and 0 history compaction, then ForceSend delivers cleanly.
+// TestP41PersonaClearGlobalRulesAndOversizePrecheck 验证 P4.1 人设持久化、全局规则真正可清空不回弹，以及超大单条消息占槽前同步返回确认态且历史零压缩。
+func TestP41PersonaClearGlobalRulesAndOversizePrecheck(t *testing.T) {
+	ctx := context.Background()
+	fb := &p41MockStreamBackend{doneCh: make(chan struct{}, 8)}
+
+	dl, err := core.NewDataLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dl.EnsureBaseDirs(); err != nil {
+		t.Fatal(err)
+	}
+	sw := provider.NewSwitcher()
+	sw.RegisterStream("mock", fb)
+	mgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+	box, err := provider.NewSecretBox(dl.AuthDir())
+	if err != nil {
+		t.Fatalf("NewSecretBox: %v", err)
+	}
+	t.Cleanup(func() { box.Close() })
+	b, err := NewBundle(Deps{
+		Local:     dl,
+		Sessions:  mgr,
+		Switcher:  sw,
+		SecretBox: box,
+		Events:    &memEventSink{},
+	})
+	if err != nil {
+		t.Fatalf("NewBundle: %v", err)
+	}
+	t.Cleanup(func() { b.Close() })
+
+	waitIdle := func(sidStr string) {
+		t.Helper()
+		parsed, _ := core.SessionIDParse(sidStr)
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			b.Session.mu.Lock()
+			st := b.Session.runStates[parsed]
+			b.Session.mu.Unlock()
+			if st != "working" && st != "asking" {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("session %s did not return idle", sidStr)
+	}
+
+	// 1. PersonaMd saves & GlobalAgentsMdCleared prevents default template backfill.
+	prefs, err := b.Settings.RuntimePrefs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefs.PersonaMd = "You are Iris."
+	prefs.GlobalAgentsMd = ""
+	prefs.GlobalAgentsMdCleared = true
+	saved, err := b.Settings.UpdateRuntimePrefs(prefs)
+	if err != nil {
+		t.Fatalf("UpdateRuntimePrefs: %v", err)
+	}
+	if saved.PersonaMd != "You are Iris." || saved.GlobalAgentsMd != "" || !saved.GlobalAgentsMdCleared {
+		t.Fatalf("unexpected saved prefs: persona=%q global=%q cleared=%v", saved.PersonaMd, saved.GlobalAgentsMd, saved.GlobalAgentsMdCleared)
+	}
+	reloaded, err := b.Settings.RuntimePrefs()
+	if err != nil || reloaded.GlobalAgentsMd != "" || !reloaded.GlobalAgentsMdCleared || reloaded.PersonaMd != "You are Iris." {
+		t.Fatalf("reloaded prefs reverted empty global rules: %+v err=%v", reloaded, err)
+	}
+
+	// 2. Normal turn receives backend-assembled 8-segment opening block with PersonaMd & CacheDeveloperInstructions=true.
+	created, err := b.Session.Create(ctx, CreateSessionReq{Title: "P41", ModelID: "mock:m1", ContextWindow: 128_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := created.Catalog.SessionID
+	ack1, err := b.Session.Send(ctx, SendTurnReq{SessionID: sid, Text: "hello"})
+	if err != nil || !ack1.Accepted {
+		t.Fatalf("Turn 1 Send = (%+v, %v)", ack1, err)
+	}
+	<-fb.doneCh
+	waitIdle(sid)
+	fb.mu.Lock()
+	got1 := fb.requests[0]
+	fb.mu.Unlock()
+	if !got1.Shape.CacheDeveloperInstructions || !strings.Contains(got1.Instructions, "<persona source=\"settings\">\nYou are Iris.\n</persona>") || strings.Contains(got1.Instructions, `<global_rules source="settings">`) {
+		t.Fatalf("Turn 1 instructions/shape mismatch: shape=%+v inst=%q", got1.Shape, got1.Instructions)
+	}
+
+	// 3. Oversized attachment (120k CJK chars -> ~180k tokens > 108.8k L on 128k window) prompts synchronously without compacting or calling model.
+	hugeCJK := strings.Repeat("汉", 120_000)
+	ackBig, err := b.Session.Send(ctx, SendTurnReq{
+		SessionID: sid,
+		Text:      "read this",
+		Attachments: []AttachmentDTO{{
+			Name:        "big_cn.txt",
+			TextContent: hugeCJK,
+			OrigBytes:   len(hugeCJK),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("oversize Send err: %v", err)
+	}
+	if ackBig.Accepted || !ackBig.NeedsOversizeConfirm || ackBig.LargestAttachment != "big_cn.txt" || ackBig.EstimatedTokens <= ackBig.LimitTokens {
+		t.Fatalf("expected NeedsOversizeConfirm, got %+v", ackBig)
+	}
+	fb.mu.Lock()
+	callsAfterAsk := len(fb.requests)
+	fb.mu.Unlock()
+	if callsAfterAsk != 1 {
+		t.Fatalf("oversize prompt must not invoke model or compaction, calls=%d", callsAfterAsk)
+	}
+
+	// 4. ForceSend=true delivers cleanly and preserves Turn 1 history (zero futile compaction).
+	ackForce, err := b.Session.Send(ctx, SendTurnReq{
+		SessionID: sid,
+		Text:      "read this",
+		ForceSend: true,
+		Attachments: []AttachmentDTO{{
+			Name:        "big_cn.txt",
+			TextContent: hugeCJK,
+			OrigBytes:   len(hugeCJK),
+		}},
+	})
+	if err != nil || !ackForce.Accepted {
+		t.Fatalf("ForceSend = (%+v, %v)", ackForce, err)
+	}
+	<-fb.doneCh
+	waitIdle(sid)
+	fb.mu.Lock()
+	callsAfterForce := len(fb.requests)
+	fb.mu.Unlock()
+	if callsAfterForce != 2 {
+		t.Fatalf("ForceSend should make 1 direct model call without futile compaction, calls=%d", callsAfterForce)
+	}
+}
+
 //endregion -----------------------------------------------------------------
+
+func servicePendingID(t *testing.T, b *Bundle, sid string) string {
+	t.Helper()
+	d, err := b.Session.Open(context.Background(), sid)
+	if err != nil || d.PendingTurn == nil || d.PendingTurn.PendingTurnID == "" {
+		t.Fatalf("expected a pending turn in %s, err=%v", sid, err)
+	}
+	return d.PendingTurn.PendingTurnID
+}
+
+func TestLegacyPDFRetryGuard(t *testing.T) {
+	ctx := context.Background()
+	for _, kind := range []string{"inline", "cached", "partial", "legacy", "blank"} {
+		t.Run(kind, func(t *testing.T) {
+			b, dl, _, _, _ := newTestBundle(t)
+			fb := &p41MockStreamBackend{}
+			b.Session.switcher.RegisterStream("mock", fb)
+			d, err := b.Session.Create(ctx, CreateSessionReq{Title: "Legacy PDF", ModelID: "mock:m1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sid := d.Catalog.SessionID
+			s, err := b.Session.openValidated(ctx, sid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			body := "prefix\x00tail"
+			if kind == "blank" {
+				body = " \t\n"
+			}
+			digest := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+			path, _ := dl.CacheAttachmentFile(digest)
+			if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(path, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			tag := fmt.Sprintf(`<file id="1" name="old.pdf" sha256="%s"`, digest[:16])
+			if kind == "partial" {
+				tag += ` partial="true"`
+				body = "[Partial extraction notice: truncated]\n\n" + body
+			}
+			if kind == "cached" {
+				tag += ` reused="true" />`
+			} else {
+				tag += ">\n" + body + "\n</file>"
+			}
+			ref := session.PendingAttachmentRef{PartIndex: 0, ID: 1, Name: "old.pdf", SHA256: digest, CacheSHA256: digest,
+				IsCached: true, CachePath: path, Partial: kind == "partial"}
+			hot := session.HotCache{
+				Status: "error", TurnSeq: 1, Text: "keep only this", ModelID: "mock:m1", HasAttachments: true,
+				UserParts:      []provider.Part{{Kind: provider.PartText, Text: tag}, {Kind: provider.PartText, Text: "keep only this"}},
+				AttachmentRefs: []session.PendingAttachmentRef{ref},
+			}
+			if kind != "partial" {
+				hot.AddedAttachments = map[string]capsule.SeenAttachment{digest: {ID: 1, Name: ref.Name, IsCached: true, Path: path}}
+			}
+			if kind == "legacy" {
+				hot.AttachmentRefs = nil
+			}
+			p, _ := dl.SessionHotCache(core.SessionID(sid))
+			orig, err := json.Marshal(hot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(p, orig, 0600); err != nil {
+				t.Fatal(err)
+			}
+			id := servicePendingID(t, b, sid)
+			for _, attempt := range []RetryTurnReq{
+				{SessionID: sid, PendingTurnID: id},
+				{SessionID: sid, PendingTurnID: id, ForceSend: true},
+				{SessionID: sid, PendingTurnID: id, ModelID: "acp:fake"},
+			} {
+				a, err := b.Session.Retry(ctx, attempt)
+				if a.Accepted || !errors.Is(err, harness.ErrBinaryAttachment) {
+					t.Fatalf("invalid PDF passed body guard: %+v %v", a, err)
+				}
+				disk, err := os.ReadFile(p)
+				if err != nil || !bytes.Equal(orig, disk) || servicePendingID(t, b, sid) != id {
+					t.Fatal("lost original hot turn")
+				}
+			}
+			a, err := b.Session.Retry(ctx, RetryTurnReq{SessionID: sid, PendingTurnID: id, StripAttachments: true})
+			if err != nil || !a.Accepted {
+				t.Fatal(err, a)
+			}
+			for deadline := time.Now().Add(4 * time.Second); ; {
+				d, err := b.Session.Open(ctx, sid)
+				if err != nil || time.Now().After(deadline) || d.Catalog.RunState == "error" {
+					t.Fatal(d.Catalog, err)
+				}
+				if d.Catalog.RunState == "done" {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			obj, _ := b.Session.openValidated(ctx, sid)
+			h, _ := obj.Header()
+			if h.PromptState == nil || len(h.PromptState.SeenAttachments) != 0 {
+				t.Fatal("registered bad PDF")
+			}
+			fb.mu.Lock()
+			defer fb.mu.Unlock()
+			if len(fb.requests) != 1 {
+				t.Fatal("expected only plain retry", len(fb.requests))
+			}
+			msgs := fb.requests[0].Messages
+			if parts := msgs[len(msgs)-1].Parts; len(parts) != 1 || parts[0].Text != hot.Text {
+				t.Fatal("stripped retry sent extra material")
+			}
+		})
+	}
+}

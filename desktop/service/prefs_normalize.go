@@ -15,6 +15,7 @@ package service
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"wittycode/core"
 )
@@ -426,8 +427,23 @@ func normalizeDesktopPrefs(p DesktopPrefsDTO) DesktopPrefsDTO {
 		p.Connections = cleanConns
 	}
 
+	p.PersonaMd = clampUTF8Bytes(p.PersonaMd, 4096)
+	p.GlobalAgentsMd = clampUTF8Bytes(p.GlobalAgentsMd, 32768)
+	if len(p.ProjectAgentsMd) > 0 {
+		clampedProj := make(map[string]string, len(p.ProjectAgentsMd))
+		for k, v := range p.ProjectAgentsMd {
+			clampedProj[k] = clampUTF8Bytes(v, 32768)
+		}
+		p.ProjectAgentsMd = clampedProj
+	}
 	if strings.TrimSpace(p.GlobalAgentsMd) == "" {
-		p.GlobalAgentsMd = defaultGlobalAgentsTemplate()
+		if p.GlobalAgentsMdCleared {
+			p.GlobalAgentsMd = ""
+		} else {
+			p.GlobalAgentsMd = defaultGlobalAgentsTemplate()
+		}
+	} else {
+		p.GlobalAgentsMdCleared = false
 	}
 	if strings.TrimSpace(p.SoundQuestion) == "" {
 		p.SoundQuestion = "./sound/question.wav"
@@ -439,6 +455,19 @@ func normalizeDesktopPrefs(p DesktopPrefsDTO) DesktopPrefsDTO {
 		p.SoundError = "./sound/error.wav"
 	}
 	return p
+}
+
+// clampUTF8Bytes truncates s to at most maxBytes UTF-8 bytes without splitting multi-byte runes.
+// clampUTF8Bytes 按 UTF-8 安全字符边界将文本裁剪至不超过 maxBytes 字节。
+func clampUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 // defaultGlobalAgentsTemplate returns a clean, de-identified default AGENTS.md engineering charter.

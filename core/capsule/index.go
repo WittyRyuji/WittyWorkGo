@@ -84,12 +84,14 @@ type sessionMetaDoc struct {
 	MetaID         string           `json:"metaId,omitempty"`
 	ModelID        string           `json:"modelId,omitempty"`
 	Effort         provider.Effort  `json:"effort,omitempty"`
+	ContextWindow  int              `json:"contextWindow,omitempty"`
 	PermissionMode string           `json:"permissionMode,omitempty"`
 	TurnCount      uint32           `json:"turnCount"`
 	Pinned         bool             `json:"pinned,omitempty"`
 	Archived       bool             `json:"archived,omitempty"`
 	Revision       int64            `json:"revision"`
 	Usage          json.RawMessage  `json:"usage,omitempty"`
+	PromptState    *PromptState     `json:"promptState,omitempty"`
 	CreatedAt      int64            `json:"createdAt"`
 	UpdatedAt      int64            `json:"updatedAt"`
 	LastOpenedAt   int64            `json:"lastOpenedAt,omitempty"`
@@ -377,12 +379,14 @@ func headerToMetaDoc(hdr SessionHeader) sessionMetaDoc {
 		MetaID:         hdr.MetaID,
 		ModelID:        hdr.ModelID,
 		Effort:         hdr.Effort,
+		ContextWindow:  hdr.ContextWindow,
 		PermissionMode: strings.TrimSpace(hdr.PermissionMode),
 		TurnCount:      hdr.TurnCount,
 		Pinned:         hdr.Pinned,
 		Archived:       hdr.Archived,
 		Revision:       hdr.Revision,
 		Usage:          usageRaw,
+		PromptState:    ClonePromptState(hdr.PromptState),
 		CreatedAt:      hdr.CreatedAt,
 		UpdatedAt:      hdr.UpdatedAt,
 		LastOpenedAt:   hdr.LastOpenedAt,
@@ -408,12 +412,14 @@ func metaDocToHeader(doc sessionMetaDoc) SessionHeader {
 		MetaID:          doc.MetaID,
 		ModelID:         doc.ModelID,
 		Effort:          doc.Effort,
+		ContextWindow:   doc.ContextWindow,
 		PermissionMode:  strings.TrimSpace(doc.PermissionMode),
 		TurnCount:       doc.TurnCount,
 		Pinned:          doc.Pinned,
 		Archived:        doc.Archived,
 		Revision:        doc.Revision,
 		UsageLedgerJSON: usageStr,
+		PromptState:     ClonePromptState(doc.PromptState),
 		CreatedAt:       doc.CreatedAt,
 		UpdatedAt:       doc.UpdatedAt,
 		LastOpenedAt:    doc.LastOpenedAt,
@@ -801,8 +807,6 @@ func (c *Capsule) RebuildIndex(ctx context.Context) (int, error) {
 					turnCount++
 					if rec.Turn.ModelID != "" {
 						lastModelID = rec.Turn.ModelID
-					}
-					if rec.Turn.Effort != "" {
 						lastEffort = rec.Turn.Effort
 					}
 					latestTurns = append(latestTurns, turnToWindowTurn(*rec.Turn))
@@ -836,10 +840,12 @@ func (c *Capsule) RebuildIndex(ctx context.Context) (int, error) {
 	hdr.LastTurnSeq = lastTurnSeq
 	hdr.CompactionUpTo = compactUpTo
 	if lastModelID != "" && strings.TrimSpace(hdr.ModelID) == "" {
+		// History only fills missing legacy selections. An existing model owns its effort, including default.
+		// 仅用历史补全缺失的旧会话选型，已有模型的档位（含默认值）以会话头为准。
 		hdr.ModelID = lastModelID
-	}
-	if lastEffort != "" {
-		hdr.Effort = lastEffort
+		if hdr.Effort == "" {
+			hdr.Effort = lastEffort
+		}
 	}
 	if lastUpdated > 0 {
 		hdr.UpdatedAt = lastUpdated

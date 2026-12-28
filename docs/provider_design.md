@@ -1,4 +1,4 @@
-# `core/provider` 架构与命名设计（定稿）
+# core/provider 架构与线路契约 · P4.1
 
 本设计严格遵守 [docs/go_style_guide.md](go_style_guide.md)：**单向无环依赖、零第三方 SDK（`CGO_ENABLED=0`）、强类型禁止内部 `map[string]any`、每包唯一 `<packageName>.go` 契约锚点 + 唯一 `<packageName>_test.go` 汇总单测、文件内 `// region ...` / `//endregion` 分区。**
 
@@ -28,7 +28,28 @@
 
 - **唯一出口**：`provider.Switcher`（内部 `map` 按后端前缀切换，绝不反向 `import` 子包；由 `main.go` 装配期调用 `RegisterStream` / `RegisterAgent` 注入）。
 - **唯一信息流**：`provider.ModelData`（所有后端在离开 `provider` 前翻译成统一 `ModelData` 流，上层 `session` / `harness` / `fusion` 不写多后端 `switch`）。
-- **ACP 边界**：`core/provider/acp` 不存 `Transcript`、不做审批决策；收到外部 CLI 权限/提问 RPC 后经 `InteractFunc` 回调上抛给 `core/session`。
+- **ACP 边界。** 宿主保存远端会话绑定、实际可见的正文摘要和侧车游标。历史正文及回合状态由会话层持有，审批请求经 `InteractFunc` 向上交付。
+
+### 1.1 请求前缀与思考档位
+
+[中立请求](../core/provider/provider.go) 保持九字段。`Instructions` 携带本轮使用的开场块，`Messages` 保留中立历史，`Effort` 是独立请求参数。规则变化通过紧邻用户输入的 `RoleDeveloper` 更新块传递。重试标识和一次性确认止于会话层。
+
+| 路径 | 稳定部分 | 改档与增量 |
+|---|---|---|
+| OpenAI Responses、ChatGPT Plan | 启用 `CacheDeveloperInstructions` 时将开场块置于 `input[0]`，顶层 `instructions` 留空。启用缓存键时沿用会话 ID | 通过 `reasoning.effort` 编码可用档位，更新块保留原时间位置 |
+| Grok | 会话沿用 `x-grok-conv-id`。Grok OAuth 客户端按兼容要求去掉正文中的 `prompt_cache_key` | 沿用 Responses 编码。BYOK 直连 xAI 按实际线路配置处理缓存键 |
+| Chat Completions | 固定首部 system。中途更新并到对应的 user 消息开头 | 通过 `reasoning_effort` 传递支持的档位，按模型能力处理历史推理内容 |
+| Gemini | `systemInstruction` 及已有 `contents` 前缀保持稳定。中途更新随本轮用户内容编码 | `generationConfig.thinkingConfig` 按模型能力及已配置预算映射 |
+| ACP | 复用合格的远端会话，按可见正文证据复用附件 | 使用支持的 `thought_level` 选项或模型变体，单改档不清空远端绑定 |
+
+[原生线路测试](../tests/harness_native_test.go) 对照仅传档位、显式携带当前模型两种入口，检查 low → high → low 的有效档位、前缀字节、缓存路由标识和附件正文次数。真实供应商的 `CachedTokens` 仍须由授权实网结果确认。
+
+### 1.2 ACP 恢复、新建与计量
+
+1. `AgentBackend.RunAgent` 的公开签名不变。`StatefulAgentBackend` 提供 `EstimateAgentPayload` 和 `RunAgentWithOptions`。预检调用相同的内容组装逻辑，不启动 CLI 或发送 RPC。
+2. 档案、工作目录及前置消息数匹配时才尝试续接。协议按能力使用 `session/resume` 或 `session/load`，失败时可回退 `session/new`。续接只发送本轮增量。新建时使用最新开场和受限历史，筛除已吸收的更新，前言中的规则不重复计入本轮。
+3. `VisibleBodies` 只记录远端实际收到的可信正文摘要。对新建路径，仅将历史前言中实际保留的完整正文视为已提供。远端缺少正文时按可信引用补发并验真，资料不可用时在 `session/prompt` 前停止。读、写和落盘快照各自复制集合。512 项上限适用于侧车数据，不适用于该集合。
+4. 对可用的恢复与新建分支，分别取 token 和 UTF-8 字节最大值。没有有效分支时返回组装错误。执行阶段按真实分支再校验。会话层在压缩可能清除旧绑定时，还要预判压缩后按新会话补发的正文。详见[预算与重试](harness_p41_prompt.md)及[ACP 集成测试](../tests/harness_p41_test.go)。
 
 ---
 
@@ -53,9 +74,9 @@
 | :--- | :--- |
 | `wire.go` | 公共编解码辅助、图片 DataURL 转换与安全字节上限 |
 | `sse.go` | 流式 SSE 帧解码器：`SSEReader`、`SSEFrame`、`NewSSEReader`、`Next(ctx)`（突破 64 KiB 行长上限与空闲超时守护） |
-| `responses.go` | OpenAI **Responses** 协议编解码（供 `api/openai`、BYOK xAI、`gpt`、`grok` 共用） |
-| `chat.go` | Generic **Chat Completions** 协议编解码（DeepSeek / Qwen / OpenRouter / Ollama） |
-| `gemini.go` | **Google Gemini 原生 REST/SSE**（`streamGenerateContent?alt=sse`、`thoughtSignature`、`thinkingConfig`、`usageMetadata`、`inlineData`） |
+| `responses.go` | OpenAI **Responses** 协议编解码（供 `api/openai`、BYOK xAI、`gpt`、`grok` 共用；仅 `response.completed`/`incomplete`/`failed`/`[DONE]` 视为终态，提前 EOF 报 `ErrUnexpectedEOF` 并归一化 `Incomplete`） |
+| `chat.go` | Generic **Chat Completions** 协议编解码（DeepSeek / Qwen / OpenRouter / Ollama；仅非空 `finish_reason` 或 `[DONE]` 视为终态，提前 EOF 报 `ErrUnexpectedEOF` 并归一化 `Incomplete`） |
+| `gemini.go` | **Google Gemini 原生 REST/SSE**（`streamGenerateContent?alt=sse`、`thoughtSignature`、`thinkingConfig`、`usageMetadata`、`inlineData`；仅 `finishReason`/`promptFeedback.blockReason`/`[DONE]` 视为终态，断流前先封存思考块再报 `ErrUnexpectedEOF`） |
 | `wire_test.go` | 3 条协议线离线假流表驱动单测 |
 
 ### 2.3 `core/provider/api/`（`package api` — BYOK 配置、密钥与分发）
@@ -75,10 +96,10 @@
 - `grok_test.go`：唯一汇总单测
 
 ### 2.6 `core/provider/acp/`（`package acp` — 标准 ACP 翻译器与只读侧车遥测）
-- `acp.go`：`Config`、`Host`、`Profile`、`New(cfg)`、`Models`、`RunAgent`、`Close`、预设（`PresetAntigravity` / `PresetDevin` / `PresetFactory` / `CustomProfile`）及 `cache/acp_sessions.json` v2 持久化（远端会话映射 + 有界 512 条侧车游标与子代理累计基线）
-- `protocol.go`：标准 ACP JSON-RPC 会话生命周期（`initialize` / `session/new` / `session/load` / `session/prompt` / Steer 与 Stop 提前刷盘、`request_permission / elicitation → onInteract`）
+- `acp.go` 管理 `Host`、档案、模型目录、`RunAgent` 及可选的有状态接口。`cache/acp_sessions.json` v2 在本机维护远端映射、可选 `visibleBodies`、侧车游标与子代理累计基线。
+- `protocol.go` 负责 `initialize`、`session/new`、`session/resume`、`session/load`、`session/prompt`、实际出站计量、Steer / Stop 刷盘、工具调用关联和交互回调。
 - `probe.go`：模型目录探测、Devin CLI `configOptions` 思考档位探测与思考等级变体折叠
-- `stream_decode.go`：`session/update → ModelData` 流式解码、估算帧与精确 Wire 帧区分及 Devin `cognition.ai/subagent_context` 节流子代理记账
+- `stream_decode.go`：`session/update → ModelData` 流式解码、估算帧与精确 Wire 帧区分、Devin `cognition.ai/subagent_context` 节流子代理记账、权限请求真实 `Command`/`Paths`/`RawInput` 提取及普通允许禁静默选 `allow_always` 护栏
 - `subagent_log.go`：Antigravity 子代理与主会话 `transcript.jsonl` 白名单只读侧车游标（UNC/软链/TOCTOU 防逃逸、半行容错、截断自愈、跨轮 `send_message` 补登与 `Usage.SubModels` 增量汇总）
 - `locate_windows.go` / `locate_unix.go`：CLI 二进制路径探测与进程树护栏（Windows Win32 Job Object `KILL_ON_JOB_CLOSE`）
 - `acp_test.go`：唯一汇总单测

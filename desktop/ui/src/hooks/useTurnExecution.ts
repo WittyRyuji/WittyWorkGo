@@ -5,9 +5,11 @@ import {
   type SetStateAction,
   useEffect,
   useRef,
+  useState,
 } from "react";
 import { desktopApi } from "../../bridge/client";
 import {
+  applyCancelUnsentSteers,
   canonicalizeModelId,
   clearLiveTurnTelemetry,
   clearSessionUserStopped,
@@ -26,6 +28,21 @@ import type {
   SessionRecord,
   WorkspaceFile,
 } from "../../bridge/types";
+
+export interface OversizeTurnPrompt {
+  sid: string;
+  isSteer: boolean;
+  isRetry?: boolean;
+  oversizeReason?: "tokens" | "bytes";
+  estimatedTokens: number;
+  limitTokens: number;
+  estimatedBytes?: number;
+  limitBytes?: number;
+  largestAttachment?: string;
+  largestTokens?: number;
+  onEdit: () => void;
+  onSendAnyway: () => void;
+}
 
 export interface UseTurnExecutionParams {
   liveBackend: boolean;
@@ -50,6 +67,9 @@ export interface UseTurnExecutionParams {
   setSessionRightModules: Dispatch<SetStateAction<Record<string, import("../../bridge/types").RightPaneModule[]>>>;
   setSessionRightActiveTab: Dispatch<SetStateAction<Record<string, string>>>;
   rememberLastSession: (sid: string) => void;
+  onRejectedMessage?: (sid: string, msg: ChatMessage) => void;
+  onReturnSteersToDraft?: (sid: string, returned: ChatMessage[]) => void;
+  onPromptNotices?: (notices: string[]) => void;
 }
 
 export function useTurnExecution({
@@ -73,12 +93,22 @@ export function useTurnExecution({
   setSessionRightModules,
   setSessionRightActiveTab,
   rememberLastSession,
+  onRejectedMessage,
+  onReturnSteersToDraft,
+  onPromptNotices,
 }: UseTurnExecutionParams) {
   // P1-2: Serialize auto-drain of queued follow-up turns per session and cancel pending dispatch timers on Stop/unmount.
   const drainingQueueSidRef = useRef<Set<string>>(new Set());
   const queueTimersRef = useRef<Map<string, number>>(new Map());
   // P2-6b: Prevent rapid double-Enter on a blank draft from firing duplicate Session.Create RPCs.
   const creatingDraftRef = useRef<boolean>(false);
+  const [oversizePrompt, setOversizePrompt] = useState<OversizeTurnPrompt | null>(null);
+  const retrying = useRef(new Set<string>());
+  const activeSid = useRef(activeSession.id);
+  activeSid.current = activeSession.id;
+  useEffect(() => {
+    setOversizePrompt((p) => (p?.isRetry && p.sid !== activeSession.id ? null : p));
+  }, [activeSession.id]);
 
   const clearQueueTimer = (sid: string) => {
     const tid = queueTimersRef.current.get(sid);
@@ -134,44 +164,19 @@ export function useTurnExecution({
         handleSendMessage("/compact", undefined, undefined, sess.id);
         return;
       }
+      if (liveBackend && !liveSessionIdsRef.current.has(sess.id)) return;
       const stripAttachments = optionId === "__retry_text_only__";
       const lastUserIdx = (() => {
         for (let i = sess.messages.length - 1; i >= 0; i--) {
-          if (sess.messages[i].role === "user") return i;
+          if (sess.messages[i].role === "user" && !sess.messages[i].steeringPending) return i;
         }
         return -1;
       })();
       const lastUser = lastUserIdx >= 0 ? sess.messages[lastUserIdx] : undefined;
 
       if (liveBackend && liveSessionIdsRef.current.has(sess.id)) {
-        userStoppedRef.current.delete(sess.id);
-        sessionOpenSeqRef.current.set(sess.id, (sessionOpenSeqRef.current.get(sess.id) ?? 0) + 1);
-        setSessions((prev) =>
-          prev.map((s) => {
-            if (s.id !== sess.id) return s;
-            const trimmedMsgs: ChatMessage[] = [];
-            for (let i = 0; i < s.messages.length; i++) {
-              const m = s.messages[i];
-              if (i === lastUserIdx && m.role === "user") {
-                trimmedMsgs.push({
-                  ...m,
-                  deliveryState: "sending",
-                  attachments: stripAttachments ? undefined : m.attachments,
-                });
-                continue;
-              }
-              if (i > lastUserIdx && (m.failed || m.specialCard?.kind === "error" || m.id === msgId)) {
-                continue;
-              }
-              trimmedMsgs.push(m);
-            }
-            return {
-              ...s,
-              runState: "working",
-              messages: trimmedMsgs,
-            };
-          }),
-        );
+        const pendingTurnId = card.pendingTurnId;
+        if (!pendingTurnId || !card.pendingTurn) return;
         let retryModelId = sess.model;
         let retryEffort = sess.effort;
         if (sess.model === "Fusion") {
@@ -190,79 +195,76 @@ export function useTurnExecution({
         } else {
           retryModelId = canonicalizeModelId(providersRef.current, retryModelId);
         }
-        clearSessionUserStopped(sess.id);
-        const retryProj =
-          (sess.projectId
-            ? prefsRef.current.projects.find((p) => p.id === sess.projectId)
-            : undefined) ??
-          (sess.project
-            ? prefsRef.current.projects.find((p) => p.name === sess.project)
-            : undefined);
-        const retryProjRule =
-          (retryProj?.id ? prefsRef.current.projectAgentsMd?.[retryProj.id] : "") ||
-          (sess.project ? prefsRef.current.projectAgentsMd?.[sess.project] : "") ||
-          "";
-        const retryInstructions = [
-          prefsRef.current.globalAgentsMd?.trim(),
-          retryProjRule.trim(),
-          prefsRef.current.answerLanguage && prefsRef.current.answerLanguage !== "auto"
-            ? `Respond in language: ${prefsRef.current.answerLanguage}.`
-            : "",
-          prefsRef.current.thinkingLanguage && prefsRef.current.thinkingLanguage !== "auto"
-            ? `Think/reason internally in language: ${prefsRef.current.thinkingLanguage}.`
-            : "",
-        ]
-          .filter(Boolean)
-          .join("\n\n");
-        void desktopApi.session
-          .retry({
-            sid: sess.id,
-            stripAttachments,
-            modelId: retryModelId || undefined,
-            sessionModelId: sess.model === "Fusion" ? "Fusion" : undefined,
-            effort: retryEffort,
-            permissionMode: sess.permissionMode,
-            instructions: retryInstructions || undefined,
-            compactAuto: prefsRef.current.compactAuto,
-            compactAt: prefsRef.current.compactAt,
-            maxImageSide: prefsRef.current.maxImageSide ?? 2048,
-          })
-          .catch((err) => {
-            const errMsg = err instanceof Error ? err.message : String(err);
-            setSessions((prev) =>
-              prev.map((s) =>
-                s.id === sess.id
-                  ? {
-                      ...s,
-                      runState: "error",
-                      messages: [
-                        ...s.messages,
-                        {
-                          id: `retry-err-${Date.now()}`,
-                          role: "assistant",
-                          authorName: agents[0]?.name || "Iris",
-                          modelName: s.model,
-                          avatarUrl: agents[0].pack.avatarUrl,
-                          timestamp: new Date().toTimeString().slice(0, 5),
-                          deliveryState: "failed",
-                          failed: true,
-                          content: "",
-                          specialCard: {
-                            kind: "error",
-                            code: "ERR_RETRY_FAILED",
-                            title: "Retry Failed",
-                            body: errMsg,
-                            hasAttachments: card.hasAttachments,
-                            canRetryText: card.canRetryText,
-                            pendingTurn: true,
-                          },
-                        },
-                      ],
-                    }
-                  : s,
+        // Keep the failed turn intact until SESSION_TURN_START, even if events beat the RPC reply.
+        const options = {
+          sid: sess.id,
+          pendingTurnId,
+          stripAttachments,
+          modelId: retryModelId || undefined,
+          sessionModelId: sess.model === "Fusion" ? "Fusion" : undefined,
+          effort: retryEffort,
+          permissionMode: sess.permissionMode,
+          compactAuto: prefsRef.current.compactAuto,
+          compactAt: prefsRef.current.compactAt,
+          maxImageSide: prefsRef.current.maxImageSide ?? 2048,
+        };
+        const isPending = () => {
+          const current = sessionsRef.current.find((s) => s.id === sess.id);
+          return current?.messages.some(
+            (m) => m.id === msgId && m.specialCard?.kind === "error" && m.specialCard.pendingTurn && m.specialCard.pendingTurnId === pendingTurnId,
+          );
+        };
+        const submitRetry = async (retryVersion?: string) => {
+          if (retrying.current.has(sess.id) || !isPending()) return;
+          retrying.current.add(sess.id);
+          try {
+            const ack = await desktopApi.session.retry({
+              ...options,
+              forceSend: Boolean(retryVersion),
+              retryVersion,
+            });
+            if (ack?.needsOversizeConfirm && ack.retryVersion && activeSid.current === sess.id && isPending()) {
+              let closed = false;
+              const close = (send: boolean) => {
+                if (closed) return;
+                closed = true;
+                setOversizePrompt(null);
+                if (send && activeSid.current === sess.id) void submitRetry(ack.retryVersion);
+              };
+              setOversizePrompt({
+                sid: sess.id,
+                isSteer: false,
+                isRetry: true,
+                oversizeReason: ack.oversizeReason,
+                estimatedTokens: ack.estimatedTokens ?? 0,
+                limitTokens: ack.limitTokens ?? 0,
+                estimatedBytes: ack.estimatedBytes,
+                limitBytes: ack.limitBytes,
+                largestAttachment: ack.largestAttachment,
+                largestTokens: ack.largestTokens,
+                onEdit: () => close(false),
+                onSendAnyway: () => close(true),
+              });
+            } else if (ack?.accepted) {
+              userStoppedRef.current.delete(sess.id);
+              clearSessionUserStopped(sess.id);
+              sessionOpenSeqRef.current.set(sess.id, (sessionOpenSeqRef.current.get(sess.id) ?? 0) + 1);
+            }
+          } catch (err) {
+            const body = err instanceof Error ? err.message : String(err);
+            setSessions((prev) => prev.map((s) => s.id !== sess.id ? s : {
+              ...s,
+              messages: s.messages.map((m) =>
+                m.id === msgId && m.specialCard?.kind === "error" && m.specialCard.pendingTurn && m.specialCard.pendingTurnId === pendingTurnId
+                  ? { ...m, specialCard: { ...m.specialCard, code: "ERR_RETRY_FAILED", body } }
+                  : m,
               ),
-            );
-          });
+            }));
+          } finally {
+            retrying.current.delete(sess.id);
+          }
+        };
+        void submitRetry();
         return;
       }
 
@@ -388,9 +390,14 @@ export function useTurnExecution({
     clearLiveTurnTelemetry(sid, markUserStopped);
     clearQueueTimer(sid);
     clearPreviewTimer(sid);
-    if (liveBackend && liveSessionIdsRef.current.has(sid)) {
-      void desktopApi.session.cancel(sid).catch(() => {});
-    }
+
+    const targetSess = sessionsRef.current.find((s) => s.id === sid);
+    const pendingSteerIds = (targetSess?.messages ?? [])
+      .filter((m) => m.role === "user" && Boolean(m.steeringPending))
+      .map((m) => m.id);
+
+    // Settle currently streaming bubbles and non-steeringPending sending bubbles;
+    // keep steeringPending bubbles intact until backend Cancel reports exactly which IDs had not started.
     setSessions((prev) =>
       prev.map((s) =>
         s.id === sid
@@ -402,14 +409,14 @@ export function useTurnExecution({
                 if (m.streaming) {
                   return { ...m, streaming: false, deliveryState: "delivered" as const };
                 }
-                if (m.role === "user" && m.deliveryState === "sending") {
+                if (m.role === "user" && m.deliveryState === "sending" && !m.steeringPending) {
                   return {
                     ...m,
                     deliveryState: "failed" as const,
                     goalState: m.goalMode ? ("failed" as const) : m.goalState,
                   };
                 }
-                if (m.role === "user" && m.goalMode && m.goalState === "active") {
+                if (m.role === "user" && !m.steeringPending && m.goalMode && m.goalState === "active") {
                   return { ...m, goalState: "failed" as const };
                 }
                 return m;
@@ -418,6 +425,56 @@ export function useTurnExecution({
           : s,
       ),
     );
+
+    const applyReturnedIds = (unsentIds: string[]) => {
+      if (unsentIds.length === 0) return;
+      const curSess = sessionsRef.current.find((s) => s.id === sid);
+      if (!curSess) return;
+      const { returned } = applyCancelUnsentSteers(curSess.messages, unsentIds);
+      if (returned.length === 0) return;
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== sid) return s;
+          const res = applyCancelUnsentSteers(s.messages, unsentIds);
+          return { ...s, messages: res.nextMessages };
+        }),
+      );
+      onReturnSteersToDraft?.(sid, returned);
+    };
+
+    if (liveBackend && liveSessionIdsRef.current.has(sid)) {
+      void desktopApi.session
+        .cancel(sid, pendingSteerIds)
+        .then((res) => {
+          applyReturnedIds(Array.isArray(res?.unsentSteerIds) ? res.unsentSteerIds : []);
+        })
+        .catch(() => {
+          // If Cancel RPC fails, never drop pending steer bubbles silently: keep them visible and mark failed.
+          if (pendingSteerIds.length === 0) return;
+          const idSet = new Set(pendingSteerIds);
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === sid
+                ? {
+                    ...s,
+                    messages: s.messages.map((m) =>
+                      m.role === "user" && idSet.has(m.id)
+                        ? {
+                            ...m,
+                            deliveryState: "failed" as const,
+                            steeringPending: false,
+                            goalState: m.goalMode ? ("failed" as const) : m.goalState,
+                          }
+                        : m,
+                    ),
+                  }
+                : s,
+            ),
+          );
+        });
+    } else if (pendingSteerIds.length > 0) {
+      applyReturnedIds(pendingSteerIds);
+    }
   };
 
   const handleQueueMessage = (
@@ -514,22 +571,6 @@ export function useTurnExecution({
     }
 
     const cleanChips = contextChips && contextChips.length > 0 ? contextChips : undefined;
-    const contextHeader = cleanChips
-      ? cleanChips
-          .map((c) => {
-            const range =
-              c.startLine <= 0
-                ? ""
-                : c.startLine === c.endLine
-                  ? `#L${c.startLine}`
-                  : `#L${c.startLine}-L${c.endLine}`;
-            return c.snippet
-              ? `[${c.kind === "ask" ? "Ask" : "Ref"} ${c.filePath}${range}]\n\`\`\`${c.lang}\n${c.snippet}\n\`\`\``
-              : `[${c.kind === "ask" ? "Ask" : "Ref"} ${c.filePath}${range}]`;
-          })
-          .join("\n\n")
-      : "";
-    const wireText = contextHeader ? `${contextHeader}\n\n${text}` : text;
     const now = new Date().toTimeString().slice(0, 5);
     const goalParsed = parseGoalCommand(text);
     const displayUserText = goalParsed.isGoal ? goalParsed.goalText || text : text;
@@ -581,98 +622,117 @@ export function useTurnExecution({
             name: a.name,
             mimeType: a.mimeType,
             sizeLabel: a.sizeLabel,
+            sourcePath: a.sourcePath,
+            rawBase64: a.rawBase64,
+            origBytes: a.origBytes,
+            sha256: a.sha256,
             dataUrl: a.dataUrl,
             frames: a.frames,
             textContent: a.textContent,
+            partial: a.partial,
+            partialReason: a.partialReason,
           }))
         : undefined;
+    const wireChips = cleanChips?.map((c) => ({
+      kind: c.kind,
+      filePath: c.filePath,
+      startLine: c.startLine,
+      endLine: c.endLine,
+      lang: c.lang,
+      snippet: c.snippet,
+    }));
 
-    const projectRuleMd =
-      (proj?.id ? prefsRef.current.projectAgentsMd?.[proj.id] : "") ||
-      (target.project ? prefsRef.current.projectAgentsMd?.[target.project] : "") ||
-      "";
-    const customInstructions = [
-      prefsRef.current.globalAgentsMd?.trim(),
-      projectRuleMd.trim(),
-      prefsRef.current.answerLanguage && prefsRef.current.answerLanguage !== "auto"
-        ? `Respond in language: ${prefsRef.current.answerLanguage}.`
-        : "",
-      prefsRef.current.thinkingLanguage && prefsRef.current.thinkingLanguage !== "auto"
-        ? `Think/reason internally in language: ${prefsRef.current.thinkingLanguage}.`
-        : "",
-    ]
-      .filter(Boolean)
-      .join("\n\n");
-
-    void desktopApi.session
-      .steer({
-        sid,
-        text: wireText,
-        clientMessageId: userMsgId,
-        attachments: wireAttachments,
-        instructions: customInstructions || undefined,
-        workingDir: proj?.path ?? "",
-        modelId: dispatchModelId,
-        sessionModelId: target.model === "Fusion" ? "Fusion" : undefined,
-        effort: dispatchEffort.toLowerCase(),
-        permissionMode: target.permissionMode,
-        maxImageSide: prefsRef.current.maxImageSide ?? 2048,
-        compactAuto: prefsRef.current.compactAuto,
-        compactAt: prefsRef.current.compactAt,
-      })
-      .then((ack) => {
-        if (!ack?.accepted) {
-          throw new Error("Backend did not confirm steer delivery.");
-        }
-      })
-      .catch((err) => {
-        const msgText = err instanceof Error ? err.message : String(err);
-        setSessions((prev) =>
-          prev.map((s) =>
-            s.id === sid
-              ? {
-                  ...s,
-                  runState: "error",
-                  messages: [
-                    ...s.messages.map((m) =>
-                      m.id === userMsgId
-                        ? { ...m, deliveryState: "failed" as const, steeringPending: false }
-                        : m,
-                    ),
-                    {
-                      id: `err-steer-${Date.now()}`,
-                      role: "assistant",
-                      authorName: agents[0]?.name || "Iris",
-                      modelName: s.model,
-                      avatarUrl: agents[0].pack.avatarUrl,
-                      timestamp: new Date().toTimeString().slice(0, 5),
-                      deliveryState: "failed",
-                      failed: true,
-                      content: "",
-                      specialCard: {
-                        kind: "error",
-                        code: "ERR_STEER_FAILED",
-                        title: "Could Not Steer Turn",
-                        body: msgText,
-                      },
-                    },
-                  ],
-                }
-              : s,
-          ),
-        );
-      });
-    if (attachments?.length) {
-      for (const att of attachments) {
-        if (att.previewUrl?.startsWith("blob:")) {
-          try {
-            URL.revokeObjectURL(att.previewUrl);
-          } catch {
-            // ignore
+    const revokeAttachmentBlobs = () => {
+      if (attachments?.length) {
+        for (const att of attachments) {
+          if (att.previewUrl?.startsWith("blob:")) {
+            try {
+              URL.revokeObjectURL(att.previewUrl);
+            } catch {
+              // ignore
+            }
           }
         }
       }
-    }
+    };
+
+    const dispatchSteer = (forceSend = false) => {
+      void desktopApi.session
+        .steer({
+          sid,
+          text,
+          clientMessageId: userMsgId,
+          attachments: wireAttachments,
+          contextChips: wireChips,
+          workingDir: proj?.path ?? "",
+          modelId: dispatchModelId,
+          sessionModelId: target.model === "Fusion" ? "Fusion" : undefined,
+          effort: dispatchEffort.toLowerCase(),
+          permissionMode: target.permissionMode,
+          maxImageSide: prefsRef.current.maxImageSide ?? 2048,
+          compactAuto: prefsRef.current.compactAuto,
+          compactAt: prefsRef.current.compactAt,
+          forceSend: forceSend || undefined,
+        })
+        .then((ack) => {
+          if (ack?.cancelled) {
+            revokeAttachmentBlobs();
+            return;
+          }
+          if (ack?.promptNotices && ack.promptNotices.length > 0) {
+            onPromptNotices?.(ack.promptNotices);
+          }
+          if (ack?.needsOversizeConfirm) {
+            setSessions((prev) =>
+              prev.map((s) =>
+                s.id === sid
+                  ? { ...s, messages: s.messages.filter((m) => m.id !== userMsgId) }
+                  : s,
+              ),
+            );
+            setOversizePrompt({
+              sid,
+              isSteer: true,
+              oversizeReason: ack.oversizeReason,
+              estimatedTokens: ack.estimatedTokens ?? 0,
+              limitTokens: ack.limitTokens ?? 0,
+              estimatedBytes: ack.estimatedBytes,
+              limitBytes: ack.limitBytes,
+              largestAttachment: ack.largestAttachment,
+              largestTokens: ack.largestTokens,
+              onEdit: () => {
+                setOversizePrompt(null);
+                onRejectedMessage?.(sid, userMsg);
+              },
+              onSendAnyway: () => {
+                setOversizePrompt(null);
+                setSessions((prev) =>
+                  prev.map((s) =>
+                    s.id === sid
+                      ? { ...s, updatedAgo: "now", messages: [...s.messages, userMsg] }
+                      : s,
+                  ),
+                );
+                dispatchSteer(true);
+              },
+            });
+            return;
+          }
+          if (!ack?.accepted) {
+            throw new Error("Backend did not confirm steer delivery.");
+          }
+          revokeAttachmentBlobs();
+        })
+        .catch((err) => {
+          const msgText = err instanceof Error ? err.message : String(err);
+          setSessions((prev) => prev.map((s) => s.id === sid
+            ? { ...s, messages: s.messages.filter((m) => m.id !== userMsgId) }
+            : s));
+          onRejectedMessage?.(sid, userMsg);
+          onPromptNotices?.([msgText]);
+        });
+    };
+    dispatchSteer(false);
     return true;
   };
 
@@ -729,7 +789,7 @@ export function useTurnExecution({
         ? { activeGoal: { text: goalParsed.goalText, updatedAt: now } }
         : {};
 
-    const userMsgId = `u-${Date.now()}`;
+    const userMsgId = `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const userMsg: ChatMessage = {
       id: userMsgId,
       role: "user",
@@ -903,6 +963,16 @@ export function useTurnExecution({
         (target.project
           ? prefsRef.current.projects.find((p) => p.name === target.project)
           : undefined);
+      const rejectSend = (sid: string, err: unknown) => {
+        setSessions((prev) => prev.map((s) => s.id !== sid ? s : {
+          ...s,
+          activeGoal: goalParsed.isGoal ? null : s.activeGoal,
+          messages: s.messages.filter((m) => m.id !== userMsgId),
+        }));
+        onRejectedMessage?.(sid, userMsg);
+        onPromptNotices?.([err instanceof Error ? err.message : String(err)]);
+      };
+
       const runLiveSend = async () => {
         let sid = target.id;
         if (!liveSessionIdsRef.current.has(sid)) {
@@ -965,38 +1035,8 @@ export function useTurnExecution({
             rememberLastSession(sid);
           } catch (createErr) {
             drainingQueueSidRef.current.delete(target.id);
-            const msgText = createErr instanceof Error ? createErr.message : String(createErr);
-            setSessions((prev) =>
-              prev.map((s) =>
-                s.id === target.id
-                  ? {
-                      ...s,
-                      runState: "error",
-                      messages: [
-                        ...s.messages,
-                        { ...userMsg, deliveryState: "failed" as const },
-                        {
-                          id: `err-create-${Date.now()}`,
-                          role: "assistant",
-                          authorName: agents[0]?.name || "Iris",
-                          modelName: s.model,
-                          avatarUrl: agents[0].pack.avatarUrl,
-                          timestamp: new Date().toTimeString().slice(0, 5),
-                          deliveryState: "failed",
-                          failed: true,
-                          content: "",
-                          specialCard: {
-                            kind: "error",
-                            code: "ERR_SESSION_CREATE",
-                            title: "Could Not Create Session",
-                            body: msgText,
-                          },
-                        },
-                      ],
-                    }
-                  : s,
-              ),
-            );
+            onRejectedMessage?.(target.id, userMsg);
+            onPromptNotices?.([createErr instanceof Error ? createErr.message : String(createErr)]);
             return;
           } finally {
             creatingDraftRef.current = false;
@@ -1024,33 +1064,31 @@ export function useTurnExecution({
                   name: a.name,
                   mimeType: a.mimeType,
                   sizeLabel: a.sizeLabel,
+                  sourcePath: a.sourcePath,
+                  rawBase64: a.rawBase64,
+                  origBytes: a.origBytes,
+                  sha256: a.sha256,
                   dataUrl: a.dataUrl,
                   frames: a.frames,
                   textContent: a.textContent,
+                  partial: a.partial,
+                  partialReason: a.partialReason,
                 }))
               : undefined;
-          const projectRuleMd =
-            (proj?.id ? prefsRef.current.projectAgentsMd?.[proj.id] : "") ||
-            (target.project ? prefsRef.current.projectAgentsMd?.[target.project] : "") ||
-            "";
-          const customInstructions = [
-            prefsRef.current.globalAgentsMd?.trim(),
-            projectRuleMd.trim(),
-            prefsRef.current.answerLanguage && prefsRef.current.answerLanguage !== "auto"
-              ? `Respond in language: ${prefsRef.current.answerLanguage}.`
-              : "",
-            prefsRef.current.thinkingLanguage && prefsRef.current.thinkingLanguage !== "auto"
-              ? `Think/reason internally in language: ${prefsRef.current.thinkingLanguage}.`
-              : "",
-          ]
-            .filter(Boolean)
-            .join("\n\n");
-          const ack = await desktopApi.session.send({
+          const wireChips = cleanChips?.map((c) => ({
+            kind: c.kind,
+            filePath: c.filePath,
+            startLine: c.startLine,
+            endLine: c.endLine,
+            lang: c.lang,
+            snippet: c.snippet,
+          }));
+          const sendPayload = {
             sid,
-            text: wireText,
+            text,
             clientMessageId: userMsgId,
             attachments: wireAttachments,
-            instructions: customInstructions || undefined,
+            contextChips: wireChips,
             workingDir: proj?.path ?? "",
             modelId: dispatchModelId,
             sessionModelId: target.model === "Fusion" ? "Fusion" : undefined,
@@ -1059,52 +1097,72 @@ export function useTurnExecution({
             maxImageSide: prefsRef.current.maxImageSide ?? 2048,
             compactAuto: prefsRef.current.compactAuto,
             compactAt: prefsRef.current.compactAt,
-          });
+          };
+          const ack = await desktopApi.session.send(sendPayload);
+          if (ack?.promptNotices && ack.promptNotices.length > 0) {
+            onPromptNotices?.(ack.promptNotices);
+          }
+          if (ack?.needsOversizeConfirm) {
+            setSessions((prev) =>
+              prev.map((s) =>
+                s.id === sid
+                  ? {
+                      ...s,
+                      activeGoal: goalParsed.isGoal ? null : s.activeGoal,
+                      messages: s.messages.filter((m) => m.id !== userMsgId),
+                    }
+                  : s,
+              ),
+            );
+            setOversizePrompt({
+              sid,
+              isSteer: false,
+              oversizeReason: ack.oversizeReason,
+              estimatedTokens: ack.estimatedTokens ?? 0,
+              limitTokens: ack.limitTokens ?? 0,
+              estimatedBytes: ack.estimatedBytes,
+              limitBytes: ack.limitBytes,
+              largestAttachment: ack.largestAttachment,
+              largestTokens: ack.largestTokens,
+              onEdit: () => {
+                setOversizePrompt(null);
+                onRejectedMessage?.(sid, userMsg);
+              },
+              onSendAnyway: () => {
+                setOversizePrompt(null);
+                setSessions((prev) =>
+                  prev.map((s) =>
+                    s.id === sid
+                      ? {
+                          ...s,
+                          ...nextGoalPatch,
+                          updatedAgo: "now",
+                          messages: [...s.messages, userMsg],
+                        }
+                      : s,
+                  ),
+                );
+                void desktopApi.session
+                  .send({ ...sendPayload, forceSend: true })
+                  .then((forcedAck) => {
+                    if (forcedAck?.promptNotices && forcedAck.promptNotices.length > 0) {
+                      onPromptNotices?.(forcedAck.promptNotices);
+                    }
+                    if (!forcedAck?.accepted) {
+                      throw new Error("Backend did not confirm delivery of this turn.");
+                    }
+                  })
+                  .catch((forceErr) => rejectSend(sid, forceErr));
+              },
+            });
+            return;
+          }
           if (!ack?.accepted) {
             throw new Error("Backend did not confirm delivery of this turn.");
           }
           // Wait for remote provider DataStarted (MODEL_STARTED) frame before marking delivered & entering Working.
         } catch (err) {
-          const msgText = err instanceof Error ? err.message : String(err);
-          setSessions((prev) =>
-            prev.map((s) =>
-              s.id === sid
-                ? {
-                    ...s,
-                    runState: "error",
-                    activeGoal: null,
-                    messages: [
-                      ...s.messages.map((m) =>
-                        m.id === userMsgId
-                          ? {
-                              ...m,
-                              deliveryState: "failed" as const,
-                              goalState: m.goalMode ? ("failed" as const) : m.goalState,
-                            }
-                          : m,
-                      ),
-                      {
-                        id: `err-send-${Date.now()}`,
-                        role: "assistant",
-                        authorName: agents[0]?.name || "Iris",
-                        modelName: s.model,
-                        avatarUrl: agents[0].pack.avatarUrl,
-                        timestamp: new Date().toTimeString().slice(0, 5),
-                        deliveryState: "failed",
-                        failed: true,
-                        content: "",
-                        specialCard: {
-                          kind: "error",
-                          code: "ERR_SEND_FAILED",
-                          title: "Could Not Send Turn",
-                          body: msgText,
-                        },
-                      },
-                    ],
-                  }
-                : s,
-            ),
-          );
+          rejectSend(sid, err);
         }
       };
       void runLiveSend();
@@ -1330,5 +1388,6 @@ export function useTurnExecution({
     handleSendQueuedNow,
     handleSendMessage,
     handleApproveDiff,
+    oversizePrompt,
   };
 }

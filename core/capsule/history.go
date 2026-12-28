@@ -447,6 +447,49 @@ func (c *Capsule) MaskOldToolResults(cfg MaskConfig) (MaskResult, error) {
 	return res, nil
 }
 
+// ResolveCompactKeepRecent returns the effective trailing message count retained by Compact for a history of msgCount messages.
+// ResolveCompactKeepRecent 按与执行阶段一致的短历史自适应逻辑计算压缩保留的尾部消息条数。
+func ResolveCompactKeepRecent(msgCount, requested int) int {
+	keep := requested
+	if keep <= 0 {
+		keep = 4
+	}
+	if msgCount <= keep {
+		keep = max(msgCount/2, 1)
+	}
+	return keep
+}
+
+// ComputeCompactSplitIndex computes the exact RoleUser-aligned split boundary separating older messages to summarize
+// from retained recent messages; returns (0, false) when msgs cannot be meaningfully split.
+// ComputeCompactSplitIndex 计算与 Compact 完全一致的 RoleUser 对齐切点下标，供预检与执行阶段共享同一切点语义。
+func ComputeCompactSplitIndex(msgs []provider.Message, keepRecent int) (int, bool) {
+	keep := keepRecent
+	if keep <= 0 {
+		keep = 4
+	}
+	if len(msgs) <= keep {
+		return 0, false
+	}
+	splitAt := len(msgs) - keep
+	// Align split boundary to a RoleUser message so Compact never strands an orphan RoleTool message after [compacted_context].
+	for splitAt > 0 && msgs[splitAt].Role != provider.RoleUser {
+		splitAt--
+	}
+	if splitAt == 0 {
+		for i := 1; i < len(msgs); i++ {
+			if msgs[i].Role == provider.RoleUser {
+				splitAt = i
+				break
+			}
+		}
+	}
+	if splitAt <= 0 || splitAt >= len(msgs) {
+		return 0, false
+	}
+	return splitAt, true
+}
+
 // Compact summarizes older messages via the injected Summarizer, commits a compaction record to the active shard,
 // and atomically updates current_context.jsonl with the compacted snapshot.
 // Compact 通过外部注入的 Summarizer 压缩较早历史消息、将压缩边界写入分片并原子刷新 current_context.jsonl。
@@ -477,33 +520,8 @@ func (c *Capsule) Compact(ctx context.Context, req CompactRequest, sum Summarize
 	snapLastTurnSeq := hdr.LastTurnSeq
 	c.mu.Unlock()
 
-	keep := req.KeepRecentMessages
-	if keep <= 0 {
-		keep = 4
-	}
-	if len(msgs) <= keep {
-		tokens := EstimateMessagesTokens(msgs)
-		return CompactResult{
-			Compacted:    false,
-			TokensBefore: tokens,
-			TokensAfter:  tokens,
-		}, nil
-	}
-
-	splitAt := len(msgs) - keep
-	// Align split boundary to a RoleUser message so Compact never strands an orphan RoleTool message after [compacted_context].
-	for splitAt > 0 && msgs[splitAt].Role != provider.RoleUser {
-		splitAt--
-	}
-	if splitAt == 0 {
-		for i := 1; i < len(msgs); i++ {
-			if msgs[i].Role == provider.RoleUser {
-				splitAt = i
-				break
-			}
-		}
-	}
-	if splitAt <= 0 || splitAt >= len(msgs) {
+	splitAt, ok := ComputeCompactSplitIndex(msgs, req.KeepRecentMessages)
+	if !ok {
 		tokens := EstimateMessagesTokens(msgs)
 		return CompactResult{
 			Compacted:    false,

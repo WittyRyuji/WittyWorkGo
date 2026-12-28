@@ -63,17 +63,19 @@ var catastrophicCommandPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\b(shutdown\s+(/s|/r|-h|-r)|stop-computer|restart-computer|reg\s+delete\s+hklm)\b`),
 }
 
-// highRiskAutoPatterns matches destructive or privilege-escalating operations that require confirmation in Auto mode.
-// highRiskAutoPatterns 匹配 Auto 模式下需弹窗确认的高危删除、强制覆盖或系统权限变更命令。
+// highRiskAutoPatterns matches destructive, remote-mutating, obfuscated, or privilege-escalating operations that require confirmation in Auto mode.
+// highRiskAutoPatterns 匹配 Auto 模式下需弹窗确认的高危删除、强制覆盖、远端发布、内联编码执行或系统权限变更命令。
 var highRiskAutoPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)\b(rm|del|erase|rmdir|rd|remove-item)\b`),
-	regexp.MustCompile(`(?i)\bgit\s+(push\s+.*(--force|-f)|reset\s+--hard|clean\s+-[a-z]*f)`),
+	regexp.MustCompile(`(?i)\b(rm|del|erase|rmdir|rd|remove-item|clear-content)\b`),
+	regexp.MustCompile(`(?i)\bfind\b[^\r\n]*\s-delete\b`),
+	regexp.MustCompile(`(?i)\bgit\s+(push\b|reset\s+--hard|clean\s+-[a-z]*f|checkout\s+.*--|restore\b)`),
+	regexp.MustCompile(`(?i)\bnpm\s+publish\b`),
+	regexp.MustCompile(`(?i)\b(?:powershell|pwsh)(?:\.exe)?\b[^\r\n]*\s-(?:encodedcommand|encoded|enco|enc|ec|en|e)\b`),
+	regexp.MustCompile(`(?i)(?:^|\s)-encodedcommand\b`),
+	regexp.MustCompile(`(?i)\b(?:python3?|py)(?:\.exe)?\b[^\r\n]*\s-c(?:=|\s|$)`),
+	regexp.MustCompile(`(?i)\b(?:node|perl|ruby)(?:\.exe)?\b[^\r\n]*\s(?:-e|--eval)(?:=|\s|$)`),
 	regexp.MustCompile(`(?i)\b(sudo|runas|icacls|set-executionpolicy|reg\s+(add|delete)|taskkill\s+/f|stop-process)\b`),
 }
-
-// winDrivePathPattern extracts unquoted Windows absolute paths stopping cleanly at whitespace or shell delimiters.
-// winDrivePathPattern 提取命令中的 Windows 绝对路径（遇到空白符即止，避免把同一行后半段的越界路径吞入前一个工作区路径）。
-var winDrivePathPattern = regexp.MustCompile(`(?i)[a-z]:[\\/][^"'|\r\n;\s]+`)
 
 // posixDriveMountPattern detects Git Bash / MSYS2 (/c/...) and WSL (/mnt/c/...) Windows drive mounts.
 // posixDriveMountPattern 识别 Git Bash/MSYS2（/c/...）与 WSL（/mnt/c/...）形式的 Windows 盘符挂载路径。
@@ -325,8 +327,30 @@ func IsOutsideWorkspaceCommand(command, workDir string) bool {
 			}
 		}
 	}
-	for _, match := range winDrivePathPattern.FindAllString(cmd, -1) {
-		if checkWinCand(match) {
+	// Scan every ":" directly so URL schemes like "file:///D:/x" skip "e:" while still catching the embedded "D:/x" drive path,
+	// and "https://..." skips "s:" because the preceding character is alphanumeric.
+	for i := 1; i+1 < len(cmd); i++ {
+		if cmd[i] != ':' {
+			continue
+		}
+		drive := cmd[i-1]
+		if !((drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z')) {
+			continue
+		}
+		if cmd[i+1] != '\\' && cmd[i+1] != '/' {
+			continue
+		}
+		if i >= 2 {
+			prev := cmd[i-2]
+			if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') {
+				continue
+			}
+		}
+		end := i + 2
+		for end < len(cmd) && !strings.ContainsRune("\"'|\r\n;\t ", rune(cmd[end])) {
+			end++
+		}
+		if checkWinCand(cmd[i-1 : end]) {
 			return true
 		}
 	}
@@ -378,21 +402,21 @@ func IsOutsideWorkspaceCommand(command, workDir string) bool {
 }
 
 // EvaluateShellPermission decides whether a tool command can be auto-approved under policy, workspace bounds, and explicit allow rules.
-// Catastrophic commands always require confirmation; Ask honors explicit allow rules only for safe in-workspace commands;
-// Auto permits safe in-workspace commands; Full permits all non-catastrophic commands.
-// EvaluateShellPermission 综合极端危险拦截、Ask/Auto/Full 策略、工作区边界与显式放行规则返回最终是否免批结果。
+// Catastrophic commands are ALWAYS denied auto-approval across every policy; Full permits other commands;
+// Ask honors explicit allow rules only for safe in-workspace commands; Auto permits safe in-workspace commands.
+// EvaluateShellPermission 综合极端高危硬拦截、Ask/Auto/Full 策略、工作区边界与显式放行规则返回最终是否免批结果。
 func EvaluateShellPermission(policy, kind, command, workDir string, hasExplicitAllowRule bool) bool {
 	if IsCatastrophicCommand(command) {
 		return false
 	}
 	switch NormalizePermissionPolicy(policy) {
+	case PolicyFull:
+		return true
 	case PolicyAsk:
 		if IsHighRiskAutoCommand(kind, command) || IsOutsideWorkspaceCommand(command, workDir) {
 			return false
 		}
 		return hasExplicitAllowRule
-	case PolicyFull:
-		return true
 	case PolicyAuto:
 		if IsHighRiskAutoCommand(kind, command) || IsOutsideWorkspaceCommand(command, workDir) {
 			return false

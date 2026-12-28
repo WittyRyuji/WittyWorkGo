@@ -245,6 +245,9 @@ func TestDiscoverAndMissingEnv(t *testing.T) {
 	if got := effectiveRoute(RouteChat, "https://aiplatform.googleapis.com/v1/publishers/google"); got != RouteGemini {
 		t.Fatalf("effectiveRoute(aiplatform) = %q, want RouteGemini", got)
 	}
+	if !isXAIHost("https://api.x.ai/v1") || !isXAIHost("https://proxy.x.ai/v1") || isXAIHost("https://api.openai.com/v1") {
+		t.Fatalf("isXAIHost classification mismatch")
+	}
 }
 
 //endregion -----------------------------------------------------------------

@@ -2,6 +2,7 @@
 import type { Dispatch, MouseEvent, MutableRefObject, RefObject, SetStateAction } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
+  AlertCircle,
   ArrowDown,
   ArrowUp,
   Check,
@@ -13,6 +14,7 @@ import {
   Target,
 } from "lucide-react";
 import { resolveAssetUrl } from "../../bridge/events";
+import { t } from "../../bridge/locale";
 import { parseGoalCommand } from "../../bridge/mappers";
 import type {
   ChatAttachment,
@@ -763,6 +765,29 @@ export function ChatMessageStage({
                     onOpenPlanPanel={onOpenPlanPanel}
                     onResolveSpecialCard={onResolveSpecialCard}
                   />
+                )}
+
+                {msg.incompleteReason && !msg.streaming && (
+                  <div
+                    data-incomplete-reason={msg.incompleteReason}
+                    className="inline-flex items-center gap-1.5 rounded-[7px] border px-2.5 py-1 text-[11.5px] font-medium"
+                    style={{
+                      background: "rgba(217, 119, 6, 0.09)",
+                      borderColor: "rgba(217, 119, 6, 0.34)",
+                      color: resolvedTheme === "dark" ? "#fbbf24" : "#b45309",
+                    }}
+                  >
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      {msg.incompleteReason === "max_output"
+                        ? t(lang, "chat.incomplete.max_output")
+                        : msg.incompleteReason === "content_filter"
+                          ? t(lang, "chat.incomplete.content_filter")
+                          : msg.incompleteReason === "refusal"
+                            ? t(lang, "chat.incomplete.refusal")
+                            : t(lang, "chat.incomplete.other")}
+                    </span>
+                  </div>
                 )}
 
                 {msg.chips && msg.chips.length > 0 && (

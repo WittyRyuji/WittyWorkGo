@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import type { LanguageCode, RuntimePreferences } from "../../bridge/types";
 import { DEFAULT_GLOBAL_AGENTS_MD } from "../../bridge/client";
+import { t } from "../../bridge/locale";
 import { SelectField } from "../SelectField";
 import { type NotifyFn, SectionHeading, SegControl, SettingRow } from "./shared";
 
 const MAX_AGENTS_MD_BYTES = 32_768;
+const MAX_PERSONA_BYTES = 4_096;
 
 function clampUtf8Bytes(input: string, maxBytes: number): string {
   const encoder = new TextEncoder();
@@ -37,6 +39,48 @@ export function CustomizationTab({
 }: CustomizationTabProps) {
   const [ruleScope, setRuleScope] = useState<string>("__global__");
   const [ruleSavedBanner, setRuleSavedBanner] = useState(false);
+  const [personaDraft, setPersonaDraft] = useState<string>(prefs.personaMd ?? "");
+  const [personaSavedBanner, setPersonaSavedBanner] = useState(false);
+  const personaDebounceRef = useRef<number>(0);
+  const pendingPersonaRef = useRef<{ dirty: boolean; value: string }>({
+    dirty: false,
+    value: prefs.personaMd ?? "",
+  });
+
+  const commitPersonaText = (nextRaw: string) => {
+    const next = clampUtf8Bytes(nextRaw, MAX_PERSONA_BYTES);
+    pendingPersonaRef.current = { dirty: false, value: next };
+    onChangePrefs({ personaMd: next });
+  };
+  const commitPersonaRef = useRef(commitPersonaText);
+  commitPersonaRef.current = commitPersonaText;
+
+  useEffect(() => {
+    if (!pendingPersonaRef.current.dirty) {
+      const persisted = prefs.personaMd ?? "";
+      setPersonaDraft(persisted);
+      pendingPersonaRef.current = { dirty: false, value: persisted };
+    }
+    setPersonaSavedBanner(false);
+  }, [prefs.personaMd]);
+
+  const handlePersonaChange = (raw: string) => {
+    const rawBytes = new TextEncoder().encode(raw).byteLength;
+    const clamped = clampUtf8Bytes(raw, MAX_PERSONA_BYTES);
+    if (rawBytes > MAX_PERSONA_BYTES) {
+      notify(t(lang, "settings.custom.paste_clamped"));
+    }
+    setPersonaDraft(clamped);
+    pendingPersonaRef.current = { dirty: true, value: clamped };
+    setPersonaSavedBanner(false);
+    if (personaDebounceRef.current) window.clearTimeout(personaDebounceRef.current);
+    personaDebounceRef.current = window.setTimeout(() => {
+      personaDebounceRef.current = 0;
+      if (pendingPersonaRef.current.dirty) {
+        commitPersonaRef.current(pendingPersonaRef.current.value);
+      }
+    }, 350);
+  };
 
   const selectedProj =
     ruleScope === "__global__"
@@ -61,7 +105,10 @@ export function CustomizationTab({
     const next = clampUtf8Bytes(nextRaw, MAX_AGENTS_MD_BYTES);
     pendingDraftRef.current = { dirty: false, value: next };
     if (ruleScope === "__global__") {
-      onChangePrefs({ globalAgentsMd: next });
+      onChangePrefs({
+        globalAgentsMd: next,
+        globalAgentsMdCleared: next.trim().length === 0,
+      });
     } else {
       const storageKey = selectedProj?.id || ruleScope;
       const nextMap = { ...prefs.projectAgentsMd, [storageKey]: next };
@@ -84,6 +131,14 @@ export function CustomizationTab({
 
   useEffect(() => {
     return () => {
+      if (personaDebounceRef.current) {
+        window.clearTimeout(personaDebounceRef.current);
+        personaDebounceRef.current = 0;
+      }
+      if (pendingPersonaRef.current.dirty) {
+        pendingPersonaRef.current.dirty = false;
+        commitPersonaRef.current(pendingPersonaRef.current.value);
+      }
       if (debounceRef.current) {
         window.clearTimeout(debounceRef.current);
         debounceRef.current = 0;
@@ -108,7 +163,11 @@ export function CustomizationTab({
   };
 
   const handleDraftChange = (raw: string) => {
+    const rawBytes = new TextEncoder().encode(raw).byteLength;
     const clamped = clampUtf8Bytes(raw, MAX_AGENTS_MD_BYTES);
+    if (rawBytes > MAX_AGENTS_MD_BYTES) {
+      notify(t(lang, "settings.custom.paste_clamped"));
+    }
     setDraftText(clamped);
     pendingDraftRef.current = { dirty: true, value: clamped };
     setRuleSavedBanner(false);
@@ -121,6 +180,7 @@ export function CustomizationTab({
     }, 350);
   };
 
+  const personaBytes = new Blob([personaDraft]).size;
   const draftBytes = new Blob([draftText]).size;
 
   return (
@@ -152,7 +212,57 @@ export function CustomizationTab({
         />
       </SettingRow>
 
-      <SectionHeading>AGENTS.md</SectionHeading>
+      <SectionHeading>{t(lang, "settings.custom.persona_heading")}</SectionHeading>
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <span className="text-[11.5px]" style={{ color: "var(--text-muted)" }}>
+          {t(lang, "settings.custom.persona_hint")}
+        </span>
+        <span
+          className="font-code shrink-0 text-[11px]"
+          style={{ color: personaBytes >= MAX_PERSONA_BYTES ? "var(--status-warn)" : "var(--text-faint)" }}
+        >
+          {personaBytes.toLocaleString()} / {MAX_PERSONA_BYTES.toLocaleString()} bytes
+        </span>
+      </div>
+      <textarea
+        rows={4}
+        value={personaDraft}
+        onChange={(e) => handlePersonaChange(e.target.value)}
+        placeholder={t(lang, "settings.custom.persona_placeholder")}
+        spellCheck={false}
+        className="font-code w-full rounded-[9px] border p-3 text-[12px] leading-relaxed outline-none"
+        style={{
+          background: "var(--bg-card)",
+          borderColor: "var(--border-strong)",
+          color: "var(--text-primary)",
+        }}
+      />
+      <div className="mb-4 mt-2 flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => {
+            if (personaDebounceRef.current) window.clearTimeout(personaDebounceRef.current);
+            commitPersonaText(personaDraft);
+            setPersonaSavedBanner(true);
+            notify(t(lang, "settings.custom.persona_saved"));
+          }}
+          className="calm-ctl cursor-pointer rounded-[7px] border px-3 py-1.5 text-[12px] font-semibold"
+          style={{
+            background: "var(--bg-card-soft)",
+            borderColor: "var(--border-strong)",
+            color: "var(--text-primary)",
+          }}
+        >
+          {t(lang, "settings.custom.save_persona")}
+        </button>
+        {personaSavedBanner && (
+          <span className="text-[11.5px]" style={{ color: "var(--status-ok)" }}>
+            {t(lang, "settings.custom.persona_saved")}
+          </span>
+        )}
+      </div>
+
+      <SectionHeading>{t(lang, "settings.custom.rules_heading")}</SectionHeading>
       <div className="mb-2 flex items-center justify-between gap-2">
         <SelectField
           value={ruleScope}

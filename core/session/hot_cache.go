@@ -43,33 +43,58 @@ const (
 // ErrNoPendingTurn 表示调用 Retry 时当前会话不存在可原地重试的失败或中断热回合。
 var ErrNoPendingTurn = errors.New("no pending failed or cancelled turn to retry")
 
+// PendingAttachmentRef stores lightweight ordered metadata for one text/document attachment in HotCache
+// so Retry can re-evaluate visibility against current history without duplicating raw file bytes into hot_cache.json.
+// PendingAttachmentRef 在 HotCache 中保存单个文本/文档附件的轻量元数据，使 Retry 能按最新可见历史重新决定复用或补发正文且不重复写入原文。
+type PendingAttachmentRef struct {
+	PartIndex   int    `json:"partIndex"`
+	ID          int    `json:"id"`
+	Name        string `json:"name"`
+	SHA256      string `json:"sha256"`
+	CacheSHA256 string `json:"cacheSha256,omitempty"`
+	SourcePath  string `json:"sourcePath,omitempty"`
+	CachePath   string `json:"cachePath,omitempty"`
+	IsCached    bool   `json:"isCached,omitempty"`
+	Partial     bool   `json:"partial,omitempty"`
+	OrigBytes   int    `json:"origBytes,omitempty"`
+	Lines       int    `json:"lines,omitempty"`
+	Brief       string `json:"brief,omitempty"`
+}
+
 // HotCache represents the sole uncommitted turn slot (in-flight, cancelled, or errored) held outside Capsule.
 // HotCache 表示独立于 Capsule 的单活未下沉回合槽位（流式进行中/中断/出错态），支持原地含附件或纯文本重试。
 type HotCache struct {
-	TurnSeq        uint32              `json:"turnSeq"`
-	Status         string              `json:"status"`
-	ErrorText      string              `json:"errorText,omitempty"`
-	ModelID        string              `json:"modelId,omitempty"`
-	Origin         string              `json:"origin,omitempty"`
-	Effort         provider.Effort     `json:"effort,omitempty"`
-	Text           string              `json:"text,omitempty"`
-	UserParts      []provider.Part     `json:"userParts,omitempty"`
-	Instructions   string              `json:"instructions,omitempty"`
-	Tools          []provider.ToolDecl `json:"tools,omitempty"`
-	WorkingDir     string              `json:"workingDir,omitempty"`
-	ServiceTier    string              `json:"serviceTier,omitempty"`
-	Shape          provider.Shape      `json:"shape,omitempty"`
-	Assistant      *provider.Message   `json:"assistant,omitempty"`
-	Usage          *provider.Usage     `json:"usage,omitempty"`
-	HasAttachments bool                `json:"hasAttachments,omitempty"`
-	Truncated      bool                `json:"truncated,omitempty"`
-	CreatedAt      int64               `json:"createdAt"`
-	UpdatedAt      int64               `json:"updatedAt"`
+	pendingID        string                            // Process-local identity, never persisted or derived from the turn number.
+	TurnSeq          uint32                            `json:"turnSeq"`
+	Status           string                            `json:"status"`
+	ErrorText        string                            `json:"errorText,omitempty"`
+	IncompleteReason string                            `json:"incompleteReason,omitempty"`
+	ModelID          string                            `json:"modelId,omitempty"`
+	Origin           string                            `json:"origin,omitempty"`
+	Effort           provider.Effort                   `json:"effort,omitempty"`
+	Text             string                            `json:"text,omitempty"`
+	UserParts        []provider.Part                   `json:"userParts,omitempty"`
+	Instructions     string                            `json:"instructions,omitempty"`
+	DeveloperUpdate  string                            `json:"developerUpdate,omitempty"`
+	PromptState      *capsule.PromptState              `json:"promptState,omitempty"`
+	AddedAttachments map[string]capsule.SeenAttachment `json:"addedAttachments,omitempty"`
+	AttachmentRefs   []PendingAttachmentRef            `json:"attachmentRefs,omitempty"`
+	Tools            []provider.ToolDecl               `json:"tools,omitempty"`
+	WorkingDir       string                            `json:"workingDir,omitempty"`
+	ServiceTier      string                            `json:"serviceTier,omitempty"`
+	Shape            provider.Shape                    `json:"shape,omitempty"`
+	Assistant        *provider.Message                 `json:"assistant,omitempty"`
+	Usage            *provider.Usage                   `json:"usage,omitempty"`
+	HasAttachments   bool                              `json:"hasAttachments,omitempty"`
+	Truncated        bool                              `json:"truncated,omitempty"`
+	CreatedAt        int64                             `json:"createdAt"`
+	UpdatedAt        int64                             `json:"updatedAt"`
 }
 
 // PendingTurnView projects an uncommitted HotCache into a UI-ready WindowTurn plus retry capability flags.
 // PendingTurnView 将未下沉的 HotCache 投影为前端可直接渲染的 WindowTurn 及双模式重试能力标识。
 type PendingTurnView struct {
+	PendingTurnID  string             `json:"pendingTurnId"`
 	Turn           capsule.WindowTurn `json:"turn"`
 	HasAttachments bool               `json:"hasAttachments"`
 	CanRetryText   bool               `json:"canRetryText"`
@@ -78,13 +103,23 @@ type PendingTurnView struct {
 // RetryOptions configures an in-place Retry of the session's current pending HotCache.
 // RetryOptions 配置原地重试当前未下沉失败/中断回合的参数（含去附件纯文本重试、模型覆盖与最新指令/压缩设置）。
 type RetryOptions struct {
+	PendingTurnID       string
+	PermissionMode      string
+	ExpectedVersion     string // one-use authorization for this oversize request
 	StripAttachments    bool
+	Target              *SwitchTarget
+	LookupModelCaps     func(modelID string) (provider.Capabilities, bool)
 	ModelID             string
 	SessionModelID      string
 	Effort              provider.Effort
 	Instructions        string
 	HasInstructions     bool
+	DeveloperUpdate     string
+	NextPromptState     *capsule.PromptState
+	ResolvePrompt       PromptResolver
+	WorkingDir          string
 	AutoCompactDisabled bool
+	SkipCompaction      bool
 	AutoCompactPercent  int
 	OnInteract          provider.InteractFunc
 	Summarizer          capsule.Summarizer
@@ -204,6 +239,15 @@ func cloneHotCache(src *HotCache) *HotCache {
 	if len(src.Tools) > 0 {
 		cp.Tools = append([]provider.ToolDecl(nil), src.Tools...)
 	}
+	if src.PromptState != nil {
+		cp.PromptState = capsule.ClonePromptState(src.PromptState)
+	}
+	if len(src.AddedAttachments) > 0 {
+		cp.AddedAttachments = cloneSeenAttachments(src.AddedAttachments)
+	}
+	if len(src.AttachmentRefs) > 0 {
+		cp.AttachmentRefs = append([]PendingAttachmentRef(nil), src.AttachmentRefs...)
+	}
 	if src.Assistant != nil {
 		msg := provider.Message{
 			Role:  src.Assistant.Role,
@@ -291,6 +335,30 @@ func estimatePartsBytes(parts []provider.Part) int {
 	return total
 }
 
+// cloneSeenAttachments deep-copies a SHA-256 keyed SeenAttachment map (nil when empty).
+// cloneSeenAttachments 深拷贝按 SHA-256 索引的已发附件映射表（空时返回 nil）。
+func cloneSeenAttachments(src map[string]capsule.SeenAttachment) map[string]capsule.SeenAttachment {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]capsule.SeenAttachment, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+// isAttachmentPartText reports whether a PartText payload is a formatted file/media attachment block rather than plain user prose.
+// isAttachmentPartText 判断纯文本内容块是否为格式化的文件或媒体附件载荷（兼容新版 <file ...> 标签与旧版文本前缀），以便自动命名与纯文本重试准确识别。
+func isAttachmentPartText(text string) bool {
+	t := strings.TrimSpace(text)
+	return strings.HasPrefix(t, "<file ") ||
+		strings.HasPrefix(t, "[Attached file:") ||
+		strings.HasPrefix(t, "[Attached video:") ||
+		strings.HasPrefix(t, "[Video ") ||
+		strings.HasPrefix(t, "[Animated GIF ")
+}
+
 // detectHasAttachments reports whether userParts contain any non-text media or formatted attachment payload.
 // detectHasAttachments 判断本轮用户输入是否携带图片、视频抽帧或文件附件载荷。
 func detectHasAttachments(userParts []provider.Part, plainText string) bool {
@@ -301,9 +369,7 @@ func detectHasAttachments(userParts []provider.Part, plainText string) bool {
 		if p.Kind != provider.PartText {
 			return true
 		}
-		if strings.HasPrefix(strings.TrimSpace(p.Text), "[Attached file:") ||
-			strings.HasPrefix(strings.TrimSpace(p.Text), "[Video ") ||
-			strings.HasPrefix(strings.TrimSpace(p.Text), "[Animated GIF ") {
+		if isAttachmentPartText(p.Text) {
 			return true
 		}
 	}
@@ -336,10 +402,110 @@ func appendBoundedString(dst *strings.Builder, delta string, remaining int) (str
 	return chunk, len(chunk), true
 }
 
+// jsonEncodedLen computes the exact byte length of s inside a Go encoding/json string literal (excluding outer quotes) without allocating.
+// Matches len(json.Marshal(s)) - 2 across quotes, backslashes, ASCII controls, HTML escapes (<>&), U+2028/U+2029, and invalid UTF-8 bytes.
+// jsonEncodedLen 零分配精确计算字符串 s 经 Go encoding/json 序列化后的字节长度（不含首尾双引号），与 len(json.Marshal(s))-2 逐字节一致。
+func jsonEncodedLen(s string) int {
+	total := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			total += jsonASCIIEncodedLen(b)
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			total += 3 // encoding/json writes UTF-8 U+FFFD (\xef\xbf\xbd)
+		} else if r == '\u2028' || r == '\u2029' {
+			total += 6 // \u2028 or \u2029
+		} else {
+			total += size
+		}
+		i += size
+	}
+	return total
+}
+
+// jsonASCIIEncodedLen returns the encoded byte length of one ASCII byte inside a Go encoding/json string literal.
+// jsonASCIIEncodedLen 返回单个 ASCII 字节在 Go encoding/json 字符串字面量中的转义后字节长度。
+func jsonASCIIEncodedLen(b byte) int {
+	switch b {
+	case '"', '\\', '\b', '\f', '\n', '\r', '\t':
+		return 2
+	case '<', '>', '&':
+		return 6
+	}
+	if b < 0x20 {
+		return 6 // \u00XX
+	}
+	return 1
+}
+
+// truncateStringByJSONLen slices s on a valid UTF-8 boundary so jsonEncodedLen(out) <= maxEncodedBytes.
+// truncateStringByJSONLen 按 UTF-8 安全边界截断字符串 s，使截取结果的 JSON 编码长度不超过 maxEncodedBytes。
+func truncateStringByJSONLen(s string, maxEncodedBytes int) string {
+	if maxEncodedBytes <= 0 || s == "" {
+		return ""
+	}
+	used := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		var stepLen, stepSize int
+		if b < utf8.RuneSelf {
+			stepLen = jsonASCIIEncodedLen(b)
+			stepSize = 1
+		} else {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			stepSize = size
+			if r == utf8.RuneError && size == 1 {
+				stepLen = 3
+			} else if r == '\u2028' || r == '\u2029' {
+				stepLen = 6
+			} else {
+				stepLen = size
+			}
+		}
+		if used+stepLen > maxEncodedBytes {
+			return s[:i]
+		}
+		used += stepLen
+		i += stepSize
+	}
+	return s
+}
+
+// appendBoundedJSONString appends delta to dst without exceeding remaining JSON-encoded bytes on a valid UTF-8 boundary.
+// Returns the appended raw chunk, its exact JSON-encoded byte cost, and whether the budget was reached.
+// appendBoundedJSONString 按 JSON 序列化后精确字节预算与 UTF-8 安全边界追加增量文本，返回追加片段、JSON 编码字节增量与是否触顶。
+func appendBoundedJSONString(dst *strings.Builder, delta string, remaining int) (string, int, bool) {
+	if delta == "" {
+		return "", 0, false
+	}
+	if remaining <= 0 {
+		return "", 0, true
+	}
+	encLen := jsonEncodedLen(delta)
+	if encLen <= remaining {
+		dst.WriteString(delta)
+		return delta, encLen, false
+	}
+	prefix := truncateStringByJSONLen(delta, remaining)
+	chunk := prefix + hotCacheTruncatedMarker
+	dst.WriteString(chunk)
+	return chunk, jsonEncodedLen(chunk), true
+}
+
 // hotCacheToTurnRecord converts a HotCache into a durable capsule.TurnRecord ready to sink into Capsule.
 // hotCacheToTurnRecord 将未下沉的热回合转换为可正式写入 Capsule 的 TurnRecord。
 func hotCacheToTurnRecord(hot *HotCache, turnSeq uint32) capsule.TurnRecord {
-	msgs := make([]provider.Message, 0, 2)
+	msgs := make([]provider.Message, 0, 3)
+	if strings.TrimSpace(hot.DeveloperUpdate) != "" {
+		msgs = append(msgs, provider.Message{
+			Role:  provider.RoleDeveloper,
+			Parts: []provider.Part{{Kind: provider.PartText, Text: hot.DeveloperUpdate}},
+		})
+	}
 	if len(hot.UserParts) > 0 {
 		msgs = append(msgs, provider.Message{
 			Role:  provider.RoleUser,
@@ -367,14 +533,15 @@ func hotCacheToTurnRecord(hot *HotCache, turnSeq uint32) capsule.TurnRecord {
 		usageCopy = &u
 	}
 	return capsule.TurnRecord{
-		TurnSeq:   turnSeq,
-		ModelID:   hot.ModelID,
-		Effort:    hot.Effort,
-		Status:    status,
-		ErrorText: strings.TrimSpace(hot.ErrorText),
-		Messages:  msgs,
-		Usage:     usageCopy,
-		CreatedAt: hot.CreatedAt,
+		TurnSeq:          turnSeq,
+		ModelID:          hot.ModelID,
+		Effort:           hot.Effort,
+		Status:           status,
+		ErrorText:        strings.TrimSpace(hot.ErrorText),
+		IncompleteReason: strings.TrimSpace(hot.IncompleteReason),
+		Messages:         msgs,
+		Usage:            usageCopy,
+		CreatedAt:        hot.CreatedAt,
 	}
 }
 
@@ -382,19 +549,20 @@ func hotCacheToTurnRecord(hot *HotCache, turnSeq uint32) capsule.TurnRecord {
 // hotCacheToWindowTurn 将未下沉的热回合投影为 WindowTurn 渲染结构，供打开/重启会话秒级恢复失败卡片。
 func hotCacheToWindowTurn(hot *HotCache) capsule.WindowTurn {
 	wt := capsule.WindowTurn{
-		TurnSeq:   hot.TurnSeq,
-		ModelID:   hot.ModelID,
-		Effort:    hot.Effort,
-		Status:    hot.Status,
-		ErrorText: strings.TrimSpace(hot.ErrorText),
-		CreatedAt: hot.CreatedAt,
+		TurnSeq:          hot.TurnSeq,
+		ModelID:          hot.ModelID,
+		Effort:           hot.Effort,
+		Status:           hot.Status,
+		ErrorText:        strings.TrimSpace(hot.ErrorText),
+		IncompleteReason: strings.TrimSpace(hot.IncompleteReason),
+		CreatedAt:        hot.CreatedAt,
 	}
 	if hot.Usage != nil {
 		u := cloneUsage(*hot.Usage)
 		wt.Usage = &u
 	}
 	if len(hot.UserParts) > 0 {
-		wt.UserBlocks = partsToWindowBlocks(hot.UserParts)
+		wt.UserBlocks = partsToUserWindowBlocks(hot.UserParts)
 	} else if strings.TrimSpace(hot.Text) != "" {
 		wt.UserBlocks = []capsule.WindowBlock{{Kind: "text", Text: strings.TrimSpace(hot.Text)}}
 	}
@@ -402,6 +570,18 @@ func hotCacheToWindowTurn(hot *HotCache) capsule.WindowTurn {
 		wt.AssistantBlocks = partsToWindowBlocks(hot.Assistant.Parts)
 	}
 	return wt
+}
+
+// partsToUserWindowBlocks converts user provider.Part items into UI WindowBlocks while compacting bulky <file> attachment payloads.
+// partsToUserWindowBlocks 将用户输入块映射为前端 WindowBlock，并将超长 <file> 附件文本压缩为紧凑标签。
+func partsToUserWindowBlocks(parts []provider.Part) []capsule.WindowBlock {
+	blocks := partsToWindowBlocks(parts)
+	for i := range blocks {
+		if blocks[i].Kind == "text" {
+			blocks[i].Text = capsule.CompactUserFileTagForWindow(blocks[i].Text)
+		}
+	}
+	return blocks
 }
 
 // partsToWindowBlocks converts vendor-neutral provider.Part items into structured capsule.WindowBlock entries.

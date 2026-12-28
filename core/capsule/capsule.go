@@ -177,6 +177,7 @@ type TurnRecord struct {
 	Effort              provider.Effort    `json:"effort,omitempty"`
 	Status              string             `json:"status,omitempty"`
 	ErrorText           string             `json:"errorText,omitempty"`
+	IncompleteReason    string             `json:"incompleteReason,omitempty"`
 	Messages            []provider.Message `json:"messages"`
 	ContextMessages     []provider.Message `json:"-"`
 	PreserveHeaderModel bool               `json:"-"`
@@ -256,15 +257,74 @@ type WindowBlock struct {
 // WindowTurn represents one structured turn cached in current_window.jsonl for instant 1-read UI hydration.
 // WindowTurn 表示 current_window.jsonl 中缓存的单轮结构化视图（支撑秒开渲染）。
 type WindowTurn struct {
-	TurnSeq         uint32          `json:"turnSeq"`
-	ModelID         string          `json:"modelId,omitempty"`
-	Effort          provider.Effort `json:"effort,omitempty"`
-	Status          string          `json:"status,omitempty"`
-	ErrorText       string          `json:"errorText,omitempty"`
-	UserBlocks      []WindowBlock   `json:"userBlocks,omitempty"`
-	AssistantBlocks []WindowBlock   `json:"assistantBlocks,omitempty"`
-	Usage           *provider.Usage `json:"usage,omitempty"`
-	CreatedAt       int64           `json:"createdAt"`
+	TurnSeq          uint32          `json:"turnSeq"`
+	ModelID          string          `json:"modelId,omitempty"`
+	Effort           provider.Effort `json:"effort,omitempty"`
+	Status           string          `json:"status,omitempty"`
+	ErrorText        string          `json:"errorText,omitempty"`
+	IncompleteReason string          `json:"incompleteReason,omitempty"`
+	UserBlocks       []WindowBlock   `json:"userBlocks,omitempty"`
+	AssistantBlocks  []WindowBlock   `json:"assistantBlocks,omitempty"`
+	Usage            *provider.Usage `json:"usage,omitempty"`
+	CreatedAt        int64           `json:"createdAt"`
+}
+
+// SeenAttachment records a previously delivered attachment in this session for SHA-256 tag deduplication and post-compaction read-back.
+// SeenAttachment 记录当前会话内已发送过的附件元数据，用于同 SHA-256 复用自闭合标签及压缩后保留「极短简介 + 本地路径」。
+type SeenAttachment struct {
+	ID       int    `json:"id"`
+	Name     string `json:"name"`
+	Path     string `json:"path,omitempty"`
+	IsCached bool   `json:"isCached,omitempty"`
+	Bytes    int    `json:"bytes"`
+	Lines    int    `json:"lines,omitempty"`
+	Brief    string `json:"brief,omitempty"`
+}
+
+// PromptState persists a session's stable opening block snapshot, segment fingerprints, cumulative update tokens, and attachment registry inside session.json.
+// PromptState 在 session.json 中持久化单会话稳定的开场块快照、初始化标记、重组吸收边界、各段指纹、累计更新块 Token、上次自然日与已发附件表。
+type PromptState struct {
+	Initialized               bool                      `json:"initialized,omitempty"`
+	OpeningBlock              string                    `json:"openingBlock,omitempty"`
+	OpeningIsACP              bool                      `json:"openingIsAcp,omitempty"`
+	OpeningAbsorbedContextLen int                       `json:"openingAbsorbedContextLen,omitempty"`
+	ModelID                   string                    `json:"modelId,omitempty"`
+	WindowTier                int                       `json:"windowTier,omitempty"`
+	CompactionUpTo            uint32                    `json:"compactionUpto,omitempty"`
+	SegmentHashes             map[string]string         `json:"segmentHashes,omitempty"`
+	UpdateTokens              int                       `json:"updateTokens,omitempty"`
+	LastDate                  string                    `json:"lastDate,omitempty"`
+	AnswerLang                string                    `json:"answerLang,omitempty"`
+	ThinkingLang              string                    `json:"thinkingLang,omitempty"`
+	WorkingDir                string                    `json:"workingDir,omitempty"`
+	NextFileID                int                       `json:"nextFileId,omitempty"`
+	SeenAttachments           map[string]SeenAttachment `json:"seenAttachments,omitempty"`
+}
+
+// ClonePromptState returns a deep copy of src (or nil when src is nil) so concurrent callers never alias mutable maps.
+// ClonePromptState 返回 PromptState 的深拷贝（入参为 nil 时返回 nil），避免并发调用共享内部 map。
+func ClonePromptState(src *PromptState) *PromptState {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if len(src.SegmentHashes) > 0 {
+		cp.SegmentHashes = make(map[string]string, len(src.SegmentHashes))
+		for k, v := range src.SegmentHashes {
+			cp.SegmentHashes[k] = v
+		}
+	} else {
+		cp.SegmentHashes = nil
+	}
+	if len(src.SeenAttachments) > 0 {
+		cp.SeenAttachments = make(map[string]SeenAttachment, len(src.SeenAttachments))
+		for k, v := range src.SeenAttachments {
+			cp.SeenAttachments[k] = v
+		}
+	} else {
+		cp.SeenAttachments = nil
+	}
+	return &cp
 }
 
 // SessionHeader combines human-readable session metadata persisted in session.json with context shard cursors stored in session_self.db.
@@ -277,6 +337,7 @@ type SessionHeader struct {
 	MetaID          string           `json:"metaId,omitempty"`
 	ModelID         string           `json:"modelId,omitempty"`
 	Effort          provider.Effort  `json:"effort,omitempty"`
+	ContextWindow   int              `json:"contextWindow,omitempty"`
 	PermissionMode  string           `json:"permissionMode,omitempty"`
 	TurnCount       uint32           `json:"turnCount"`
 	Pinned          bool             `json:"pinned"`
@@ -286,6 +347,7 @@ type SessionHeader struct {
 	LastTurnSeq     uint32           `json:"lastTurnSeq"`
 	CompactionUpTo  uint32           `json:"compactionUpto"`
 	UsageLedgerJSON string           `json:"usageLedgerJson"`
+	PromptState     *PromptState     `json:"promptState,omitempty"`
 	CreatedAt       int64            `json:"createdAt"`
 	UpdatedAt       int64            `json:"updatedAt"`
 	LastOpenedAt    int64            `json:"lastOpenedAt,omitempty"`
@@ -392,6 +454,15 @@ func (c *Capsule) SessionID() core.SessionID {
 	return c.cfg.SessionID
 }
 
+// HardShardCapBytes returns the configured hard per-record / per-shard byte ceiling of this Capsule.
+// HardShardCapBytes 返回当前 Capsule 配置的单条记录/单分片硬字节上限。
+func (c *Capsule) HardShardCapBytes() int64 {
+	if c == nil || c.cfg.HardShardCapBytes <= 0 {
+		return HardShardCapBytes
+	}
+	return c.cfg.HardShardCapBytes
+}
+
 // Header returns the current session_header metadata snapshot from session_self.db.
 // Header 从 session_self.db 读取当前强类型会话头快照。
 func (c *Capsule) Header() (SessionHeader, error) {
@@ -496,7 +567,7 @@ func (c *Capsule) AppendTurn(ctx context.Context, turn TurnRecord) (ShardPointer
 	if turn.ModelID != "" && !turn.PreserveHeaderModel {
 		hdr.ModelID = turn.ModelID
 	}
-	if turn.Effort != "" {
+	if turn.Effort != "" && !turn.PreserveHeaderModel {
 		hdr.Effort = turn.Effort
 	}
 	hdr.Revision++
@@ -661,7 +732,9 @@ func (c *Capsule) AppendSwitch(ctx context.Context, sw SwitchRecord) (ShardPoint
 	if sw.ToModel != "" && !sw.PreserveHeaderModel {
 		hdr.ModelID = sw.ToModel
 	}
-	hdr.Effort = sw.ToEffort
+	if !sw.PreserveHeaderModel {
+		hdr.Effort = sw.ToEffort
+	}
 	hdr.Revision++
 	hdr.UpdatedAt = sw.CreatedAt
 	if err := c.idx.saveHeader(hdr); err != nil {

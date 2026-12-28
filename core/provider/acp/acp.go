@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -116,10 +117,11 @@ func (b *stderrRingBuffer) Tail(maxChars int) string {
 // acpRemoteSessionState maps one local WittyWorkGo SessionID to its active remote ACP session UUID and synced message count.
 // acpRemoteSessionState 绑定本地会话 ID 与远端 ACP 会话 UUID、所属代理档案、工作目录及已同步消息条数。
 type acpRemoteSessionState struct {
-	ProfileID     string `json:"profileId"`
-	RemoteID      string `json:"remoteId"`
-	CWD           string `json:"cwd"`
-	KnownMsgCount int    `json:"knownMsgCount"`
+	ProfileID     string          `json:"profileId"`
+	RemoteID      string          `json:"remoteId"`
+	CWD           string          `json:"cwd"`
+	KnownMsgCount int             `json:"knownMsgCount"`
+	VisibleBodies map[string]bool `json:"visibleBodies,omitempty"` // immutable snapshot of delivered attachment digests
 }
 
 // acpBinaryCacheEntry caches one profile's FindBinary lookup result for a short TTL to avoid redundant PATH/Registry scans during startup bursts.
@@ -294,32 +296,42 @@ func normalizeACPCWD(raw string) string {
 	return filepath.Clean(cwd)
 }
 
-// lookupRemoteSession returns a reusable remote ACP session UUID only when profileID, cwd, and prior message count match exactly.
-// lookupRemoteSession 仅当远端 ACP 档案、工作目录与前置消息条数完全一致时才返回可复用的远端会话 UUID，跨模型切换或插轮自动失效。
-func (h *Host) lookupRemoteSession(localSID, profileID, cwd string, priorMsgCount int) (string, bool) {
+// lookupRemoteSession returns a reusable remote ACP session and its delivered bodies only when profileID, cwd, and prior message count match exactly.
+// lookupRemoteSession 仅当远端 ACP 档案、工作目录与前置消息条数完全一致时才返回可复用的远端会话及已接收正文摘要，跨模型切换或插轮自动失效。
+func (h *Host) lookupRemoteSession(
+	localSID, profileID, cwd string,
+	priorMsgCount int,
+) (acpRemoteSessionState, bool) {
 	sid := strings.TrimSpace(localSID)
 	if sid == "" {
-		return "", false
+		return acpRemoteSessionState{}, false
 	}
 	normCWD := normalizeACPCWD(cwd)
 	h.mu.RLock()
 	st, ok := h.remoteSessions[sid]
 	h.mu.RUnlock()
 	if !ok || st.RemoteID == "" {
-		return "", false
+		return acpRemoteSessionState{}, false
 	}
 	if !strings.EqualFold(st.ProfileID, profileID) || !strings.EqualFold(normalizeACPCWD(st.CWD), normCWD) {
-		return "", false
+		return acpRemoteSessionState{}, false
 	}
 	if st.KnownMsgCount != priorMsgCount {
-		return "", false
+		return acpRemoteSessionState{}, false
 	}
-	return st.RemoteID, true
+	// Published digest sets are immutable. Hand the caller a detached working copy.
+	// 已发布的正文摘要集合只读，调用方只获得独立副本。
+	st.VisibleBodies = maps.Clone(st.VisibleBodies)
+	return st, true
 }
 
 // saveRemoteSession binds localSID to the active remote ACP session UUID and updated synced message count, persisting to RemoteSessionFile when configured.
 // saveRemoteSession 将本地会话 ID 绑定到远端 ACP 会话 UUID 及最新同步消息数，并原子落盘以支持重启后续接同一远端会话。
-func (h *Host) saveRemoteSession(localSID, profileID, cwd, remoteID string, knownMsgCount int) {
+func (h *Host) saveRemoteSession(
+	localSID, profileID, cwd, remoteID string,
+	knownMsgCount int,
+	visibleBodies map[string]bool,
+) {
 	sid := strings.TrimSpace(localSID)
 	rid := strings.TrimSpace(remoteID)
 	if sid == "" || rid == "" {
@@ -337,6 +349,7 @@ func (h *Host) saveRemoteSession(localSID, profileID, cwd, remoteID string, know
 		RemoteID:      rid,
 		CWD:           normCWD,
 		KnownMsgCount: knownMsgCount,
+		VisibleBodies: maps.Clone(visibleBodies),
 	}
 	snap := h.snapshotSessionCacheLocked()
 	path := h.remoteSessionFile
@@ -367,14 +380,15 @@ func (h *Host) clearRemoteSession(localSID string) {
 	}
 }
 
-// snapshotSessionCacheLocked returns a bounded deep copy of remoteSessions, transcriptOffsets, and subagentTotals while holding h.mu.
-// snapshotSessionCacheLocked 在持锁状态下生成远端 ACP 会话、侧车偏移与子代理累计基线的有界副本供锁外原子写盘。
+// snapshotSessionCacheLocked copies each session's digests and sidecar state before releasing h.mu.
+// snapshotSessionCacheLocked 在释放 h.mu 前复制每个会话的正文摘要及侧车状态，供锁外原子写盘。
 func (h *Host) snapshotSessionCacheLocked() acpSessionCacheDoc {
 	doc := acpSessionCacheDoc{
 		Version:  2,
 		Sessions: make(map[string]acpRemoteSessionState, len(h.remoteSessions)),
 	}
 	for k, v := range h.remoteSessions {
+		v.VisibleBodies = maps.Clone(v.VisibleBodies)
 		doc.Sessions[k] = v
 	}
 	if len(h.transcriptOffsets) > 0 {
@@ -975,6 +989,62 @@ func (h *Host) RunAgent(
 	emit provider.EmitFunc,
 	onInteract provider.InteractFunc,
 ) error {
+	return h.runAgentInternal(ctx, req, nil, emit, onInteract)
+}
+
+// RunAgentWithOptions executes one ACP turn with optional fresh-session fallback materials and pre-prompt budget guards.
+// RunAgentWithOptions 携带可选新建回退材料与发送前预算护栏执行单次 ACP 回合，保持标准 RunAgent 签名不变。
+func (h *Host) RunAgentWithOptions(
+	ctx context.Context,
+	req provider.Request,
+	opts provider.AgentTurnOptions,
+	emit provider.EmitFunc,
+	onInteract provider.InteractFunc,
+) error {
+	cp := opts
+	return h.runAgentInternal(ctx, req, &cp, emit, onInteract)
+}
+
+// EstimateAgentPayload computes side-effect-free new-turn byte counts and assembled turn parts across reachable
+// session/resume and session/new branches using the exact same assembly logic as runACPTurn (P1-2/P1-3).
+// EstimateAgentPayload 复用与执行阶段完全一致的组装逻辑，无副作用地估算可达恢复/新建分支的本轮新增字节与内容块。
+func (h *Host) EstimateAgentPayload(
+	req provider.Request,
+	opts provider.AgentTurnOptions,
+) provider.AgentPayloadEstimate {
+	profileID, _ := parseACPModelID(req.ModelID)
+	var remote acpRemoteSessionState
+	var canResume bool
+	if profile, ok := h.lookupProfile(profileID); ok {
+		remote, canResume = h.lookupRemoteSession(
+			req.SessionID, profile.ID, req.WorkingDir, countPriorACPMessages(req.Messages),
+		)
+	}
+	fresh := assembleACPPromptBlocks(req, &opts, true, nil)
+	est := provider.AgentPayloadEstimate{
+		CanResume:      canResume,
+		FreshError:     fresh.err,
+		FreshNewBytes:  countACPBlocksUTF8Bytes(fresh.turn),
+		FreshTurnParts: acpBlocksToProviderParts(fresh.turn),
+	}
+	if canResume {
+		resumed := assembleACPPromptBlocks(req, &opts, false, remote.VisibleBodies)
+		est.ResumeError = resumed.err
+		est.ResumeNewBytes = countACPBlocksUTF8Bytes(resumed.turn)
+		est.ResumeTurnParts = acpBlocksToProviderParts(resumed.turn)
+	}
+	return est
+}
+
+// runAgentInternal spawns the matching ACP CLI subprocess and drives one ACP turn with optional StatefulAgentBackend options.
+// runAgentInternal 内部统一启动 ACP 子进程并驱动单次 ACP 回合（可选携带新建回退材料）。
+func (h *Host) runAgentInternal(
+	ctx context.Context,
+	req provider.Request,
+	opts *provider.AgentTurnOptions,
+	emit provider.EmitFunc,
+	onInteract provider.InteractFunc,
+) error {
 	if emit == nil {
 		return &provider.Error{Kind: provider.ErrInvalidRequest, Provider: "acp", Message: "emit callback is required"}
 	}
@@ -1040,7 +1110,7 @@ func (h *Host) RunAgent(
 		releaseChildGuard(cmd, guard)
 	}()
 
-	turnErr := runACPTurn(ctx, h, profile, modelOverride, stdout, stdin, req, emit, onInteract)
+	turnErr := runACPTurnWithOptions(ctx, h, profile, modelOverride, stdout, stdin, req, opts, emit, onInteract)
 	if turnErr != nil {
 		if tail := stderrBuf.Tail(600); tail != "" && !strings.Contains(turnErr.Error(), tail) {
 			return fmt.Errorf("%w (stderr: %s)", turnErr, tail)

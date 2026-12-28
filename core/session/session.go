@@ -49,6 +49,18 @@ const (
 	// TurnStatusError indicates a turn failed with an upstream/runtime error and persisted its context.
 	// TurnStatusError 表示回合因上游或运行时错误终止，并已持久化用户提问及错误状态。
 	TurnStatusError = "error"
+
+	// ErrCodeMessageTooLarge identifies an oversized user message rejected before calling the model.
+	// ErrCodeMessageTooLarge 标识在调用模型前因超出单记录上限被拦截的超大用户消息错误码。
+	ErrCodeMessageTooLarge = "ERR_MESSAGE_TOO_LARGE"
+
+	// ErrCodeTurnOversize identifies a queued turn whose re-materialized payload exceeded the unconfirmed model window limit.
+	// ErrCodeTurnOversize 标识排队回合在执行期重装后超出未确认模型窗口水位而被拦截的错误码。
+	ErrCodeTurnOversize = "ERR_TURN_OVERSIZE"
+
+	// NoticeCodeRecordDegraded identifies a non-fatal notice emitted when sinking an oversized turn required degradation.
+	// NoticeCodeRecordDegraded 标识下沉超限回合触发降级（省略图片或截断文本）时的系统通知码。
+	NoticeCodeRecordDegraded = "NOTICE_RECORD_DEGRADED"
 )
 
 var (
@@ -72,6 +84,14 @@ var (
 	// ErrEmptyInput 表示调用 Send 时未传入任何文本或结构化内容块。
 	ErrEmptyInput = errors.New("empty turn input")
 
+	// ErrMessageTooLarge indicates a user message exceeds the maximum encoded size allowed for a single shard record.
+	// ErrMessageTooLarge 表示单条用户消息序列化后超过单分片记录允许的最大发送上限。
+	ErrMessageTooLarge = errors.New("message exceeds single-record storage size limit")
+
+	// ErrTurnOversize indicates an unconfirmed execution-time payload exceeded the target model's safe context or byte ceiling.
+	// ErrTurnOversize 表示未获强制确认的回合在执行期重装后超出了目标模型安全水位或字节上限。
+	ErrTurnOversize = errors.New("turn exceeds target model oversize threshold without confirmation")
+
 	// ErrNoModelSelected indicates Send was invoked without an active or pending model ID.
 	// ErrNoModelSelected 表示发送消息时尚未选择有效模型 ID。
 	ErrNoModelSelected = errors.New("no model selected for session")
@@ -79,6 +99,10 @@ var (
 	// ErrTurnStartTimeout indicates the model backend did not acknowledge delivery before the Sending handshake deadline.
 	// ErrTurnStartTimeout 表示模型后端在发送建连超时上限内未返回启动确认（防止消息无限卡在 Sending 状态）。
 	ErrTurnStartTimeout = errors.New("model backend timed out before accepting turn")
+
+	// ErrSteerCancelled indicates a late-arriving steer was already cancelled by an earlier Cancel call.
+	// ErrSteerCancelled 表示一条在途中延迟到达的引导消息已被先前的 Cancel 取消，不得再次执行。
+	ErrSteerCancelled = errors.New("steer was cancelled before starting")
 )
 
 // defaultTurnStartTimeout caps how long a turn may remain in Sending state awaiting first acknowledgment from a backend.
@@ -140,22 +164,74 @@ type CreateOptions struct {
 	Caps           provider.Capabilities
 }
 
+// PromptResolveContext supplies resolved target model, window size, visible history, retry metadata, and compaction status to a PromptResolver callback.
+// PromptResolveContext 向 PromptResolver 回调提供目标模型、窗口大小、当前可见历史、重试附件增量及压缩状态。
+type PromptResolveContext struct {
+	TargetModelID         string
+	ContextWindow         int
+	IsACP                 bool
+	Switched              bool
+	Compacted             bool
+	CompactionUpTo        uint32
+	CurrentContextLen     int
+	ActiveMessages        []provider.Message
+	HasTools              bool
+	IsRetry               bool
+	HasAttachments        bool
+	StripAttachments      bool
+	PendingUserParts      []provider.Part
+	PendingAttachments    map[string]capsule.SeenAttachment
+	PendingAttachmentRefs []PendingAttachmentRef
+	PriorPrompt           *capsule.PromptState
+}
+
+// PromptResolution carries the resolved opening block, optional developer update, optional execution-time user parts,
+// per-turn added attachment delta, lightweight retry refs, next PromptState to commit, and optional resolution error.
+// PromptResolution 承载本轮开场块、可选更新块、执行期装配的用户内容块、本轮新增附件表、重试轻量附件引用、待落盘 PromptState 及可能错误。
+type PromptResolution struct {
+	Notices           []string
+	Instructions      string
+	FreshInstructions string
+	DeveloperUpdate   string
+	UserParts         []provider.Part
+	FreshUserParts    []provider.Part
+	AddedAttachments  map[string]capsule.SeenAttachment
+	AttachmentRefs    []PendingAttachmentRef
+	NextState         *capsule.PromptState
+	Err               error
+}
+
+// PromptResolver computes session prompt instructions and updates once target model and compaction state are known,
+// allowing Layer 2 core/harness to supply prompt assembly without core/session importing core/harness.
+// PromptResolver 在目标模型与压缩状态落定后计算开场块与中途更新块，保持 core/session 绝不反向导入 core/harness。
+type PromptResolver func(ctx PromptResolveContext) PromptResolution
+
 // SendRequest carries one user turn input and optional runtime callbacks for Session.Send.
-// SendRequest 承载单次用户发送的输入内容、系统指令、可用工具及可选交互/摘要回调。
+// SendRequest 承载单次用户发送的输入内容、系统指令、可用工具及可选交互/摘要/提示词解析回调。
 type SendRequest struct {
-	Text                string
-	Parts               []provider.Part
-	HasAttachments      bool
-	ClientMessageID     string
-	Instructions        string
-	Tools               []provider.ToolDecl
-	WorkingDir          string
-	ServiceTier         string
-	Shape               provider.Shape
-	AutoCompactDisabled bool
-	AutoCompactPercent  int
-	OnInteract          provider.InteractFunc
-	Summarizer          capsule.Summarizer
+	Text                      string
+	Parts                     []provider.Part
+	HasAttachments            bool
+	ClientMessageID           string
+	Target                    *SwitchTarget
+	LookupModelCaps           func(modelID string) (provider.Capabilities, bool)
+	Instructions              string
+	DeveloperUpdate           string
+	NextPromptState           *capsule.PromptState
+	AddedAttachments          map[string]capsule.SeenAttachment
+	AttachmentRefs            []PendingAttachmentRef
+	ResolvePrompt             PromptResolver
+	Tools                     []provider.ToolDecl
+	WorkingDir                string
+	ServiceTier               string
+	Shape                     provider.Shape
+	AutoCompactDisabled       bool
+	SkipCompaction            bool
+	RejectOversizeUnconfirmed bool
+	retry                     retryAttempt
+	AutoCompactPercent        int
+	OnInteract                provider.InteractFunc
+	Summarizer                capsule.Summarizer
 }
 
 // openCall coordinates in-flight Manager.Open calls per SessionID so concurrent callers never race SQLite open locks.
@@ -191,6 +267,13 @@ const (
 	turnPhaseCommitting
 )
 
+// queuedSteer pairs one FIFO-queued follow-up steer request with its optional model switch target.
+// queuedSteer 将单条按先进先出排队的引导请求与其可选目标模型绑定在一起。
+type queuedSteer struct {
+	req    SendRequest
+	target *SwitchTarget
+}
+
 // Session manages one conversation's state machine, single execution slot, lazy model switch, and Capsule.
 // Session 管理单条会话的状态机、单活执行槽位、A->B 懒切换、Token 账本及 Capsule 持久化。
 type Session struct {
@@ -199,27 +282,37 @@ type Session struct {
 	cap *capsule.Capsule
 	seq *core.DataSequence
 
-	mu                 sync.Mutex
-	state              State
-	activeModel        SwitchTarget
-	pendingModel       *SwitchTarget
-	ledger             TokenLedger
-	cancelTurn         context.CancelFunc
-	turnDone           chan struct{}
-	turnPhase          turnCommitPhase
-	commitDone         chan struct{}
-	inFlightTools      map[string]struct{}
-	steerRequested     bool
-	steeredThisTurn    bool
-	steerCancelFn      func()
-	steerTimer         *time.Timer
-	pendingSteer       *SendRequest
-	pendingSteerTarget *SwitchTarget
-	hotCache           *HotCache
-	hotCachePersisted  bool
-	hotCacheUnloaded   bool
-	deleted            bool
-	hotCacheWriteMu    sync.Mutex
+	mu                  sync.Mutex
+	state               State
+	modelMu             sync.Mutex // serialize persisted dropdown choices and request model commits
+	activeModel         SwitchTarget
+	pendingModel        *SwitchTarget
+	pendingModelSeq     uint64
+	effortOnlySelection bool // latest selection changed effort without naming a new model
+	ledger              TokenLedger
+	cancelTurn          context.CancelFunc
+	turnDone            chan struct{}
+	turnPhase           turnCommitPhase
+	commitDone          chan struct{}
+	inFlightTools       map[string]struct{}
+	steerRequested      bool
+	steeredThisTurn     bool
+	runningSteerTurn    bool
+	steerCancelFn       func()
+	steerTimer          *time.Timer
+	pendingSteers       []queuedSteer
+	handedOffSteer      *queuedSteer
+	handedOffAborted    bool
+	activeClientMsgID   string
+	startedClientMsgIDs map[string]struct{}
+	cancelledSteerIDs   map[string]struct{}
+	hotCache            *HotCache
+	hotCachePersisted   bool
+	retryPermit         retryPermit
+	retryEpoch          uint64 // invalidate outstanding retry confirmations on every admitted turn
+	hotCacheUnloaded    bool
+	deleted             bool
+	hotCacheWriteMu     sync.Mutex
 }
 
 //endregion -----------------------------------------------------------------

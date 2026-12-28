@@ -135,7 +135,10 @@ type geminiThinkingConfig struct {
 // geminiStreamChunk models one SSE GenerateContentResponse JSON chunk from Gemini.
 // geminiStreamChunk 解码 Gemini 流式 SSE 返回的单帧 GenerateContentResponse。
 type geminiStreamChunk struct {
-	ResponseID string `json:"responseId"`
+	ResponseID     string `json:"responseId"`
+	PromptFeedback *struct {
+		BlockReason string `json:"blockReason"`
+	} `json:"promptFeedback"`
 	Candidates []struct {
 		FinishReason string `json:"finishReason"`
 		Content      *struct {
@@ -206,11 +209,12 @@ func EncodeGeminiRequest(opts Options, req provider.Request) ([]byte, error) {
 		Images: opts.SupportsImages,
 	})
 
+	sys, dialogue := splitLeadingSystemAndDialogue(req.Instructions, sanitized)
 	payload := geminiRequest{
-		Contents: encodeGeminiContents(sanitized, origin, opts.NativeModel, opts.SupportsImages),
+		Contents: encodeGeminiContents(dialogue, origin, opts.NativeModel, opts.SupportsImages),
 	}
 
-	if sys := collectSystemText(req.Instructions, sanitized); sys != "" {
+	if sys != "" {
 		payload.SystemInstruction = &geminiContent{
 			Parts: []geminiPart{{Text: sys}},
 		}
@@ -258,7 +262,9 @@ func DecodeGeminiSSE(
 	}
 	var responseID string
 	var stopReason string
+	var incompleteReason string
 	var pendingReasonSig string
+	terminal := false
 	reasonOpen := false
 	reasonSeq := 0
 	activeReasonID := ""
@@ -272,8 +278,15 @@ func DecodeGeminiSSE(
 						return sealErr
 					}
 				}
+				if !terminal {
+					return provider.NetworkError(providerName, em.Started(), io.ErrUnexpectedEOF)
+				}
 				if !em.Finished() {
-					return em.Finish(provider.FinishInfo{ResponseID: responseID, StopReason: stopReason})
+					return em.Finish(provider.FinishInfo{
+						ResponseID: responseID,
+						StopReason: stopReason,
+						Incomplete: incompleteReason,
+					})
 				}
 				return nil
 			}
@@ -281,7 +294,11 @@ func DecodeGeminiSSE(
 		}
 
 		dataText := strings.TrimSpace(string(frame.Data))
-		if dataText == "" || dataText == "[DONE]" {
+		if dataText == "" {
+			continue
+		}
+		if dataText == "[DONE]" {
+			terminal = true
 			continue
 		}
 
@@ -310,9 +327,17 @@ func DecodeGeminiSSE(
 			))
 		}
 
+		if chunk.PromptFeedback != nil && strings.TrimSpace(chunk.PromptFeedback.BlockReason) != "" {
+			stopReason = strings.TrimSpace(chunk.PromptFeedback.BlockReason)
+			incompleteReason = provider.NormalizeIncompleteReason(stopReason, "content_filter")
+			terminal = true
+		}
+
 		for _, cand := range chunk.Candidates {
 			if cand.FinishReason != "" {
 				stopReason = cand.FinishReason
+				incompleteReason = provider.NormalizeIncompleteReason(cand.FinishReason, "")
+				terminal = true
 			}
 			if cand.Content == nil {
 				continue

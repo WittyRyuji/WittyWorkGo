@@ -15,6 +15,7 @@ package provider
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -180,6 +181,56 @@ type AgentBackend interface {
 	RunAgent(ctx context.Context, req Request, emit EmitFunc, onInteract InteractFunc) error
 }
 
+// ErrAgentTurnOversize indicates an unconfirmed stateful agent turn exceeded its safe byte or token ceiling
+// once the actual remote branch (session/resume vs session/new) was resolved.
+// ErrAgentTurnOversize 表示未确认的有状态代理回合在确定真实远端分支后超出安全字节或 Token 上限。
+var ErrAgentTurnOversize = errors.New("agent turn exceeds safe prompt budget")
+
+// AgentAttachmentPartRef identifies one trusted attachment slot inside the latest user message's Parts
+// so stateful agent backends can match exact filename, ID, and full SHA-256 without parsing user prose.
+// AgentAttachmentPartRef 标识本轮用户消息中可信附件块的下标、编号、文件名与完整摘要，供有状态代理精确去重补发。
+type AgentAttachmentPartRef struct {
+	PartIndex int
+	ID        int
+	Name      string
+	SHA256    string
+	Partial   bool
+}
+
+// AgentTurnOptions supplies optional fresh-session fallback materials and execution-time budget guards
+// to StatefulAgentBackend implementations without extending the frozen 9-field Request struct.
+// AgentTurnOptions 向可选的 StatefulAgentBackend 传递新建回退材料与执行期预算护栏，保持 9 字段 Request 绝对中立。
+type AgentTurnOptions struct {
+	FreshInstructions    string
+	FreshUserParts       []Part
+	AbsorbedHistoryCount int
+	AttachmentRefs       []AgentAttachmentPartRef
+	HistoryDigests       map[int]string // registered file ID to full digest, never a claim of remote delivery
+	MaxTurnBytes         int
+	MaxTurnTokens        int
+	EnforceBudget        bool
+}
+
+// AgentPayloadEstimate reports side-effect-free new-turn payload sizes across reachable remote session branches.
+// AgentPayloadEstimate 返回无副作用的可达远端分支（恢复/新建）本轮新增字节与内容块，供预检与执行共用同一组装逻辑。
+type AgentPayloadEstimate struct {
+	CanResume       bool
+	FreshError      error
+	ResumeError     error
+	ResumeNewBytes  int
+	FreshNewBytes   int
+	ResumeTurnParts []Part
+	FreshTurnParts  []Part
+}
+
+// StatefulAgentBackend is optionally implemented by stateful AgentBackends (such as ACP) that support
+// fresh-session fallback assembly and side-effect-free payload estimation without changing AgentBackend.RunAgent.
+// StatefulAgentBackend 由有状态代理后端可选实现，提供新建回退参数执行与无副作用载荷估算，不改动公开 RunAgent 签名。
+type StatefulAgentBackend interface {
+	RunAgentWithOptions(ctx context.Context, req Request, opts AgentTurnOptions, emit EmitFunc, onInteract InteractFunc) error
+	EstimateAgentPayload(req Request, opts AgentTurnOptions) AgentPayloadEstimate
+}
+
 // RemoteSessionResumer is optionally implemented by stateful AgentBackends that retain live server-side sessions.
 // RemoteSessionResumer 由维护远端会话状态的 AgentBackend（如 ACP）可选实现，用于告知上层可直接远端续聊或在手动压缩后清理远端绑定。
 type RemoteSessionResumer interface {
@@ -262,6 +313,61 @@ type ImagePart struct {
 	DataURL  string
 	MimeType string
 	Data     []byte
+}
+
+// MarshalJSON omits redundant DataURL when Data is non-empty and DataURL is a matching base64 data URI for the same MimeType.
+// MarshalJSON 在 Data 非空且 DataURL 为同 MimeType 且字节内容完全一致的 base64 data URI 时省略冗余 DataURL，防止图片落盘双倍膨胀。
+func (p ImagePart) MarshalJSON() ([]byte, error) {
+	type rawImagePart ImagePart
+	out := rawImagePart(p)
+	if len(out.Data) > 0 && out.DataURL != "" {
+		mime := strings.TrimSpace(out.MimeType)
+		prefix := "data:" + mime + ";base64,"
+		if mime != "" && len(out.DataURL) > len(prefix) && strings.EqualFold(out.DataURL[:len(prefix)], prefix) {
+			b64 := out.DataURL[len(prefix):]
+			if len(b64) == base64.StdEncoding.EncodedLen(len(out.Data)) && base64MatchesBytes(b64, out.Data) {
+				out.DataURL = ""
+			}
+		}
+	}
+	return json.Marshal(out)
+}
+
+// base64MatchesBytes checks without heap allocations whether standard base64 text b64 encodes data byte-for-byte.
+// base64MatchesBytes 零分配校验标准 Base64 文本 b64 是否与原始字节切片 data 逐字节一致。
+func base64MatchesBytes(b64 string, data []byte) bool {
+	const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	n := len(data)
+	if len(b64) != base64.StdEncoding.EncodedLen(n) {
+		return false
+	}
+	si, di := 0, 0
+	full := (n / 3) * 3
+	for si < full {
+		v := uint(data[si])<<16 | uint(data[si+1])<<8 | uint(data[si+2])
+		if b64[di] != alpha[(v>>18)&0x3f] ||
+			b64[di+1] != alpha[(v>>12)&0x3f] ||
+			b64[di+2] != alpha[(v>>6)&0x3f] ||
+			b64[di+3] != alpha[v&0x3f] {
+			return false
+		}
+		si += 3
+		di += 4
+	}
+	switch n - full {
+	case 1:
+		v := uint(data[si]) << 16
+		return b64[di] == alpha[(v>>18)&0x3f] &&
+			b64[di+1] == alpha[(v>>12)&0x3f] &&
+			b64[di+2] == '=' && b64[di+3] == '='
+	case 2:
+		v := uint(data[si])<<16 | uint(data[si+1])<<8
+		return b64[di] == alpha[(v>>18)&0x3f] &&
+			b64[di+1] == alpha[(v>>12)&0x3f] &&
+			b64[di+2] == alpha[(v>>6)&0x3f] &&
+			b64[di+3] == '='
+	}
+	return true
 }
 
 // ReasoningPart holds visible reasoning summary text plus optional provider-native replay metadata.
@@ -363,6 +469,48 @@ type FinishInfo struct {
 	Incomplete string
 }
 
+// NormalizeIncompleteReason canonicalizes provider-specific stop/incomplete reasons into "", "max_output", "content_filter", "refusal", or "other".
+// Normal completion signals ("", "stop", "end_turn", "tool_calls", "tool_use", "function_call", "completed") return "".
+// NormalizeIncompleteReason 将各厂商的结束/截断原因归一为 ""、"max_output"、"content_filter"、"refusal" 或 "other"；正常完成返回空串。
+func NormalizeIncompleteReason(stopReason, incomplete string) string {
+	classify := func(raw string, explicitIncomplete bool) string {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "" {
+			return ""
+		}
+		switch s {
+		case "stop", "end_turn", "tool_calls", "tool_use", "function_call", "completed", "done":
+			return ""
+		case "max_output", "max_output_tokens", "length", "max_tokens", "max_tokens_reached":
+			return "max_output"
+		case "content_filter", "safety", "blocklist", "prohibited_content", "spii", "recitation", "image_safety", "other_safety", "malformed_function_call":
+			return "content_filter"
+		case "refusal":
+			return "refusal"
+		case "other":
+			return "other"
+		default:
+			if strings.Contains(s, "max_output") || strings.Contains(s, "max_token") || s == "length" {
+				return "max_output"
+			}
+			if strings.Contains(s, "safety") || strings.Contains(s, "filter") || strings.Contains(s, "block") || strings.Contains(s, "prohibited") {
+				return "content_filter"
+			}
+			if strings.Contains(s, "refus") {
+				return "refusal"
+			}
+			if explicitIncomplete {
+				return "other"
+			}
+			return ""
+		}
+	}
+	if r := classify(incomplete, true); r != "" {
+		return r
+	}
+	return classify(stopReason, false)
+}
+
 // Capabilities describes static or discovered capabilities of a model.
 // Capabilities 描述单个模型的静态或远端发现能力集合。
 type Capabilities struct {
@@ -413,16 +561,20 @@ type InteractionOption struct {
 	ID          string
 	Label       string
 	Description string
+	Kind        string
 }
 
 // InteractionRequest represents an external CLI agent prompt forwarded up to core/session.
 // InteractionRequest 表示由外部 CLI 代理发起并上抛给 core/session 的审批或提问请求。
 type InteractionRequest struct {
-	Kind    InteractionKind
-	CallID  string
-	Title   string
-	Detail  string
-	Options []InteractionOption
+	Kind     InteractionKind
+	CallID   string
+	Title    string
+	Detail   string
+	Command  string
+	Paths    []string
+	RawInput string
+	Options  []InteractionOption
 }
 
 // InteractionDecision carries core/session's resolution back to an external CLI agent.
@@ -587,6 +739,46 @@ func (s *Switcher) RunAgent(ctx context.Context, req Request, emit EmitFunc, onI
 		}
 	}
 	return backend.RunAgent(ctx, req, emit, onInteract)
+}
+
+// RunAgentWithOptions routes one external agent turn with optional stateful fallback options,
+// falling back transparently to AgentBackend.RunAgent when the backend does not implement StatefulAgentBackend.
+// RunAgentWithOptions 携带可选有状态回退参数路由代理回合；后端未实现扩展接口时自动退回标准 RunAgent。
+func (s *Switcher) RunAgentWithOptions(ctx context.Context, req Request, opts AgentTurnOptions, emit EmitFunc, onInteract InteractFunc) error {
+	if emit == nil {
+		return &Error{Kind: ErrInvalidRequest, Message: "emit callback is required"}
+	}
+
+	prefix, _ := s.BackendOf(req.ModelID)
+	backend, ok := s.AgentBackend(prefix)
+	if !ok {
+		return &Error{
+			Kind:    ErrNotFound,
+			Message: fmt.Sprintf("no agent backend registered for prefix %q", prefix),
+		}
+	}
+	if sb, ok := backend.(StatefulAgentBackend); ok {
+		return sb.RunAgentWithOptions(ctx, req, opts, emit, onInteract)
+	}
+	return backend.RunAgent(ctx, req, emit, onInteract)
+}
+
+// EstimateAgentPayload performs a side-effect-free outbound payload estimate on the registered StatefulAgentBackend for req.ModelID.
+// EstimateAgentPayload 在目标 StatefulAgentBackend 上执行无副作用的本轮出站载荷估算（不拉起子进程、不改远端绑定）。
+func (s *Switcher) EstimateAgentPayload(req Request, opts AgentTurnOptions) (AgentPayloadEstimate, bool) {
+	if strings.TrimSpace(req.ModelID) == "" {
+		return AgentPayloadEstimate{}, false
+	}
+	prefix, _ := s.BackendOf(req.ModelID)
+	backend, ok := s.AgentBackend(prefix)
+	if !ok {
+		return AgentPayloadEstimate{}, false
+	}
+	sb, ok := backend.(StatefulAgentBackend)
+	if !ok {
+		return AgentPayloadEstimate{}, false
+	}
+	return sb.EstimateAgentPayload(req, opts), true
 }
 
 // HasRemoteSession reports whether the registered AgentBackend for modelID holds a valid remote session matching sessionID, workingDir, and priorMsgCount.

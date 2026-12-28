@@ -752,13 +752,21 @@ func dispatchCall(ctx context.Context, app *desktop.App, method string, args []j
 		if err := decodeArg(args, 0, &sid); err != nil {
 			return nil, err
 		}
-		return nil, app.Services.Session.Cancel(ctx, sid)
+		var pendingIDs []string
+		if err := decodeOptionalArg(args, 1, &pendingIDs); err != nil {
+			return nil, err
+		}
+		return app.Services.Session.Cancel(ctx, sid, pendingIDs)
 	case "wittycode/desktop/service.Session.ResolveInteraction":
 		var req service.ResolveInteractionReq
 		if err := decodeArg(args, 0, &req); err != nil {
 			return nil, err
 		}
 		return nil, app.Services.Session.ResolveInteraction(req)
+	case "wittycode/desktop/service.Session.IsFullAccessUnlocked":
+		return app.Services.Session.IsFullAccessUnlocked(), nil
+	case "wittycode/desktop/service.Session.UnlockFullAccess":
+		return nil, app.Services.Session.UnlockFullAccess()
 
 	// Workspace
 	case "wittycode/desktop/service.Workspace.ListWorkspaces":

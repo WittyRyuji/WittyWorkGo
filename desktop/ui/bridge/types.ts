@@ -79,17 +79,24 @@ export interface DiffAttachment {
 }
 
 export interface SpecialMessageCard {
-  kind: "asking" | "permission" | "approval" | "error";
+  kind: "asking" | "permission" | "approval" | "error" | "notice";
   callId?: string;
   title: string;
   body: string;
   code?: string;
-  options?: Array<{ id: string; label: string; hint?: string }>;
+  command?: string;
+  paths?: string[];
+  rawInput?: string;
+  privateZoneWarning?: boolean;
+  disableRemember?: boolean;
+  alwaysOnlyWarning?: boolean;
+  options?: Array<{ id: string; label: string; hint?: string; kind?: string }>;
   selectedOptionId?: string;
   resolved?: "approved" | "denied" | "revised" | "retried";
   hasAttachments?: boolean;
   canRetryText?: boolean;
   pendingTurn?: boolean;
+  pendingTurnId?: string;
 }
 
 export interface ComposerContextChip {
@@ -116,7 +123,12 @@ export interface ChatAttachment {
   frames?: VideoFrameAttachment[];
   previewUrl?: string;
   rawBase64?: string;
+  origBytes?: number;
+  sourcePath?: string;
+  sha256?: string;
   textContent?: string;
+  partial?: boolean;
+  partialReason?: string;
 }
 
 export interface QueuedMessage {
@@ -165,6 +177,7 @@ export type ChatMessageBlock =
     };
 
 export interface ChatMessage {
+  pendingTurnId?: string;
   id: string;
   turnSeq?: number;
   role: "user" | "assistant";
@@ -187,6 +200,7 @@ export interface ChatMessage {
   stepIndex?: number;
   stepToolCount?: number;
   content: string;
+  incompleteReason?: string;
   diff?: DiffAttachment;
   specialCard?: SpecialMessageCard;
   chips?: Array<{ label: string; path?: string; added?: number; removed?: number; kind?: "file" | "doc" | "pass" }>;
@@ -535,7 +549,9 @@ export interface RuntimePreferences {
   // Customization
   answerLanguage: "auto" | "zh-CN" | "en-US";
   thinkingLanguage: "auto" | "zh-CN" | "en-US";
+  personaMd: string;
   globalAgentsMd: string;
+  globalAgentsMdCleared?: boolean;
   projectAgentsMd: Record<string, string>;
   // Shared Memory
   memoryEnabled: boolean;

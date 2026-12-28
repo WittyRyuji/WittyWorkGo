@@ -20,6 +20,7 @@ import {
 import type {
   AgentSeat,
   ChatAttachment,
+  ChatMessage,
   ComposerContextChip,
   FusionGroupSpec,
   LanguageCode,
@@ -79,6 +80,11 @@ interface RightPanelProps {
   providers: ProviderSummary[];
   liveBackend?: boolean;
   isNativeWails?: boolean;
+  fullAccessUnlocked?: boolean;
+  clearComposerTick?: number;
+  draftSyncTick?: number;
+  rejectedDrafts?: ChatMessage[];
+  onRecoverRejected?: (sid: string, id: string) => void;
   composerSeed?: string;
   onClearComposerSeed?: () => void;
   pendingContextChips?: ComposerContextChip[];
@@ -173,6 +179,11 @@ export function RightPanel({
   providers,
   liveBackend = false,
   isNativeWails = false,
+  fullAccessUnlocked = true,
+  clearComposerTick = 0,
+  draftSyncTick = 0,
+  rejectedDrafts,
+  onRecoverRejected,
   composerSeed,
   onClearComposerSeed,
   pendingContextChips = [],
@@ -1150,6 +1161,11 @@ export function RightPanel({
               maxAttachmentMB={maxAttachmentMB}
               compact
               liveBackend={liveBackend}
+              fullAccessUnlocked={fullAccessUnlocked}
+              clearComposerTick={clearComposerTick}
+              draftSyncTick={draftSyncTick}
+              rejectedDrafts={rejectedDrafts}
+              onRecoverRejected={onRecoverRejected}
               composerSeed={composerSeed}
               onClearComposerSeed={onClearComposerSeed}
               pendingContextChips={pendingContextChips}

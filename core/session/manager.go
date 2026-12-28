@@ -134,6 +134,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (*Session, err
 		h.MetaID = strings.TrimSpace(opts.MetaID)
 		h.ModelID = strings.TrimSpace(opts.ModelID)
 		h.Effort = opts.Effort
+		h.ContextWindow = opts.ContextWindow
 		h.PermissionMode = strings.TrimSpace(opts.PermissionMode)
 		h.CreatedAt = now
 		h.UpdatedAt = now
@@ -339,8 +340,9 @@ func (m *Manager) openFromDisk(ctx context.Context, sid core.SessionID) (*Sessio
 		seq:   core.NewDataSequence(),
 		state: StateIdle,
 		activeModel: SwitchTarget{
-			ModelID: hdr.ModelID,
-			Effort:  hdr.Effort,
+			ModelID:       hdr.ModelID,
+			Effort:        hdr.Effort,
+			ContextWindow: hdr.ContextWindow,
 		},
 		ledger:            ledger,
 		hotCache:          recoveredHot,
@@ -421,6 +423,12 @@ func (m *Manager) Fork(ctx context.Context, srcSID core.SessionID, uptoTurnSeq u
 		}
 	}
 
+	forkCtxWindow := srcHdr.ContextWindow
+	if forkCtxWindow <= 0 && !strings.EqualFold(strings.TrimSpace(srcHdr.ModelID), "Fusion") {
+		if eff := src.EffectiveTargetRaw(); eff.ContextWindow > 0 && strings.EqualFold(strings.TrimSpace(eff.ModelID), strings.TrimSpace(srcHdr.ModelID)) {
+			forkCtxWindow = eff.ContextWindow
+		}
+	}
 	dst, err := m.Create(ctx, CreateOptions{
 		Title:          title,
 		WorkspaceID:    srcHdr.WorkspaceID,
@@ -429,6 +437,7 @@ func (m *Manager) Fork(ctx context.Context, srcSID core.SessionID, uptoTurnSeq u
 		ModelID:        srcHdr.ModelID,
 		Effort:         srcHdr.Effort,
 		PermissionMode: srcHdr.PermissionMode,
+		ContextWindow:  forkCtxWindow,
 	})
 	if err != nil {
 		return nil, err

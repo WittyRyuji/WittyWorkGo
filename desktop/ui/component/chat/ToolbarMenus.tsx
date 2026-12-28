@@ -444,7 +444,7 @@ export function ComposerToolbarMenus({
                     fontWeight: !session.project ? 600 : 400,
                   }}
                 >
-                  <span>{lang === "zh-CN" ? "不关联项目（通用会话）" : "No Project (General)"}</span>
+                  <span>{lang === "zh-CN" ? "默认项目（未绑定外部目录）" : "Default Project (Built-in)"}</span>
                   {!session.project && <Check className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />}
                 </button>
                 {projects.length > 0 && (

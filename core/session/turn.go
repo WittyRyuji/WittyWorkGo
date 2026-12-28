@@ -15,9 +15,12 @@ package session
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -89,6 +92,10 @@ func (s *Session) PendingTurn() *PendingTurnView {
 		s.mu.Unlock()
 		return nil
 	}
+	if s.hotCache.pendingID == "" {
+		s.hotCache.pendingID = rand.Text()
+	}
+	id := s.hotCache.pendingID
 	unloaded := s.hotCacheUnloaded
 	snap := cloneHotCache(s.hotCache)
 	s.mu.Unlock()
@@ -96,7 +103,8 @@ func (s *Session) PendingTurn() *PendingTurnView {
 	if unloaded {
 		if diskHot, err := loadHotCacheFromDisk(s.mgr.cfg.Local, s.sid); err == nil && diskHot != nil {
 			s.mu.Lock()
-			if s.state != StateRunning && s.hotCache != nil {
+			if s.state != StateRunning && s.hotCache != nil && s.hotCache.pendingID == id {
+				diskHot.pendingID = id
 				s.hotCache = diskHot
 				s.hotCachePersisted = true
 				s.hotCacheUnloaded = false
@@ -109,19 +117,9 @@ func (s *Session) PendingTurn() *PendingTurnView {
 		return nil
 	}
 	hasAtt := snap.HasAttachments || detectHasAttachments(snap.UserParts, snap.Text)
-	canRetryText := strings.TrimSpace(snap.Text) != ""
-	if !canRetryText {
-		for _, p := range snap.UserParts {
-			if p.Kind == provider.PartText && strings.TrimSpace(p.Text) != "" &&
-				!strings.HasPrefix(strings.TrimSpace(p.Text), "[Attached file:") &&
-				!strings.HasPrefix(strings.TrimSpace(p.Text), "[Video ") &&
-				!strings.HasPrefix(strings.TrimSpace(p.Text), "[Animated GIF ") {
-				canRetryText = true
-				break
-			}
-		}
-	}
+	canRetryText := plainRetryText(snap) != ""
 	return &PendingTurnView{
+		PendingTurnID:  id,
 		Turn:           hotCacheToWindowTurn(snap),
 		HasAttachments: hasAtt,
 		CanRetryText:   canRetryText,
@@ -144,22 +142,156 @@ func (s *Session) UnloadHotCacheAttachments() {
 // runs streaming inside the bounded HotCache slot, sinks into Capsule on completion, or persists hot_cache.json on cancel/error.
 // Send 执行一轮新对话：先将上一轮未下沉的失败/中断热回合下沉至 Capsule，流式期在有界 HotCache 槽位运行，完成即下沉、异常则落盘 hot_cache.json。
 func (s *Session) Send(ctx context.Context, req SendRequest, emitter core.DataEmitter) error {
-	return s.executeTurn(ctx, req, emitter, false)
+	return s.executeTurn(ctx, req, emitter, false, false, false)
 }
 
 // Retry re-executes the current pending failed/cancelled HotCache in place (optionally stripping attachments) without duplicating history.
 // Retry 原地重跑当前未下沉的失败/中断热回合（支持去附件纯文本重试），替换同一槽位且绝不在 Capsule 中留下重复记录。
 func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.DataEmitter) error {
-	hot, err := s.loadFullPendingHotCache()
+	req, err := s.retryRequest(opts)
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(opts.ModelID) != "" {
-		s.SelectModel(SwitchTarget{
+	if opts.SkipCompaction || opts.ExpectedVersion != "" {
+		preview, err := s.previewRetry(ctx, req, opts.StripAttachments)
+		if err != nil {
+			return err
+		}
+		req.retry.binding = preview.binding
+	}
+	return s.executeTurn(ctx, req, emitter, true, false, opts.StripAttachments)
+}
+
+// ErrRetryConfirmation rejects a missing, expired or changed oversize approval.
+// ErrRetryConfirmation 表示缺少超限授权，或用户确认的回合、内容与当前请求不符。
+var ErrRetryConfirmation = errors.New("retry confirmation is missing or stale, preview this turn again")
+
+// retryPermit binds one server-issued confirmation to a fully resolved request.
+// retryPermit 将单次确认绑定到已解析的实际请求，不写入磁盘。
+type retryPermit struct {
+	version string
+	binding [sha256.Size]byte
+}
+
+// retryAttempt identifies the pending message and the snapshot examined before admission.
+// retryAttempt 保留失败回合和占槽前预检的快照标识。
+type retryAttempt struct {
+	retryPermit
+	id         string
+	permission string
+	epoch      uint64
+}
+
+// PreviewRetry validates the actual pending input without occupying the execution slot.
+// PreviewRetry 预检实际待重试输入，不占用执行槽。
+func (s *Session) PreviewRetry(ctx context.Context, opts RetryOptions) (RetryPreview, error) {
+	req, err := s.retryRequest(opts)
+	if err != nil {
+		return RetryPreview{}, err
+	}
+	return s.previewRetry(ctx, req, opts.StripAttachments)
+}
+
+// PreviewSend follows the same projection as execution before Send or Steer can claim a slot.
+// PreviewSend 在发送和引导占槽前按执行期相同的模型、历史和附件规则预判。
+func (s *Session) PreviewSend(ctx context.Context, req SendRequest) (RetryPreview, error) {
+	return s.previewTurn(ctx, req, false, false)
+}
+
+// previewTurn stops before switching, masking, contacting a provider or committing any state.
+// previewTurn 在切换、遮蔽、上游请求和状态提交前结束。
+func (s *Session) previewTurn(ctx context.Context, req SendRequest, retry, strip bool) (RetryPreview, error) {
+	hdr, err := s.cap.Header()
+	if err != nil {
+		return RetryPreview{}, err
+	}
+	parts := buildUserParts(req)
+	if _, err := s.validateUserMessageSize(parts); err != nil {
+		return RetryPreview{}, err
+	}
+	req.SkipCompaction = false
+	req.RejectOversizeUnconfirmed = true
+	var preview RetryPreview
+	out, err := s.prepareModelBeforeSend(ctx, req, nil, hdr, parts, retry, strip, &preview)
+	if err != nil && !(errors.Is(err, ErrTurnOversize) && preview.Reason != "") {
+		return RetryPreview{}, err
+	}
+	if retry && err == nil && out.Target.ModelID == "" {
+		return RetryPreview{}, ErrNoModelSelected
+	}
+	return preview, nil
+}
+
+// previewRetry issues an approval only for a regular oversize preview. A forced request cannot mint its own approval.
+// previewRetry 仅为普通超限预检签发确认，强制请求不能给自己签发确认。
+func (s *Session) previewRetry(ctx context.Context, req SendRequest, strip bool) (RetryPreview, error) {
+	forced := req.SkipCompaction
+	preview, err := s.previewTurn(ctx, req, true, strip)
+	if err != nil {
+		return RetryPreview{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.matchesRetryLocked(req.retry) {
+		return RetryPreview{}, ErrNoPendingTurn
+	}
+	if forced || req.retry.version != "" {
+		if !forced || preview.Reason == "" || req.retry.version == "" ||
+			req.retry.version != s.retryPermit.version || preview.binding != s.retryPermit.binding {
+			return RetryPreview{}, ErrRetryConfirmation
+		}
+		preview.Version = req.retry.version
+		return preview, nil
+	}
+	s.retryPermit = retryPermit{}
+	if preview.Reason != "" {
+		preview.Version = rand.Text()
+		s.retryPermit = retryPermit{version: preview.Version, binding: preview.binding}
+	}
+	return preview, nil
+}
+
+// retryBinding compares resolved model, history, rules and verified inputs without storing the prompt.
+// retryBinding 比较实际模型、可见历史、规则和验真后的输入，不保留额外正文。
+func retryBinding(
+	req SendRequest, target SwitchTarget, strip bool,
+	history []provider.Message, prompt PromptResolution,
+) ([sha256.Size]byte, error) {
+	var sum [sha256.Size]byte
+	h := sha256.New()
+	err := json.NewEncoder(h).Encode([]any{
+		req.retry.id, req.retry.permission, strip, target, req.WorkingDir,
+		req.AutoCompactDisabled, req.AutoCompactPercent, req.ServiceTier, req.Tools,
+		history, prompt.Instructions, prompt.DeveloperUpdate, prompt.FreshInstructions,
+		prompt.UserParts, prompt.FreshUserParts, prompt.AttachmentRefs,
+	})
+	copy(sum[:], h.Sum(nil))
+	return sum, err
+}
+
+// matchesRetryLocked requires the same live record, even if an earlier attempt reused the turn number.
+// matchesRetryLocked 在锁内核对当前失败记录，拒绝复用同一轮次编号的旧请求。
+func (s *Session) matchesRetryLocked(a retryAttempt) bool {
+	return a.id != "" && s.hotCache != nil && s.hotCache.pendingID == a.id && a.epoch == s.retryEpoch
+}
+
+// retryRequest builds a detached input, bound to this particular pending attempt.
+// retryRequest 为当前待重试回合构造独立输入，拒绝使用已失效的确认。
+func (s *Session) retryRequest(opts RetryOptions) (SendRequest, error) {
+	hot, epoch, err := s.loadFullPendingHotCache(opts.PendingTurnID)
+	if err != nil {
+		return SendRequest{}, err
+	}
+	var retryTarget *SwitchTarget
+	if opts.Target != nil && strings.TrimSpace(opts.Target.ModelID) != "" {
+		cp := *opts.Target
+		retryTarget = &cp
+	} else if strings.TrimSpace(opts.ModelID) != "" {
+		retryTarget = &SwitchTarget{
 			ModelID:        strings.TrimSpace(opts.ModelID),
 			SessionModelID: strings.TrimSpace(opts.SessionModelID),
 			Effort:         opts.Effort,
-		})
+		}
 	} else if hot.ModelID != "" {
 		s.mu.Lock()
 		hasPending := s.pendingModel != nil
@@ -172,12 +304,12 @@ func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.Dat
 			if isFusionHeader {
 				sessionMode = "Fusion"
 			}
-			s.SelectModel(SwitchTarget{
+			retryTarget = &SwitchTarget{
 				ModelID:        hot.ModelID,
 				SessionModelID: sessionMode,
 				Origin:         hot.Origin,
 				Effort:         hot.Effort,
-			})
+			}
 		}
 	}
 
@@ -185,60 +317,120 @@ func (s *Session) Retry(ctx context.Context, opts RetryOptions, emitter core.Dat
 	if opts.HasInstructions {
 		instructions = opts.Instructions
 	}
+	devUpdate := hot.DeveloperUpdate
+	if opts.DeveloperUpdate != "" {
+		devUpdate = opts.DeveloperUpdate
+	}
+	nextPromptState := capsule.ClonePromptState(hot.PromptState)
+	if opts.NextPromptState != nil {
+		nextPromptState = capsule.ClonePromptState(opts.NextPromptState)
+	}
+	workDir := hot.WorkingDir
+	if strings.TrimSpace(opts.WorkingDir) != "" {
+		workDir = strings.TrimSpace(opts.WorkingDir)
+	}
+	pendingAtts := cloneSeenAttachments(hot.AddedAttachments)
+	if len(pendingAtts) == 0 && !opts.StripAttachments && hot.PromptState != nil && len(hot.PromptState.SeenAttachments) > 0 {
+		// Backward-compatible fallback for pre-AddedAttachments hot_cache.json snapshots.
+		hdrCur, _ := s.cap.Header()
+		for k, v := range hot.PromptState.SeenAttachments {
+			if hdrCur.PromptState == nil || hdrCur.PromptState.SeenAttachments == nil {
+				if pendingAtts == nil {
+					pendingAtts = make(map[string]capsule.SeenAttachment)
+				}
+				pendingAtts[k] = v
+			} else if _, exists := hdrCur.PromptState.SeenAttachments[k]; !exists {
+				if pendingAtts == nil {
+					pendingAtts = make(map[string]capsule.SeenAttachment)
+				}
+				pendingAtts[k] = v
+			}
+		}
+	}
 	req := SendRequest{
-		Text:                hot.Text,
-		Parts:               cloneParts(hot.UserParts),
-		HasAttachments:      hot.HasAttachments,
-		Instructions:        instructions,
-		Tools:               append([]provider.ToolDecl(nil), hot.Tools...),
-		WorkingDir:          hot.WorkingDir,
-		ServiceTier:         hot.ServiceTier,
-		Shape:               hot.Shape,
-		AutoCompactDisabled: opts.AutoCompactDisabled,
-		AutoCompactPercent:  opts.AutoCompactPercent,
-		OnInteract:          opts.OnInteract,
-		Summarizer:          opts.Summarizer,
+		Text:                      hot.Text,
+		Parts:                     cloneParts(hot.UserParts),
+		HasAttachments:            hot.HasAttachments,
+		Target:                    retryTarget,
+		LookupModelCaps:           opts.LookupModelCaps,
+		Instructions:              instructions,
+		DeveloperUpdate:           devUpdate,
+		NextPromptState:           nextPromptState,
+		AddedAttachments:          pendingAtts,
+		AttachmentRefs:            append([]PendingAttachmentRef(nil), hot.AttachmentRefs...),
+		ResolvePrompt:             opts.ResolvePrompt,
+		Tools:                     append([]provider.ToolDecl(nil), hot.Tools...),
+		WorkingDir:                workDir,
+		ServiceTier:               hot.ServiceTier,
+		Shape:                     hot.Shape,
+		AutoCompactDisabled:       opts.AutoCompactDisabled,
+		SkipCompaction:            opts.SkipCompaction,
+		RejectOversizeUnconfirmed: !opts.SkipCompaction,
+		retry: retryAttempt{
+			id:          opts.PendingTurnID,
+			epoch:       epoch,
+			permission:  opts.PermissionMode,
+			retryPermit: retryPermit{version: opts.ExpectedVersion},
+		},
+		AutoCompactPercent: opts.AutoCompactPercent,
+		OnInteract:         opts.OnInteract,
+		Summarizer:         opts.Summarizer,
 	}
 	if opts.StripAttachments {
-		plain := strings.TrimSpace(hot.Text)
+		plain := plainRetryText(hot)
 		if plain == "" {
-			plain = extractPlainUserText(hot.UserParts)
-		}
-		if plain == "" {
-			return ErrEmptyInput
+			return SendRequest{}, ErrEmptyInput
 		}
 		req.Text = plain
 		req.Parts = []provider.Part{{Kind: provider.PartText, Text: plain}}
 		req.HasAttachments = false
+		req.AddedAttachments = nil
+		req.AttachmentRefs = nil
 	}
-	return s.executeTurn(ctx, req, emitter, true)
+	return req, nil
 }
 
 // loadFullPendingHotCache returns a deep copy of the session's current pending HotCache, reloading from disk when unloaded.
 // loadFullPendingHotCache 获取当前待重试热回合的完整深拷贝（大附件已卸载时从 hot_cache.json 重新加载）。
-func (s *Session) loadFullPendingHotCache() (*HotCache, error) {
+func (s *Session) loadFullPendingHotCache(id string) (*HotCache, uint64, error) {
 	s.mu.Lock()
 	if s.state == StateClosed {
 		s.mu.Unlock()
-		return nil, ErrSessionClosed
+		return nil, 0, ErrSessionClosed
 	}
 	if s.state != StateIdle {
 		s.mu.Unlock()
-		return nil, ErrSessionBusy
+		return nil, 0, ErrSessionBusy
 	}
+	if id == "" || s.hotCache == nil || s.hotCache.pendingID != id {
+		s.mu.Unlock()
+		return nil, 0, ErrNoPendingTurn
+	}
+	epoch := s.retryEpoch
 	cur := cloneHotCache(s.hotCache)
 	unloaded := s.hotCacheUnloaded
 	s.mu.Unlock()
 
-	if cur == nil || unloaded {
-		if diskHot, err := loadHotCacheFromDisk(s.mgr.cfg.Local, s.sid); err == nil && diskHot != nil {
-			cur = diskHot
+	if unloaded {
+		diskHot, err := loadHotCacheFromDisk(s.mgr.cfg.Local, s.sid)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, 0, err
 		}
+		cur = diskHot
 	}
-	if cur == nil {
-		return nil, ErrNoPendingTurn
+	if cur == nil || cur.Status == "running" {
+		return nil, 0, ErrNoPendingTurn
 	}
-	return cur, nil
+	return cur, epoch, nil
+}
+
+// plainRetryText never treats an attachment or a reference-only prompt as authored text.
+// plainRetryText 在附件消息缺少独立原文时不把引用或附件标签当作用户正文。
+func plainRetryText(hot *HotCache) string {
+	if text := strings.TrimSpace(hot.Text); text != "" || hot.HasAttachments {
+		return text
+	}
+	return extractPlainUserText(hot.UserParts)
 }
 
 // extractPlainUserText extracts non-attachment user text from parts as fallback when HotCache.Text was empty.
@@ -250,12 +442,248 @@ func extractPlainUserText(parts []provider.Part) string {
 			continue
 		}
 		t := strings.TrimSpace(p.Text)
-		if t == "" || strings.HasPrefix(t, "[Attached file:") || strings.HasPrefix(t, "[Video ") || strings.HasPrefix(t, "[Animated GIF ") {
+		if t == "" || isAttachmentPartText(t) {
 			continue
 		}
 		lines = append(lines, t)
 	}
 	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+// maxUserMessageBytes computes the maximum JSON-encoded user message size allowed for a single shard record.
+// maxUserMessageBytes 计算单条用户消息在扣除分片信封与最低输出预算后允许的最大 JSON 序列化字节上限。
+func (s *Session) maxUserMessageBytes() int64 {
+	capBytes := capsule.HardShardCapBytes
+	if s != nil && s.cap != nil {
+		capBytes = s.cap.HardShardCapBytes()
+	}
+	limit := capBytes - 64*1024 - int64(minHotOutputBudgetBytes)
+	if limit < 64*1024 {
+		limit = 64 * 1024
+	}
+	return limit
+}
+
+// ValidateUserMessageSize checks that encoding userParts as a RoleUser message fits within maxUserMessageBytes.
+// ValidateUserMessageSize 暴露给上层预检单条用户消息 JSON 编码长度不超过单记录物理上限，确保 Send/Steer 在让位和切模型前统一拦截。
+func (s *Session) ValidateUserMessageSize(userParts []provider.Part) (int, error) {
+	return s.validateUserMessageSize(userParts)
+}
+
+// validateUserMessageSize checks that encoding userParts as a RoleUser message fits within maxUserMessageBytes.
+// validateUserMessageSize 预检用户消息 JSON 编码长度不超过单记录上限，超限时在占用槽位或调用模型前直接返回 ErrMessageTooLarge。
+func (s *Session) validateUserMessageSize(userParts []provider.Part) (int, error) {
+	encoded, err := json.Marshal(provider.Message{
+		Role:  provider.RoleUser,
+		Parts: userParts,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("encode user message: %w", err)
+	}
+	limit := s.maxUserMessageBytes()
+	if int64(len(encoded)) > limit {
+		return len(encoded), fmt.Errorf("%w: %d bytes > %d", ErrMessageTooLarge, len(encoded), limit)
+	}
+	return len(encoded), nil
+}
+
+// appendTurnWithDegrade commits rec into Capsule and degrades oversized records step-by-step on ErrRecordTooLarge so sessions never deadlock.
+// appendTurnWithDegrade 将回合记录写入 Capsule；遇到 ErrRecordTooLarge 时按「省略图片→截短工具→截短助手→备份并截短超限旧用户原文」逐级降级重试并通知用户。
+func (s *Session) appendTurnWithDegrade(ctx context.Context, rec capsule.TurnRecord, bridge *StreamBridge, preserveHotCacheOnUserTrim bool) (capsule.ShardPointer, bool, error) {
+	ptr, rolled, err := s.cap.AppendTurn(ctx, rec)
+	if err == nil || !errors.Is(err, capsule.ErrRecordTooLarge) {
+		return ptr, rolled, err
+	}
+
+	var notes []string
+	recomputeAndTry := func() (capsule.ShardPointer, bool, error) {
+		rec.ContextMessages = capsule.BuildActiveContextMessages(rec.Messages)
+		return s.cap.AppendTurn(ctx, rec)
+	}
+
+	// Stage 1: replace inline images with informative placeholders preserving MIME type and byte footprint.
+	omittedImages := 0
+	for mi := range rec.Messages {
+		for pi := range rec.Messages[mi].Parts {
+			p := rec.Messages[mi].Parts[pi]
+			if p.Kind == provider.PartImage && p.Image != nil {
+				mime := strings.TrimSpace(p.Image.MimeType)
+				if mime == "" {
+					mime = "image/unknown"
+				}
+				sizeBytes := len(p.Image.Data)
+				if sizeBytes == 0 {
+					sizeBytes = len(p.Image.DataURL)
+				}
+				rec.Messages[mi].Parts[pi] = provider.Part{
+					Kind: provider.PartText,
+					Text: fmt.Sprintf("[Image omitted: %s, %d bytes, record size limit]", mime, sizeBytes),
+				}
+				omittedImages++
+			}
+		}
+	}
+	if omittedImages > 0 {
+		notes = append(notes, fmt.Sprintf("%d image(s) omitted", omittedImages))
+		if ptr, rolled, err = recomputeAndTry(); err == nil || !errors.Is(err, capsule.ErrRecordTooLarge) {
+			emitDegradeNotice(bridge, notes)
+			return ptr, rolled, err
+		}
+	}
+
+	// Stage 2: truncate oversized tool arguments and tool outputs.
+	const degradedToolFieldBytes = 4 * 1024
+	trimmedTools := 0
+	for mi := range rec.Messages {
+		for pi := range rec.Messages[mi].Parts {
+			p := &rec.Messages[mi].Parts[pi]
+			if p.Kind == provider.PartToolCall && p.ToolCall != nil && jsonEncodedLen(p.ToolCall.Arguments) > degradedToolFieldBytes {
+				cp := *p.ToolCall
+				cp.Arguments = truncateStringByJSONLen(cp.Arguments, degradedToolFieldBytes) + " ...[truncated]"
+				p.ToolCall = &cp
+				trimmedTools++
+			}
+			if p.Kind == provider.PartToolResult && p.ToolResult != nil && jsonEncodedLen(p.ToolResult.Output) > degradedToolFieldBytes {
+				cp := *p.ToolResult
+				cp.Output = truncateStringByJSONLen(cp.Output, degradedToolFieldBytes) + " ...[truncated]"
+				p.ToolResult = &cp
+				trimmedTools++
+			}
+		}
+	}
+	if trimmedTools > 0 {
+		notes = append(notes, fmt.Sprintf("%d tool payload(s) truncated", trimmedTools))
+		if ptr, rolled, err = recomputeAndTry(); err == nil || !errors.Is(err, capsule.ErrRecordTooLarge) {
+			emitDegradeNotice(bridge, notes)
+			return ptr, rolled, err
+		}
+	}
+
+	// Stage 3: truncate assistant text and reasoning on valid UTF-8 boundaries to fit within the hard shard cap.
+	hardCap := int(s.cap.HardShardCapBytes())
+	userOnlyBytes := 0
+	for _, m := range rec.Messages {
+		if m.Role == provider.RoleUser {
+			if raw, mErr := json.Marshal(m); mErr == nil {
+				userOnlyBytes += len(raw)
+			}
+		}
+	}
+	asstBudget := hardCap - userOnlyBytes - 128*1024
+	if asstBudget < 4096 {
+		asstBudget = 4096
+	}
+	trimmedAsst := false
+	usedAsst := 0
+	for mi := range rec.Messages {
+		if rec.Messages[mi].Role == provider.RoleUser {
+			continue
+		}
+		for pi := range rec.Messages[mi].Parts {
+			p := &rec.Messages[mi].Parts[pi]
+			if p.Kind == provider.PartText && p.Text != "" {
+				rem := asstBudget - usedAsst
+				if rem <= 0 {
+					p.Text = hotCacheTruncatedMarker
+					trimmedAsst = true
+					continue
+				}
+				enc := jsonEncodedLen(p.Text)
+				if enc > rem {
+					p.Text = truncateStringByJSONLen(p.Text, rem) + hotCacheTruncatedMarker
+					usedAsst = asstBudget
+					trimmedAsst = true
+				} else {
+					usedAsst += enc
+				}
+			} else if p.Kind == provider.PartReasoning && p.Reasoning != nil && p.Reasoning.Text != "" {
+				rem := asstBudget - usedAsst
+				if rem <= 0 {
+					cp := *p.Reasoning
+					cp.Text = ""
+					p.Reasoning = &cp
+					trimmedAsst = true
+					continue
+				}
+				enc := jsonEncodedLen(p.Reasoning.Text)
+				if enc > rem {
+					cp := *p.Reasoning
+					cp.Text = truncateStringByJSONLen(cp.Text, rem) + hotCacheTruncatedMarker
+					p.Reasoning = &cp
+					usedAsst = asstBudget
+					trimmedAsst = true
+				} else {
+					usedAsst += enc
+				}
+			}
+		}
+	}
+	if trimmedAsst {
+		notes = append(notes, "assistant output truncated")
+		if ptr, rolled, err = recomputeAndTry(); err == nil || !errors.Is(err, capsule.ErrRecordTooLarge) {
+			emitDegradeNotice(bridge, notes)
+			return ptr, rolled, err
+		}
+	}
+
+	// Stage 4: user text itself exceeds hard cap (legacy oversized hot_cache.json). Preserve original file as hot_cache_oversize.json before trimming.
+	if preserveHotCacheOnUserTrim && s.mgr != nil && s.mgr.cfg.Local != nil {
+		if srcPath, pErr := s.mgr.cfg.Local.SessionHotCache(s.sid); pErr == nil {
+			if dstPath, dErr := s.mgr.cfg.Local.SessionHotCacheOversize(s.sid); dErr == nil {
+				s.hotCacheWriteMu.Lock()
+				if _, statErr := os.Stat(srcPath); statErr == nil {
+					_ = os.Remove(dstPath)
+					_ = os.Rename(srcPath, dstPath)
+				}
+				s.hotCacheWriteMu.Unlock()
+			}
+		}
+	}
+	userBudget := hardCap - 256*1024
+	if userBudget < 64*1024 {
+		userBudget = 64 * 1024
+	}
+	usedUser := 0
+	for mi := range rec.Messages {
+		if rec.Messages[mi].Role != provider.RoleUser {
+			continue
+		}
+		for pi := range rec.Messages[mi].Parts {
+			p := &rec.Messages[mi].Parts[pi]
+			if p.Kind == provider.PartText && p.Text != "" {
+				rem := userBudget - usedUser
+				if rem <= 0 {
+					p.Text = hotCacheTruncatedMarker
+					continue
+				}
+				enc := jsonEncodedLen(p.Text)
+				if enc > rem {
+					p.Text = truncateStringByJSONLen(p.Text, rem) + hotCacheTruncatedMarker
+					usedUser = userBudget
+				} else {
+					usedUser += enc
+				}
+			}
+		}
+	}
+	notes = append(notes, "oversized user text truncated (original preserved in hot_cache_oversize.json)")
+	ptr, rolled, err = recomputeAndTry()
+	if err == nil {
+		emitDegradeNotice(bridge, notes)
+	}
+	return ptr, rolled, err
+}
+
+// emitDegradeNotice emits a non-fatal KindSystemNotice informing the user which parts were degraded to keep the session unblocked.
+// emitDegradeNotice 发射非阻塞 KindSystemNotice 提示用户因单记录超限被省略或截断的具体内容。
+func emitDegradeNotice(bridge *StreamBridge, notes []string) {
+	if bridge == nil || len(notes) == 0 {
+		return
+	}
+	_ = bridge.EmitEvent(core.KindSystemNotice, NoticePayload{
+		Code:    NoticeCodeRecordDegraded,
+		Message: "Previous turn exceeded record size limit and was saved with adjustments: " + strings.Join(notes, "; "),
+	})
 }
 
 // sinkPendingHotCache commits a previous uncommitted failed/cancelled HotCache into Capsule and deletes hot_cache.json.
@@ -294,9 +722,10 @@ func (s *Session) sinkPendingHotCache(ctx context.Context, bridge *StreamBridge)
 
 	turnSeq := hdr.LastTurnSeq + 1
 	rec := hotCacheToTurnRecord(pending, turnSeq)
+	rec.PreserveHeaderModel = true
 	rec.ContextMessages = capsule.BuildActiveContextMessages(rec.Messages)
 	commitCtx := context.WithoutCancel(ctx)
-	ptr, rolled, err := s.cap.AppendTurn(commitCtx, rec)
+	ptr, rolled, err := s.appendTurnWithDegrade(commitCtx, rec, bridge, true)
 	if err != nil {
 		return err
 	}
@@ -321,34 +750,82 @@ func (s *Session) sinkPendingHotCache(ctx context.Context, bridge *StreamBridge)
 		if ledgerJSON != "" {
 			h.UsageLedgerJSON = ledgerJSON
 		}
+		if pending.PromptState != nil {
+			h.PromptState = capsule.ClonePromptState(pending.PromptState)
+		}
+		if len(pending.AddedAttachments) > 0 {
+			if h.PromptState == nil {
+				h.PromptState = &capsule.PromptState{}
+			}
+			if h.PromptState.SeenAttachments == nil {
+				h.PromptState.SeenAttachments = make(map[string]capsule.SeenAttachment, len(pending.AddedAttachments))
+			}
+			for k, v := range pending.AddedAttachments {
+				h.PromptState.SeenAttachments[k] = v
+				if v.ID >= h.PromptState.NextFileID {
+					h.PromptState.NextFileID = v.ID + 1
+				}
+			}
+		}
 		if IsPlaceholderTitle(h.Title) && len(rec.Messages) > 0 {
-			if derived := deriveSessionTitle(rec.Messages[0].Parts); !IsPlaceholderTitle(derived) {
-				h.Title = derived
+			for _, m := range rec.Messages {
+				if m.Role != provider.RoleUser {
+					continue
+				}
+				if derived := deriveSessionTitle(m.Parts); !IsPlaceholderTitle(derived) {
+					h.Title = derived
+				}
+				break
 			}
 		}
 	})
-	if updatedHdr, hErr := s.cap.Header(); hErr == nil {
-		_ = s.mgr.catalog.upsert(catalogEntryFromHeader(updatedHdr))
+	if updatedHdr, hErr := s.publishCatalogHeader(); hErr == nil {
 		s.mgr.sync.OnTurnCommitted(commitCtx, s.sid, updatedHdr.ActiveShard)
 		s.mgr.sync.OnCatalogChanged(commitCtx, s.sid)
 	}
 	return s.clearHotCacheFile()
 }
 
-// executeTurn runs one single-slot streaming turn (either a fresh Send or an in-place Retry) with bounded HotCache buffering.
-// executeTurn 在单活槽位内执行一轮流式推理（支持新发送或原地重试）：流式期受有界内存保护，成功下沉 Capsule，异常原子写盘 hot_cache.json。
-func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core.DataEmitter, isRetry bool) error {
+// executeTurn runs one single-slot streaming turn (fresh Send, in-place Retry, or FIFO Steer) with bounded HotCache buffering.
+// executeTurn 在单活槽位内执行一轮流式推理（新发送、原地重试或排队引导）：流式期受有界内存保护，成功下沉 Capsule，异常原子写盘 hot_cache.json。
+func (s *Session) executeTurn(
+	ctx context.Context,
+	req SendRequest,
+	emitter core.DataEmitter,
+	isRetry, isSteerTurn, stripAttachments bool,
+) error {
 	userParts := buildUserParts(req)
-	if len(userParts) == 0 {
+	if len(userParts) == 0 && !(req.HasAttachments && req.ResolvePrompt != nil) {
 		return ErrEmptyInput
 	}
 	if s.mgr.cfg.Switcher == nil {
 		return fmt.Errorf("%w: provider Switcher is nil", ErrInvalidConfig)
 	}
+	userEncodedBytes := 0
+	if len(userParts) > 0 {
+		var sizeErr error
+		userEncodedBytes, sizeErr = s.validateUserMessageSize(userParts)
+		if sizeErr != nil {
+			return sizeErr
+		}
+	}
 
 	rawTurnCtx, cancel := context.WithCancel(ctx)
 	turnCtx, markGracefulSteer := provider.WithGracefulSteerCancel(rawTurnCtx)
+	clientMsgID := strings.TrimSpace(req.ClientMessageID)
 	s.mu.Lock()
+	if isSteerTurn && (s.handedOffAborted || s.isCancelledSteerLocked(clientMsgID)) {
+		s.handedOffSteer = nil
+		s.handedOffAborted = false
+		s.mu.Unlock()
+		cancel()
+		return context.Canceled
+	}
+	if !isSteerTurn && s.isCancelledSteerLocked(clientMsgID) {
+		s.mu.Unlock()
+		cancel()
+		return ErrSteerCancelled
+	}
 	if s.state == StateClosed {
 		s.mu.Unlock()
 		cancel()
@@ -359,6 +836,18 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		cancel()
 		return ErrSessionBusy
 	}
+	if isRetry && !s.matchesRetryLocked(req.retry) {
+		s.mu.Unlock()
+		cancel()
+		return ErrNoPendingTurn
+	}
+	if isRetry && req.SkipCompaction && (req.retry.version == "" || req.retry.retryPermit != s.retryPermit) {
+		s.mu.Unlock()
+		cancel()
+		return ErrRetryConfirmation
+	}
+	s.retryPermit = retryPermit{}
+	s.retryEpoch++
 	turnDone := make(chan struct{})
 	s.state = StateRunning
 	s.turnPhase = turnPhaseStreaming
@@ -367,8 +856,18 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 	s.inFlightTools = make(map[string]struct{})
 	s.steerRequested = false
 	s.steeredThisTurn = false
-	s.pendingSteer = nil
-	s.pendingSteerTarget = nil
+	s.runningSteerTurn = isSteerTurn
+	if isSteerTurn {
+		s.handedOffSteer = nil
+		s.handedOffAborted = false
+	}
+	s.activeClientMsgID = clientMsgID
+	if clientMsgID != "" {
+		if s.startedClientMsgIDs == nil {
+			s.startedClientMsgIDs = make(map[string]struct{})
+		}
+		s.startedClientMsgIDs[clientMsgID] = struct{}{}
+	}
 	s.steerCancelFn = func() {
 		markGracefulSteer()
 		cancel()
@@ -393,12 +892,14 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		s.steerCancelFn = nil
 		s.steerRequested = false
 		s.steeredThisTurn = false
+		s.runningSteerTurn = false
+		s.activeClientMsgID = ""
 		s.inFlightTools = nil
 		if s.steerTimer != nil {
 			s.steerTimer.Stop()
 			s.steerTimer = nil
 		}
-		hasNextSteer := s.pendingSteer != nil
+		hasNextSteer := len(s.pendingSteers) > 0
 		if s.turnDone == turnDone {
 			s.turnDone = nil
 		}
@@ -417,18 +918,63 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		}
 	}
 
-	// 1. Resolve lazy A->B model switch (sanitize history + normal-quality compaction with B if exceeding B's window).
-	swOutcome, err := s.prepareModelBeforeSend(turnCtx, req.Summarizer, bridge, req.Instructions, req.WorkingDir, userParts, req.AutoCompactDisabled, req.AutoCompactPercent)
+	// 1. Resolve lazy A->B model switch (sanitize history + resolve prompt/attachments + normal-quality compaction with B if exceeding B's window).
+	hdrBefore, err := s.cap.Header()
 	if err != nil {
-		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: err.Error()})
+		return err
+	}
+	swOutcome, err := s.prepareModelBeforeSend(
+		turnCtx, req, bridge, hdrBefore, userParts, isRetry, stripAttachments, nil,
+	)
+	if err != nil {
+		if !errors.Is(err, ErrMessageTooLarge) && !errors.Is(err, ErrTurnOversize) &&
+			!errors.Is(err, ErrEmptyInput) && !errors.Is(err, ErrInvalidConfig) && !errors.Is(err, ErrRetryConfirmation) {
+			_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{
+				Message:         err.Error(),
+				ClientMessageID: clientMsgID,
+				PendingRetry:    isRetry,
+				PendingTurnID:   req.retry.id,
+			})
+		}
 		return err
 	}
 	if swOutcome.Target.ModelID == "" {
-		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: ErrNoModelSelected.Error()})
+		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: ErrNoModelSelected.Error(), ClientMessageID: clientMsgID})
 		return ErrNoModelSelected
+	}
+	if len(swOutcome.ResolvedUserParts) > 0 {
+		userParts = swOutcome.ResolvedUserParts
+	}
+	if len(userParts) == 0 {
+		return ErrEmptyInput
+	}
+	var sizeErr error
+	userEncodedBytes, sizeErr = s.validateUserMessageSize(userParts)
+	if sizeErr != nil {
+		return sizeErr
 	}
 	// Restore StateRunning cleanly if prepareModelBeforeSend transitioned through StateSwitching or StateCompacting.
 	s.setState(StateRunning)
+
+	effectiveInstructions := swOutcome.ResolvedInstructions
+	effectiveDevUpdate := swOutcome.ResolvedDeveloperUpdate
+	effectiveNextPrompt := swOutcome.ResolvedPromptState
+	effectiveAddedAtts := swOutcome.ResolvedAddedAttachments
+	effectiveAttRefs := swOutcome.ResolvedAttachmentRefs
+	if req.ResolvePrompt == nil {
+		effectiveInstructions = req.Instructions
+		effectiveDevUpdate = req.DeveloperUpdate
+		effectiveNextPrompt = capsule.ClonePromptState(req.NextPromptState)
+		effectiveAddedAtts = cloneSeenAttachments(req.AddedAttachments)
+		effectiveAttRefs = append([]PendingAttachmentRef(nil), req.AttachmentRefs...)
+	} else if len(effectiveAttRefs) == 0 && !stripAttachments && len(req.AttachmentRefs) > 0 {
+		effectiveAttRefs = append([]PendingAttachmentRef(nil), req.AttachmentRefs...)
+	}
+	// Older HotCaches kept partial document IDs only in the pending prompt counter.
+	// 旧热回合仅在待提交的提示词计数器中保留部分提取文档的编号。
+	if isRetry && !stripAttachments && req.HasAttachments && effectiveNextPrompt != nil && req.NextPromptState != nil {
+		effectiveNextPrompt.NextFileID = max(effectiveNextPrompt.NextFileID, req.NextPromptState.NextFileID)
+	}
 
 	hdr, err := s.cap.Header()
 	if err != nil {
@@ -439,41 +985,56 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 	nowUnix := time.Now().Unix()
 
 	plainText := strings.TrimSpace(req.Text)
-	if plainText == "" {
+	if plainText == "" && !req.HasAttachments {
 		plainText = extractPlainUserText(userParts)
 	}
 	hasAtt := req.HasAttachments || detectHasAttachments(userParts, plainText)
 
 	// Seed the active in-memory HotCache before streaming starts (zero disk writes during streaming).
 	activeHot := &HotCache{
-		TurnSeq:        turnSeq,
-		Status:         "running",
-		ModelID:        swOutcome.Target.ModelID,
-		Origin:         swOutcome.Target.Origin,
-		Effort:         swOutcome.Target.Effort,
-		Text:           plainText,
-		UserParts:      cloneParts(userParts),
-		Instructions:   req.Instructions,
-		Tools:          append([]provider.ToolDecl(nil), req.Tools...),
-		WorkingDir:     req.WorkingDir,
-		ServiceTier:    req.ServiceTier,
-		Shape:          req.Shape,
-		HasAttachments: hasAtt,
-		CreatedAt:      nowUnix,
-		UpdatedAt:      nowUnix,
+		TurnSeq:          turnSeq,
+		Status:           "running",
+		ModelID:          swOutcome.Target.ModelID,
+		Origin:           swOutcome.Target.Origin,
+		Effort:           swOutcome.Target.Effort,
+		Text:             plainText,
+		UserParts:        cloneParts(userParts),
+		Instructions:     effectiveInstructions,
+		DeveloperUpdate:  effectiveDevUpdate,
+		PromptState:      capsule.ClonePromptState(effectiveNextPrompt),
+		AddedAttachments: cloneSeenAttachments(effectiveAddedAtts),
+		AttachmentRefs:   append([]PendingAttachmentRef(nil), effectiveAttRefs...),
+		Tools:            append([]provider.ToolDecl(nil), req.Tools...),
+		WorkingDir:       req.WorkingDir,
+		ServiceTier:      req.ServiceTier,
+		Shape:            req.Shape,
+		HasAttachments:   hasAtt,
+		CreatedAt:        nowUnix,
+		UpdatedAt:        nowUnix,
 	}
 	s.mu.Lock()
+	previousHot := s.hotCache
+	previousPersisted := s.hotCachePersisted
+	previousUnloaded := s.hotCacheUnloaded
 	s.hotCache = activeHot
 	s.hotCachePersisted = false
 	s.hotCacheUnloaded = false
 	s.mu.Unlock()
 
 	_ = bridge.EmitEvent(core.KindSessionState, StatePayload{State: StateRunning})
+	retryText := ""
+	if stripAttachments {
+		retryText = plainText
+	}
 	_ = bridge.EmitEvent(core.KindSessionTurnStart, TurnStartPayload{
-		TurnSeq:         turnSeq,
-		ModelID:         swOutcome.Target.ModelID,
-		Effort:          swOutcome.Target.Effort,
-		ClientMessageID: strings.TrimSpace(req.ClientMessageID),
+		PendingTurnID:    req.retry.id,
+		RetryText:        retryText,
+		TurnSeq:          turnSeq,
+		ModelID:          swOutcome.Target.ModelID,
+		Effort:           swOutcome.Target.Effort,
+		ClientMessageID:  strings.TrimSpace(req.ClientMessageID),
+		Retry:            isRetry,
+		StripAttachments: stripAttachments,
 	})
 
 	// Auto-title immediately on Turn 1 (or when still holding a placeholder title) so UI tabs/sidebar update without waiting for streaming to finish.
@@ -484,23 +1045,35 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 					h.Title = immediateTitle
 				}
 			}); uErr == nil {
-				if curHdr, hErr := s.cap.Header(); hErr == nil {
-					_ = s.mgr.catalog.upsert(catalogEntryFromHeader(curHdr))
+				if curHdr, hErr := s.publishCatalogHeader(); hErr == nil {
 					_ = bridge.EmitEvent(core.KindSessionTitled, TitlePayload{Title: curHdr.Title})
 				}
 			}
 		}
 	}
 
-	// 2. Build vendor-neutral provider.Request from sanitized active context + new user message.
+	// 2. Build vendor-neutral provider.Request from sanitized active context (filtering absorbed app <prompt_update>s on native reassembly)
+	// + optional developer update + new user message.
+	prefixCheck, _ := s.mgr.cfg.Switcher.BackendOf(swOutcome.Target.ModelID)
+	_, isAgentTarget := s.mgr.cfg.Switcher.AgentBackend(prefixCheck)
+	outboundHistory := swOutcome.SanitizedMessages
+	if !isAgentTarget && effectiveNextPrompt != nil && effectiveNextPrompt.OpeningAbsorbedContextLen > 0 {
+		outboundHistory = filterAbsorbedPromptUpdates(swOutcome.SanitizedMessages, effectiveNextPrompt.OpeningAbsorbedContextLen)
+	}
 	userMsg := provider.Message{Role: provider.RoleUser, Parts: userParts}
-	outboundMsgs := make([]provider.Message, 0, len(swOutcome.SanitizedMessages)+1)
-	outboundMsgs = append(outboundMsgs, swOutcome.SanitizedMessages...)
+	outboundMsgs := make([]provider.Message, 0, len(outboundHistory)+2)
+	outboundMsgs = append(outboundMsgs, outboundHistory...)
+	if strings.TrimSpace(effectiveDevUpdate) != "" {
+		outboundMsgs = append(outboundMsgs, provider.Message{
+			Role:  provider.RoleDeveloper,
+			Parts: []provider.Part{{Kind: provider.PartText, Text: effectiveDevUpdate}},
+		})
+	}
 	outboundMsgs = append(outboundMsgs, userMsg)
 
 	provReq := provider.Request{
 		ModelID:      swOutcome.Target.ModelID,
-		Instructions: req.Instructions,
+		Instructions: effectiveInstructions,
 		Messages:     outboundMsgs,
 		Tools:        req.Tools,
 		Effort:       swOutcome.Target.Effort,
@@ -510,10 +1083,39 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		Shape:        req.Shape,
 	}
 
-	// 3. Stream from Switcher with strict bounded memory caps to prevent OOM on runaway bad output.
-	outputBudget := MaxHotCacheBytes - estimatePartsBytes(userParts) - 64*1024
+	var agentOpts *provider.AgentTurnOptions
+	if isAgentTarget && req.ResolvePrompt != nil {
+		pct := usableWindowNumerator
+		if req.AutoCompactPercent >= 50 && req.AutoCompactPercent <= 95 {
+			pct = req.AutoCompactPercent
+		}
+		maxTok := (swOutcome.Target.ContextWindow * pct) / usableWindowDenominator
+		agentOpts = &provider.AgentTurnOptions{
+			FreshInstructions:    swOutcome.ResolvedFreshInstructions,
+			FreshUserParts:       cloneParts(swOutcome.ResolvedFreshUserParts),
+			AbsorbedHistoryCount: len(outboundHistory),
+			AttachmentRefs:       agentAttachmentRefs(effectiveAttRefs),
+			MaxTurnBytes:         160 * 1024,
+			MaxTurnTokens:        maxTok,
+			EnforceBudget:        req.RejectOversizeUnconfirmed && !req.SkipCompaction,
+		}
+		if effectiveNextPrompt != nil && len(effectiveNextPrompt.SeenAttachments) > 0 {
+			agentOpts.HistoryDigests = make(map[int]string, len(effectiveNextPrompt.SeenAttachments))
+			for digest, entry := range effectiveNextPrompt.SeenAttachments {
+				agentOpts.HistoryDigests[entry.ID] = digest
+			}
+		}
+	}
+
+	// 3. Stream from Switcher with strict JSON-encoded byte budget to prevent OOM and ErrRecordTooLarge deadlocks.
+	hardCap := int(s.cap.HardShardCapBytes())
+	maxRemaining := hardCap - userEncodedBytes - 64*1024
+	outputBudget := MaxHotCacheBytes - userEncodedBytes - 64*1024
 	if outputBudget < minHotOutputBudgetBytes {
 		outputBudget = minHotOutputBudgetBytes
+	}
+	if maxRemaining > 0 && outputBudget > maxRemaining {
+		outputBudget = maxRemaining
 	}
 	const maxACPToolPersistBytes = 12 * 1024
 	type turnSegKind uint8
@@ -532,16 +1134,17 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 	}
 
 	var (
-		textBuf        strings.Builder
-		reasonBuf      strings.Builder
-		toolCalls      []*provider.ToolCall
-		acpProgressMap = make(map[string]*provider.ToolProgress)
-		timeline       []*turnSegment
-		turnUsage      *provider.Usage
-		accumBytes     int
-		hitMemoryCap   bool
-		turnStarted    atomic.Bool
-		startTimedOut  atomic.Bool
+		textBuf          strings.Builder
+		reasonBuf        strings.Builder
+		toolCalls        []*provider.ToolCall
+		acpProgressMap   = make(map[string]*provider.ToolProgress)
+		timeline         []*turnSegment
+		turnUsage        *provider.Usage
+		incompleteReason string
+		accumBytes       int
+		hitMemoryCap     bool
+		turnStarted      atomic.Bool
+		startTimedOut    atomic.Bool
 	)
 	startTimeout := s.mgr.cfg.StartTimeout
 	if startTimeout <= 0 {
@@ -574,7 +1177,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		}
 		switch d.Kind {
 		case provider.DataTextDelta:
-			chunk, written, capped := appendBoundedString(&textBuf, d.Text, outputBudget-accumBytes)
+			chunk, written, capped := appendBoundedJSONString(&textBuf, d.Text, outputBudget-accumBytes)
 			accumBytes += written
 			if chunk != "" {
 				appendTimelineText(segText, chunk)
@@ -586,7 +1189,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 			}
 		case provider.DataTextDone:
 			if textBuf.Len() == 0 && d.Text != "" {
-				chunk, written, capped := appendBoundedString(&textBuf, d.Text, outputBudget-accumBytes)
+				chunk, written, capped := appendBoundedJSONString(&textBuf, d.Text, outputBudget-accumBytes)
 				accumBytes += written
 				if chunk != "" {
 					appendTimelineText(segText, chunk)
@@ -598,7 +1201,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 				}
 			}
 		case provider.DataReasonDelta:
-			chunk, written, capped := appendBoundedString(&reasonBuf, d.Text, outputBudget-accumBytes)
+			chunk, written, capped := appendBoundedJSONString(&reasonBuf, d.Text, outputBudget-accumBytes)
 			accumBytes += written
 			if chunk != "" {
 				appendTimelineText(segReason, chunk)
@@ -610,7 +1213,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 			}
 		case provider.DataReasonDone:
 			if reasonBuf.Len() == 0 && d.Text != "" {
-				chunk, written, capped := appendBoundedString(&reasonBuf, d.Text, outputBudget-accumBytes)
+				chunk, written, capped := appendBoundedJSONString(&reasonBuf, d.Text, outputBudget-accumBytes)
 				accumBytes += written
 				if chunk != "" {
 					appendTimelineText(segReason, chunk)
@@ -654,7 +1257,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 						acpProgressMap[cid] = entry
 						timeline = append(timeline, &turnSegment{kind: segACPProgress, callID: cid})
 					}
-					prevSize := len(entry.Name) + len(entry.Title) + len(entry.Input) + len(entry.Output)
+					prevSize := jsonEncodedLen(entry.Name) + jsonEncodedLen(entry.Title) + jsonEncodedLen(string(entry.Input)) + jsonEncodedLen(entry.Output)
 					if name := strings.TrimSpace(d.ToolProgress.Name); name != "" {
 						entry.Name = name
 					}
@@ -673,8 +1276,8 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 							rawIn, _ = capsule.TruncateToolOutput(rawIn, maxACPToolPersistBytes)
 						}
 						if avail := outputBudget - accumBytes; avail > 0 {
-							if len(rawIn) > avail {
-								rawIn, _ = capsule.TruncateToolOutput(rawIn, avail)
+							if jsonEncodedLen(rawIn) > avail {
+								rawIn = truncateStringByJSONLen(rawIn, avail)
 							}
 							entry.Input = append(entry.Input[:0], rawIn...)
 						}
@@ -685,13 +1288,13 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 							rawOut, _ = capsule.TruncateToolOutput(rawOut, maxACPToolPersistBytes)
 						}
 						if avail := outputBudget - accumBytes; avail > 0 {
-							if len(rawOut) > avail {
-								rawOut, _ = capsule.TruncateToolOutput(rawOut, avail)
+							if jsonEncodedLen(rawOut) > avail {
+								rawOut = truncateStringByJSONLen(rawOut, avail)
 							}
 							entry.Output = rawOut
 						}
 					}
-					nextSize := len(entry.Name) + len(entry.Title) + len(entry.Input) + len(entry.Output)
+					nextSize := jsonEncodedLen(entry.Name) + jsonEncodedLen(entry.Title) + jsonEncodedLen(string(entry.Input)) + jsonEncodedLen(entry.Output)
 					if nextSize > prevSize {
 						accumBytes += nextSize - prevSize
 					}
@@ -728,7 +1331,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 				if len(cp.Arguments) > MaxHotCacheToolOutputBytes {
 					cp.Arguments, _ = capsule.TruncateToolOutput(cp.Arguments, MaxHotCacheToolOutputBytes)
 				}
-				callBytes := len(cp.Name) + len(cp.Arguments)
+				callBytes := jsonEncodedLen(cp.Name) + jsonEncodedLen(cp.Arguments)
 				if accumBytes+callBytes > outputBudget {
 					hitMemoryCap = true
 					cancel()
@@ -742,6 +1345,12 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 			if d.Usage != nil {
 				cp := cloneUsage(*d.Usage)
 				turnUsage = &cp
+			}
+		case provider.DataFinished:
+			if d.Finish != nil {
+				if norm := provider.NormalizeIncompleteReason(d.Finish.StopReason, d.Finish.Incomplete); norm != "" {
+					incompleteReason = norm
+				}
 			}
 		}
 		return bridge.EmitModelData(d)
@@ -759,7 +1368,22 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 	_, isAgent := s.mgr.cfg.Switcher.AgentBackend(prefix)
 	var streamErr error
 	if isAgent {
-		streamErr = s.mgr.cfg.Switcher.RunAgent(turnCtx, provReq, emitCB, req.OnInteract)
+		if agentOpts != nil {
+			streamErr = s.mgr.cfg.Switcher.RunAgentWithOptions(turnCtx, provReq, *agentOpts, emitCB, req.OnInteract)
+		} else {
+			streamErr = s.mgr.cfg.Switcher.RunAgent(turnCtx, provReq, emitCB, req.OnInteract)
+		}
+		if errors.Is(streamErr, provider.ErrAgentTurnOversize) {
+			startTimer.Stop()
+			s.mu.Lock()
+			if !s.deleted && s.hotCache == activeHot {
+				s.hotCache = previousHot
+				s.hotCachePersisted = previousPersisted
+				s.hotCacheUnloaded = previousUnloaded
+			}
+			s.mu.Unlock()
+			return fmt.Errorf("%w: %v", ErrTurnOversize, streamErr)
+		}
 	} else {
 		streamErr = s.mgr.cfg.Switcher.Stream(turnCtx, provReq, emitCB)
 	}
@@ -876,6 +1500,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		// upgrade hot_cache.json with the full completed assistant response unless the session was deleted.
 		shouldPersist := !s.deleted && (!s.hotCachePersisted || len(assistantParts) > 0)
 		if shouldPersist {
+			finalHot.pendingID = rand.Text()
 			s.hotCache = finalHot
 			s.hotCachePersisted = true
 			s.hotCacheUnloaded = false
@@ -885,11 +1510,22 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 			_ = s.persistHotCacheAtomic(finalHot)
 		}
 
-		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: streamErr.Error()})
+		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{
+			Message:         streamErr.Error(),
+			ClientMessageID: clientMsgID,
+			PendingTurnID:   finalHot.pendingID,
+		})
 		return streamErr
 	}
 
-	turnMsgs := []provider.Message{userMsg}
+	turnMsgs := make([]provider.Message, 0, 3)
+	if strings.TrimSpace(effectiveDevUpdate) != "" {
+		turnMsgs = append(turnMsgs, provider.Message{
+			Role:  provider.RoleDeveloper,
+			Parts: []provider.Part{{Kind: provider.PartText, Text: effectiveDevUpdate}},
+		})
+	}
+	turnMsgs = append(turnMsgs, userMsg)
 	if len(assistantParts) > 0 {
 		turnMsgs = append(turnMsgs, provider.Message{
 			Role:  provider.RoleAssistant,
@@ -908,17 +1544,20 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 
 	commitCtx := context.WithoutCancel(ctx)
 	turnRec := capsule.TurnRecord{
-		TurnSeq:             turnSeq,
-		ModelID:             swOutcome.Target.ModelID,
-		Effort:              swOutcome.Target.Effort,
-		Status:              TurnStatusCompleted,
-		Messages:            turnMsgs,
-		ContextMessages:     capsule.BuildActiveContextMessages(turnMsgs),
-		PreserveHeaderModel: strings.TrimSpace(swOutcome.Target.SessionModelID) != "" && !strings.EqualFold(strings.TrimSpace(swOutcome.Target.SessionModelID), strings.TrimSpace(swOutcome.Target.ModelID)),
+		TurnSeq:          turnSeq,
+		ModelID:          swOutcome.Target.ModelID,
+		Effort:           swOutcome.Target.Effort,
+		Status:           TurnStatusCompleted,
+		IncompleteReason: incompleteReason,
+		Messages:         turnMsgs,
+		ContextMessages:  capsule.BuildActiveContextMessages(turnMsgs),
+		// Only an explicit selection or a validated target change owns the display fields.
+		// 仅允许显式选择或已通过校验的目标切换写入展示字段。
+		PreserveHeaderModel: true,
 		Usage:               turnUsage,
 		CreatedAt:           nowUnix,
 	}
-	ptr, rolled, commitErr := s.cap.AppendTurn(commitCtx, turnRec)
+	ptr, rolled, commitErr := s.appendTurnWithDegrade(commitCtx, turnRec, bridge, false)
 	if commitErr != nil {
 		// Preserve the full completed output in hot_cache.json when Capsule append fails (e.g. disk full or ErrRecordTooLarge).
 		finalHot := cloneHotCache(activeHot)
@@ -940,6 +1579,7 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		// upgrade hot_cache.json with the full completed assistant response unless the session was deleted.
 		shouldPersist := !s.deleted && (!s.hotCachePersisted || len(assistantParts) > 0)
 		if shouldPersist {
+			finalHot.pendingID = rand.Text()
 			s.hotCache = finalHot
 			s.hotCachePersisted = true
 			s.hotCacheUnloaded = false
@@ -948,7 +1588,11 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		if shouldPersist {
 			_ = s.persistHotCacheAtomic(finalHot)
 		}
-		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{Message: commitErr.Error()})
+		_ = bridge.EmitEvent(core.KindSystemError, ErrorPayload{
+			Message:         commitErr.Error(),
+			ClientMessageID: clientMsgID,
+			PendingTurnID:   finalHot.pendingID,
+		})
 		return commitErr
 	}
 	if rolled {
@@ -974,13 +1618,11 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 
 	autoTitle := ""
 	if uErr := s.cap.UpdateHeader(func(h *capsule.SessionHeader) {
-		if strings.TrimSpace(swOutcome.Target.SessionModelID) != "" {
-			h.ModelID = strings.TrimSpace(swOutcome.Target.SessionModelID)
-		} else if swOutcome.Target.ModelID != "" {
-			h.ModelID = swOutcome.Target.ModelID
-		}
 		if ledgerJSON != "" {
 			h.UsageLedgerJSON = ledgerJSON
+		}
+		if effectiveNextPrompt != nil {
+			h.PromptState = capsule.ClonePromptState(effectiveNextPrompt)
 		}
 		if IsPlaceholderTitle(h.Title) {
 			autoTitle = deriveSessionTitle(userParts)
@@ -990,12 +1632,9 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 		return uErr
 	}
 
-	updatedHdr, hErr := s.cap.Header()
+	updatedHdr, hErr := s.publishCatalogHeader()
 	if hErr != nil {
 		return hErr
-	}
-	if cErr := s.mgr.catalog.upsert(catalogEntryFromHeader(updatedHdr)); cErr != nil {
-		return cErr
 	}
 	if autoTitle != "" {
 		_ = bridge.EmitEvent(core.KindSessionTitled, TitlePayload{Title: autoTitle})
@@ -1004,11 +1643,49 @@ func (s *Session) executeTurn(ctx context.Context, req SendRequest, emitter core
 	s.mgr.sync.OnCatalogChanged(commitCtx, s.sid)
 
 	_ = bridge.EmitEvent(core.KindSessionTurnDone, TurnDonePayload{
-		TurnSeq: turnSeq,
-		Pointer: ptr,
-		Usage:   turnUsage,
+		TurnSeq:          turnSeq,
+		Pointer:          ptr,
+		Usage:            turnUsage,
+		IncompleteReason: incompleteReason,
 	})
 	return nil
+}
+
+// isAppPromptUpdateMessage reports whether msg is a harness-emitted RoleDeveloper <prompt_update> message (never matching RoleUser prose).
+// isAppPromptUpdateMessage 判断消息是否为应用自身发出的 RoleDeveloper <prompt_update> 更新块（绝不误伤用户正文与其他开发者消息）。
+func isAppPromptUpdateMessage(msg provider.Message) bool {
+	if msg.Role != provider.RoleDeveloper {
+		return false
+	}
+	var sb strings.Builder
+	for _, p := range msg.Parts {
+		if p.Kind == provider.PartText {
+			sb.WriteString(p.Text)
+		}
+	}
+	trimmed := strings.TrimSpace(sb.String())
+	return strings.HasPrefix(trimmed, "<prompt_update>") || strings.HasPrefix(trimmed, "<prompt_update ")
+}
+
+// filterAbsorbedPromptUpdates drops RoleDeveloper <prompt_update> messages strictly before absorbedLen so a freshly reassembled
+// opening block is never overridden by stale pre-reassembly updates while keeping current_context.jsonl and cold shards untouched.
+// filterAbsorbedPromptUpdates 仅过滤早于开场块重组吸收边界 absorbedLen 的旧应用更新块，既避免旧规则覆盖新开场块又不破坏落盘原文。
+func filterAbsorbedPromptUpdates(msgs []provider.Message, absorbedLen int) []provider.Message {
+	if absorbedLen <= 0 || len(msgs) == 0 {
+		return msgs
+	}
+	limit := absorbedLen
+	if limit > len(msgs) {
+		limit = len(msgs)
+	}
+	filtered := make([]provider.Message, 0, len(msgs))
+	for i, m := range msgs {
+		if i < limit && isAppPromptUpdateMessage(m) {
+			continue
+		}
+		filtered = append(filtered, m)
+	}
+	return filtered
 }
 
 // buildUserParts normalizes SendRequest.Text and SendRequest.Parts into a non-empty typed Part slice.

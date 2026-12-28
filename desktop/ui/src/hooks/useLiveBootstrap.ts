@@ -27,6 +27,7 @@ import {
   resolvePreferredEffortForModel,
 } from "../../bridge/mappers";
 import type {
+  ChatMessage,
   InterfaceSettings,
   PermissionMode,
   ProviderSummary,
@@ -59,6 +60,7 @@ export interface UseLiveBootstrapParams {
   }>;
   setAppVersion: Dispatch<SetStateAction<string>>;
   setDataLocalDir: Dispatch<SetStateAction<string>>;
+  setFullAccessUnlocked: Dispatch<SetStateAction<boolean>>;
   setSettings: Dispatch<SetStateAction<InterfaceSettings>>;
   setWindowMaximized: Dispatch<SetStateAction<boolean>>;
   setSettingsAlert: Dispatch<SetStateAction<{ message: string; corrupt?: boolean; backupPath?: string } | null>>;
@@ -72,6 +74,8 @@ export interface UseLiveBootstrapParams {
   refreshLiveProviders: (forceProbe?: boolean) => Promise<void>;
   refreshLiveProjects: (preferredWorkspaceId?: string, preferredFilePath?: string) => Promise<void>;
   refreshLocalExtensions: () => Promise<number>;
+  sessionsRef?: MutableRefObject<SessionRecord[]>;
+  onRejectedMessage?: (sid: string, msg: ChatMessage) => void;
 }
 
 export function useLiveBootstrap({
@@ -91,6 +95,7 @@ export function useLiveBootstrap({
   draftManualOverrideRef,
   setAppVersion,
   setDataLocalDir,
+  setFullAccessUnlocked,
   setSettings,
   setWindowMaximized,
   setSettingsAlert,
@@ -104,6 +109,8 @@ export function useLiveBootstrap({
   refreshLiveProviders,
   refreshLiveProjects,
   refreshLocalExtensions,
+  sessionsRef,
+  onRejectedMessage,
 }: UseLiveBootstrapParams) {
   // Persist lightweight non-sensitive boot cache so subsequent native launches paint sessions & theme in 0ms.
   // Skip writing mid-stream and debounce 800ms so localStorage never stalls streaming or rapid startup updates.
@@ -176,6 +183,7 @@ export function useLiveBootstrap({
       if (boot) {
         setAppVersion(boot.version || "0.1.0-alpha");
         setDataLocalDir(boot.dataLocalDir || "");
+        setFullAccessUnlocked(Boolean(boot.fullAccessUnlocked));
         const hydrated = hydrateInterfaceFromGo(boot.interface);
         settingsRef.current = hydrated;
         setSettings(hydrated);
@@ -398,6 +406,18 @@ export function useLiveBootstrap({
             playNotificationSound("complete", prefsRef.current.soundComplete);
           } else if (env.kind === WITTY_KIND.SYSTEM_ERROR) {
             playNotificationSound("error", prefsRef.current.soundError);
+          }
+        }
+        if (env.kind === WITTY_KIND.SYSTEM_ERROR && onRejectedMessage && sessionsRef && env.sid) {
+          const errSid = env.sid;
+          const p = (env.payload ?? {}) as Record<string, unknown>;
+          const clientMsgId = String(p.clientMessageId ?? p.ClientMessageID ?? "").trim();
+          if (!p.pendingTurnId && !p.PendingTurnID && !(p.pendingRetry ?? p.PendingRetry) && clientMsgId) {
+            const targetSess = sessionsRef.current.find((s) => s.id === errSid);
+            const failedMsg = targetSess?.messages.find((m) => m.id === clientMsgId);
+            if (failedMsg) {
+              onRejectedMessage(errSid, failedMsg);
+            }
           }
         }
         setSessions((prev) => applyDataWittyFrame(prev, env, defaultAvatar));

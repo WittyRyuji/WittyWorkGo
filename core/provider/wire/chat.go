@@ -182,14 +182,12 @@ func EncodeChatRequest(opts Options, req provider.Request) ([]byte, error) {
 	})
 
 	var messages []chatMessage
-	if sys := collectSystemText(req.Instructions, sanitized); sys != "" {
+	sys, dialogue := splitLeadingSystemAndDialogue(req.Instructions, sanitized)
+	if sys != "" {
 		messages = append(messages, chatMessage{Role: "system", Content: sys})
 	}
 
-	for _, msg := range sanitized {
-		if msg.Role == provider.RoleSystem || msg.Role == provider.RoleDeveloper {
-			continue
-		}
+	for _, msg := range dialogue {
 		messages = append(messages, encodeChatMessage(msg, opts.SupportsImages)...)
 	}
 
@@ -245,14 +243,22 @@ func DecodeChatSSE(
 	}
 	var responseID string
 	var stopReason string
+	terminal := false
 	toolItems := make(map[int]string)
 
 	for {
 		frame, err := reader.Next(ctx)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				if !terminal {
+					return provider.NetworkError(providerName, em.Started(), io.ErrUnexpectedEOF)
+				}
 				if !em.Finished() {
-					return em.Finish(provider.FinishInfo{ResponseID: responseID, StopReason: stopReason})
+					return em.Finish(provider.FinishInfo{
+						ResponseID: responseID,
+						StopReason: stopReason,
+						Incomplete: provider.NormalizeIncompleteReason(stopReason, ""),
+					})
 				}
 				return nil
 			}
@@ -260,7 +266,11 @@ func DecodeChatSSE(
 		}
 
 		dataText := strings.TrimSpace(string(frame.Data))
-		if dataText == "" || dataText == "[DONE]" {
+		if dataText == "" {
+			continue
+		}
+		if dataText == "[DONE]" {
+			terminal = true
 			continue
 		}
 
@@ -296,6 +306,7 @@ func DecodeChatSSE(
 		for _, choice := range chunk.Choices {
 			if choice.FinishReason != "" {
 				stopReason = choice.FinishReason
+				terminal = true
 			}
 			reasonDelta := choice.Delta.ReasoningContent
 			if reasonDelta == "" {
