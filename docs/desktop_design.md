@@ -327,3 +327,8 @@ WittyWorkGo treats the Go backend process as the sole **trusted computing base (
    - Provider API keys, OAuth tokens (ChatGPT under canonical `<DataLocal>/auth/gpt/`, Grok under `auth/grok.json`), custom MCP `env`/`headers`, and cross-project tool/command allow rules (`<DataLocal>/auth/permissions.json`) are encrypted at rest via `provider.SecretBox` (AES-256-GCM under local-only Never-Sync `<DataLocal>/auth/`, zeroed in memory on `App.Close()`). External MCP/CLI discoveries expose only server name, transport type, and executable basename and are never persisted into `settings.json`.
    - `desktop/logger.go` mirrors Go runtime diagnostics into sanitized 2 MiB rolling `<DataLocal>/log/{info,error}.YYYYMMDD.XXXX.log` shards with Bearer/API-key redaction so `-H=windowsgui` desktop builds preserve full black-box forensics without leaking secrets.
 
+### Private paths in permission requests
+
+Ask and Auto check both command tokens and explicit paths against the working directory. On Unix a backslash can be a literal filename character, so the guard checks both the native interpretation and the Windows-style separator interpretation. A match in either form triggers the private-zone warning for application-private paths and prevents saving the approval. A regular project file such as `.vscode/settings.json` remains eligible under the existing policy.
+
+[Permission guard](../desktop/service/permission_store.go) · [Cross-platform regression](../desktop/service/service_test.go)

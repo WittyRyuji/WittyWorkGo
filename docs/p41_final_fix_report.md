@@ -25,7 +25,7 @@
 | 三 · P2-3 | [选型提交](../core/session/switch.go#L313) 与 [桌面会话服务](../desktop/service/session.go) | 选型提交后立即更新目录。显式换模后注入 500，列表、详情、会话头和有效目标均保留已提交的选型。较新选择不被旧请求覆盖 |
 | 三 · P3-1 | [交错请求](../core/session/session_test.go#L2440) 和 [缓存对照](../tests/harness_native_test.go#L741) | 只传 Effort 保留当前会话选型。较早的 B/low 按原参数执行，改档时选中 A 则后续用 A/high。重启前后一致 |
 | 四 · P2-4 | [PDF 文字提取](../desktop/ui/component/attachmentPrep.ts#L618) | 明文及 Flate 流中，单引号、双引号、混排、仅含新操作符的流均能提取。尾文不同的样本得到不同摘要。错误操作数标出缺失 |
-| 四 · P2-5 | [PDF 正文校验](../core/harness/prompt.go#L1946) 和 [旧记录测试](../desktop/service/service_test.go#L4582) | 使用旧格式等价样本，覆盖内联、读回、部分提取、旧引用和空白正文。非法正文返回附件错误，保留原记录，未登记全文。可仅发送合法用户文字 |
+| 四 · P2-5 | [PDF 正文校验](../core/harness/prompt.go#L1946) 和 [TestLegacyPDFRetryGuard](../desktop/service/service_test.go#L4601) | 使用旧格式等价样本，覆盖内联、读回、部分提取、旧引用和空白正文。非法正文返回附件错误，保留原记录，未登记全文。可仅发送合法用户文字 |
 
 ## 3. 最终自动验证
 
@@ -65,6 +65,9 @@ pwsh -NoProfile -File .\scripts\build_desktop.ps1 -Out $out
 - 最终 EXE 已独立验证启动。Wails 清除外部调试参数，因此最终修正后的交互复验采用与交付源码哈希相同的副本及临时调试配置。C 仍在时仅重试 A，随后清空 C 并恢复 B，只出现一份 B 与其附件。模拟上游共收到 A 的首次请求和主动重试两次，恢复 B 无新增请求。
 
 ## 5. 验收边界与版本追溯
+
+**跨平台审批回归。** `cee4abb` 的 Ubuntu CI 暴露出 Windows 风格相对路径在 Unix 上的识别差异。补充[路径分类与交互断言](../desktop/service/service_test.go#L3198)，同时检查命令、显式路径、斜杠、反斜杠、环境变量及普通项目文件。处理方式见[桌面审批边界](desktop_design.md#private-paths-in-permission-requests)。
+
 
 - 仅验证客户端出站行为和模拟上游。未调用真实付费服务，未测供应商真实 `CachedTokens` 命中率，未运行 Go Race Detector。
 - Windows 创建文件符号链接所需权限不足，A1 中该项最佳努力检查跳过。同组目录 Junction 越界检查通过。Vite 提示部分压缩后分块大于 500 kB。测试窗口有既有的 `/wails/custom.js` 404，未观察到对本次交互的影响。

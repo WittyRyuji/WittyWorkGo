@@ -3247,6 +3247,25 @@ func TestIntegrityPrivateZoneAndSensitivePathGuard(t *testing.T) {
 	// Pre-seed an all_projects rule for "type" to verify private-zone guard overrides remembered rules.
 	b.Session.recordGlobalAllowRule("execute:type")
 
+	// Exercise classification directly. A restrictive command policy can otherwise mask a missed private path.
+	// 直接验证路径分类，避免命令策略本身拒绝执行而掩盖私有目录漏判。
+	for _, candidate := range []string{
+		`../../auth/master.key`, `..\..\auth\master.key`, `../..\auth/master.key`,
+		`%APPDATA%\WittyCode\auth\master.key`, `$env:APPDATA\WittyCode\auth\master.key`,
+	} {
+		privateCmd, sensitiveCmd := classifySensitivePath(dl, defDir, "cat "+candidate, nil)
+		privateArg, sensitiveArg := classifySensitivePath(dl, defDir, "", []string{candidate})
+		if !privateCmd || !sensitiveCmd || !privateArg || !sensitiveArg || allPathsInsideWorkspace([]string{candidate}, defDir) {
+			t.Errorf("private path misclassified: %q, command=(%v,%v) paths=(%v,%v)", candidate, privateCmd, sensitiveCmd, privateArg, sensitiveArg)
+		}
+	}
+	for _, candidate := range []string{`.vscode/settings.json`, `.vscode\settings.json`} {
+		private, sensitive := classifySensitivePath(dl, defDir, "", []string{candidate})
+		if private || sensitive || !allPathsInsideWorkspace([]string{candidate}, defDir) {
+			t.Errorf("workspace path misclassified: %q", candidate)
+		}
+	}
+
 	privateCmds := []string{
 		`type ..\..\auth\master.key`,
 		`type ` + masterKey,

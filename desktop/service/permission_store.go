@@ -505,6 +505,19 @@ func (s *Session) loadConfiguredDefaultPermission() string {
 	return ""
 }
 
+// permissionPathCandidates keeps the native spelling and also checks Windows separators on Unix.
+// permissionPathCandidates 保留本机路径写法，并在 Unix 上同时检查 Windows 分隔符，避免遗漏任一解释。
+func permissionPathCandidates(raw string) []string {
+	tok := expandCandidateEnvPath(raw)
+	if tok == "" {
+		return nil
+	}
+	if filepath.Separator == '/' && strings.Contains(tok, `\`) {
+		return []string{tok, strings.ReplaceAll(tok, `\`, "/")}
+	}
+	return []string{tok}
+}
+
 // allPathsInsideWorkspace verifies that every path in paths resolves strictly inside workDir (checking EvalSymlinks when present).
 // allPathsInsideWorkspace 校验路径列表中的每一项在展开环境变量并规范化后均严格落于工作目录 workDir 之内。
 func allPathsInsideWorkspace(paths []string, workDir string) bool {
@@ -517,22 +530,20 @@ func allPathsInsideWorkspace(paths []string, workDir string) bool {
 		evalRoot = filepath.Clean(r)
 	}
 	for _, raw := range paths {
-		tok := expandCandidateEnvPath(raw)
-		if tok == "" {
-			continue
-		}
-		cand := tok
-		if !filepath.IsAbs(cand) {
-			cand = filepath.Join(cleanRoot, cand)
-		}
-		clean := filepath.Clean(cand)
-		if !pathWithinRoot(clean, cleanRoot) && !pathWithinRoot(clean, evalRoot) {
-			return false
-		}
-		if realPath, err := filepath.EvalSymlinks(clean); err == nil {
-			realClean := filepath.Clean(realPath)
-			if !pathWithinRoot(realClean, cleanRoot) && !pathWithinRoot(realClean, evalRoot) {
+		for _, tok := range permissionPathCandidates(raw) {
+			cand := tok
+			if !filepath.IsAbs(cand) {
+				cand = filepath.Join(cleanRoot, cand)
+			}
+			clean := filepath.Clean(cand)
+			if !pathWithinRoot(clean, cleanRoot) && !pathWithinRoot(clean, evalRoot) {
 				return false
+			}
+			if realPath, err := filepath.EvalSymlinks(clean); err == nil {
+				realClean := filepath.Clean(realPath)
+				if !pathWithinRoot(realClean, cleanRoot) && !pathWithinRoot(realClean, evalRoot) {
+					return false
+				}
 			}
 		}
 	}
@@ -715,11 +726,7 @@ func isAppPrivateZonePath(local *core.DataLocal, resolved string) bool {
 // classifySensitivePath checks command tokens and explicit paths for app private-zone hits and general sensitive local paths.
 // classifySensitivePath 分别检测命令片段与显式路径是否命中应用私有区（DataRoot 私有区）或通用敏感文件（如 .env、私钥、.ssh/）。
 func classifySensitivePath(local *core.DataLocal, workDir, command string, paths []string) (privateZone bool, sensitive bool) {
-	checkOne := func(raw string) {
-		tok := expandCandidateEnvPath(raw)
-		if tok == "" {
-			return
-		}
+	checkOne := func(tok string) {
 		if strings.HasPrefix(tok, "-") && !strings.ContainsAny(tok, `/\`) {
 			return
 		}
@@ -744,12 +751,15 @@ func classifySensitivePath(local *core.DataLocal, workDir, command string, paths
 			}
 		}
 	}
-	for _, p := range paths {
-		checkOne(p)
+	checkPaths := func(rawPaths []string) {
+		for _, raw := range rawPaths {
+			for _, tok := range permissionPathCandidates(raw) {
+				checkOne(tok)
+			}
+		}
 	}
-	for _, tok := range splitSensitiveCandidateTokens(command) {
-		checkOne(tok)
-	}
+	checkPaths(paths)
+	checkPaths(splitSensitiveCandidateTokens(command))
 	return privateZone, sensitive
 }
 
