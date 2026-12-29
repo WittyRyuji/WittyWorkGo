@@ -89,4 +89,4 @@ Router 接收准备结果、调用是否全部配对、压缩完成或暂停、�
 - 成功压缩后复核通过才允许继续，不能重复派发已完成工具。
 - 暂停、等待授权或没有可安全切分的历史时，不能自动发送原问题，也不能无限重试。
 
-后续设计讨论见 [P4.3 Router](harness_design_v2.md#p43-router)。当前交付和测试证据见 [P4.2 实施与验收报告](p42_acceptance_report.md)。
+后续接入见 [P4.3 Library 与 Router](harness_p43_router.md)。当前交付和测试证据见 [P4.2 实施与验收报告](p42_acceptance_report.md)。

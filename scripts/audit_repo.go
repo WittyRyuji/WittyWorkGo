@@ -271,7 +271,7 @@ func checkLayerImport(filePath, impPkg string) string {
 
 	// Validate third-party package allowlist per registered layer (fail-closed for unregistered packages).
 	switch {
-	case dir == "core" || dir == "core/locale" || dir == "core/safety" || dir == "core/skill" || dir == "core/harness" || dir == "core/fusion" || dir == "core/provider" || strings.HasPrefix(dir, "core/provider/") || dir == "desktop/aaf" || dir == "desktop/service" || dir == "desktop/devapi" || dir == "scripts":
+	case dir == "core" || dir == "core/locale" || dir == "core/library" || dir == "core/safety" || dir == "core/skill" || dir == "core/harness" || dir == "core/fusion" || dir == "core/provider" || strings.HasPrefix(dir, "core/provider/") || dir == "desktop/aaf" || dir == "desktop/service" || dir == "desktop/devapi" || dir == "scripts":
 		if isThirdParty {
 			return fmt.Sprintf("Pure-Go stdlib violation in %s: %s must not import third-party %s", filePath, dir, impPkg)
 		}
@@ -312,7 +312,7 @@ func checkLayerImport(filePath, impPkg string) string {
 		if impPkg != "wittycode/core" && impPkg != "wittycode/core/locale" && impPkg != "wittycode/core/tool" && !strings.HasPrefix(impPkg, "wittycode/core/tool/") {
 			return fmt.Sprintf("DAG violation in %s: core/tool may only import core/core+locale/tool, got %s", filePath, impPkg)
 		}
-	case dir == "core/safety" || dir == "core/skill":
+	case dir == "core/safety" || dir == "core/library" || dir == "core/skill":
 		if impPkg != "wittycode/core" && impPkg != "wittycode/core/locale" {
 			return fmt.Sprintf("DAG violation in %s: %s may only import core/core+locale, got %s", filePath, dir, impPkg)
 		}
@@ -325,7 +325,7 @@ func checkLayerImport(filePath, impPkg string) string {
 			return fmt.Sprintf("DAG violation in %s: %s must not import %s", filePath, dir, impPkg)
 		}
 	case dir == "core/session":
-		if impPkg != "wittycode/core" && impPkg != "wittycode/core/locale" && impPkg != "wittycode/core/capsule" && impPkg != "wittycode/core/provider" && !strings.HasPrefix(impPkg, "wittycode/core/provider/") {
+		if impPkg != "wittycode/core/library" && impPkg != "wittycode/core" && impPkg != "wittycode/core/locale" && impPkg != "wittycode/core/capsule" && impPkg != "wittycode/core/provider" && !strings.HasPrefix(impPkg, "wittycode/core/provider/") {
 			return fmt.Sprintf("DAG violation in %s: core/session must not import %s", filePath, impPkg)
 		}
 	case dir == "core/harness":
@@ -777,6 +777,7 @@ func auditWittyKindParity() []string {
 	var issues []string
 	inBlock := false
 	checked := 0
+	seen := make(map[string]bool)
 	scTS := bufio.NewScanner(strings.NewReader(string(tsRaw)))
 	for scTS.Scan() {
 		line := scTS.Text()
@@ -795,6 +796,7 @@ func auditWittyKindParity() []string {
 					continue
 				}
 				checked++
+				seen[name] = true
 				goVal, ok := goKinds[name]
 				if !ok {
 					issues = append(issues, fmt.Sprintf("WITTY_KIND.%s (%d) in events.ts has no matching Kind* constant in core/core.go", name, val))
@@ -802,6 +804,11 @@ func auditWittyKindParity() []string {
 					issues = append(issues, fmt.Sprintf("WITTY_KIND.%s mismatch: events.ts=%d vs core/core.go=%d", name, val, goVal))
 				}
 			}
+		}
+	}
+	for name := range goKinds {
+		if (strings.HasPrefix(name, "HARNESS_") || strings.HasPrefix(name, "LIBRARY_")) && !seen[name] {
+			issues = append(issues, "missing desktop event: "+name)
 		}
 	}
 	if checked == 0 {

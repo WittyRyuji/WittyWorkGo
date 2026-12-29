@@ -62,7 +62,7 @@ func (s *Session) PrepareStep(ctx context.Context, r StepRequest, emitter core.D
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	s.mu.Lock()
-	if s.state != StateIdle {
+	if s.state != StateIdle || s.dispatch != nil || s.handedOffSteer != nil || len(s.pendingSteers) > 0 {
 		s.mu.Unlock()
 		return view, ErrSessionBusy
 	}
@@ -168,7 +168,7 @@ func (s *Session) CommitStepTurn(ctx context.Context, v StepView, turn capsule.T
 		return err
 	}
 	s.mu.Lock()
-	if s.state != StateIdle {
+	if s.state != StateIdle || s.dispatch != nil || s.handedOffSteer != nil || len(s.pendingSteers) > 0 {
 		s.mu.Unlock()
 		return ErrSessionBusy
 	}

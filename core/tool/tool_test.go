@@ -309,3 +309,71 @@ func TestValidUTF8MetaTagAndGIFBombGuard(t *testing.T) {
 		t.Fatalf("272 KiB ASCII + GB18030 tail expected GB18030, got isBinary=%v enc=%q", decAsciiGB.IsBinary, decAsciiGB.Encoding)
 	}
 }
+
+// region P4.3 resource classification --------------------------------------
+
+// TestP43ShellAccess verifies whole-command classification and binding changes.
+// TestP43ShellAccess 验证完整命令分类和等待期间的程序绑定变化。
+func TestP43ShellAccess(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		read    bool
+	}{
+		{command: "ls", read: true}, {command: "ll", read: true}, {command: "grep Error a.txt", read: true},
+		{command: "ls > x"}, {command: "ls | tee b"}, {command: "grep x a && ls"}, {command: "ls $(touch x)"},
+		{command: "ls -l"}, {command: "git status"}, {command: "go test ./..."}, {command: "python build.py"},
+		{command: "ls\nrm a"}, {command: "ls ../a"}, {command: "ll; echo hi"},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			binding := "v1"
+			resolve := func(n string) ShellBinding {
+				if n == "ll" {
+					n = "ls"
+				}
+				return ShellBinding{Builtin: n, Identity: binding}
+			}
+			calls := 0
+			run := func(_ context.Context, _ Env, cmd ShellCommand) (Result, error) {
+				calls++
+				if (cmd.Raw == "") != tc.read {
+					t.Fatal(cmd)
+				}
+				return Result{}, nil
+			}
+			inv, err := ParseShell(tc.command, resolve, run)
+			if err != nil || (inv.Access()[0].Mode == AccessRead) != tc.read {
+				t.Fatal(inv, err)
+			}
+			if _, err = inv.Run(context.Background(), Env{}); err != nil {
+				t.Fatal(err)
+			}
+			binding = "changed"
+			if _, err = inv.Run(context.Background(), Env{}); err == nil || calls != 1 {
+				t.Fatal("ran altered binding")
+			}
+			unknown, err := ParseShell("ll", nil, run)
+			if err != nil || unknown.Access()[0].Mode != AccessModify {
+				t.Fatal("unverified alias")
+			}
+		})
+	}
+	if AccessValidate([]Access{{}}) == nil || AccessValidate(nil) == nil {
+		t.Fatal("invalid declaration")
+	}
+}
+
+//endregion
+
+// TestP43PatchRequiresUniqueContext guards against ambiguous and overlapping matches.
+// TestP43PatchRequiresUniqueContext 拒绝多处匹配及重叠匹配，保留无关改动。
+func TestP43PatchRequiresUniqueContext(t *testing.T) {
+	for _, s := range []string{"abc", "aaa", "aa-aa"} {
+		if _, err := ExactPatch([]byte(s), []byte("aa"), []byte("v")); err == nil {
+			t.Fatal(s)
+		}
+	}
+	got, err := ExactPatch([]byte("user aa unrelated"), []byte("aa"), []byte("change"))
+	if err != nil || string(got) != "user change unrelated" {
+		t.Fatal(string(got), err)
+	}
+}

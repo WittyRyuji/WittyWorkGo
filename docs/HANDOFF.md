@@ -2,11 +2,15 @@
 
 Updated 2026-12-28 · Development branch `dev` · Go 1.27 · `CGO_ENABLED=0`
 
-**P4.2 passed offline acceptance.** Start with [the implementation report](p42_acceptance_report.md), [the context contract](harness_p42_context.md) and [the desktop confirmation contract](desktop_design.md#compact-confirmation). The next design discussion is the [P4.3 Router](harness_design_v2.md#p43-router).
+**P4.3 implemented.** Start with [Library and Router](harness_p43_router.md), the [implementation plan](p43_implementation_plan.md) and [acceptance evidence](p43_acceptance_report.md). P4.4 connects the real model loop.
 
 ---
 
 ## 1. Completed & Active Stabilization Milestones
+
+### P4.3 · Shared Library, deterministic agent routing and atomic Steer handoff
+
+The manager owns the shared scheduler. Tool declares access, the host enforces Safety, Library coordinates resources and the dispatcher returns paired receipts. Only controlled executors are enabled for acceptance. Keep the P4.2 budget, log and checkpoint contracts intact.
 
 ### P4.2 · Context projection and resumable compaction
 
@@ -62,7 +66,7 @@ All 9 Phase 1 Go packages (`main`, `core/locale`, `core/provider`, `wire`, `api`
 
 ### Phase 2 — Kernel (`core`), Context Engine (`core/capsule`), and Session Runtime (`core/session`) (`docs/session_design.md`)
 - **`core`** (`core.go`, `id_codec.go`, `data_witty.go`, `data_local.go`, `settings.go`, `core_test.go`):
-  - Pure stdlib Layer 0 kernel: `WittyDomain` (`0..8`, `64=Plan`), `WittyKind` (1,000 slots/domain), `DataWitty` + atomic `DataSequence`, strongly typed Base36/Base62 IDs (`SessionID`, `ProjectID`, `WorkspaceID`, `MemoryID`, `UserID`) + `YYMMDD`/`YYYYMMDD` validators, sole `DataLocal` path resolver (including short and full attachment digests), and atomic `Settings` (`InterfaceSettings` default `en-US`) / `WorkspaceDocument` / `ProjectMeta` IO.
+  - Pure stdlib Layer 0 kernel: `WittyDomain` (`0..9`, `64=Plan`), `WittyKind` (1,000 slots/domain), `DataWitty` + atomic `DataSequence`, strongly typed Base36/Base62 IDs (`SessionID`, `ProjectID`, `WorkspaceID`, `MemoryID`, `UserID`) + `YYMMDD`/`YYYYMMDD` validators, sole `DataLocal` path resolver (including short and full attachment digests), and atomic `Settings` (`InterfaceSettings` default `en-US`) / `WorkspaceDocument` / `ProjectMeta` IO.
 - **`core/capsule`** (`capsule.go`, `shard.go`, `index.go`, `calls.go`, `window.go`, `history.go`, `projection.go`):
   - Transcript shards roll at 90% of 8 MiB. `session_self.db` holds disposable cursors, shard pointers, the per-call index, migration markers and FTS5. Session metadata lives in `session.json`. `current_context.jsonl` and the three-turn `current_window.jsonl` can be recovered from durable records. The legacy 4 MiB output cap applies to `StoreToolOutput`.
 - **`core/session`** (`session.go`, `manager.go`, `turn.go`, `steer.go`, `ledger.go`, `index.go`, `stream.go`, `switch.go`, `compaction.go`, `steps.go`, `runtime.go`, `log_query.go`, `sync.go`, `hot_cache.go`):
@@ -120,7 +124,7 @@ All 9 Phase 1 Go packages (`main`, `core/locale`, `core/provider`, `wire`, `api`
 
 ---
 
-## 3. Master 8-Phase Deployment Roadmap (P4.2 verified, P4.3 next)
+## 3. Master 8-Phase Deployment Roadmap (P4.3 implemented, P4.4 next)
 
 Follow Phase 1–3 discipline for every phase: **architecture mindmap + package/file spec (`docs/<phase>_design.md`) approved first -> implement with bilingual comments & consolidated `<pkg>_test.go` -> verify natively (pure Go tests + native Wails v3 UI) -> push green CI**.
 
@@ -129,7 +133,7 @@ Follow Phase 1–3 discipline for every phase: **architecture mindmap + package/
 | **Phase 1** | `core/provider` + `core/locale` | Three wire codecs, BYOK, ChatGPT Plan, Grok, ACP and multi-surface localization | **DONE** |
 | **Phase 2** | **Kernel, Session & Capsule** (`core` + `core/capsule` + `core/session`) | `core` (`core.go`, `data_local.go`, `data_witty.go`, `id_codec.go`, `settings.go`); `core/capsule` (PGV-compatible `session_self.db` pointers+FTS5, 0-based 8MB/90% shards with legacy 4 MiB tool records, `current_window.jsonl`, Mask/Compact, SearchHistory); `core/session` (lifecycle, single-stream `DataWitty` SSE, PGV-compatible `session/index.db`, 3-turn instant window + lazy pagination, lazy `A→B` switch, `SyncDriver` hook) | **DONE** |
 | **Phase 3 / 3.5** | **Desktop UI Base (`desktop/` Wails v3)** | Phase 3 native Windows `CGO_ENABLED=0` Wails v3.1.0 shell (`desktop/`, `desktop/service`, `desktop/aaf`, `desktop/devapi`, `desktop/ui`) **DONE**; Phase 3.5 stabilization, Full-Repo 6D Audit Closure (Rounds 1–8) & 5-item P0 Integrity/Security Remediation (`docs/p35_integrity_fix.md`, merged at `3abff50`): `HotCache`, `session.json` truth separation, Layer 1 `core/tool` + `core/safety`, `<DataRoot>/log/` rolling logger, `provider.SystemProxyFunc`, `auth/gpt/` unification, `React.lazy` code-splitting, ACP sidecar sub-agent model/token telemetry, `TokenLedger` `Sub*` conservation, ACP model display normalization, oversized-record 4-stage degrade, FIFO Steer + Stop draft return, shared default project (`workspace/default/` / `defa-ult0`) + Full first-use unlock, ACP real command approval, strict SSE EOF + incomplete badges, 7/7 gates & 38/38 frontend tests **DONE** | **DONE** |
-| **Phase 4** | **Harness & Basic Tool** | [Master map v2.6](harness_design_v2.md) covers P4.1–P4.10. Prompt assembly and context management passed offline acceptance. Next comes the Router state machine, followed by the loop, tool registration, permissions and evaluation. | **IN PROGRESS · P4.3 NEXT** |
+| **Phase 4** | **Harness & Basic Tool** | [Master map v2.7](harness_design_v2.md) covers P4.1–P4.10. Prompt, context, Library and Router implemented. Loop, tools, permissions and evaluation follow. | **IN PROGRESS · P4.4 NEXT** |
 | **Phase 5** | **Safety, Sandbox & Advanced Tool** (`core/safety` expansion + `core/sandbox` + `core/tool`: `browser/`, `screen/`) | Expand Phase 3.5 **`core/safety`** baseline: migrate `auth/permissions.json` SecretBox persistence down from Layer 4 `desktop/service` into Layer 1 `core/safety`, move ACP `remoteSessionID` from `acp.Host` into `SessionHeader` to restore 100% Layer 0 statelessness, add zero-telemetry egress gate (Personal vs Strict/Offline) + `core.Settings.Proxy` full UI & hot-reload, optional Argon2id Master Passphrase w/ TTL exemption & zero DPAPI/Keychain dependency, bidirectional prompt-injection/secret scrubber & write-back anti-clobber guard, full Shell AST decomposition & MCP/repo-config SHA-256 pinning; add **`core/sandbox`** (OS-level confinement & `<DataRoot>/auth/` reverse-read denial) + Browser/Screen tools | Planned |
 | **Phase 6** | **Simplified Local Memory** (`core/memory`) | Cross-provider 100% self-contained deterministic local shared memory (`memory/index.db` L0 + FTS5 `trigram` w/ PGV 1:1 ANSI SQL schema, `journal.jsonl`, `YYMMDD/mem.xxxx.md` L1 + `YYMMDD/asset/`) + per-package SQLite dual-handle concurrency (`writerDB` `MaxOpenConns(1)` MPSC group-commit + concurrent `readerDB` pool) + wire `MemoryTab` & `MemoryStarMap` to live Go backend (zero PGV-dependent $Q/K/\text{Warm}$ scoring in Phase 6) | Planned |
 | **Phase 7** | **Fusion & Local Fusion Drive** (`core/fusion`) | Multi-model seat orchestration on top of `core/harness`: L1 resident discussion & host-managed structured order dispatch (`FusionOrder` / `fusion_dispatch` MCP steering external ACP agents away from opaque internal sub-agents so L2/L3 seats execute via independent `StreamBackend` or isolated `AgentBackend` runs with per-seat `BySeat` Token ledgers; lowest cost-slider degrades to direct `core/harness`), real `@Seat` multi-model routing, L2/L3 fixed-schema receipts isolating execution noise from L1, fresh-context cross-vendor anti-affinity QS, host-side deterministic Diff sampling for external ACP seats, local Fusion Drive, complete `core/locale` TSX AST enforcement & WebP/Opus binary media compression. **100% pure-local parity complete — cleanly DELETE `package temp`** | Planned |
@@ -141,7 +145,7 @@ Follow Phase 1–3 discipline for every phase: **architecture mindmap + package/
 - Full locked `DataRoot` and Go Repository specification: **`docs/layout_spec.md`**.
 - **Unified `DataWitty` Envelope & Strongly Typed ID Formats**:
   - `WittyDomain` (`uint8`, `0..64`) + `WittyKind` (`uint16`, 1,000 slots/domain; `WittyKindToDomain(kind) == domain`):
-    - `0=System` (`0–999`), `1=Model` (`1000–1999`), `2=Session` (`2000–2999`), `3=Capsule` (`3000–3999`), `4=Harness` (`4000–4999`), `5=Tool` (`5000–5999`), `6=Memory` (`6000–6999`), `7=Fusion` (`7000–7999`), `8=Cloud` (`8000–8999`); extension/plan domains downward from `64=Plan` (`64000–64999`).
+    - `0=System` (`0–999`), `1=Model` (`1000–1999`), `2=Session` (`2000–2999`), `3=Capsule` (`3000–3999`), `4=Harness` (`4000–4999`), `5=Library`, `6=Tool`, `7=Memory`, `8=Fusion`, `9=Cloud`. Plan remains at domain 64.
   - `SessionID`: 12-char lowercase Base36 (`xxxx-xxxx-xxxx`, Windows NTFS case-safe); `ProjectID` / `WorkspaceID`: 8-char Base36 (`xxxx-xxxx`); `MemoryID`: 4-char Base36 (`mem.xxxx.md`); Cloud `UserID` (P8): 8-char Base62 (`xxxxxxxx`).
 - **Storage & Sharding Budgets**:
   - Top-level `<DataRoot>` contains `settings.json`, `workspace.json` and seven directories. See [the layout](layout_spec.md) for path budgets, including the full-digest attachment fallback.
@@ -154,7 +158,7 @@ Follow Phase 1–3 discipline for every phase: **architecture mindmap + package/
 - **Current behavior.** [The P4.1 specification](harness_p41_prompt.md) owns the rules for the opening block, incremental changes, attachment visibility and confirmation. The [session](session_design.md) and [provider](provider_design.md) contracts explain who owns the state.
 - **Caller migration.** All Retry callers must pass the pending ID from the selected failure. An oversized retry also requires the latest matching confirmation version. Read both again after reopening a session if another confirmation is needed. The desktop preserves a newer draft when an earlier submission is rejected.
 - **Regression coverage.** [The P4.1 report](p41_final_fix_report.md) records the 65-case native baseline and 10 effort/cache controls. [P4.2](p42_acceptance_report.md) adds three-entry confirmation, 100 calls with out-of-order results, recovery after segment 40, step 61 continuation and independent ACP checks.
-- **P4.3 starting point.** Keep routing deterministic. The caller supplies admission, tool completion and compaction outcomes. A successful summary needs a budget recheck before continuation. Preserve paused, waiting-for-consent and stopped states. The Router must never send a provider request, write a checkpoint or replay a finished tool. See [the design questions](harness_design_v2.md#p43-router).
+- **P4.4 starting point.** Drive `Dispatcher.Apply` using P4.2 budget outcomes and checked tool results. Recheck after compaction and never repeat completed calls. Keep the current session reservation across handoff.
 - **Earlier decisions.** [Phase 3.5 integrity](p35_integrity_fix.md) and the [original harness draft](harness_design.md) remain historical references. The current [Phase 4 roadmap](harness_design_v2.md) governs stage boundaries.
 
 ### Phase 5–8 Architectural Direction Notes *(Detailed Specs Locked Per Phase via `docs/<phase>_design.md`)*

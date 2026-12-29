@@ -22,6 +22,7 @@ import (
 
 	"wittycode/core"
 	"wittycode/core/capsule"
+	"wittycode/core/library"
 	"wittycode/core/provider"
 )
 
@@ -209,6 +210,7 @@ type PromptResolver func(ctx PromptResolveContext) PromptResolution
 // SendRequest carries one user turn input and optional runtime callbacks for Session.Send.
 // SendRequest 承载单次用户发送的输入内容、系统指令、可用工具及可选交互/摘要/提示词解析回调。
 type SendRequest struct {
+	handoff                   uint64
 	Policy                    ContextPolicy
 	CompactVersion            string
 	Operation                 string
@@ -248,9 +250,10 @@ type openCall struct {
 // Manager owns session/index.db and caches live Session runtime handles.
 // Manager 管辖全局侧栏索引库 session/index.db 并管理活跃会话实例生命周期。
 type Manager struct {
-	cfg     ManagerConfig
-	sync    SyncDriver
-	catalog *catalogDB
+	resources *library.Library
+	cfg       ManagerConfig
+	sync      SyncDriver
+	catalog   *catalogDB
 
 	mu      sync.Mutex
 	open    map[core.SessionID]*Session
@@ -304,6 +307,9 @@ type Session struct {
 	steerCancelFn       func()
 	steerTimer          *time.Timer
 	pendingSteers       []queuedSteer
+	dispatch            *dispatch
+	latestDispatch      *dispatch
+	handoffSeq          uint64
 	handedOffSteer      *queuedSteer
 	handedOffAborted    bool
 	activeClientMsgID   string
@@ -482,6 +488,11 @@ func (s *Session) closeInternal() error {
 		_ = s.persistHotCacheAtomic(fallbackSnap)
 	}
 	s.interruptRuntime()
+	if s.mgr.resources != nil {
+		ctx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stop()
+		return errors.Join(s.mgr.resources.CloseSession(ctx, s.sid, false), s.cap.Close())
+	}
 	return s.cap.Close()
 }
 

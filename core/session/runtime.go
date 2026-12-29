@@ -96,7 +96,13 @@ func (s *Session) runtimePath(create bool) (string, error) {
 // BeginToolLog binds the issue ordinal before any concurrent worker can finish.
 // BeginToolLog 在并发执行前按发起顺序确定调用编号。
 func (s *Session) BeginToolLog(turn uint32, ordinal int, call provider.ToolCall, emitter core.DataEmitter) (*ToolLog, error) {
-	if turn == 0 || ordinal <= 0 || call.Name == "" || call.ID == "" {
+	return s.StartToolLog(turn, ordinal, call, rand.Text(), emitter)
+}
+
+// StartToolLog binds a dispatcher-issued execution identity to the P4.2 log.
+// StartToolLog 将调度器签发的执行身份绑定到 P4.2 运行日志。
+func (s *Session) StartToolLog(turn uint32, ordinal int, call provider.ToolCall, instance string, emitter core.DataEmitter) (*ToolLog, error) {
+	if instance == "" || turn == 0 || ordinal <= 0 || call.Name == "" || call.ID == "" {
 		return nil, ErrInvalidConfig
 	}
 	s.runtimeMu.Lock()
@@ -127,7 +133,7 @@ func (s *Session) BeginToolLog(turn uint32, ordinal int, call provider.ToolCall,
 		}
 		return nil, os.ErrExist
 	}
-	m := runtimeRecord{SID: s.sid, Turn: turn, Number: ordinal, CallID: call.ID, Instance: rand.Text(), ToolOutcome: capsule.ToolOutcome{Index: key, Tool: call.Name, Status: "running"}}
+	m := runtimeRecord{SID: s.sid, Turn: turn, Number: ordinal, CallID: call.ID, Instance: instance, ToolOutcome: capsule.ToolOutcome{Index: key, Tool: call.Name, Status: "running"}}
 	// Exclusive creation protects aborted invocations even before their turn is committed.
 	// 整轮未提交时也不能覆盖上次中断的日志。
 	f, err := os.OpenFile(filepath.Join(dir, key+".log"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)

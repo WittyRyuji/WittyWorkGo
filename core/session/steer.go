@@ -15,6 +15,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -60,12 +61,16 @@ func (s *Session) Cancel(pendingClientIDs ...string) []string {
 		if id == "" {
 			return
 		}
-		if _, dup := seen[id]; dup {
+		if _, dup := seen[id]; dup || s.isCancelledSteerLocked(id) {
 			return
 		}
 		seen[id] = struct{}{}
 		s.cancelledSteerIDs[id] = struct{}{}
 		unsent = append(unsent, id)
+	}
+	if d := s.dispatch; d != nil {
+		d.stopped = true
+		recordUnsent(d.steerID)
 	}
 	// 1. Capture any steer popped by TakePendingSteer that has not yet entered executeTurn.
 	if s.handedOffSteer != nil {
@@ -160,16 +165,28 @@ func (s *Session) Steer(req SendRequest, target *SwitchTarget) (bool, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.enqueueLocked(req, target)
+}
+
+// enqueueLocked treats cleanup and handoff as part of the same running FIFO.
+// enqueueLocked 将回合清理及交接窗口视为同一个活跃调度队列。
+func (s *Session) enqueueLocked(req SendRequest, target *SwitchTarget) (bool, error) {
 	if s.isCancelledSteerLocked(req.ClientMessageID) {
 		return false, ErrSteerCancelled
 	}
 	if s.state == StateClosed {
 		return false, ErrSessionClosed
 	}
-	if s.state == StateIdle {
+	if d := s.dispatch; d != nil && (d.compact || d.stopped) {
+		return false, ErrSessionBusy
+	}
+	if s.state == StateIdle && s.dispatch == nil && s.handedOffSteer == nil && len(s.pendingSteers) == 0 {
 		return false, nil
 	}
-	if s.state == StateCompacting || s.steerCancelFn == nil {
+	if s.pausedLocked() && s.state == StateIdle {
+		return false, ErrSessionBusy
+	}
+	if s.state == StateCompacting || (s.state != StateIdle && s.steerCancelFn == nil) {
 		return false, ErrSessionBusy
 	}
 	var targetCopy *SwitchTarget
@@ -179,7 +196,7 @@ func (s *Session) Steer(req SendRequest, target *SwitchTarget) (bool, error) {
 	}
 	s.pendingSteers = append(s.pendingSteers, queuedSteer{req: req, target: targetCopy})
 	// Do not interrupt an already-running steer turn with a later steer: let each steer complete in order.
-	if s.runningSteerTurn {
+	if s.state == StateIdle || s.runningSteerTurn {
 		return true, nil
 	}
 	s.steerRequested = true
@@ -203,7 +220,16 @@ func (s *Session) Steer(req SendRequest, target *SwitchTarget) (bool, error) {
 func (s *Session) TakePendingSteer() (SendRequest, *SwitchTarget, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.pendingSteers) == 0 {
+	if s.dispatch != nil || s.pausedLocked() {
+		return SendRequest{}, nil, false
+	}
+	return s.takeLocked()
+}
+
+// takeLocked issues a single-use handoff tied to this exact FIFO item.
+// takeLocked 为这一条队首消息签发一次性交接序号。
+func (s *Session) takeLocked() (SendRequest, *SwitchTarget, bool) {
+	if len(s.pendingSteers) == 0 || s.handedOffSteer != nil {
 		return SendRequest{}, nil, false
 	}
 	head := s.pendingSteers[0]
@@ -211,6 +237,8 @@ func (s *Session) TakePendingSteer() (SendRequest, *SwitchTarget, bool) {
 	if len(s.pendingSteers) == 0 {
 		s.pendingSteers = nil
 	}
+	s.handoffSeq++
+	head.req.handoff = s.handoffSeq
 	cp := head
 	s.handedOffSteer = &cp
 	s.handedOffAborted = false
@@ -224,6 +252,9 @@ func (s *Session) TakePendingSteer() (SendRequest, *SwitchTarget, bool) {
 func (s *Session) PushFrontPendingSteer(req SendRequest, target *SwitchTarget) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.handedOffSteer == nil || req.handoff != s.handedOffSteer.req.handoff {
+		return false
+	}
 	if s.handedOffAborted || s.isCancelledSteerLocked(req.ClientMessageID) || s.state == StateClosed {
 		s.handedOffSteer = nil
 		return false
@@ -247,7 +278,17 @@ func (s *Session) SendPendingSteer(ctx context.Context, req SendRequest, emitter
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return s.executeTurn(ctx, req, emitter, false, true, false)
+	err := s.executeTurn(ctx, req, emitter, false, true, false)
+	if err != nil && !errors.Is(err, ErrSessionBusy) {
+		// Rejecting a preflight must not keep the remaining FIFO stranded.
+		// 交接请求在预检失败后必须让出资格，避免其余消息失去执行者。
+		s.mu.Lock()
+		if s.handedOffSteer != nil && req.handoff == s.handedOffSteer.req.handoff {
+			s.handedOffSteer = nil
+		}
+		s.mu.Unlock()
+	}
+	return err
 }
 
 // ActiveTurn returns a read-only WindowTurn snapshot of the currently running HotCache (user message & attachments) while a turn is actively executing.

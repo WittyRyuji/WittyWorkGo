@@ -38,7 +38,7 @@ Layer 0:        core      core/provider   core/locale
 
 | 文件 | 核心类型 / 接口 | 构造与值函数 (`New<Type>` / `<Type><Action>`) | 职责 |
 | :--- | :--- | :--- | :--- |
-| **`core/core.go`** | `WittyDomain` (`uint8`: `0=System`, `1=Model`, `2=Session`, `3=Capsule`, `4=Harness`, `5=Tool`, `6=Memory`, `7=Fusion`, `8=Cloud`, `64=Plan`)<br>`WittyKind` (`uint16`, 每域 1,000 槽)<br>`DataEmitter`, `DataEmitterFunc`<br>包级哨兵错误 | `WittyDomainValidate(d) error`<br>`WittyKindToDomain(k) WittyDomain`<br>`WittyKindValidate(k) error`<br>`(WittyDomain).String() string` | `.h` 风格总契约头；注册 Phase 2 所需的 `System` / `Model` / `Session` / `Capsule` 事件号常量 |
+| **`core/core.go`** | `WittyDomain` (`uint8`: `0=System`, `1=Model`, `2=Session`, `3=Capsule`, `4=Harness`, `5=Library`, `6=Tool`, `7=Memory`, `8=Fusion`, `9=Cloud`, `64=Plan`)<br>`WittyKind` (`uint16`, 每域 1,000 槽)<br>`DataEmitter`, `DataEmitterFunc`<br>包级哨兵错误 | `WittyDomainValidate(d) error`<br>`WittyKindToDomain(k) WittyDomain`<br>`WittyKindValidate(k) error`<br>`(WittyDomain).String() string` | `.h` 风格总契约头；注册 Phase 2 所需的 `System` / `Model` / `Session` / `Capsule` 事件号常量 |
 | **`core/data_witty.go`** | `DataWitty` (`Seq uint32`, `Timestamp uint32`, `Kind WittyKind`, `Domain WittyDomain`, `SessionID SessionID`, `Payload any`)<br>`DataSequence` (原子单调发号器) | `NewDataWitty(kind, sid, seq, payload) (DataWitty, error)`<br>`DataWittyValidate(d) error`<br>`NewDataSequence() *DataSequence`<br>`(*DataSequence).Next(kind, sid, payload) (DataWitty, error)`<br>`(*DataSequence).NextSeq() uint32` | 统一紧凑事件信封与线程安全单调序号生成器；强制约束 `WittyKindToDomain(Kind) == Domain` |
 | **`core/data_local.go`** | `DataLocal` (唯一本地数据根路径解析器) | `DataLocalDefaultDir() (string, error)`<br>`NewDataLocal(root string) (*DataLocal, error)`<br>`(*DataLocal).EnsureBaseDirs() error`<br>全套强类型路径方法：`SettingsFile`, `WorkspaceFile`, `AuthDir`, `AuthGPTDir`, `AuthMCPFile`, `AuthPermissionsFile`, `CacheDir`, `CacheAttachmentDir`, `CacheAttachmentFile`, `CacheWallpaperDir`, `CacheAvatarDir`, `CacheSkillDir`, `CacheProviderModelsFile`, `CacheACPSessionsFile`, `SessionDir`, `SessionIndexDB`, `SessionMetaFile`, `SessionSelfDB`, `SessionCurrentContext`, `SessionCurrentWindow`, `SessionHotCache`, `SessionHotCacheOversize`, `SessionContextShard`, `ProjectDir`, `ProjectMetaFile`, `MemoryIndexDB`, `MemoryJournalFile`, `MemoryNoteFile`, `MemoryAssetDir`, `LogErrorFile`, `LogInfoFile` | 校验 ID 并按[存储规范](layout_spec.md)解析路径。根目录有 2 个文件与 7 个子目录，附件缓存可回退到完整摘要文件名 |
 | **`core/id_codec.go`** | `SessionID` (12位 Base36 `xxxx-xxxx-xxxx`)<br>`ProjectID` / `WorkspaceID` (8位 Base36 `xxxx-xxxx`)<br>`MemoryID` (4位 Base36 `xxxx`)<br>`UserID` (8位区分大小写 Base62 `xxxxxxxx`) | `NewSessionID()`, `NewProjectID()`, `NewWorkspaceID()`, `NewMemoryID()`<br>`*IDParse(raw) (T, error)` / `*IDValidate(id) error`<br>`DayFormat(t time.Time) string` / `DayValidate(day string) error` | 基于 `crypto/rand` 生成跨平台安全 ID（NTFS 大小写不敏感安全），所有 `*Validate` 统一返回 `error` |
@@ -73,7 +73,7 @@ Layer 0:        core      core/provider   core/locale
 | **`session/session.go`** | `Manager`, `ManagerConfig`, `Session`, `State` (`Idle`/`Running`/`Compacting`/`Switching`/`Closed`), `SendRequest`, `CatalogEntry`, `TokenLedger` | 包级 `.h` 风格契约头（类型定义、哨兵错误、状态常量与会话读访问器） | 声明 `core/session` 对外契约与状态枚举，零冗余业务实现 |
 | **`session/manager.go`** | `Manager` CRUD & 生命周期方法 | `NewManager(cfg) (*Manager, error)`<br>`(*Manager).Create / Open / List / Rename / Pin / Archive / Fork / Delete / Close` | 管理 `session/index.db` 侧栏目录、多会话句柄池、软删除防复活与空闲附件卸载 |
 | **`session/turn.go`** | 单槽执行与待重试快照 | `PreviewSend`、`PreviewRetry`、`Send`、`Retry`、`PendingTurn` | 按相同的有效输入预检和执行。成功后提交 Capsule，失败或中断时保留热回合 |
-| **`session/steer.go`** | FIFO 引导队列、停止竞态防漏与活跃热回合视图 | `(*Session).Steer`<br>`(*Session).TakePendingSteer`<br>`(*Session).PushFrontPendingSteer`<br>`(*Session).SendPendingSteer`<br>`(*Session).Cancel(pendingClientIDs...) []string` | 按先进先出维护待执行引导切片：活跃回合正常结束、安全点让位或失败后均顺序续跑下一条引导（撞上 `ErrSessionBusy` 时放回队首；后续引导不打断执行中的引导回合）；点击停止时清空未开跑与在途延迟引导并按序返回未开跑 `ClientMessageID` 供前端退回输入框（进程退出/关闭会话时排队引导仅存内存、不跨重启保存） |
+| **`session/steer.go` 与 `dispatch.go`** | FIFO、单次交接身份、运行槽预留 | `Admit`、`NextDispatch`、`Cancel` | 预留与入队共享会话锁，判空与退出原子完成。未启动 ID 只退回一次。队列不跨宿主重启 |
 | **`session/ledger.go`** | `TokenLedger`（含 `SubInput/SubOutput/SubCached/SubCacheWrite`）, `ModelTokenTotals` | `(*TokenLedger).RecordTurnUsageForModel`<br>`(*Session).Usage() TokenLedger` | 跨模型、跨重启的累计 Token 账本与分模型明细序列化，精确守恒 `L1 Own = Total - Sub`（跨 3 轮分页、换模型与 `Model: "inherit"` 零漂移） |
 | **`session/hot_cache.go`** | `HotCache`、`PendingTurnView`、`PendingAttachmentRef`、`RetryOptions` | `writeHotCacheAtomic`、`loadHotCacheFromDisk`、`cloneHotCache` | 保存正文、附件位置与摘要证据，支持进程重启后恢复。临时身份和超限确认不写盘 |
 | **`session/index.go`** | `catalogDB` (`*sql.DB`), `ListFilter` | `openCatalogDB(path) (*catalogDB, error)`<br>`Upsert(entry CatalogEntry) error`<br>`List(filter) ([]CatalogEntry, error)`<br>`RebuildFromSessions(ctx, local) (int, error)` | 管辖 `session/index.db` 侧栏目录索引（`sid, title, wid, pid, meta_id, model_id, effort, permission_mode, updated_at, last_opened_at, created_at, pinned, archived, turn_count`），启动 `<1ms` 无需遍历子目录；损坏时自动扫描 `session/*/session.json` 重建 |
@@ -128,6 +128,12 @@ Layer 0:        core      core/provider   core/locale
 正常压缩按 `CompactionUpTo` 记录覆盖的回合，`StepEnd` 补充轮内位置，`KeptMessages` 记录保留段。会话打开时核对分片、索引、摘要及保留段的一致性。工作副本、正式历史和 `hot_cache.json` 各自独立。失败不能把临时摘要写成正式历史。
 
 ---
+
+### P4.3 会话调度和资源生命周期
+
+`Admit` 预留当前调度循环或追加引导。`NextDispatch` 将 FIFO 队首标记为在途，执行前复核并消费该身份。调度者清理前的短暂 Idle 不能用于普通请求抢占。暂停的压缩保留队列，显式恢复由原有压缩契约校验。
+
+`Manager.Resources` 与 `Session.Resources` 返回同一宿主的资源管理器。执行意图和完成记录保存在 `runtime/change/`，不依赖上下文索引。重启先恢复未结束的修改保护，再打开会话。详见[设计与恢复约束](harness_p43_router.md)。
 
 ## 3. SQLite 与 PostgreSQL / pgvector（PGV）1:1 兼容表结构
 
@@ -235,6 +241,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
 | `DomainModel (1)` | `1000–1999` | `KindModelStarted (1001)`, `KindModelTextDelta (1002)`, `KindModelTextDone (1003)`, `KindModelReasonDelta (1004)`, `KindModelReasonDone (1005)`, `KindModelToolBegun (1006)`, `KindModelToolDone (1007)`, `KindModelToolProgress (1008)`, `KindModelUsage (1009)`, `KindModelFinished (1010)` |
 | `DomainSession (2)` | `2000–2999` | `KindSessionCreated (2001)`、`KindSessionOpened (2002)`、`KindSessionState (2003)`、`KindSessionTurnStart (2004)`、`KindSessionTurnDone (2005)`、`KindSessionSwitched (2006)`、`KindSessionTitled (2007)`、`KindSessionWindow (2008)` |
 | `DomainCapsule (3)` | `3000–3999` | `KindCapsuleShardRolled (3001)`, `KindCapsuleMasked (3002)`, `KindCapsuleCompactStart (3003)`, `KindCapsuleCompactDone (3004)`, `KindCapsuleRecalled (3005)`, `KindCapsulePruned (3006)`, `KindCapsuleCompactProgress (3007)` |
+| `DomainHarness (4)` | `4000–4999` | 执行、派发及交互事件 |
+| `DomainLibrary (5)` | `5000–5999` | 归属、借用、变更及恢复事件，见[注册表](harness_p43_router.md) |
 
 `TurnStartPayload` 保留 `clientMessageId`、模型与轮次。重试时还携带 `pendingTurnId`、`retry` 和按需设置的 `stripAttachments`、`retryText`。`pendingRetry=true` 表示这次重试未能执行，原记录还可以重试。事件外层与事件编号保持不变。
 

@@ -2595,3 +2595,63 @@ func TestRetryRejectsReferenceOnlyPlainText(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// region P4.3 dispatch ------------------------------------------------------
+
+// TestP43CancelReservationAndHandoff fences popped requests after cancel and resumption.
+// TestP43CancelReservationAndHandoff 隔离取消后迟到的出队请求与新的执行代次。
+func TestP43CancelReservationAndHandoff(t *testing.T) {
+	_, s := newIntegritySession(t, &fakeStreamBackend{})
+	ctx := context.Background()
+	run, _, err := s.Admit(ctx, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := SendRequest{Text: "a", ClientMessageID: "a"}
+	if _, q, err := s.Admit(ctx, &first, false); err != nil || !q {
+		t.Fatal(q, err)
+	}
+	if err = s.Send(run, SendRequest{Text: "start"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	pending, _, ok := s.NextDispatch(run)
+	if !ok {
+		t.Fatal("missing handoff")
+	}
+	if ids := s.Cancel("a"); len(ids) != 1 || ids[0] != "a" {
+		t.Fatal(ids)
+	}
+	if ids := s.Cancel("a"); len(ids) != 0 {
+		t.Fatal("double return", ids)
+	}
+	s.NextDispatch(run)
+	newRun, _, err := s.Admit(ctx, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.SendPendingSteer(run, pending, nil); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err = s.Send(newRun, SendRequest{Text: "new"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	s.NextDispatch(newRun)
+	s.mu.Lock()
+	s.progress = &CompactProgress{Phase: "paused"}
+	s.pendingSteers = append(s.pendingSteers, queuedSteer{req: SendRequest{Text: "held"}})
+	s.mu.Unlock()
+	if _, _, ok = s.NextDispatch(ctx); ok {
+		t.Fatal("paused FIFO drained")
+	}
+	if _, _, err = s.Admit(ctx, nil, false); !errors.Is(err, ErrSessionBusy) {
+		t.Fatal(err)
+	}
+	resume, _, err := s.Admit(ctx, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.NextDispatch(resume)
+	s.DiscardPendingSteers()
+}
+
+//endregion

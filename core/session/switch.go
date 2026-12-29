@@ -95,10 +95,10 @@ func (s *Session) CompactNow(ctx context.Context, opts CompactOptions, emitter c
 		compactCancel()
 		return capsule.CompactResult{}, ErrSessionClosed
 	}
-	if s.state != StateIdle {
+	if err := s.startLocked(ctx, true, false); err != nil {
 		s.mu.Unlock()
 		compactCancel()
-		return capsule.CompactResult{}, ErrSessionBusy
+		return capsule.CompactResult{}, err
 	}
 	target := s.activeModel
 	if s.pendingModel != nil && strings.TrimSpace(s.pendingModel.ModelID) != "" {

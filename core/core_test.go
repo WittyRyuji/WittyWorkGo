@@ -501,3 +501,74 @@ func TestSettingsCorruptFailClosedAndBackup(t *testing.T) {
 }
 
 //endregion -----------------------------------------------------------------
+
+// TestP43EventNumbers pins the wire numbers and checks full hundred prefixes.
+// TestP43EventNumbers 固定事件编号并检查完整百位前缀。
+func TestP43EventNumbers(t *testing.T) {
+	for kind, want := range map[WittyKind]uint16{
+		KindHarnessStep:                4001,
+		KindHarnessSteered:             4002,
+		KindHarnessStopped:             4003,
+		KindHarnessRetry:               4004,
+		KindHarnessRetryResumed:        4005,
+		KindHarnessRetryExhausted:      4006,
+		KindHarnessFinalizing:          4007,
+		KindHarnessCallValidated:       4101,
+		KindHarnessResourceWaiting:     4102,
+		KindHarnessResourceReady:       4103,
+		KindHarnessDispatched:          4104,
+		KindHarnessNotDispatched:       4105,
+		KindHarnessResultPaired:        4106,
+		KindHarnessQuestion:            4201,
+		KindHarnessAnswered:            4202,
+		KindHarnessQuestionCancelled:   4203,
+		KindHarnessPermissionRequested: 4204,
+		KindHarnessPermissionGranted:   4205,
+		KindHarnessPermissionDenied:    4206,
+		KindHarnessCompactRequested:    4207,
+		KindHarnessCompactGranted:      4208,
+		KindHarnessCompactDenied:       4209,
+		KindLibraryFree:                5001,
+		KindLibraryAcquired:            5002,
+		KindLibraryReleased:            5003,
+		KindLibraryExclusiveAcquired:   5004,
+		KindLibraryScopeReduced:        5005,
+		KindLibraryExclusiveReleased:   5006,
+		KindLibraryRequested:           5101,
+		KindLibraryQueued:              5102,
+		KindLibraryAwakened:            5103,
+		KindLibraryGranted:             5104,
+		KindLibraryReturned:            5105,
+		KindLibraryDenied:              5106,
+		KindLibraryCancelled:           5107,
+		KindLibraryTimedOut:            5108,
+		KindLibraryRevoked:             5109,
+		KindLibraryVersionValidated:    5201,
+		KindLibraryVersionInvalidated:  5202,
+		KindLibraryCreated:             5203,
+		KindLibraryModified:            5204,
+		KindLibraryDeleted:             5205,
+		KindLibraryMoved:               5206,
+		KindLibraryModeChanged:         5207,
+		KindLibraryChangeRecorded:      5208,
+		KindLibraryVersionConflict:     5301,
+		KindLibraryScopeConflict:       5302,
+		KindLibraryDeadlock:            5303,
+		KindLibraryPendingReview:       5304,
+		KindLibraryReconciled:          5305,
+		KindLibraryInterrupted:         5306,
+		KindLibraryRecovering:          5307,
+		KindLibraryRecovered:           5308,
+		KindLibraryRecoveryFailed:      5309,
+		64012:                          64012, 64999: 64999, KindCapsuleCompactProgress: 3007,
+	} {
+		if uint16(kind) != want || WittyKindToGroup(kind) != want/100 || WittyKindToDomain(kind) != WittyDomain(want/1000) || WittyKindValidate(kind) != nil {
+			t.Fatalf("invalid kind %d (%d)", kind, want)
+		}
+	}
+	for i, d := range []WittyDomain{DomainLibrary, DomainTool, DomainMemory, DomainFusion, DomainCloud} {
+		if int(d) != i+5 || strings.HasPrefix(d.String(), "domain_") {
+			t.Fatal(d)
+		}
+	}
+}

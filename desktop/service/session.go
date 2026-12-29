@@ -654,7 +654,9 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 	}
 	sid := sess.ID()
 	hdr, _ := sess.Header()
-
+	if req.operation == "steer" && sess.IsCancelledSteer(req.ClientMessageID) {
+		return SendAckDTO{SessionID: string(sid), Cancelled: true}, nil
+	}
 	if perm := strings.TrimSpace(req.PermissionMode); perm != "" && normalizePermissionPolicy(perm) == safety.PolicyFull && !s.IsFullAccessUnlocked() {
 		return SendAckDTO{}, fullAccessLockedError(s.router)
 	}
@@ -737,12 +739,59 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 		}, nil
 	}
 
-	// Atomically check-and-reserve the single turn slot under s.mu to prevent TOCTOU double-Send races.
+	var sendTargetPtr *session.SwitchTarget
+	if strings.TrimSpace(req.ModelID) != "" {
+		sendTargetPtr = &effTarget
+	}
+	initialReq := session.SendRequest{
+		Policy: policy, CompactVersion: req.CompactVersion, Operation: req.operation,
+		Text:                      req.Text,
+		Parts:                     prepParts.parts,
+		HasAttachments:            len(req.Attachments) > 0 || len(req.ContextChips) > 0,
+		ClientMessageID:           strings.TrimSpace(req.ClientMessageID),
+		Target:                    sendTargetPtr,
+		LookupModelCaps:           s.lookupModelCapabilities,
+		Instructions:              req.Instructions,
+		AddedAttachments:          prepParts.addedAttachments,
+		AttachmentRefs:            prepParts.attachmentRefs,
+		ResolvePrompt:             resolvePrompt,
+		WorkingDir:                derivedWorkDir,
+		AutoCompactDisabled:       autoCompactDisabled,
+		SkipCompaction:            req.ForceSend && ov.Reason != "",
+		RejectOversizeUnconfirmed: !req.ForceSend,
+		AutoCompactPercent:        req.CompactAt,
+		Shape: provider.Shape{
+			ReasoningSummary:           "auto",
+			EncryptedReasoning:         true,
+			CacheKey:                   true,
+			CacheDeveloperInstructions: true,
+			ParallelToolCalls:          true,
+		},
+		OnInteract: func(iCtx context.Context, ir provider.InteractionRequest) (provider.InteractionDecision, error) {
+			return s.awaitInteraction(iCtx, sid, hdr.Title, derivedWorkDir, ir)
+		},
+	}
+	var steer *session.SendRequest
+	if req.operation == "steer" {
+		// Resolve queued attachments against the preceding committed turn, not this preview.
+		// 排队引导的附件身份在前一轮提交后解析，预检结果不占用编号。
+		follow := initialReq
+		follow.Parts = nil
+		follow.AddedAttachments = nil
+		follow.AttachmentRefs = nil
+		steer = &follow
+	}
 	s.mu.Lock()
-	curState := s.runStates[sid]
-	if curState == "working" || curState == "asking" || sess.State() != session.StateIdle {
+	turnCtx, queued, admitErr := sess.Admit(turnCtx, steer, false)
+	if admitErr != nil {
 		s.mu.Unlock()
-		return SendAckDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.session_busy"))
+		if errors.Is(admitErr, session.ErrSteerCancelled) {
+			return SendAckDTO{SessionID: string(sid), Cancelled: true}, nil
+		}
+		if errors.Is(admitErr, session.ErrSessionBusy) {
+			return SendAckDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.session_busy"))
+		}
+		return SendAckDTO{}, admitErr
 	}
 	var permToPersist string
 	if perm := strings.TrimSpace(req.PermissionMode); perm != "" {
@@ -753,17 +802,34 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 		s.sessionPermissions[sid] = norm
 		permToPersist = norm
 	}
-	var sendTargetPtr *session.SwitchTarget
-	if strings.TrimSpace(req.ModelID) != "" {
-		sendTargetPtr = &effTarget
+	var unblockedChans []chan provider.InteractionDecision
+	if queued {
+		prefix := string(sid) + "::"
+		for key, ch := range s.pending {
+			if strings.HasPrefix(key, prefix) {
+				unblockedChans = append(unblockedChans, ch)
+				delete(s.pending, key)
+				delete(s.pendingMeta, key)
+			}
+		}
 	}
 	prevRunState := s.runStates[sid]
-	s.runStates[sid] = "working"
+	if !queued {
+		s.runStates[sid] = "working"
+	}
 	s.mu.Unlock()
 	if permToPersist != "" {
 		_ = sess.SetPermissionMode(ctx, permToPersist)
 	}
-
+	if queued {
+		for _, ch := range unblockedChans {
+			select {
+			case ch <- provider.InteractionDecision{Action: provider.ActionDeny}:
+			default:
+			}
+		}
+		return SendAckDTO{SessionID: string(sid), Accepted: true, PromptNotices: ov.Notices}, nil
+	}
 	if s.companion != nil {
 		go s.companion.EmitSessionState(turnCtx, string(sid), "working", hdr.Title, "Streaming response")
 	}
@@ -773,34 +839,6 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 	})
 
 	go func() {
-		initialReq := session.SendRequest{
-			Policy: policy, CompactVersion: req.CompactVersion, Operation: req.operation,
-			Text:                      req.Text,
-			Parts:                     prepParts.parts,
-			HasAttachments:            len(req.Attachments) > 0 || len(req.ContextChips) > 0,
-			ClientMessageID:           strings.TrimSpace(req.ClientMessageID),
-			Target:                    sendTargetPtr,
-			LookupModelCaps:           s.lookupModelCapabilities,
-			Instructions:              req.Instructions,
-			AddedAttachments:          prepParts.addedAttachments,
-			AttachmentRefs:            prepParts.attachmentRefs,
-			ResolvePrompt:             resolvePrompt,
-			WorkingDir:                derivedWorkDir,
-			AutoCompactDisabled:       autoCompactDisabled,
-			SkipCompaction:            req.ForceSend && ov.Reason != "",
-			RejectOversizeUnconfirmed: !req.ForceSend,
-			AutoCompactPercent:        req.CompactAt,
-			Shape: provider.Shape{
-				ReasoningSummary:           "auto",
-				EncryptedReasoning:         true,
-				CacheKey:                   true,
-				CacheDeveloperInstructions: true,
-				ParallelToolCalls:          true,
-			},
-			OnInteract: func(iCtx context.Context, ir provider.InteractionRequest) (provider.InteractionDecision, error) {
-				return s.awaitInteraction(iCtx, sid, hdr.Title, derivedWorkDir, ir)
-			},
-		}
 		s.runTurnLoop(turnCtx, sess, sid, hdr.Title, prevRunState, coalescer, initialReq.ClientMessageID, false, func() error {
 			return sess.Send(turnCtx, initialReq, coalescer)
 		})
@@ -809,16 +847,14 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 	return SendAckDTO{SessionID: string(sid), Accepted: true, PromptNotices: ov.Notices}, nil
 }
 
-// runTurnLoop drives one initial Send or Retry turn and then drains any FIFO-queued steers sequentially in the same goroutine.
-// Queued steers survive non-fatal turn errors (the next steer sinks the failed turn first), handle ErrSessionBusy by requeuing
-// to the front, and exit cleanly with an empty queue on ErrSessionClosed or hard Cancel.
-// runTurnLoop 统一驱动 Send 与 Retry 的外层回合循环：在完成、优雅让位或本轮失败后均按先进先出续跑剩余引导，撞上 ErrSessionBusy 时放回队首且保证退出时队列清空。
+// runTurnLoop drains accepted requests under one reservation until paused or empty.
+// runTurnLoop 在同一个调度资格下依次执行已接收消息，直至暂停或排空。
 func (s *Session) runTurnLoop(
 	turnCtx context.Context,
 	sess *session.Session,
 	sid core.SessionID,
 	fallbackTitle string,
-	prevRunState string,
+	_ string,
 	coalescer *deltaCoalescer,
 	initialClientID string,
 	initialRetry bool,
@@ -831,8 +867,6 @@ func (s *Session) runTurnLoop(
 
 	runningSteer := false
 	var curSteerReq session.SendRequest
-	var curSteerTarget *session.SwitchTarget
-	busyRetries := 0
 
 	for {
 		curTitle := fallbackTitle
@@ -843,35 +877,11 @@ func (s *Session) runTurnLoop(
 		if turnErr != nil {
 			if errors.Is(turnErr, session.ErrSessionClosed) {
 				_ = sess.DiscardPendingSteers()
+				sess.NextDispatch(turnCtx)
 				if env, envErr := core.NewDataWitty(core.KindSystemError, sid, 0, session.ErrorPayload{Message: turnErr.Error()}); envErr == nil {
 					emitEvent(s.events, EventDataWitty, env)
 				}
-				s.setRunState(context.Background(), sid, "error", curTitle, turnErr.Error())
-				return
-			}
-			if errors.Is(turnErr, session.ErrSessionBusy) {
-				if runningSteer {
-					if sess.PushFrontPendingSteer(curSteerReq, curSteerTarget) {
-						return
-					}
-					if sess.State() == session.StateIdle && !sess.IsCancelledSteer(curSteerReq.ClientMessageID) && busyRetries < 8 {
-						busyRetries++
-						curSteerReq.Target = curSteerTarget
-
-						turnErr = sess.SendPendingSteer(turnCtx, curSteerReq, coalescer)
-						coalescer.Flush()
-
-						continue
-					}
-					return
-				}
-				if sess.State() == session.StateIdle {
-					fallback := prevRunState
-					if fallback == "" || fallback == "working" {
-						fallback = "idle"
-					}
-					s.setRunState(context.Background(), sid, fallback, curTitle, "")
-				}
+				s.finishDispatch(turnCtx, sess, "error", curTitle, turnErr.Error())
 				return
 			}
 
@@ -911,12 +921,10 @@ func (s *Session) runTurnLoop(
 				}
 			}
 
-			if nextReq, nextTarget, ok := takeAfterCompaction(sess); ok {
+			if nextReq, nextTarget, ok := sess.NextDispatch(turnCtx); ok {
 				nextReq.Target = nextTarget
 				runningSteer = true
 				curSteerReq = nextReq
-				curSteerTarget = nextTarget
-				busyRetries = 0
 
 				turnErr = sess.SendPendingSteer(turnCtx, nextReq, coalescer)
 				coalescer.Flush()
@@ -925,19 +933,17 @@ func (s *Session) runTurnLoop(
 			}
 
 			if errors.Is(turnErr, context.Canceled) {
-				s.setRunState(context.Background(), sid, "idle", curTitle, "Cancelled")
+				s.finishDispatch(turnCtx, sess, "idle", curTitle, "Cancelled")
 				return
 			}
-			s.setRunState(context.Background(), sid, "error", curTitle, turnErr.Error())
+			s.finishDispatch(turnCtx, sess, "error", curTitle, turnErr.Error())
 			return
 		}
 
-		if nextReq, nextTarget, ok := takeAfterCompaction(sess); ok {
+		if nextReq, nextTarget, ok := sess.NextDispatch(turnCtx); ok {
 			nextReq.Target = nextTarget
 			runningSteer = true
 			curSteerReq = nextReq
-			curSteerTarget = nextTarget
-			busyRetries = 0
 
 			turnErr = sess.SendPendingSteer(turnCtx, nextReq, coalescer)
 			coalescer.Flush()
@@ -945,215 +951,16 @@ func (s *Session) runTurnLoop(
 			continue
 		}
 
-		s.setRunState(context.Background(), sid, "done", curTitle, "Turn completed")
+		s.finishDispatch(turnCtx, sess, "done", curTitle, "Turn completed")
 		return
 	}
 }
 
-// Steer queues a follow-up user instruction to take over cleanly at the active turn's next sub-step safe point without emitting an error card.
-// If the session is already idle when Steer arrives, it transparently dispatches via Send so callers never hit ErrSessionBusy races.
-// Steer 在当前回合的下一个子步安全边界处平滑注入用户引导指令（绝不弹红牌、不销毁远端 ACP 缓存）；若当前会话已空闲则自动转为普通 Send。
+// Steer shares preflight and atomic admission with ordinary sends.
+// Steer 与普通发送共享预检，由会话一次完成入队或空闲预留。
 func (s *Session) Steer(ctx context.Context, req SendTurnReq) (SendAckDTO, error) {
-	sess, err := s.openValidated(ctx, req.SessionID)
-	if err != nil {
-		return SendAckDTO{}, err
-	}
-	sid := sess.ID()
-	hdr, _ := sess.Header()
-
-	// Reject late-arriving steers that were already cancelled by an earlier Stop/Cancel BEFORE converting idle steers to Send.
-	if sess.IsCancelledSteer(req.ClientMessageID) {
-		return SendAckDTO{SessionID: string(sid), Accepted: false, Cancelled: true}, nil
-	}
-
-	if perm := strings.TrimSpace(req.PermissionMode); perm != "" && normalizePermissionPolicy(perm) == safety.PolicyFull && !s.IsFullAccessUnlocked() {
-		return SendAckDTO{}, fullAccessLockedError(s.router)
-	}
-
-	derivedWorkDir, wdErr := s.resolveWorkingDir(hdr)
-	if wdErr != nil {
-		return SendAckDTO{}, wdErr
-	}
-
-	turnCtx := context.WithoutCancel(ctx)
-	ffmpegPath := s.loadConfiguredFFmpegPath()
-	effTarget, isACP := s.resolveEffectiveSendTarget(sess, hdr, req.ModelID, req.SessionModelID, req.Effort)
-	activeMsgs, _ := sess.Capsule().Messages()
-	reuseCtx := harness.AttachmentReuseContext{
-		ActiveMessages: activeMsgs,
-		HasReadTool:    false,
-		IsACP:          isACP,
-	}
-	prepParts, prepErr := buildSendTurnPartsForHarness(turnCtx, s.local, req.Text, req.Attachments, req.ContextChips, req.MaxImageSide, ffmpegPath, s.router, hdr.PromptState, reuseCtx)
-	if prepErr != nil {
-		return SendAckDTO{}, prepErr
-	}
-	if sizeCheckParts := userPartsForSizeCheck(req.Text, prepParts.parts); len(sizeCheckParts) > 0 {
-		if _, sizeErr := sess.ValidateUserMessageSize(sizeCheckParts); sizeErr != nil {
-			return SendAckDTO{}, fmt.Errorf("%w: %s", session.ErrMessageTooLarge, formatLocalizedString(s.router, "desktop.err.message_too_large"))
-		}
-	}
-	resolvePrompt := s.buildHarnessPromptResolver(turnCtx, hdr, derivedWorkDir, req.Instructions, req.Text, req.Attachments, req.ContextChips, req.MaxImageSide, ffmpegPath)
-
 	req.operation = "steer"
-	prefs := s.loadPromptRuntimePrefs()
-	policy := contextPolicy(prefs)
-	if req.CompactAt == 0 {
-		req.CompactAt = prefs.CompactAt
-	}
-	if req.CompactAuto == nil {
-		req.CompactAuto = &prefs.CompactAuto
-	}
-	if req.ForceSend && req.CompactVersion != "" {
-		return SendAckDTO{}, session.ErrCompactConfirmation
-	}
-	steerAutoCompactDisabled := req.CompactAuto != nil && !*req.CompactAuto
-	ov, err := sess.PreviewSend(turnCtx, session.SendRequest{
-		Policy: policy, CompactVersion: req.CompactVersion, Operation: req.operation, ClientMessageID: strings.TrimSpace(req.ClientMessageID),
-		AddedAttachments: prepParts.addedAttachments, AttachmentRefs: prepParts.attachmentRefs,
-		Target:              &effTarget,
-		Text:                req.Text,
-		Parts:               prepParts.parts,
-		HasAttachments:      len(req.Attachments) > 0 || len(req.ContextChips) > 0,
-		ResolvePrompt:       resolvePrompt,
-		WorkingDir:          derivedWorkDir,
-		AutoCompactDisabled: steerAutoCompactDisabled,
-		AutoCompactPercent:  req.CompactAt,
-		LookupModelCaps:     s.lookupModelCapabilities,
-	})
-	if err != nil {
-		return SendAckDTO{}, err
-	}
-	if ov.CompactVersion != "" {
-		return SendAckDTO{SessionID: string(sid), NeedsCompactConfirm: true, CompactVersion: ov.CompactVersion}, nil
-	}
-	if ov.Reason != "" && !req.ForceSend {
-		largestName := ov.LargestAttachment
-		largestTok := ov.LargestTokens
-		if largestName == "" {
-			largestName = prepParts.largestAttachment
-			largestTok = prepParts.largestTokens
-		}
-		return SendAckDTO{
-			SessionID:            string(sid),
-			Accepted:             false,
-			NeedsOversizeConfirm: true,
-			OversizeReason:       ov.Reason,
-			EstimatedTokens:      ov.Tokens,
-			LimitTokens:          ov.LimitTokens,
-			EstimatedBytes:       ov.Bytes,
-			LimitBytes:           ov.LimitBytes,
-			LargestAttachment:    largestName,
-			LargestTokens:        largestTok,
-			PromptNotices:        ov.Notices,
-		}, nil
-	}
-
-	s.mu.Lock()
-	curState := s.runStates[sid]
-	isIdle := curState != "working" && curState != "asking" && sess.State() == session.StateIdle
-	var permToPersist string
-	if !isIdle {
-		if perm := strings.TrimSpace(req.PermissionMode); perm != "" {
-			norm := normalizePermissionPolicy(perm)
-			if s.sessionPermissions == nil {
-				s.sessionPermissions = make(map[core.SessionID]string)
-			}
-			s.sessionPermissions[sid] = norm
-			permToPersist = norm
-		}
-	}
-	// If the running turn is paused on an interactive prompt, unblock it with a clean deny so Steer can take over.
-	var unblockedChans []chan provider.InteractionDecision
-	if !isIdle {
-		prefix := strings.TrimSpace(string(sid)) + "::"
-		for key, ch := range s.pending {
-			if strings.HasPrefix(key, prefix) {
-				unblockedChans = append(unblockedChans, ch)
-				delete(s.pending, key)
-				delete(s.pendingMeta, key)
-			}
-		}
-	}
-	s.mu.Unlock()
-
-	if isIdle {
-		return s.Send(ctx, req)
-	}
-	if permToPersist != "" {
-		_ = sess.SetPermissionMode(ctx, permToPersist)
-	}
-	for _, ch := range unblockedChans {
-		select {
-		case ch <- provider.InteractionDecision{Action: provider.ActionDeny}:
-		default:
-		}
-	}
-
-	var targetPtr *session.SwitchTarget
-	if strings.TrimSpace(req.ModelID) != "" {
-		targetPtr = &effTarget
-	}
-
-	// Defer authoritative attachment ID/reuse materialization to serial execution inside ResolvePrompt (D1)
-	// so queued steers A, B, A see each preceding turn's committed PromptState in exact FIFO order.
-	steerReq := session.SendRequest{
-		Policy: policy, CompactVersion: req.CompactVersion, Operation: req.operation,
-		Text:                      req.Text,
-		Parts:                     nil,
-		HasAttachments:            len(req.Attachments) > 0 || len(req.ContextChips) > 0,
-		ClientMessageID:           strings.TrimSpace(req.ClientMessageID),
-		LookupModelCaps:           s.lookupModelCapabilities,
-		Instructions:              req.Instructions,
-		ResolvePrompt:             resolvePrompt,
-		WorkingDir:                derivedWorkDir,
-		AutoCompactDisabled:       steerAutoCompactDisabled,
-		SkipCompaction:            req.ForceSend && ov.Reason != "",
-		RejectOversizeUnconfirmed: !req.ForceSend,
-		AutoCompactPercent:        req.CompactAt,
-		Shape: provider.Shape{
-			ReasoningSummary:           "auto",
-			EncryptedReasoning:         true,
-			CacheKey:                   true,
-			CacheDeveloperInstructions: true,
-			ParallelToolCalls:          true,
-		},
-		OnInteract: func(iCtx context.Context, ir provider.InteractionRequest) (provider.InteractionDecision, error) {
-			return s.awaitInteraction(iCtx, sid, hdr.Title, derivedWorkDir, ir)
-		},
-	}
-
-	queued, steerErr := sess.Steer(steerReq, targetPtr)
-	if steerErr != nil {
-		if errors.Is(steerErr, session.ErrSteerCancelled) {
-			return SendAckDTO{SessionID: string(sid), Accepted: false, Cancelled: true}, nil
-		}
-		return SendAckDTO{}, steerErr
-	}
-	if !queued {
-		if sess.IsCancelledSteer(req.ClientMessageID) {
-			return SendAckDTO{SessionID: string(sid), Accepted: false, Cancelled: true}, nil
-		}
-		// Reconcile the microsecond handoff window where executeTurn returned StateIdle before the outer goroutine wrote runStates="done".
-		s.mu.Lock()
-		if s.runStates[sid] == "working" || s.runStates[sid] == "asking" {
-			if sess.State() == session.StateIdle {
-				s.runStates[sid] = "idle"
-			}
-		}
-		s.mu.Unlock()
-		ack, sendErr := s.Send(ctx, req)
-		if sendErr != nil && strings.Contains(strings.ToLower(sendErr.Error()), "busy") {
-			// Another concurrent Send/Steer won the microsecond idle slot; retry queueing as a Steer instead of dropping.
-			if retryQueued, retryErr := sess.Steer(steerReq, targetPtr); retryErr == nil && retryQueued {
-				return SendAckDTO{SessionID: string(sid), Accepted: true, PromptNotices: ov.Notices}, nil
-			} else if errors.Is(retryErr, session.ErrSteerCancelled) {
-				return SendAckDTO{SessionID: string(sid), Accepted: false, Cancelled: true}, nil
-			}
-		}
-		return ack, sendErr
-	}
-	return SendAckDTO{SessionID: string(sid), Accepted: true, PromptNotices: ov.Notices}, nil
+	return s.Send(ctx, req)
 }
 
 // Retry re-executes the session's pending failed or cancelled HotCache in place on the single execution slot.
@@ -1241,8 +1048,8 @@ func (s *Session) Retry(ctx context.Context, req RetryTurnReq) (SendAckDTO, erro
 	}
 
 	s.mu.Lock()
-	curState := s.runStates[sid]
-	if curState == "working" || curState == "asking" || sess.State() != session.StateIdle {
+	turnCtx, _, admitErr := sess.Admit(turnCtx, nil, false)
+	if admitErr != nil {
 		s.mu.Unlock()
 		return SendAckDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.session_busy"))
 	}
@@ -1290,8 +1097,8 @@ func (s *Session) Compact(ctx context.Context, req CompactSessionReq) (CompactRe
 	hdr, _ := sess.Header()
 
 	s.mu.Lock()
-	curState := s.runStates[sid]
-	if curState == "working" || curState == "asking" || sess.State() != session.StateIdle {
+	ctx, _, admitErr := sess.Admit(ctx, nil, true)
+	if admitErr != nil {
 		s.mu.Unlock()
 		return CompactResultDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "desktop.err.session_busy"))
 	}
@@ -1318,7 +1125,7 @@ func (s *Session) Compact(ctx context.Context, req CompactSessionReq) (CompactRe
 		Effort:  effort,
 	}, coalescer)
 	coalescer.Flush()
-	if nextReq, nextTarget, ok := takeAfterCompaction(sess); ok {
+	if nextReq, nextTarget, ok := sess.NextDispatch(ctx); ok {
 		turnCtx := context.WithoutCancel(ctx)
 		nextReq.Target = nextTarget
 		nextCoalescer := newDeltaCoalescer(s.coalesceWindow, func(env core.DataWitty) {
@@ -1331,7 +1138,7 @@ func (s *Session) Compact(ctx context.Context, req CompactSessionReq) (CompactRe
 			return sess.SendPendingSteer(turnCtx, nextReq, nextCoalescer)
 		})
 	} else {
-		s.setRunState(context.Background(), sid, "idle", hdr.Title, "Idle")
+		s.finishDispatch(ctx, sess, "idle", hdr.Title, "Idle")
 	}
 	if cErr != nil {
 		return CompactResultDTO{}, cErr
@@ -2077,11 +1884,18 @@ func contextPolicy(p DesktopPrefsDTO) session.ContextPolicy {
 	return session.ContextPolicy{UseLongContextThreshold: p.UseLongContextThreshold, MaskDisabled: !p.MaskAuto, KeepTurns: &p.MaskKeep, Retries: &p.ReconnectLimit, Interval: time.Duration(p.ReconnectIntervalSec) * time.Second}
 }
 
-// takeAfterCompaction leaves pending messages untouched when the current request paused.
-// takeAfterCompaction 任务暂停时保留后续引导，不自动续发。
-func takeAfterCompaction(s *session.Session) (session.SendRequest, *session.SwitchTarget, bool) {
-	if p := s.CompressionProgress(); p != nil && p.Phase == "paused" {
-		return session.SendRequest{}, nil, false
+// finishDispatch projects only the latest runner's terminal state.
+// finishDispatch 仅投影最新调度者的终态，旧循环不得覆盖下一次执行。
+func (s *Session) finishDispatch(ctx context.Context, sess *session.Session, state, title, detail string) {
+	sid := sess.ID()
+	s.mu.Lock()
+	if !sess.CurrentDispatch(ctx) {
+		s.mu.Unlock()
+		return
 	}
-	return s.TakePendingSteer()
+	s.runStates[sid] = state
+	s.mu.Unlock()
+	if s.companion != nil {
+		s.companion.EmitSessionState(ctx, string(sid), state, title, detail)
+	}
 }

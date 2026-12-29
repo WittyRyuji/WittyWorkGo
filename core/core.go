@@ -47,10 +47,11 @@ const (
 	DomainSession WittyDomain = 2
 	DomainCapsule WittyDomain = 3
 	DomainHarness WittyDomain = 4
-	DomainTool    WittyDomain = 5
-	DomainMemory  WittyDomain = 6
-	DomainFusion  WittyDomain = 7
-	DomainCloud   WittyDomain = 8
+	DomainLibrary WittyDomain = 5
+	DomainTool    WittyDomain = 6
+	DomainMemory  WittyDomain = 7
+	DomainFusion  WittyDomain = 8
+	DomainCloud   WittyDomain = 9
 	DomainPlan    WittyDomain = 64
 )
 
@@ -141,6 +142,169 @@ const (
 	// KindCapsuleCompactProgress reports saved segments, backoff and pauses.
 	// KindCapsuleCompactProgress 上报已保存的分段、退避和暂停。
 	KindCapsuleCompactProgress WittyKind = 3007
+
+	// KindHarnessStep reports a completed harness step.
+	// KindHarnessStep 上报执行步骤完成。
+	KindHarnessStep WittyKind = 4001
+	// KindHarnessSteered reports injection of a queued instruction.
+	// KindHarnessSteered 上报已注入排队引导。
+	KindHarnessSteered WittyKind = 4002
+	// KindHarnessStopped reports the end of a logical turn.
+	// KindHarnessStopped 上报逻辑回合终止。
+	KindHarnessStopped WittyKind = 4003
+	// KindHarnessRetry reports the start of retry backoff.
+	// KindHarnessRetry 上报进入重试等待。
+	KindHarnessRetry WittyKind = 4004
+	// KindHarnessRetryResumed reports a retry leaving backoff.
+	// KindHarnessRetryResumed 上报重试等待结束并恢复请求。
+	KindHarnessRetryResumed WittyKind = 4005
+	// KindHarnessRetryExhausted reports depletion of the retry budget.
+	// KindHarnessRetryExhausted 上报重试次数耗尽。
+	KindHarnessRetryExhausted WittyKind = 4006
+	// KindHarnessFinalizing reports entry into tool-free wrap-up.
+	// KindHarnessFinalizing 上报进入禁用工具的收尾阶段。
+	KindHarnessFinalizing WittyKind = 4007
+	// KindHarnessCallValidated reports successful argument validation.
+	// KindHarnessCallValidated 上报调用参数校验通过。
+	KindHarnessCallValidated WittyKind = 4101
+	// KindHarnessResourceWaiting reports a call blocked on a resource.
+	// KindHarnessResourceWaiting 上报调用正在等待资源。
+	KindHarnessResourceWaiting WittyKind = 4102
+	// KindHarnessResourceReady reports verified resources before dispatch.
+	// KindHarnessResourceReady 上报派发前资源就绪。
+	KindHarnessResourceReady WittyKind = 4103
+	// KindHarnessDispatched reports delivery to the tool executor.
+	// KindHarnessDispatched 上报调用已交付执行器。
+	KindHarnessDispatched WittyKind = 4104
+	// KindHarnessNotDispatched reports a call that did not start.
+	// KindHarnessNotDispatched 上报调用未实际派发。
+	KindHarnessNotDispatched WittyKind = 4105
+	// KindHarnessResultPaired reports a terminal result matched to its call.
+	// KindHarnessResultPaired 上报终态结果与调用完成配对。
+	KindHarnessResultPaired WittyKind = 4106
+	// KindHarnessQuestion reports a pending user question.
+	// KindHarnessQuestion 上报等待用户回答。
+	KindHarnessQuestion WittyKind = 4201
+	// KindHarnessAnswered reports a matching user answer.
+	// KindHarnessAnswered 上报已接收匹配的用户回答。
+	KindHarnessAnswered WittyKind = 4202
+	// KindHarnessQuestionCancelled reports cancellation of a question.
+	// KindHarnessQuestionCancelled 上报提问已取消。
+	KindHarnessQuestionCancelled WittyKind = 4203
+	// KindHarnessPermissionRequested reports a tool awaiting approval.
+	// KindHarnessPermissionRequested 上报工具等待审批。
+	KindHarnessPermissionRequested WittyKind = 4204
+	// KindHarnessPermissionGranted reports approval of a tool request.
+	// KindHarnessPermissionGranted 上报工具审批通过。
+	KindHarnessPermissionGranted WittyKind = 4205
+	// KindHarnessPermissionDenied reports denial of a tool request.
+	// KindHarnessPermissionDenied 上报工具审批拒绝。
+	KindHarnessPermissionDenied WittyKind = 4206
+	// KindHarnessCompactRequested reports a one-time compaction prompt.
+	// KindHarnessCompactRequested 上报等待单次压缩授权。
+	KindHarnessCompactRequested WittyKind = 4207
+	// KindHarnessCompactGranted reports one-time compaction consent.
+	// KindHarnessCompactGranted 上报单次压缩授权通过。
+	KindHarnessCompactGranted WittyKind = 4208
+	// KindHarnessCompactDenied reports declined compaction consent.
+	// KindHarnessCompactDenied 上报用户拒绝本次压缩。
+	KindHarnessCompactDenied WittyKind = 4209
+	// KindLibraryFree reports a resource becoming unowned.
+	// KindLibraryFree 上报资源进入无主状态。
+	KindLibraryFree WittyKind = 5001
+	// KindLibraryAcquired reports a turn acquiring ownership.
+	// KindLibraryAcquired 上报回合取得所有权。
+	KindLibraryAcquired WittyKind = 5002
+	// KindLibraryReleased reports a turn relinquishing ownership.
+	// KindLibraryReleased 上报回合归还所有权。
+	KindLibraryReleased WittyKind = 5003
+	// KindLibraryExclusiveAcquired reports an exclusive scope grant.
+	// KindLibraryExclusiveAcquired 上报取得范围独占。
+	KindLibraryExclusiveAcquired WittyKind = 5004
+	// KindLibraryScopeReduced reports conversion to confirmed file ownership.
+	// KindLibraryScopeReduced 上报独占范围收缩为已确认的文件所有权。
+	KindLibraryScopeReduced WittyKind = 5005
+	// KindLibraryExclusiveReleased reports release of exclusive scope.
+	// KindLibraryExclusiveReleased 上报释放范围独占。
+	KindLibraryExclusiveReleased WittyKind = 5006
+	// KindLibraryRequested reports arrival of an access request.
+	// KindLibraryRequested 上报收到访问请求。
+	KindLibraryRequested WittyKind = 5101
+	// KindLibraryQueued reports insertion into the waiting queue.
+	// KindLibraryQueued 上报请求进入等待队列。
+	KindLibraryQueued WittyKind = 5102
+	// KindLibraryAwakened reports resumption of a queued request.
+	// KindLibraryAwakened 上报排队请求被唤醒。
+	KindLibraryAwakened WittyKind = 5103
+	// KindLibraryGranted reports a new temporary grant.
+	// KindLibraryGranted 上报签发临时借用许可。
+	KindLibraryGranted WittyKind = 5104
+	// KindLibraryReturned reports completion of a temporary borrow.
+	// KindLibraryReturned 上报归还临时借用许可。
+	KindLibraryReturned WittyKind = 5105
+	// KindLibraryDenied reports refusal of an access request.
+	// KindLibraryDenied 上报拒绝资源访问。
+	KindLibraryDenied WittyKind = 5106
+	// KindLibraryCancelled reports removal of a cancelled request.
+	// KindLibraryCancelled 上报取消并移除请求。
+	KindLibraryCancelled WittyKind = 5107
+	// KindLibraryTimedOut reports expiration of a wait deadline.
+	// KindLibraryTimedOut 上报等待请求超时。
+	KindLibraryTimedOut WittyKind = 5108
+	// KindLibraryRevoked reports revocation of a stale grant.
+	// KindLibraryRevoked 上报撤销失效许可。
+	KindLibraryRevoked WittyKind = 5109
+	// KindLibraryVersionValidated reports a successful version check.
+	// KindLibraryVersionValidated 上报版本校验通过。
+	KindLibraryVersionValidated WittyKind = 5201
+	// KindLibraryVersionInvalidated reports invalidation of an old baseline.
+	// KindLibraryVersionInvalidated 上报旧版本基线失效。
+	KindLibraryVersionInvalidated WittyKind = 5202
+	// KindLibraryCreated reports creation of a file.
+	// KindLibraryCreated 上报创建文件。
+	KindLibraryCreated WittyKind = 5203
+	// KindLibraryModified reports a file content change.
+	// KindLibraryModified 上报修改文件内容。
+	KindLibraryModified WittyKind = 5204
+	// KindLibraryDeleted reports removal of a file.
+	// KindLibraryDeleted 上报删除文件。
+	KindLibraryDeleted WittyKind = 5205
+	// KindLibraryMoved reports a file rename or move.
+	// KindLibraryMoved 上报重命名或移动文件。
+	KindLibraryMoved WittyKind = 5206
+	// KindLibraryModeChanged reports a meaningful file mode change.
+	// KindLibraryModeChanged 上报修改文件有效属性。
+	KindLibraryModeChanged WittyKind = 5207
+	// KindLibraryChangeRecorded reports durable storage of execution evidence.
+	// KindLibraryChangeRecorded 上报变更证据已持久化。
+	KindLibraryChangeRecorded WittyKind = 5208
+	// KindLibraryVersionConflict reports a conflicting file version.
+	// KindLibraryVersionConflict 上报文件版本冲突。
+	KindLibraryVersionConflict WittyKind = 5301
+	// KindLibraryScopeConflict reports a conflicting resource scope.
+	// KindLibraryScopeConflict 上报资源范围冲突。
+	KindLibraryScopeConflict WittyKind = 5302
+	// KindLibraryDeadlock reports rejection of a cyclic wait.
+	// KindLibraryDeadlock 上报拒绝导致循环等待的请求。
+	KindLibraryDeadlock WittyKind = 5303
+	// KindLibraryPendingReview reports an uncertain scope protected from writes.
+	// KindLibraryPendingReview 上报存疑范围进入写保护。
+	KindLibraryPendingReview WittyKind = 5304
+	// KindLibraryReconciled reports establishment of a new verified baseline.
+	// KindLibraryReconciled 上报建立新的已核对基线。
+	KindLibraryReconciled WittyKind = 5305
+	// KindLibraryInterrupted reports an interrupted execution.
+	// KindLibraryInterrupted 上报执行活动中断。
+	KindLibraryInterrupted WittyKind = 5306
+	// KindLibraryRecovering reports the start of recovery.
+	// KindLibraryRecovering 上报开始恢复。
+	KindLibraryRecovering WittyKind = 5307
+	// KindLibraryRecovered reports successful recovery.
+	// KindLibraryRecovered 上报恢复完成。
+	KindLibraryRecovered WittyKind = 5308
+	// KindLibraryRecoveryFailed reports incomplete recovery.
+	// KindLibraryRecoveryFailed 上报恢复失败。
+	KindLibraryRecoveryFailed WittyKind = 5309
 )
 
 var (
@@ -213,6 +377,27 @@ func WittyKindToDomain(k WittyKind) WittyDomain {
 	return WittyDomain(uint16(k) / WittyDomainSlotSize)
 }
 
+// WittyKindToGroup preserves the full functional prefix, including extension domains.
+// WittyKindToGroup 保留包含扩展业务域的完整百位功能前缀。
+func WittyKindToGroup(k WittyKind) uint16 { return uint16(k) / 100 }
+
+// AgentID names an independent actor within its session.
+// AgentID 标识会话内部的独立执行者。
+type AgentID string
+
+// TurnID survives step boundaries and resumption of a logical turn.
+// TurnID 在步骤边界及同一逻辑回合恢复后保持稳定。
+type TurnID string
+
+// AgentRef fences one execution attempt of a logical agent turn.
+// AgentRef 通过执行代次隔离同一逻辑回合的新旧执行者。
+type AgentRef struct {
+	SessionID SessionID `json:"sid"`
+	AgentID   AgentID   `json:"agentId"`
+	TurnID    TurnID    `json:"turnId"`
+	Epoch     uint64    `json:"epoch"`
+}
+
 // WittyKindValidate verifies that k is non-zero and maps to a valid WittyDomain (0..64).
 // WittyKindValidate 校验事件类型 k 非零且映射到合法的 0..64 业务域。
 func WittyKindValidate(k WittyKind) error {
@@ -240,6 +425,8 @@ func (d WittyDomain) String() string {
 		return "capsule"
 	case DomainHarness:
 		return "harness"
+	case DomainLibrary:
+		return "library"
 	case DomainTool:
 		return "tool"
 	case DomainMemory:

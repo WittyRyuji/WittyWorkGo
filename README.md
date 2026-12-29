@@ -8,7 +8,7 @@ English | [简体中文](README.zh-CN.md)
 
 **WittyWorkGo** is the pure-Go rebuild of **WittyCode**, converging `WittyCode` (coding agent & multi-model Fusion) and `WittyChat` (everyday multi-provider chat) into a single cross-platform binary (`Windows`, `macOS`, `Linux`) with a native Wails v3 desktop app.
 
-> **Alpha on `dev`.** Phases 1–3.5 are complete. [P4.1 prompt assembly](docs/harness_p41_prompt.md) and [P4.2 context management](docs/harness_p42_context.md) passed offline acceptance. Next up is the [P4.3 Router](docs/harness_design_v2.md#p43-router).
+> **Alpha on `dev`.** Phases 1–3.5 are complete. [P4.1 prompt assembly](docs/harness_p41_prompt.md), [P4.2 context management](docs/harness_p42_context.md) and [P4.3 Library and Router](docs/harness_p43_router.md) are implemented. P4.4 connects the model loop.
 
 ---
 
@@ -36,6 +36,9 @@ English | [简体中文](README.zh-CN.md)
   - In **Settings → Sessions**, enable **Use the model’s long-context threshold** to apply a model-specific lower window to usage and compaction. With the default 85% setting, a 272,000-token effective window triggers compaction above 231,200 tokens.
   - Compaction saves each completed summary segment locally. Stop interrupts the current operation. A later matching request can resume from that point. With auto-compaction off, switching to a smaller window can prompt for one-time permission.
   - The session layer supports indexed tool receipts and four read modes through `recall`. Offline tests exercise these interfaces with simulated tool steps. Live execution and tool registration follow in P4.4 and P4.5.
+- **Shared workspace coordination (P4.3)**
+  - Sessions within a host share a resource manager. Controlled tools can borrow stable reads, queue competing writes and retain ownership of verified changes until the turn ends.
+  - The desktop queues follow-ups through one session reservation. The Router and dispatcher are tested with controlled executors. The native model loop does not yet expose shell access.
 
 ---
 
@@ -46,7 +49,7 @@ English | [简体中文](README.zh-CN.md)
 | **Phase 1** | `core/provider` + `core/locale` | 3 wire codecs, BYOK/GPT/Grok/ACP, `SecretBox`, multi-surface localization (`en-US` default), frozen `temp/` Strangler-Fig bridge | **DONE** |
 | **Phase 2** | `core` + `core/capsule` + `core/session` | Kernel (`DataLocal`, `DataWitty`, Base36/62 IDs, `Settings`), 8 MiB shards, PGV-compatible SQLite FTS5, 3-turn window, lazy `A→B` switch, `SyncDriver` hook | **DONE** |
 | **Phase 3 / 3.5** | `desktop/` + `core/tool` + `core/safety` baseline | Native `CGO_ENABLED=0` Wails v3.1.0 shell (`desktop/`, `desktop/service`, `desktop/aaf`, `desktop/devapi`, `desktop/ui`), full `core/locale`, modular 13-page Settings, live Providers/BYOK/ACP/AAF, Pro CodeMirror 6 + lossless codec, `HotCache` recovery, `Steer`, ACP sub-agent sidecar telemetry & 6D Audit closure | **DONE** |
-| **Phase 4** | `core/harness` + `core/session` + `core/capsule` + `core/tool` | **P4.1 and P4.2 complete.** P4.3 adds the routing state machine. The loop, tools, permissions and evaluation follow. | **IN PROGRESS** |
+| **Phase 4** | `core/harness` + `core/library` + `core/session` + `core/capsule` + `core/tool` | **P4.1–P4.3 implemented.** Next up is the model loop, followed by tool registration, permissions and evaluation. | **IN PROGRESS** |
 | **Phase 5** | `core/safety` + `core/sandbox` + `browser/` `screen/` | Full Layer 1 `core/safety` (egress gate, optional Argon2id passphrase, AST shell auth, SHA-256 pinning), OS-level sandbox isolation, off-screen browser & computer use + native UI | Planned |
 | **Phase 6** | `core/memory` | Cross-provider 100% self-contained local shared memory (`L0` index + `L1` daily Markdown & `asset/`) + native UI | Planned |
 | **Phase 7** | `core/fusion` | Multi-model seat orchestration, cross-model handoff, local Fusion Drive + native UI (**delete `package temp`**) | Planned |
@@ -128,6 +131,7 @@ Key engineering documents:
 - [Session design](docs/session_design.md) — model selection, recovery, confirmation and storage
 - [Desktop contract](docs/desktop_design.md) — Wails, development bridge, retry migration and draft recovery
 - [Phase 4 roadmap](docs/harness_design_v2.md) · [P4.1 specification](docs/harness_p41_prompt.md) · [P4.1 acceptance](docs/p41_final_fix_report.md)
+- [P4.3 shared resources and routing](docs/harness_p43_router.md) · [Implementation plan](docs/p43_implementation_plan.md) · [Acceptance report](docs/p43_acceptance_report.md)
 - [P4.2 context management](docs/harness_p42_context.md) · [P4.2 implementation and acceptance report](docs/p42_acceptance_report.md)
 - [docs/fusion_discussion.md](docs/fusion_discussion.md) — Phase 7 `core/fusion` pending architecture discussion draft (L1→L2/L3 orchestration & anti-affinity post-plan QS audit)
 - [docs/HANDOFF.md](docs/HANDOFF.md) — Active roadmap status & cross-machine handoff notes

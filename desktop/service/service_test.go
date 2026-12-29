@@ -4706,3 +4706,85 @@ func TestLegacyPDFRetryGuard(t *testing.T) {
 		})
 	}
 }
+
+// region P4.3 reservation barriers ------------------------------------------
+
+// TestP43SteerHandoffLanguages stops the driver on both sides of the dequeue.
+// TestP43SteerHandoffLanguages 在出队前后分别暂停调度者，真实词表不应影响准入。
+func TestP43SteerHandoffLanguages(t *testing.T) {
+	for _, lang := range []string{"", "zh-CN", "en-US"} {
+		t.Run(lang, func(t *testing.T) {
+			b, _, _, _, _ := newTestBundle(t)
+			ctx := context.Background()
+			dto, err := b.Session.Create(ctx, CreateSessionReq{ModelID: "mock:m1", Title: "FIFO"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sid := dto.Catalog.SessionID
+			sess, err := b.Session.openValidated(ctx, sid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if lang == "" {
+				b.Session.router = nil
+			} else {
+				b.Session.router.SetLanguage(lang)
+			}
+			owner, _, err := sess.Admit(ctx, nil, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			queue := func(id string) {
+				data := []byte("body-" + id[:1])
+				att := AttachmentDTO{Name: id[:1] + ".txt", RawBase64: base64.StdEncoding.EncodeToString(data), OrigBytes: len(data)}
+				ack, err := b.Session.Steer(ctx, SendTurnReq{SessionID: sid, Text: id, ClientMessageID: id, Attachments: []AttachmentDTO{att}})
+				if err != nil || !ack.Accepted {
+					t.Fatalf("steer %s: %+v %v", id, ack, err)
+				}
+			}
+			queue("A1")
+			if err = sess.Send(owner, session.SendRequest{Text: "initial"}, nil); err != nil {
+				t.Fatal(err)
+			}
+			queue("B1")
+			for _, id := range []string{"A1", "B1", "A2"} {
+				req, target, ok := sess.NextDispatch(owner)
+				if !ok || req.ClientMessageID != id {
+					t.Fatalf("want %s, got %s", id, req.ClientMessageID)
+				}
+				if id == "A1" {
+					queue("A2")
+					if _, err = b.Session.Send(ctx, SendTurnReq{SessionID: sid, Text: "competing"}); err == nil {
+						t.Fatal("send stole handoff")
+					}
+					if _, err = b.Session.Compact(ctx, CompactSessionReq{SessionID: sid}); err == nil {
+						t.Fatal("compact stole handoff")
+					}
+				}
+				req.Target = target
+				if err = sess.SendPendingSteer(owner, req, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hdr, err := sess.Header()
+			if err != nil || hdr.PromptState == nil || hdr.PromptState.NextFileID != 3 || len(hdr.PromptState.SeenAttachments) != 2 {
+				t.Fatal("FIFO attachment ledger", hdr.PromptState, err)
+			}
+			if _, _, ok := sess.NextDispatch(owner); ok {
+				t.Fatal("orphaned duplicate")
+			}
+			next, _, err := sess.Admit(ctx, nil, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.Session.runStates[sess.ID()] = "working"
+			b.Session.finishDispatch(owner, sess, "done", "", "")
+			if b.Session.runStates[sess.ID()] != "working" {
+				t.Fatal("late done overrode active generation")
+			}
+			sess.NextDispatch(next)
+		})
+	}
+}
+
+//endregion

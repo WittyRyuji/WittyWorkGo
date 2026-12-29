@@ -790,7 +790,11 @@ func TestP41RemediationA1ThroughE3(t *testing.T) {
 				close(started)
 			}
 			if release != nil {
-				<-release
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
 			}
 
 			if env.failNextResp.Swap(false) {
@@ -1413,6 +1417,8 @@ func TestP41RemediationA1ThroughE3(t *testing.T) {
 
 		started := make(chan struct{})
 		release := make(chan struct{})
+		finish := sync.OnceFunc(func() { close(release) })
+		defer finish()
 		env.gateMu.Lock()
 		env.gateStarted = started
 		env.gateRelease = release
@@ -1447,7 +1453,7 @@ func TestP41RemediationA1ThroughE3(t *testing.T) {
 				t.Fatalf("D1 Steer %s: (%+v, %v)", pair.id, ack, sErr)
 			}
 		}
-		close(release)
+		finish()
 		waitTurn(t, env.bundle, sid, 4)
 
 		reqs := getReqs(env, "/openai/v1/responses")
@@ -1479,6 +1485,8 @@ func TestP41RemediationA1ThroughE3(t *testing.T) {
 		// Cancel isolation: cancelled queued steer with attachment C must NOT consume an ID or pollute SeenAttachments.
 		started2 := make(chan struct{})
 		release2 := make(chan struct{})
+		finish2 := sync.OnceFunc(func() { close(release2) })
+		defer finish2()
 		env.gateMu.Lock()
 		env.gateStarted = started2
 		env.gateRelease = release2
@@ -1486,7 +1494,11 @@ func TestP41RemediationA1ThroughE3(t *testing.T) {
 		if ack, err := env.bundle.Session.Send(ctx, service.SendTurnReq{SessionID: sid, Text: "d1 turn 5 to cancel"}); err != nil || !ack.Accepted {
 			t.Fatalf("D1 Turn 5: (%+v, %v)", ack, err)
 		}
-		<-started2
+		select {
+		case <-started2:
+		case <-time.After(5 * time.Second):
+			t.Fatal("cancel turn never started")
+		}
 		attC := service.AttachmentDTO{Name: "c.txt", RawBase64: base64.StdEncoding.EncodeToString([]byte("BODY_CANCELLED")), OrigBytes: 14}
 		_, _ = env.bundle.Session.Steer(ctx, service.SendTurnReq{
 			SessionID:       sid,
@@ -1495,11 +1507,17 @@ func TestP41RemediationA1ThroughE3(t *testing.T) {
 			Attachments:     []service.AttachmentDTO{attC},
 		})
 		cancelRes, err := env.bundle.Session.Cancel(ctx, sid, []string{"steer-c-cancel"})
-		close(release2)
+		finish2()
 		if err != nil || len(cancelRes.UnsentSteerIDs) != 1 || cancelRes.UnsentSteerIDs[0] != "steer-c-cancel" {
 			t.Fatalf("D1 Cancel expected UnsentSteerIDs=[steer-c-cancel], got (%+v, %v)", cancelRes, err)
 		}
-		time.Sleep(80 * time.Millisecond)
+		deadline := time.Now().Add(5 * time.Second)
+		for sObj.State() != session.StateIdle {
+			if time.Now().After(deadline) {
+				t.Fatal("cancel turn did not stop")
+			}
+			time.Sleep(time.Millisecond)
+		}
 		hdrAfterCancel, _ := sObj.Header()
 		if hdrAfterCancel.PromptState.NextFileID != 3 || len(hdrAfterCancel.PromptState.SeenAttachments) != 2 {
 			t.Fatalf("D1 cancelled steer polluted PromptState: %+v", hdrAfterCancel.PromptState)

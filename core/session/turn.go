@@ -142,7 +142,7 @@ func (s *Session) UnloadHotCacheAttachments() {
 // runs streaming inside the bounded HotCache slot, sinks into Capsule on completion, or persists hot_cache.json on cancel/error.
 // Send 执行一轮新对话：先将上一轮未下沉的失败/中断热回合下沉至 Capsule，流式期在有界 HotCache 槽位运行，完成即下沉、异常则落盘 hot_cache.json。
 func (s *Session) Send(ctx context.Context, req SendRequest, emitter core.DataEmitter) error {
-	return s.executeTurn(ctx, req, emitter, false, false, false)
+	return s.executeTurn(ctx, req, emitter, false, req.handoff != 0, false)
 }
 
 // Retry re-executes the current pending failed/cancelled HotCache in place (optionally stripping attachments) without duplicating history.
@@ -815,6 +815,11 @@ func (s *Session) executeTurn(
 	turnCtx, markGracefulSteer := provider.WithGracefulSteerCancel(rawTurnCtx)
 	clientMsgID := strings.TrimSpace(req.ClientMessageID)
 	s.mu.Lock()
+	if isSteerTurn && (s.handedOffSteer == nil || req.handoff != s.handedOffSteer.req.handoff || req.ClientMessageID != s.handedOffSteer.req.ClientMessageID) {
+		s.mu.Unlock()
+		cancel()
+		return context.Canceled
+	}
 	if isSteerTurn && (s.handedOffAborted || s.isCancelledSteerLocked(clientMsgID)) {
 		s.handedOffSteer = nil
 		s.handedOffAborted = false
@@ -832,10 +837,10 @@ func (s *Session) executeTurn(
 		cancel()
 		return ErrSessionClosed
 	}
-	if s.state != StateIdle {
+	if err := s.startLocked(ctx, false, isSteerTurn); err != nil {
 		s.mu.Unlock()
 		cancel()
-		return ErrSessionBusy
+		return err
 	}
 	if isRetry && !s.matchesRetryLocked(req.retry) {
 		s.mu.Unlock()
@@ -860,7 +865,7 @@ func (s *Session) executeTurn(
 	s.inFlightTools = make(map[string]struct{})
 	s.steerRequested = false
 	s.steeredThisTurn = false
-	s.runningSteerTurn = isSteerTurn
+	s.runningSteerTurn = isSteerTurn || req.Operation == "steer"
 	if isSteerTurn {
 		s.handedOffSteer = nil
 		s.handedOffAborted = false

@@ -51,6 +51,7 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 │       ├── hot_cache_oversize.json     # [Phase 3.5 — LOCAL ONLY, NEVER SYNC] Preserved raw backup created only when an oversized legacy hot_cache.json user text must be degraded to avoid deadlock
 │       ├── compact_checkpoint.json      # Local only, last completed summary prefix and recovery identity
 │       ├── runtime/                     # Local only, private execution data keyed by turn and invocation
+│       │   ├── change/                  # Per-instance change evidence and recovery barriers, independent of expiring logs
 │       │   ├── T12.37.json              # Example invocation manifest, terminal status and instance identity
 │       │   ├── T12.37.log               # Ordered stdout and stderr bytes
 │       │   └── T12.37.seq               # Stream boundaries for that invocation
@@ -173,7 +174,7 @@ WittyWorkGo/
 │   ├── fusion_discussion.md            # Phase 7 core/fusion pending discussion draft (to be locked as fusion_design.md)
 │   └── ...                             # One <phase>_design.md per phase
 ├── core/                               # Domain kernel & packages (NO internal/, all single lowercase singular words)
-│   ├── core.go                         # [Phase 2 — DONE] .h-style header: WittyDomain (0..8, DomainCloud=8, DomainPlan=64), WittyKind, DataEmitter
+│   ├── core.go                         # [Phase 2 — DONE] .h-style header: WittyDomain (0..9, DomainCloud=9, DomainPlan=64), WittyKind, DataEmitter
 │   ├── core_test.go                    # [Phase 2 — DONE] Consolidated unit tests for package core
 │   ├── data_local.go                   # [Phase 2/3.5 — DONE] DataLocal struct, DataLocalDefaultDir, NewDataLocal, safe typed path resolvers (incl. SessionHotCache)
 │   ├── data_witty.go                   # [Phase 2 — DONE] DataWitty envelope, NewDataWitty, DataWittyValidate, DataSequence, NewDataSequence
@@ -187,8 +188,9 @@ WittyWorkGo/
 │   │   ├── grok/                       # xAI Grok Build device-code OAuth backend
 │   │   └── acp/                        # CLI process lifecycle, local resume evidence, branch estimation and sidecar telemetry
 │   ├── capsule/                        # Layer 1 history, calls.go, projection.go, window and index recovery
+│   ├── library/                        # Layer 1 resource ownership, FIFO, versions, mutation evidence and recovery
 │   ├── session/                        # Layer 2 admission, runtime.go, log_query.go, compaction.go, steps.go and sync hooks
-│   ├── harness/                        # Layer 2 P4.1 harness.go and prompt.go. Router, loop and tools follow in later stages
+│   ├── harness/                        # Layer 2 prompt, deterministic router and controlled dispatcher
 │   ├── safety/                         # [Phase 3.5 baseline DONE — safety.go; Phase 5 expansion] Shell tokenizer & Ask/Auto/Full boundary (P3.5); egress gate, Argon2id passphrase, scrubber, Layer-1 permissions store & SHA-256 pinning (P5)
 │   ├── sandbox/                        # [Phase 5 — Planned] Standalone OS-level sandbox isolation, <DataRoot>/auth/ read-block & System Memory Safe guards
 │   ├── tool/                           # [Phase 3.5 DONE — encoding.go, media.go, proc_*.go; Phase 4–5] Lossless text codec, media budget/GIF/ffmpeg & console guards (P3.5); stateless incremental edit & WriteScope (P4), PermissionRouter, IO/Shell with session-owned runtime logs
@@ -220,7 +222,7 @@ WittyWorkGo/
 └── tests/                              # Cross-package tests including harness_p41_test.go and harness_native_test.go
 ```
 
-> **Why `core/cloud` + `DomainCloud = 8`**: Verified against Go 1.27.5 `go list std` (zero `cloud` packages in stdlib; avoids Go stdlib `sync` collision), maintains pure single-word package naming across every `core/*` package, and aligns package name 1:1 with `DomainCloud = 8`.
+> `core/cloud` retains its package name. P4.3 inserted Library at domain 5 and moved the unused Tool, Memory, Fusion and Cloud domains to 6 through 9. Previously registered events keep their numbers.
 
 ### 2.2 Locked `package core` Public Contract
 
@@ -230,7 +232,7 @@ Naming convention across `package core` (and future value-type helpers):
 
 | File | Types & Interfaces | Constructors (`New<Type>`) | Operations & Validation (`<Type><Action>`) |
 | :--- | :--- | :--- | :--- |
-| **`core/core.go`** | `WittyDomain` (`0=System`, `1=Model`, `2=Session`, `3=Capsule`, `4=Harness`, `5=Tool`, `6=Memory`, `7=Fusion`, `8=Cloud`, `64=Plan`), `WittyKind`, `DataEmitter`, `DataEmitterFunc` | — | `WittyDomainValidate(d) error`<br>`WittyKindToDomain(k) WittyDomain`<br>`WittyKindValidate(k) error` |
+| **`core/core.go`** | `WittyDomain` (`0=System`, `1=Model`, `2=Session`, `3=Capsule`, `4=Harness`, `5=Library`, `6=Tool`, `7=Memory`, `8=Fusion`, `9=Cloud`, `64=Plan`), `WittyKind`, `DataEmitter`, `DataEmitterFunc` | — | `WittyDomainValidate(d) error`<br>`WittyKindToDomain(k) WittyDomain`<br>`WittyKindToGroup(k) uint16`<br>`WittyKindValidate(k) error` |
 | **`core/data_witty.go`** | `DataWitty`, `DataSequence` | `NewDataWitty(kind, sid, seq, payload)`<br>`NewDataSequence()` | `DataWittyValidate(d) error`<br>`(*DataSequence).Next(kind, sid, payload)`<br>`(*DataSequence).NextSeq() uint32` |
 | **`core/data_local.go`** | `DataLocal` | `NewDataLocal(root)` | `DataLocalDefaultDir() (string, error)`<br>`(*DataLocal)` typed path & `EnsureBaseDirs()` methods (`AuthGPTDir`, `AuthMCPFile`, `AuthPermissionsFile`, `WorkspaceRootDir`, `DefaultWorkspaceDir`, `SessionIndexDB`, `SessionMetaFile`, `SessionSelfDB`, `SessionCurrentContext`, `SessionCurrentWindow`, `SessionHotCache`, `SessionHotCacheOversize`, `SessionRuntime`, `SessionCheckpoint`, `SessionContextShard`, `ProjectMetaFile`, `MemoryIndexDB`, `MemoryJournalFile`, `MemoryNoteFile`, `MemoryAssetDir`, `CacheAttachmentDir`, `CacheAttachmentFile`, `CacheWallpaperDir`, `CacheAvatarDir`, `CacheSkillDir`, `CacheProviderModelsFile`, `CacheACPSessionsFile`, `LogErrorFile`, `LogInfoFile`) |
 | **`core/id_codec.go`** | `SessionID` (`xxxx-xxxx-xxxx` Base36)<br>`ProjectID` (`xxxx-xxxx` Base36; reserved `DefaultProjectID = "defa-ult0"`)<br>`WorkspaceID` (`xxxx-xxxx` Base36)<br>`MemoryID` (`xxxx` Base36)<br>`UserID` (`xxxxxxxx` Base62) | `NewSessionID()`<br>`NewProjectID()` *(skips `DefaultProjectID`)*<br>`NewWorkspaceID()`<br>`NewMemoryID()` | `SessionIDParse` / `SessionIDValidate`<br>`ProjectIDParse` / `ProjectIDValidate`<br>`WorkspaceIDParse` / `WorkspaceIDValidate`<br>`MemoryIDParse` / `MemoryIDValidate`<br>`UserIDParse` / `UserIDValidate`<br>`DayFormat(t)` / `DayValidate(day)` |
@@ -239,7 +241,7 @@ Naming convention across `package core` (and future value-type helpers):
 ### 2.3 Strict Unidirectional Dependency DAG & Dual-Branch Entry Dispatch (Zero Import Cycles)
 
 - **Dual-Branch Turn Dispatch** at host entry (`main.go` / `desktop/`):
-  - **Single-model path through P4.2.** The desktop injects a prompt resolver into `core/session`. Session owns the active operation and asks Capsule for projections and durable snapshots. See [the P4.2 specification](harness_p42_context.md). Router design follows in P4.3, the agent loop and `TurnRunner` integration in P4.4.
+  - **Single-model path through P4.2.** The desktop injects a prompt resolver into `core/session`. Session owns the active operation and asks Capsule for projections and durable snapshots. See [the P4.2 specification](harness_p42_context.md). P4.3 adds the [shared Library and Router](harness_p43_router.md). P4.4 connects the agent loop.
   - **Multi-Model branch**: routes into **`core/fusion`** (Phase 7), which **depends downward on `core/harness`** to drive multiple coordinated agent seats.
   - `core/harness` **never** imports `core/fusion`.
 - **Dependency Inversion for Layer 0 `core/provider` ↔ Layer 1 `core/safety`**:
@@ -251,8 +253,8 @@ Naming convention across `package core` (and future value-type helpers):
 | Layer | Packages | Allowed Internal Imports |
 | :---: | :--- | :--- |
 | **Layer 0** | `core`, `core/locale`, `core/provider` (`wire`, `api`, `gpt`, `grok`, `acp`) | Go stdlib only (`core`: none; `core/locale`: `core`; `core/provider`: `core`, `core/locale`) |
-| **Layer 1** | **`core/safety`**, `core/capsule`, `core/sandbox`, `core/tool` (`browser`, `screen`), `core/memory`, **`core/cloud`** | `core`, `core/locale` (+ `core/provider` for `capsule` neutral `Message` & `safety` `SecretBox` only; `core/tool` imports only `core`, `core/locale`, `core/tool/*` per `scripts/audit_repo.go`; **`cloud` has ZERO dependency on `provider`, `safety`, `memory`, or `fusion`**; `capsule` never imports `memory`) |
-| **Layer 2** | `core/session`, `core/harness` | Session uses lower layers and a resolver callback. It never imports `harness` or `memory`. Harness may use `session`, `tool` and `safety`. Neither depends on `fusion` |
+| **Layer 1** | `core/library`, **`core/safety`**, `core/capsule`, `core/sandbox`, `core/tool` (`browser`, `screen`), `core/memory`, **`core/cloud`** | `core`, `core/locale` (`library`, `tool` and `safety` are independent peers. Only `capsule` imports `core/provider` for neutral messages here; `core/tool` imports only `core`, `core/locale`, `core/tool/*` per `scripts/audit_repo.go`; **`cloud` has ZERO dependency on `provider`, `safety`, `memory`, or `fusion`**; `capsule` never imports `memory`) |
+| **Layer 2** | `core/session`, `core/harness` | Session and Harness can use `core/library`. Session uses lower layers and a resolver callback. It never imports `harness` or `memory`. Harness may use `session`, `tool` and `safety`. Neither depends on `fusion` |
 | **Layer 3** | `core/fusion` | Layer 0–2 (`fusion` depends on `harness` + `session`; neither `harness` nor `cloud` imports `fusion`) |
 | **Layer 4** | `main.go`, `desktop/` (`aaf/`, `devapi/`, `service/`, `ui/`), `temp/` | Layer 0–3 (Mode Dispatch branches directly to `harness` for single-model OR `fusion` for multi-model) |
 

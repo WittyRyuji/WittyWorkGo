@@ -14,6 +14,7 @@
 package tool
 
 import (
+	"context"
 	"errors"
 	"strings"
 )
@@ -116,3 +117,89 @@ func ParseEncoding(raw string) (Encoding, error) {
 }
 
 //endregion -----------------------------------------------------------------
+
+// region Access contract ----------------------------------------------------
+
+// AccessMode describes the expected file effect, independent of user approval.
+// AccessMode 描述预期文件影响，与用户审批独立。
+type AccessMode uint8
+
+const (
+	// AccessUnknown is never a read exemption.
+	// AccessUnknown 不享受只读豁免。
+	AccessUnknown AccessMode = iota
+	// AccessRead declares stable observation.
+	// AccessRead 声明读取稳定版本。
+	AccessRead
+	// AccessModify declares possible mutation.
+	// AccessModify 声明可能修改资源。
+	AccessModify
+)
+
+// AccessScope selects the extent of one access.
+// AccessScope 指定单项访问的覆盖范围。
+type AccessScope uint8
+
+const (
+	// ScopeUnknown cannot enter execution directly.
+	// ScopeUnknown 不能直接进入执行器。
+	ScopeUnknown AccessScope = iota
+	// ScopeFile identifies individual file names.
+	// ScopeFile 指定单个文件路径。
+	ScopeFile
+	// ScopeDirectory includes descendants.
+	// ScopeDirectory 覆盖目录及其后代。
+	ScopeDirectory
+	// ScopeWorktree covers the resolved working tree.
+	// ScopeWorktree 覆盖实际工作树。
+	ScopeWorktree
+)
+
+// Access declares one or more targets relative to the execution root.
+// Access 声明执行根下的一组目标。
+type Access struct {
+	Mode  AccessMode
+	Scope AccessScope
+	Paths []string
+}
+
+// ChangeEvidence attests the last state observed by a controlled writer.
+// ChangeEvidence 记录受控写入端最后一次确认的文件状态。
+type ChangeEvidence struct {
+	Path, OldPath string
+	Exists        bool
+	Digest        string
+	Mode          uint32
+}
+
+// ExecutionEvidence distinguishes process termination from coverage of its writes.
+// ExecutionEvidence 区分执行活动是否停止与变更证据是否完整。
+type ExecutionEvidence struct {
+	Changes   []ChangeEvidence
+	Quiescent bool
+	Complete  bool
+}
+
+// Result returns facts, including changes made before an error.
+// Result 返回执行事实，包括失败前产生的变更。
+type Result struct {
+	Evidence ExecutionEvidence
+	ExitCode *int
+	Summary  string
+}
+
+// Env binds a host-controlled root and optional access to the prior file content.
+// Env 绑定宿主提供的执行根与已验证的输入内容。
+type Env struct {
+	WorkDir    string
+	WriteChunk func(stream string, data []byte) error
+}
+
+// Invocation couples the parsed operation to its access declaration.
+// Invocation 将已解析操作与访问声明绑定。
+type Invocation interface {
+	Access() []Access
+	Run(ctx context.Context, env Env) (Result, error)
+}
+
+//endregion

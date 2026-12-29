@@ -38,6 +38,10 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if err := cfg.Local.EnsureBaseDirs(); err != nil {
 		return nil, err
 	}
+	resources, err := openResources(cfg.Local)
+	if err != nil {
+		return nil, err
+	}
 	cat, err := openCatalogDB(cfg.Local.SessionIndexDB())
 	if err != nil {
 		return nil, err
@@ -47,11 +51,12 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		drv = NopSyncDriver{}
 	}
 	return &Manager{
-		cfg:     cfg,
-		sync:    drv,
-		catalog: cat,
-		open:    make(map[core.SessionID]*Session),
-		opening: make(map[core.SessionID]*openCall),
+		resources: resources,
+		cfg:       cfg,
+		sync:      drv,
+		catalog:   cat,
+		open:      make(map[core.SessionID]*Session),
+		opening:   make(map[core.SessionID]*openCall),
 	}, nil
 }
 
@@ -497,6 +502,9 @@ func (m *Manager) Fork(ctx context.Context, srcSID core.SessionID, uptoTurnSeq u
 // Delete soft-deletes a session with a DeletedAt tombstone (PGV Tier 0 sync safe) and closes any open handle.
 // Delete 使用软删除时间戳标记会话（兼容 PGV Tier 0 防复活同步）并关闭活跃句柄。
 func (m *Manager) Delete(ctx context.Context, sid core.SessionID) error {
+	if err := m.resources.CloseSession(ctx, sid, true); err != nil {
+		return err
+	}
 	now := time.Now().Unix()
 	if err := m.mutateHeader(ctx, sid, func(h *capsule.SessionHeader) {
 		h.DeletedAt = now

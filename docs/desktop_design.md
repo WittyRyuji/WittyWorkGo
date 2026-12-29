@@ -295,6 +295,12 @@ Instead of inventing a second event protocol, Phase 3 directly forwards Phase 2'
 | `witty:browser` | `BrowserEventDTO { tabId, url?, title?, loading, progress }` | Go → Frontend | Mirrors docked `WS_CHILD` WebView2 navigation state back into the Right Panel embedded browser address bar |
 | `witty:window-state` | `{ maximized: boolean }` | Go → Frontend | Synchronizes native Win32 maximize/restore state with the frameless Titlebar controls |
 
+### P4.3 dispatch and event identities
+
+The service shares Send and Steer preflight. It reserves a runner or queues a follow-up through the session before acknowledging acceptance. Status labels only project that decision. An earlier runner cannot replace a newer status. Busy decisions use typed errors before translation.
+
+The bridge declares `AgentRefDTO`, `HarnessTransitionDTO` and `LibraryEventDTO`. The existing `witty:interact` path continues to carry questions and approvals. Resource waiting needs no user response. Controlled dispatch emits separate numbered transitions with the existing timestamp and sequence. See the [event registry](harness_p43_router.md).
+
 ### Turn events used by the desktop
 
 - `KindSystemError` may carry `pendingTurnId`. The UI offers ordinary retry only for a recoverable card with a matching identity. `pendingRetry=true` signals that the attempted retry was rejected and the original pending turn remains available.
