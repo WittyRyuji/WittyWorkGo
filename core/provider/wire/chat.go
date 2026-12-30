@@ -131,7 +131,9 @@ type chatChunk struct {
 		} `json:"completion_tokens_details"`
 	} `json:"usage"`
 	Error *struct {
-		Message string `json:"message"`
+		Code    json.RawMessage `json:"code"`
+		Type    string          `json:"type"`
+		Message string          `json:"message"`
 	} `json:"error"`
 }
 
@@ -225,7 +227,7 @@ func EncodeChatRequest(opts Options, req provider.Request) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return mergeExtraArgs(encoded, opts.ExtraArgs)
+	return finalizePayload(encoded, opts.ExtraArgs, req.Shape.ToolChoice, false)
 }
 
 // DecodeChatSSE reads Chat Completions SSE chunks and emits normalized ModelData via StreamEmitter.
@@ -237,7 +239,7 @@ func DecodeChatSSE(
 	origin string,
 	emit provider.EmitFunc,
 ) error {
-	em := provider.NewEmitter(origin, emit)
+	em := provider.NewStreamEmitter(ctx, origin, emit)
 	if err := em.MarkStarted(); err != nil {
 		return err
 	}
@@ -281,6 +283,7 @@ func DecodeChatSSE(
 		if chunk.Error != nil && chunk.Error.Message != "" {
 			return &provider.Error{
 				Kind:        provider.ErrProvider,
+				Retryable:   transientCode(strings.Trim(string(chunk.Error.Code), "\"")) || transientCode(chunk.Error.Type),
 				Provider:    providerName,
 				Message:     chunk.Error.Message,
 				RequestSent: true,

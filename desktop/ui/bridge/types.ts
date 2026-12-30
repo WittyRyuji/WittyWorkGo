@@ -79,6 +79,8 @@ export interface DiffAttachment {
 }
 
 export interface SpecialMessageCard {
+  needsReview?: boolean;
+  continueId?: string;
   kind: "asking" | "permission" | "approval" | "error" | "notice";
   callId?: string;
   title: string;
@@ -179,6 +181,8 @@ export type ChatMessageBlock =
     };
 
 export interface ChatMessage {
+  desktopStream?: string;
+  deliveryNo?: number;
   pendingTurnId?: string;
   id: string;
   turnSeq?: number;
@@ -261,6 +265,14 @@ export interface CompactProgress {
 }
 
 export interface SessionRecord {
+  desktopStream?: string;
+  lastRenderedStream?: string;
+  appliedBytes?: number;
+  renderGeneration?:number;
+  streamSync?: {id:string; failed:boolean};
+  activeTurnId?: string;
+  children?: string[];
+  execution?: {step:number;phase:string;seq:number;epoch:number;retryAt?:number};
   compactProgress?: CompactProgress;
   compactSeq?: number;
   physicalWindow?: number;
@@ -526,6 +538,7 @@ export interface ConnectionItem {
 }
 
 export interface RuntimePreferences {
+  lattice?: {limitMiB:number; dynamic:boolean; freePercent:number; pressure:number};
   // Default Agent & Session Defaults
   defaultAgentName: string;
   defaultAgentAvatar: string;

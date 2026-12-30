@@ -107,8 +107,8 @@ func indexCallsTx(tx *sql.Tx, rec Record) error {
 		return nil
 	}
 	for i, e := range callEntries(rec.Turn) {
-		_, err := tx.Exec(`INSERT INTO tool_calls (turn_seq,tool_index,call_id,tool_name,record_seq,status,exit_code,summary)
-    VALUES(?,?,?,?,?,?,?,NULLIF(?,''))`, rec.TurnSeq, i+1, e.CallID, e.Tool, rec.Seq, e.Status, e.ExitCode, e.Summary)
+		_, err := tx.Exec(`INSERT INTO tool_calls (sid,turn_seq,tool_index,call_id,tool_name,record_seq,status,exit_code,summary)
+    VALUES(?,?,?,?,?,?,?,?,NULLIF(?,''))`, rec.SessionID, rec.TurnSeq, i+1, e.CallID, e.Tool, rec.Seq, e.Status, e.ExitCode, e.Summary)
 		if err != nil {
 			return fmt.Errorf("index %s: %w", e.Index, err)
 		}
@@ -126,7 +126,7 @@ func (c *Capsule) ToolCall(turn uint32, index int) (ToolEntry, error) {
 		return e, ErrClosed
 	}
 	e.Index = fmt.Sprintf("T%d.%d", turn, index)
-	err := c.idx.db.QueryRow(`SELECT call_id,tool_name,record_seq,status,exit_code,coalesce(summary,'') FROM tool_calls WHERE turn_seq=? AND tool_index=?`, turn, index).Scan(&e.CallID, &e.Tool, &e.RecordSeq, &e.Status, &e.ExitCode, &e.Summary)
+	err := c.idx.db.QueryRow(`SELECT call_id,tool_name,record_seq,status,exit_code,coalesce(summary,'') FROM tool_calls WHERE sid=? AND turn_seq=? AND tool_index=?`, c.cfg.SessionID, turn, index).Scan(&e.CallID, &e.Tool, &e.RecordSeq, &e.Status, &e.ExitCode, &e.Summary)
 	return e, err
 }
 
@@ -189,7 +189,10 @@ func (c *Capsule) upgradeCalls() error {
 		return err
 	}
 	for _, h := range hits {
-		rec, e := c.readRecordAtLocked(h.ptr)
+		rec, e := c.rawRecord(h.ptr)
+		if e == nil {
+			e = c.expand(&rec, tx)
+		}
 		if e != nil {
 			continue
 		}

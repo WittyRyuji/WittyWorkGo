@@ -28,6 +28,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"wittycode/core/lattice"
 
 	"wittycode/core"
 	"wittycode/core/locale"
@@ -208,6 +209,7 @@ type CodingPrefsDTO struct {
 // DesktopPrefsDTO holds desktop runtime preferences persisted under settings.json["desktop"]["prefs"].
 // DesktopPrefsDTO 保存持久化在 settings.json 桌面分区中的会话、Fusion 预定义契约、外置程序及快捷键偏好。
 type DesktopPrefsDTO struct {
+	Lattice                  lattice.MemoryPolicy   `json:"lattice"`
 	DefaultAgentName         string                 `json:"defaultAgentName"`
 	DefaultAgentAvatar       string                 `json:"defaultAgentAvatar"`
 	DefaultModel             string                 `json:"defaultModel"`
@@ -398,6 +400,7 @@ type BootstrapDTO struct {
 // Settings manages desktop appearance, runtime preferences, core/locale catalogs, wallpapers, and storage stats.
 // Settings 管理桌面外观、运行时偏好、core/locale 词表下发、壁纸导入与本地磁盘占用统计。
 type Settings struct {
+	pool                 *lattice.Pool
 	local                *core.DataLocal
 	router               *locale.Router
 	version              string
@@ -768,6 +771,9 @@ func (s *Settings) RuntimePrefs() (DesktopPrefsDTO, error) {
 // UpdateRuntimePrefs persists desktop runtime preferences (including pre-defined Phase 7 Fusion contracts) atomically.
 // UpdateRuntimePrefs 原子保存桌面运行时偏好（含预定义的 Phase 7 Fusion 分组与身份契约）并同步触发 AAF 配置回调。
 func (s *Settings) UpdateRuntimePrefs(next DesktopPrefsDTO) (DesktopPrefsDTO, error) {
+	if next.Lattice != (lattice.MemoryPolicy{}) && lattice.MemoryPolicyValidate(next.Lattice) != nil {
+		return DesktopPrefsDTO{}, formatBoundaryError(s.router, locale.NewError(locale.SurfaceDesktop, "settings.lattice.invalid"))
+	}
 	s.mu.Lock()
 	sec, err := s.loadSectionLocked()
 	if err != nil {
@@ -794,6 +800,9 @@ func (s *Settings) UpdateRuntimePrefs(next DesktopPrefsDTO) (DesktopPrefsDTO, er
 		coreSet.Defaults.Effort = norm.DefaultEffort
 		coreSet.Defaults.PermissionMode = norm.DefaultPermission
 		_ = core.SaveSettings(s.local.SettingsFile(), coreSet)
+	}
+	if s.pool != nil {
+		_ = s.pool.SetPolicy(norm.Lattice)
 	}
 	cb := s.onAAFConfig
 	s.mu.Unlock()
@@ -1114,3 +1123,12 @@ func (s *Settings) saveInterfaceLocked(in DesktopInterfaceDTO) (DesktopInterface
 }
 
 //endregion -----------------------------------------------------------------
+
+// MemoryStats returns a snapshot without exposing host page identities.
+// MemoryStats 返回宿主额度快照，不暴露缓存页身份。
+func (s *Settings) MemoryStats() lattice.MemoryStats {
+	if s.pool == nil {
+		return lattice.MemoryStats{}
+	}
+	return s.pool.Stats()
+}

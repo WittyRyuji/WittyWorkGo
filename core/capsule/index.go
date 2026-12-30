@@ -26,7 +26,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 
@@ -66,6 +65,7 @@ CREATE TABLE IF NOT EXISTS records (
 );
 
 CREATE TABLE IF NOT EXISTS tool_calls (
+ sid TEXT NOT NULL,
     turn_seq INTEGER NOT NULL,
     tool_index INTEGER NOT NULL,
     call_id TEXT NOT NULL,
@@ -74,8 +74,10 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     status TEXT NOT NULL,
     exit_code INTEGER,
     summary TEXT,
-    PRIMARY KEY (turn_seq,tool_index)
+    PRIMARY KEY (sid,turn_seq,tool_index)
 );
+CREATE TABLE IF NOT EXISTS frames(sid TEXT NOT NULL,turn_id TEXT NOT NULL,step INTEGER NOT NULL,block INTEGER NOT NULL,kind TEXT NOT NULL,seq INTEGER UNIQUE,epoch INTEGER NOT NULL, PRIMARY KEY(sid,turn_id,step,block,kind));
+CREATE TABLE IF NOT EXISTS search_overflow(seq INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS index_versions (name TEXT PRIMARY KEY, version INTEGER NOT NULL);
 
 CREATE INDEX IF NOT EXISTS idx_records_turn  ON records (turn_seq DESC, seq DESC);
@@ -83,13 +85,15 @@ CREATE INDEX IF NOT EXISTS idx_records_shard ON records (shard_no, byte_offset);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
 	content,
-	tokenize = 'trigram'
+	tokenize = 'trigram', content='', contentless_delete=1, detail=none
 );
 `
 
 // sessionMetaDoc is the clean, human-readable JSON schema persisted atomically to session/<sid>/session.json.
 // sessionMetaDoc 是原子落盘到 session/<sid>/session.json 的轻量可读会话基本信息结构（不含内部分片偏移细节）。
 type sessionMetaDoc struct {
+	RootSID        core.SessionID   `json:"rootSessionId,omitempty"`
+	ParentSID      core.SessionID   `json:"parentSessionId,omitempty"`
 	SessionID      core.SessionID   `json:"sid"`
 	Title          string           `json:"title"`
 	WorkspaceID    core.WorkspaceID `json:"wid,omitempty"`
@@ -385,6 +389,7 @@ func headerToMetaDoc(hdr SessionHeader) sessionMetaDoc {
 		usageRaw = json.RawMessage(trimmedUsage)
 	}
 	return sessionMetaDoc{
+		RootSID: hdr.RootSID, ParentSID: hdr.ParentSID,
 		SessionID:      hdr.SessionID,
 		Title:          hdr.Title,
 		WorkspaceID:    hdr.WorkspaceID,
@@ -418,6 +423,7 @@ func metaDocToHeader(doc sessionMetaDoc) SessionHeader {
 		}
 	}
 	return SessionHeader{
+		RootSID: doc.RootSID, ParentSID: doc.ParentSID,
 		SessionID:       doc.SessionID,
 		Title:           doc.Title,
 		WorkspaceID:     doc.WorkspaceID,
@@ -560,8 +566,19 @@ func insertRecordTx(tx *sql.Tx, rec Record, ptr ShardPointer, searchable string)
 		return fmt.Errorf("insert record %d: %w", rec.Seq, err)
 	}
 
+	if rec.Frame != nil {
+		f := rec.Frame
+		if _, err := tx.Exec("INSERT INTO frames(sid,turn_id,step,block,kind,seq,epoch) VALUES(?,?,?,?,?,?,?)", rec.SessionID, f.TurnID, f.Step, f.Block, f.Kind, rec.Seq, f.Epoch); err != nil {
+			return err
+		}
+	}
 	if err := indexCallsTx(tx, rec); err != nil {
 		return err
+	}
+	if len(searchable) >= maxIndexTextBytes-4 || len(searchable) > 0 && rec.Frame != nil && len(rec.Frame.References) > 1 && len(searchableTextLimit(rec, maxIndexTextBytes+1)) > len(searchable) {
+		if _, err := tx.Exec("INSERT OR REPLACE INTO search_overflow(seq) VALUES(?)", rec.Seq); err != nil {
+			return err
+		}
 	}
 	if strings.TrimSpace(searchable) != "" {
 		if _, err := tx.Exec(`DELETE FROM records_fts WHERE rowid = ?`, int64(rec.Seq)); err != nil {
@@ -605,8 +622,8 @@ func (s *selfIndex) updateShardPointers(shardNo uint32, updates []shardPointerUp
 func (s *selfIndex) latestCompactionPointer() (ShardPointer, bool, error) {
 	var shardNo, byteOffset, byteLen int64
 	err := s.db.QueryRow(
-		`SELECT shard_no, byte_offset, byte_len FROM records WHERE kind = ? ORDER BY seq DESC LIMIT 1`,
-		string(RecordCompaction),
+		`SELECT shard_no, byte_offset, byte_len FROM records WHERE sid=? AND kind = ? ORDER BY seq DESC LIMIT 1`,
+		s.sid, string(RecordCompaction),
 	).Scan(&shardNo, &byteOffset, &byteLen)
 	if err == sql.ErrNoRows {
 		return ShardPointer{}, false, nil
@@ -626,8 +643,8 @@ func (s *selfIndex) latestCompactionPointer() (ShardPointer, bool, error) {
 func (s *selfIndex) lookupRecordPointer(seq uint64) (ShardPointer, error) {
 	var shardNo, byteOffset, byteLen int64
 	err := s.db.QueryRow(
-		`SELECT shard_no, byte_offset, byte_len FROM records WHERE seq = ?`,
-		int64(seq),
+		`SELECT shard_no, byte_offset, byte_len FROM records WHERE seq = ? AND sid=?`,
+		int64(seq), s.sid,
 	).Scan(&shardNo, &byteOffset, &byteLen)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -678,18 +695,18 @@ func (s *selfIndex) lookupTurnPointers(beforeTurnSeq uint32, limit int) ([]searc
 		rows, err = s.db.Query(`
 			SELECT seq, turn_seq, kind, role, shard_no, byte_offset, byte_len
 			FROM records
-			WHERE kind = ? AND turn_seq < ?
+			WHERE sid=? AND kind = ? AND turn_seq < ?
 			ORDER BY turn_seq DESC, seq DESC
 			LIMIT ?
-		`, string(RecordTurn), int64(beforeTurnSeq), limit)
+		`, s.sid, string(RecordTurn), int64(beforeTurnSeq), limit)
 	} else {
 		rows, err = s.db.Query(`
 			SELECT seq, turn_seq, kind, role, shard_no, byte_offset, byte_len
 			FROM records
-			WHERE kind = ?
+			WHERE sid=? AND kind = ?
 			ORDER BY turn_seq DESC, seq DESC
 			LIMIT ?
-		`, string(RecordTurn), limit)
+		`, s.sid, string(RecordTurn), limit)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("lookup turn pointers: %w", err)
@@ -699,48 +716,31 @@ func (s *selfIndex) lookupTurnPointers(beforeTurnSeq uint32, limit int) ([]searc
 	return scanSearchHits(rows)
 }
 
-// searchFTS queries records_fts newest-first using trigram MATCH for >=3-rune terms or LIKE fallback for 1-2 rune terms.
-// searchFTS 按最新优先检索 records_fts：3 字符及以上走原生 FTS5 trigram，1-2 字符中文/短词自动回退 LIKE 检索。
-func (s *selfIndex) searchFTS(query string, limit int) ([]searchHit, error) {
-	trimmed := strings.TrimSpace(query)
-	if trimmed == "" {
-		return nil, nil
+// searchFTS returns SID-scoped candidates. Exact matching uses the authorized source.
+// searchFTS 按会话筛选候选位置，精确匹配回读已授权原文。
+func (s *selfIndex) searchFTS(query string, limit int, offsets ...int) ([]searchHit, error) {
+	offset := 0
+	if len(offsets) > 0 {
+		offset = offsets[0]
 	}
-	if limit <= 0 {
-		limit = 20
-	}
-
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if utf8.RuneCountInString(trimmed) >= 3 {
-		// Quote the query literal so punctuation or SQL operators never trigger FTS5 syntax errors.
-		escaped := `"` + strings.ReplaceAll(trimmed, `"`, `""`) + `"`
-		rows, err = s.db.Query(`
-			SELECT r.seq, r.turn_seq, r.kind, r.role, r.shard_no, r.byte_offset, r.byte_len
-			FROM records_fts f
-			JOIN records r ON r.seq = f.rowid
-			WHERE records_fts MATCH ?
-			ORDER BY r.turn_seq DESC, r.seq DESC
-			LIMIT ?
-		`, escaped, limit)
+	runes := []rune(strings.TrimSpace(query))
+	q := "SELECT r.seq,r.turn_seq,r.kind,r.role,r.shard_no,r.byte_offset,r.byte_len FROM records r "
+	args := []any{s.sid}
+	if len(runes) >= 3 {
+		terms := make([]string, 0, 16)
+		for i := 0; i+3 <= len(runes) && len(terms) < 16; i++ {
+			terms = append(terms, `"`+strings.ReplaceAll(string(runes[i:i+3]), `"`, `""`)+`"`)
+		}
+		q += "WHERE r.sid=? AND (r.seq IN (SELECT rowid FROM records_fts WHERE records_fts MATCH ?) OR r.seq IN (SELECT seq FROM search_overflow)) "
+		args = append(args, strings.Join(terms, " AND "))
 	} else {
-		likePattern := "%" + escapeLike(trimmed) + "%"
-		rows, err = s.db.Query(`
-			SELECT r.seq, r.turn_seq, r.kind, r.role, r.shard_no, r.byte_offset, r.byte_len
-			FROM records_fts f
-			JOIN records r ON r.seq = f.rowid
-			WHERE f.content LIKE ? ESCAPE '\'
-			ORDER BY r.turn_seq DESC, r.seq DESC
-			LIMIT ?
-		`, likePattern, limit)
+		q += "WHERE r.sid=? AND r.kind IN ('turn','tool_output','compaction','switch') "
 	}
+	rows, err := s.db.Query(q+"ORDER BY r.turn_seq DESC,r.seq DESC LIMIT ? OFFSET ?", append(args, limit, offset)...)
 	if err != nil {
-		return nil, fmt.Errorf("search fts: %w", err)
+		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-
+	defer rows.Close()
 	return scanSearchHits(rows)
 }
 
@@ -767,7 +767,10 @@ func (c *Capsule) RebuildIndex(ctx context.Context) (int, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.Exec(`DELETE FROM tool_calls; DELETE FROM records`); err != nil {
+	if _, err := tx.Exec("DROP TABLE IF EXISTS tool_calls; DROP TABLE IF EXISTS records_fts; DROP TABLE IF EXISTS frames;" + selfIndexSchema); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`DELETE FROM search_overflow; DELETE FROM tool_calls; DELETE FROM records`); err != nil {
 		return 0, fmt.Errorf("clear records: %w", err)
 	}
 	if _, err := tx.Exec(`DELETE FROM records_fts`); err != nil {
@@ -805,12 +808,18 @@ func (c *Capsule) RebuildIndex(ctx context.Context) (int, error) {
 				fallbackSeq = rec.Seq
 			}
 			if rec.SessionID == "" {
-				rec.SessionID = c.cfg.SessionID
+				rec.SessionID = c.rootID
+			}
+			if err := c.expand(&rec, tx); err != nil {
+				return 0, err
 			}
 			if err := insertRecordTx(tx, rec, entry.ptr, searchableTextForRecord(rec)); err != nil {
 				return 0, err
 			}
 			total++
+			if rec.SessionID != c.cfg.SessionID || rec.Frame != nil && rec.Frame.Kind != TurnEnd {
+				continue
+			}
 			if rec.CreatedAt > lastUpdated {
 				lastUpdated = rec.CreatedAt
 			}
@@ -843,7 +852,7 @@ func (c *Capsule) RebuildIndex(ctx context.Context) (int, error) {
 		}
 	}
 
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO index_versions VALUES('calls',1)`); err != nil {
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO index_versions VALUES('calls',1),('storage',2)`); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -938,7 +947,11 @@ func scanSearchHits(rows *sql.Rows) ([]searchHit, error) {
 
 // searchableTextForRecord extracts capped plain searchable text from a Record for FTS5 indexing and content_hash.
 // searchableTextForRecord 从记录中提取限长的纯检索文本，用于 FTS5 索引与云端 PGV 向量去重哈希计算。
-func searchableTextForRecord(rec Record) string {
+func searchableTextForRecord(rec Record) string { return searchableTextLimit(rec, maxIndexTextBytes) }
+
+// searchableTextLimit expands long candidates only after applying the SID filter.
+// searchableTextLimit 仅在会话过滤后扩展长记录候选，索引仍保留有界摘要。
+func searchableTextLimit(rec Record, limit int) string {
 	var b strings.Builder
 	switch rec.Kind {
 	case RecordTurn:
@@ -949,18 +962,18 @@ func searchableTextForRecord(rec Record) string {
 			for _, p := range m.Parts {
 				switch p.Kind {
 				case provider.PartText:
-					appendLimited(&b, p.Text, maxIndexTextBytes)
+					appendLimited(&b, p.Text, limit)
 				case provider.PartReasoning:
 					if p.Reasoning != nil {
-						appendLimited(&b, p.Reasoning.Text, maxIndexTextBytes)
+						appendLimited(&b, p.Reasoning.Text, limit)
 					}
 				case provider.PartToolCall:
 					if p.ToolCall != nil {
-						appendLimited(&b, p.ToolCall.Name+" "+p.ToolCall.Arguments, maxIndexTextBytes)
+						appendLimited(&b, p.ToolCall.Name+" "+p.ToolCall.Arguments, limit)
 					}
 				case provider.PartToolResult:
 					if p.ToolResult != nil {
-						appendLimited(&b, p.ToolResult.Name+" "+p.ToolResult.Output, maxIndexTextBytes)
+						appendLimited(&b, p.ToolResult.Name+" "+p.ToolResult.Output, limit)
 					}
 				}
 			}
@@ -969,18 +982,18 @@ func searchableTextForRecord(rec Record) string {
 		if rec.ToolOutput == nil {
 			return ""
 		}
-		appendLimited(&b, rec.ToolOutput.ToolName+" "+rec.ToolOutput.Summary, maxIndexTextBytes)
-		appendLimited(&b, rec.ToolOutput.Body, maxIndexTextBytes)
+		appendLimited(&b, rec.ToolOutput.ToolName+" "+rec.ToolOutput.Summary, limit)
+		appendLimited(&b, rec.ToolOutput.Body, limit)
 	case RecordCompaction:
 		if rec.Compaction == nil {
 			return ""
 		}
-		appendLimited(&b, rec.Compaction.Summary, maxIndexTextBytes)
+		appendLimited(&b, rec.Compaction.Summary, limit)
 	case RecordSwitch:
 		if rec.Switch == nil {
 			return ""
 		}
-		appendLimited(&b, rec.Switch.FromModel+" -> "+rec.Switch.ToModel, maxIndexTextBytes)
+		appendLimited(&b, rec.Switch.FromModel+" -> "+rec.Switch.ToModel, limit)
 	}
 	return strings.TrimSpace(b.String())
 }

@@ -53,20 +53,21 @@ type ListCatalogReq struct {
 // SessionCatalogDTO enriches session.CatalogEntry with live runtime state ("idle" | "working" | "asking" | "error" | "done").
 // SessionCatalogDTO 在 session/index.db 目录行基础上叠加实时运行态（供 Tab 闪烁与左侧描边使用）。
 type SessionCatalogDTO struct {
-	SessionID      string `json:"id"`
-	Title          string `json:"title"`
-	WorkspaceID    string `json:"workspaceId,omitempty"`
-	ProjectID      string `json:"projectId,omitempty"`
-	ModelID        string `json:"modelId,omitempty"`
-	Effort         string `json:"effort,omitempty"`
-	PermissionMode string `json:"permissionMode,omitempty"`
-	TurnCount      uint32 `json:"turnCount"`
-	Pinned         bool   `json:"pinned"`
-	Archived       bool   `json:"archived"`
-	RunState       string `json:"runState"`
-	CreatedAt      int64  `json:"createdAt"`
-	UpdatedAt      int64  `json:"updatedAt"`
-	LastOpenedAt   int64  `json:"lastOpenedAt,omitempty"`
+	LastDelivery   *Delivery `json:"lastDelivery,omitempty"`
+	SessionID      string    `json:"id"`
+	Title          string    `json:"title"`
+	WorkspaceID    string    `json:"workspaceId,omitempty"`
+	ProjectID      string    `json:"projectId,omitempty"`
+	ModelID        string    `json:"modelId,omitempty"`
+	Effort         string    `json:"effort,omitempty"`
+	PermissionMode string    `json:"permissionMode,omitempty"`
+	TurnCount      uint32    `json:"turnCount"`
+	Pinned         bool      `json:"pinned"`
+	Archived       bool      `json:"archived"`
+	RunState       string    `json:"runState"`
+	CreatedAt      int64     `json:"createdAt"`
+	UpdatedAt      int64     `json:"updatedAt"`
+	LastOpenedAt   int64     `json:"lastOpenedAt,omitempty"`
 }
 
 // CreateSessionReq carries parameters for creating a new persisted session.
@@ -84,6 +85,8 @@ type CreateSessionReq struct {
 // SessionDetailDTO returns hydrated 3-turn instant window, optional active or uncommitted HotCache, cumulative TokenLedger, and live state for one open session.
 // SessionDetailDTO 返回单条打开会话的 3 轮秒开窗口、可选进行中或未下沉热回合快照、累计 Token 账本与当前运行态。
 type SessionDetailDTO struct {
+	Children             []core.SessionID         `json:"children,omitempty"`
+	ActiveTurnID         core.TurnID              `json:"activeTurnId,omitempty"`
 	CompactProgress      *session.CompactProgress `json:"compactProgress,omitempty"`
 	PhysicalWindow       int                      `json:"physicalWindow,omitempty"`
 	LongContextThreshold int                      `json:"longContextThreshold,omitempty"`
@@ -187,7 +190,9 @@ type AttachmentDTO struct {
 // SendTurnReq initiates one streaming turn on an open session.
 // SendTurnReq 发起单轮流式对话的输入文本、附件、引用片段、工作目录、可选覆盖模型、Fusion 会话模式、权限策略及超窗强制发送标志。
 type SendTurnReq struct {
-	CompactVersion  string `json:"compactVersion,omitempty"`
+	Intent          session.FollowUpIntent `json:"intent,omitempty"`
+	TargetTurn      core.TurnID            `json:"targetTurn,omitempty"`
+	CompactVersion  string                 `json:"compactVersion,omitempty"`
 	operation       string
 	SessionID       string           `json:"sid"`
 	Text            string           `json:"text"`
@@ -577,6 +582,9 @@ func (s *Session) Delete(ctx context.Context, sidStr string) error {
 	}
 	s.mu.Lock()
 	delete(s.runStates, sid)
+	if stream, ok := s.events.(*DeliverySink); ok {
+		stream.forget(sid)
+	}
 	delete(s.sessionPermissions, sid)
 	delete(s.sessionAllowRules, sid)
 	s.mu.Unlock()
@@ -743,7 +751,11 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 	if strings.TrimSpace(req.ModelID) != "" {
 		sendTargetPtr = &effTarget
 	}
-	initialReq := session.SendRequest{
+	maxSteps := 0
+	if prefs.MaxStepsEnabled {
+		maxSteps = prefs.MaxSteps
+	}
+	initialReq := session.SendRequest{Intent: req.Intent, TargetTurn: req.TargetTurn, RetryLimit: prefs.ReconnectLimit, RetryInterval: time.Duration(prefs.ReconnectIntervalSec) * time.Second, MaxSteps: maxSteps,
 		Policy: policy, CompactVersion: req.CompactVersion, Operation: req.operation,
 		Text:                      req.Text,
 		Parts:                     prepParts.parts,
@@ -803,7 +815,7 @@ func (s *Session) Send(ctx context.Context, req SendTurnReq) (SendAckDTO, error)
 		permToPersist = norm
 	}
 	var unblockedChans []chan provider.InteractionDecision
-	if queued {
+	if queued && req.Intent == "" {
 		prefix := string(sid) + "::"
 		for key, ch := range s.pending {
 			if strings.HasPrefix(key, prefix) {
@@ -890,7 +902,7 @@ func (s *Session) runTurnLoop(
 				errClientMsgID = strings.TrimSpace(curSteerReq.ClientMessageID)
 			}
 			var code string
-			message := turnErr.Error()
+			_, message := session.FailureDetail(turnErr)
 			emitRejection := true
 			switch {
 			case errors.Is(turnErr, session.ErrMessageTooLarge):
@@ -1003,7 +1015,11 @@ func (s *Session) Retry(ctx context.Context, req RetryTurnReq) (SendAckDTO, erro
 	resolvePrompt := s.buildHarnessPromptResolver(
 		turnCtx, hdr, derivedWorkDir, req.Instructions, "", nil, nil, req.MaxImageSide, "",
 	)
-	retryOpts := session.RetryOptions{
+	maxSteps := 0
+	if prefs.MaxStepsEnabled {
+		maxSteps = prefs.MaxSteps
+	}
+	retryOpts := session.RetryOptions{MaxSteps: maxSteps, RetryInterval: time.Duration(prefs.ReconnectIntervalSec) * time.Second, RetryLimit: prefs.ReconnectLimit,
 		Policy: policy, CompactVersion: req.CompactVersion,
 		PendingTurnID:       req.PendingTurnID,
 		SkipCompaction:      req.ForceSend,
@@ -1180,7 +1196,7 @@ func (s *Session) loadPromptRuntimePrefs() DesktopPrefsDTO {
 	if s.local == nil {
 		return DefaultDesktopPrefs()
 	}
-	var sec desktopSectionDoc
+	sec := desktopSectionDoc{Prefs: DefaultDesktopPrefs()}
 	ok, err := core.LoadSettingsSection(s.local.SettingsFile(), DesktopSettingsSectionKey, &sec)
 	if err != nil || !ok {
 		return DefaultDesktopPrefs()
@@ -1720,12 +1736,23 @@ func (s *Session) hydrateDetail(sess *session.Session) (SessionDetailDTO, error)
 	if strings.EqualFold(cat.ModelID, "Fusion") {
 		budget = session.WindowBudget{}
 	}
-	return SessionDetailDTO{
+	usage, err := sess.TreeUsage()
+	if err != nil {
+		return SessionDetailDTO{}, err
+	}
+	var children []core.SessionID
+	if sess.Capsule().RootID() == sess.ID() {
+		children, err = sess.Capsule().ChildIDs()
+		if err != nil {
+			return SessionDetailDTO{}, err
+		}
+	}
+	return SessionDetailDTO{Children: children, ActiveTurnID: sess.Actor().TurnID,
 		PhysicalWindow: budget.Raw, EffectiveWindow: budget.Window, LongContextThreshold: budget.Threshold,
 		CompactProgress: sess.CompressionProgress(),
 		Catalog:         cat,
 		Window:          win,
-		Usage:           sess.Usage(),
+		Usage:           usage,
 		ActiveTurn:      sess.ActiveTurn(),
 		PendingTurn:     sess.PendingTurn(),
 	}, nil
@@ -1747,7 +1774,11 @@ func (s *Session) catalogDTO(e session.CatalogEntry) SessionCatalogDTO {
 	if livePerm != "" {
 		permMode = livePerm
 	}
-	return SessionCatalogDTO{
+	var last *Delivery
+	if stream, ok := s.events.(*DeliverySink); ok {
+		last = stream.latest(e.SessionID)
+	}
+	return SessionCatalogDTO{LastDelivery: last,
 		SessionID:      string(e.SessionID),
 		Title:          e.Title,
 		WorkspaceID:    string(e.WorkspaceID),
@@ -1790,24 +1821,26 @@ func interactionKey(sid, callID string) string {
 // while flushing immediately before any non-delta event to preserve strict DataSequence ordering.
 // deltaCoalescer 在短时间窗口内合并连续的文本/思考增量帧，遇到任何非增量事件立即冲刷以严格保序。
 type deltaCoalescer struct {
-	window time.Duration
-	send   func(core.DataWitty)
+	window  time.Duration
+	send    func(core.DataWitty)
+	queue   []core.DataWitty
+	sending bool
 
-	mu        sync.Mutex
-	hasBuf    bool
-	bufEnv    core.DataWitty
-	bufData   provider.ModelData
-	lastFlush time.Time
-	timer     *time.Timer
+	mu         sync.Mutex
+	hasBuf     bool
+	bufEnv     core.DataWitty
+	bufData    provider.ModelData
+	batchStart time.Time
+	generation uint64
+	timer      *time.Timer
 }
 
 // newDeltaCoalescer constructs a coalescer with the given flush window.
 // newDeltaCoalescer 构造指定合并时间窗的增量微批合并器。
 func newDeltaCoalescer(window time.Duration, send func(core.DataWitty)) *deltaCoalescer {
 	return &deltaCoalescer{
-		window:    window,
-		send:      send,
-		lastFlush: time.Now(),
+		window: window,
+		send:   send,
 	}
 }
 
@@ -1820,35 +1853,46 @@ func (c *deltaCoalescer) Emit(ctx context.Context, env core.DataWitty) error {
 		}
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.drainLocked()
 
 	isDelta := env.Kind == core.KindModelTextDelta || env.Kind == core.KindModelReasonDelta
 	md, ok := env.Payload.(provider.ModelData)
 	if !isDelta || !ok {
 		c.flushLocked()
-		c.send(env)
+		c.queue = append(c.queue, env)
 		return nil
 	}
 
-	if c.hasBuf && c.bufEnv.Kind == env.Kind && c.bufEnv.SessionID == env.SessionID {
+	if c.hasBuf && c.bufEnv.Kind == env.Kind && c.bufEnv.SessionID == env.SessionID && c.bufData.ItemID == md.ItemID {
 		c.bufData.Text += md.Text
 		c.bufEnv.Seq = env.Seq
 		c.bufEnv.Timestamp = env.Timestamp
 		c.bufEnv.Payload = c.bufData
-		if time.Since(c.lastFlush) >= c.window {
+		if time.Since(c.batchStart) >= c.window {
 			c.flushLocked()
 		}
 		return nil
 	}
 
 	c.flushLocked()
+	// Start at the first delta. Model latency and the durable input barrier precede this batch.
+	// 从首个增量计时，模型等待和输入持久化耗时不计入本批窗口。
+	c.batchStart = time.Now()
+	c.generation++
 	c.hasBuf = true
 	c.bufEnv = env
 	c.bufData = md
 	if c.window <= 0 {
 		c.flushLocked()
 	} else {
-		c.timer = time.AfterFunc(c.window, c.Flush)
+		generation := c.generation
+		c.timer = time.AfterFunc(c.window, func() {
+			c.mu.Lock()
+			defer c.drainLocked()
+			if generation == c.generation {
+				c.flushLocked()
+			}
+		})
 	}
 	return nil
 }
@@ -1857,12 +1901,12 @@ func (c *deltaCoalescer) Emit(ctx context.Context, env core.DataWitty) error {
 // Flush 立即将当前缓存中的合并增量推送给下游消费端。
 func (c *deltaCoalescer) Flush() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.drainLocked()
 	c.flushLocked()
 }
 
-// flushLocked sends the buffered delta while holding c.mu.
-// flushLocked 在持锁状态下冲刷合并缓冲并重置计时起点。
+// flushLocked queues a delta under the state lock for ordered delivery.
+// flushLocked 持锁入队并重置计时起点，由唯一的发送者在锁外投递。
 func (c *deltaCoalescer) flushLocked() {
 	if c.timer != nil {
 		c.timer.Stop()
@@ -1872,8 +1916,31 @@ func (c *deltaCoalescer) flushLocked() {
 		return
 	}
 	c.hasBuf = false
-	c.lastFlush = time.Now()
-	c.send(c.bufEnv)
+	c.batchStart = time.Time{}
+	c.queue = append(c.queue, c.bufEnv)
+	c.bufEnv = core.DataWitty{}
+	c.bufData = provider.ModelData{}
+}
+
+// drainLocked preserves emission order even for a reentrant callback and always returns unlocked.
+// drainLocked 在锁外调用客户端，回调重入时仍保持队列顺序，退出时释放锁。
+func (c *deltaCoalescer) drainLocked() {
+	if c.sending || len(c.queue) == 0 {
+		c.mu.Unlock()
+		return
+	}
+	c.sending = true
+	for len(c.queue) > 0 {
+		e := c.queue[0]
+		c.queue[0] = core.DataWitty{}
+		c.queue = c.queue[1:]
+		c.mu.Unlock()
+		c.send(e)
+		c.mu.Lock()
+	}
+	c.queue = nil
+	c.sending = false
+	c.mu.Unlock()
 }
 
 //endregion -----------------------------------------------------------------
@@ -1898,4 +1965,52 @@ func (s *Session) finishDispatch(ctx context.Context, sess *session.Session, sta
 	if s.companion != nil {
 		s.companion.EmitSessionState(ctx, string(sid), state, title, detail)
 	}
+}
+
+// ContinueReq carries a process-local, one-use recovery identity.
+// ContinueReq 携带进程内一次性接续身份。
+type ContinueReq struct {
+	SID core.SessionID `json:"sid"`
+	ID  string         `json:"continueId"`
+}
+
+// Continue claims the existing session slot and never retries the original input.
+// Continue 申请原会话运行槽，从可信步骤接续，不重发原始输入。
+func (s *Session) Continue(ctx context.Context, req ContinueReq) (SendAckDTO, error) {
+	sess, e := s.openValidated(ctx, string(req.SID))
+	if e != nil {
+		return SendAckDTO{}, e
+	}
+	pending := sess.PendingTurn()
+	if req.ID == "" || pending == nil || pending.ContinueID != req.ID {
+		return SendAckDTO{}, session.ErrNoPendingTurn
+	}
+	hdr, e := sess.Header()
+	if e != nil {
+		return SendAckDTO{}, e
+	}
+	turnCtx, _, e := sess.Admit(context.WithoutCancel(ctx), nil, false)
+	if e != nil {
+		return SendAckDTO{}, e
+	}
+	s.mu.Lock()
+	prev := s.runStates[req.SID]
+	s.runStates[req.SID] = "working"
+	s.mu.Unlock()
+	out := newDeltaCoalescer(s.coalesceWindow, func(env core.DataWitty) { emitEvent(s.events, EventDataWitty, env) })
+	go s.runTurnLoop(turnCtx, sess, req.SID, hdr.Title, prev, out, "", false, func() error { return sess.Continue(turnCtx, req.ID, out) })
+	return SendAckDTO{Accepted: true, SessionID: string(req.SID)}, nil
+}
+
+// ChildWindowReq binds the selected sidebar entry to its parent tree.
+// ChildWindowReq 将所选侧栏条目绑定至根会话。
+type ChildWindowReq struct {
+	Root core.SessionID `json:"root"`
+	SID  core.SessionID `json:"sid"`
+}
+
+// ChildWindow returns an authorized three-turn view on demand.
+// ChildWindow 按需返回经所属关系校验的三轮视图。
+func (s *Session) ChildWindow(ctx context.Context, r ChildWindowReq) (capsule.WindowPage, error) {
+	return s.mgr.ChildWindow(ctx, r.Root, r.SID)
 }

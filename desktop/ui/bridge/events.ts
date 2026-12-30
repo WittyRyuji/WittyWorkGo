@@ -1,3 +1,4 @@
+import type { DataPart, Delivery } from "./streamDelivery";
 // Dual-transport bridge for Wails v3.1.0 native WebView2 IPC and optional --desktop-api dev loopback HTTP/SSE.
 import type {
   CodingPrefs,
@@ -89,9 +90,33 @@ export const WITTY_KIND = {
   LIBRARY_RECOVERING: 5307,
   LIBRARY_RECOVERED: 5308,
   LIBRARY_RECOVERY_FAILED: 5309,
+  ROUTER_DECISION: 30001,
+  ROUTER_BLOCKED: 30101,
+  ROUTER_RESUMED: 30201,
+  DRIVE_OBSERVED: 31001,
+  DRIVE_REUSED: 31101,
+  DRIVE_INVALIDATED: 31201,
+  LATTICE_RESIDENT: 32001,
+  LATTICE_FLUSHED: 32101,
+  LATTICE_PRESSURE: 32201,
+  FILE_SYSTEM_OBSERVED: 33001,
+  FILE_SYSTEM_DRAINING: 33101,
+  FILE_SYSTEM_FAILED: 33201,
 } as const;
 
+const registeredKinds = new Set<number>(Object.values(WITTY_KIND));
+
+export function validEventNumber(kind:number) {
+  return Number.isInteger(kind) && kind > 0 && kind < 65000;
+}
+
+export function isRegisteredEvent(kind:number) {
+  return validEventNumber(kind) && registeredKinds.has(kind);
+}
+
 export const BACKEND_EVENTS = {
+  PART: "witty:data-part",
+  RESET: "witty:stream-reset",
   DATA: "witty:data",
   INTERACT: "witty:interact",
   AAF: "witty:aaf",
@@ -103,6 +128,7 @@ export const BACKEND_EVENTS = {
 // ---- Go Service DTOs ------------------------------------------------------
 
 export interface DesktopPrefsDTO {
+  lattice?: {limitMiB:number; dynamic:boolean; freePercent:number; pressure:number};
   defaultAgentName?: string;
   defaultAgentAvatar?: string;
   defaultModel: string;
@@ -507,6 +533,7 @@ export interface FormatContentDTO {
 }
 
 export interface SessionCatalogDTO {
+  lastDelivery?: Delivery;
   id: string;
   title: string;
   workspaceId?: string;
@@ -617,6 +644,8 @@ export interface WindowTurnDTO {
 }
 
 export interface PendingTurnViewDTO {
+  needsReview?: boolean;
+  continueId?: string;
   pendingTurnId: string;
   turn: WindowTurnDTO;
   hasAttachments: boolean;
@@ -653,6 +682,8 @@ export interface TokenLedgerDTO {
 }
 
 export interface SessionDetailDTO {
+  children?: string[];
+  activeTurnId?: string;
   compactProgress?: CompactProgress;
   physicalWindow?: number;
   effectiveWindow?: number;
@@ -693,6 +724,7 @@ export interface LibraryEventDTO {
 }
 
 export interface DataWittyEnvelope {
+  delivery?: Delivery;
   seq: number;
   ts: number;
   kind: number;
@@ -717,6 +749,8 @@ export interface InteractionEventDTO {
 }
 
 export interface BackendEventHandlers {
+  onPart?: (part:DataPart)=>void;
+  onStreamReset?: ()=>void;
   onData?: (env: DataWittyEnvelope) => void;
   onInteract?: (ev: InteractionEventDTO) => void;
   onAaf?: (status: AafStatusDTO) => void;
@@ -1057,6 +1091,10 @@ export function subscribeBackendEvents(handlers: BackendEventHandlers): () => vo
   const route = (name: string, data: unknown) => {
     if (name === BACKEND_EVENTS.DATA && handlers.onData && data) {
       handlers.onData(data as DataWittyEnvelope);
+    } else if(name===BACKEND_EVENTS.PART && data){
+      handlers.onPart?.(data as DataPart);
+    } else if(name===BACKEND_EVENTS.RESET){
+      handlers.onStreamReset?.();
     } else if (name === BACKEND_EVENTS.INTERACT && handlers.onInteract && data) {
       handlers.onInteract(data as InteractionEventDTO);
     } else if (name === BACKEND_EVENTS.AAF && handlers.onAaf && data) {
@@ -1074,6 +1112,9 @@ export function subscribeBackendEvents(handlers: BackendEventHandlers): () => vo
     const tok = getDevApiToken();
     const qs = tok ? `?token=${encodeURIComponent(tok)}` : "";
     const es = new EventSource(`${getDevApiBase()}/api/events${qs}`);
+    let connected = false;
+    es.onopen=()=>{if(connected)handlers.onStreamReset?.();connected=true};
+    es.onerror=()=>handlers.onStreamReset?.();
     es.onmessage = (ev) => {
       try {
         const parsed = JSON.parse(ev.data) as { name?: string; data?: unknown };
@@ -1081,10 +1122,10 @@ export function subscribeBackendEvents(handlers: BackendEventHandlers): () => vo
           route(parsed.name, parsed.data);
         }
       } catch {
-        // Ignore non-JSON keepalive comments.
+        handlers.onStreamReset?.();
       }
     };
-    return () => es.close();
+    return () => { es.onopen=null;es.onerror=null;es.onmessage=null;es.close(); };
   }
 
   // Native Wails v3 mode: use a single singleton Set dispatcher for early frames (no nested wrapper leaks)
@@ -1186,6 +1227,7 @@ export const desktopApi = {
       invokeGo<InterfaceSettings>("wittycode/desktop/service.Settings.ResetInterface"),
     resetCorruptSettings: () =>
       invokeGo<BootstrapDTO>("wittycode/desktop/service.Settings.ResetCorruptSettings"),
+    memoryStats: () => invokeGo<{limit:number;used:number;pressure:boolean}>("wittycode/desktop/service.Settings.MemoryStats"),
     runtimePrefs: () =>
       invokeGo<DesktopPrefsDTO>("wittycode/desktop/service.Settings.RuntimePrefs"),
     updateRuntimePrefs: (prefs: DesktopPrefsDTO) =>
@@ -1304,7 +1346,11 @@ export const desktopApi = {
       compactVersion?: string;
       forceSend?: boolean;
     }) => invokeGo<SendAckDTO>("wittycode/desktop/service.Session.Send", req),
+    childWindow: (root:string,sid:string) => invokeGo<WindowPageDTO>("wittycode/desktop/service.Session.ChildWindow",{root,sid}),
+    continueTurn: (sid:string,continueId:string) => invokeGo<SendAckDTO>("wittycode/desktop/service.Session.Continue",{sid,continueId}),
     steer: (req: {
+      intent?: "steer" | "queue";
+      targetTurn?: string;
       sid: string;
       text: string;
       clientMessageId?: string;

@@ -1,3 +1,4 @@
+import { metrics } from "../bridge/streamDelivery";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { t } from "../bridge/locale";
@@ -623,7 +624,7 @@ export function ChatStream({
   const turnItemsRef = useRef<TurnNavItem[]>(turnItems);
   turnItemsRef.current = turnItems;
 
-  const syncActiveTurn = () => {
+  const syncActiveTurn = (distFromBottom: number) => {
     const el = scrollContainerRef.current;
     const body = messagesBodyRef.current;
     const items = turnItemsRef.current;
@@ -631,7 +632,6 @@ export function ChatStream({
       setActiveTurnId((prev) => (prev === null ? prev : null));
       return;
     }
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (pinnedToBottomRef.current || distFromBottom <= 48) {
       const lastId = items[items.length - 1]?.id ?? null;
       setActiveTurnId((prev) => (prev === lastId ? prev : lastId));
@@ -650,58 +650,115 @@ export function ChatStream({
     setActiveTurnId((prev) => (prev === id ? prev : id));
   };
 
-  const scheduleSyncActiveTurn = () => {
-    if (activeRafRef.current) return;
-    activeRafRef.current = requestAnimationFrame(() => {
-      activeRafRef.current = 0;
-      syncActiveTurn();
-    });
-  };
-
-  const scrollToBottom = (behavior: ScrollBehavior = "auto") => {
+  // All observers share one geometry read and at most one write per paint.
+  // 所有布局来源合用一个读写周期，写入位置后不再同步读高度。
+  const scrollRequest = useRef<ScrollBehavior | null>(null);
+  const layoutCounter = useRef({ ts: -1, n: 0 });
+  const scrollChanged = useRef(false);
+  const readingAnchor = useRef<{ element: HTMLElement; y: number; top: number } | null>(null);
+  const writtenTop = useRef<number | null>(null);
+  const measureLayout = (timestamp: number) => {
     const el = scrollContainerRef.current;
     if (!el) return;
-    const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
-    if (behavior === "smooth") {
-      jumpTargetRef.current = Math.abs(el.scrollTop - maxTop) >= 4 ? maxTop : null;
-      el.scrollTo({ top: maxTop, behavior: "smooth" });
-    } else {
-      jumpTargetRef.current = null;
-      if (Math.abs(el.scrollTop - maxTop) > 1) {
-        el.scrollTop = maxTop;
-      }
+    const trace = metrics(),
+      start = trace ? performance.now() : 0;
+    const content = el.scrollHeight,
+      viewport = el.clientHeight,
+      top = el.scrollTop;
+    const bottom = Math.max(0, content - viewport),
+      dist = bottom - top;
+    const behavior = scrollRequest.current;
+    scrollRequest.current = null;
+    const scrolled = scrollChanged.current;
+    scrollChanged.current = false;
+    const jumping = jumpTargetRef.current;
+    if (jumping !== null && (Math.abs(top - jumping) <= 4 || jumping > bottom)) jumpTargetRef.current = null;
+    const manual =
+      scrolled &&
+      !behavior &&
+      jumping === null &&
+      (writtenTop.current === null || Math.abs(top - writtenTop.current) > 2);
+    if (manual) {
+      pinnedToBottomRef.current = dist <= 48;
+      readingAnchor.current = null;
+      if (top <= 96 && dist > 48 && session.hasMoreHistory && !session.loadingOlderHistory)
+        handleLoadOlderWithAnchor();
     }
-    measuredRef.current = { content: el.scrollHeight, viewport: el.clientHeight };
-    scheduleSyncActiveTurn();
-  };
-
-  const applyScrollLayout = () => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    const contentH = el.scrollHeight;
-    const viewH = el.clientHeight;
-    if (pinnedToBottomRef.current) {
-      const maxTop = Math.max(0, contentH - viewH);
-      if (Math.abs(el.scrollTop - maxTop) > 1) {
-        jumpTargetRef.current = null;
-        el.scrollTop = maxTop;
-      }
+    measuredRef.current = { content, viewport };
+    writtenTop.current = top;
+    syncActiveTurn(dist);
+    if (behavior || pinnedToBottomRef.current) {
       setShowScrollDown((prev) => (prev ? false : prev));
+      readingAnchor.current = null;
+      // A moving bottom invalidates the destination of native smooth scrolling.
+      // 增量流入期间滚动目标持续移动，点击贴底后直接跟随新底部。
+      if (behavior === "smooth" && !lastMessage?.streaming) {
+        jumpTargetRef.current = Math.abs(dist) >= 4 ? bottom : null;
+        el.scrollTo({ top: bottom, behavior });
+      } else if (Math.abs(dist) > 1 && jumpTargetRef.current === null) {
+        writtenTop.current = bottom;
+        el.scrollTop = bottom;
+      }
     } else {
-      const dist = contentH - el.scrollTop - viewH;
-      const shouldShow = dist > 48 && contentH > viewH + 48;
-      setShowScrollDown((prev) => (prev === shouldShow ? prev : shouldShow));
+      // Keep the visible message fixed when earlier content changes its intrinsic height.
+      // 上方图片或活动块改变高度时，保持首个可见消息相对容器的位置。
+      const edge = el.getBoundingClientRect().top;
+      const fixed = readingAnchor.current;
+      if (
+        fixed &&
+        fixed.element.isConnected &&
+        !manual &&
+        Math.abs(top - fixed.top) < 2 &&
+        jumping === null
+      ) {
+        const movement = fixed.element.getBoundingClientRect().top - edge - fixed.y;
+        if (Math.abs(movement) > 1) {
+          fixed.top = writtenTop.current = Math.max(0, Math.min(bottom, top + movement));
+          el.scrollTop = fixed.top;
+        }
+      } else {
+        const anchors = el.querySelectorAll<HTMLElement>("[data-turn-anchor],[data-stream-message]");
+        let anchor: HTMLElement | undefined;
+        for (const item of anchors)
+          if (item.getBoundingClientRect().bottom > edge) {
+            anchor = item;
+            break;
+          }
+        readingAnchor.current = anchor
+          ? { element: anchor, y: anchor.getBoundingClientRect().top - edge, top }
+          : null;
+      }
+      const show = dist > 48 && content > viewport + 48;
+      setShowScrollDown((prev) => (prev === show ? prev : show));
     }
-    measuredRef.current = { content: contentH, viewport: viewH };
-    scheduleSyncActiveTurn();
+    if (trace) {
+      const count = layoutCounter.current;
+      if (count.ts !== timestamp) {
+        count.ts = timestamp;
+        count.n = 0;
+      }
+      trace.maxLayouts = Math.max(++count.n, trace.maxLayouts);
+      trace.layoutMs = Math.max(trace.layoutMs, performance.now() - start);
+    }
   };
-  const applyScrollLayoutRef = useRef(applyScrollLayout);
-  applyScrollLayoutRef.current = applyScrollLayout;
-  const onRevealLayoutStable = useCallback(() => {
-    if (pinnedToBottomRef.current) {
-      applyScrollLayoutRef.current();
-    }
+  const measureRef = useRef(measureLayout);
+  measureRef.current = measureLayout;
+  const applyScrollLayout = useCallback(() => {
+    if (activeRafRef.current) return;
+    activeRafRef.current = requestAnimationFrame((timestamp) => {
+      activeRafRef.current = 0;
+      measureRef.current(timestamp);
+    });
   }, []);
+  const scheduleSyncActiveTurn = () => {
+    scrollChanged.current = true;
+    applyScrollLayout();
+  };
+  const onRevealLayoutStable = applyScrollLayout;
+  const scrollToBottom = (behavior: ScrollBehavior = "auto") => {
+    scrollRequest.current = behavior;
+    applyScrollLayout();
+  };
 
   const jumpToTurn = (id: string, instant = false) => {
     const el = scrollContainerRef.current;
@@ -769,11 +826,11 @@ export function ChatStream({
       return;
     }
     if (session.messages.length > anchor.prevCount) {
-      const delta = el.scrollHeight - anchor.scrollHeight;
+      measuredRef.current = { content: el.scrollHeight, viewport: el.clientHeight };
+      const delta = measuredRef.current.content - anchor.scrollHeight;
       if (delta > 0) {
         el.scrollTop = anchor.scrollTop + delta;
       }
-      measuredRef.current = { content: el.scrollHeight, viewport: el.clientHeight };
       prependAnchorRef.current = null;
     } else if (!session.loadingOlderHistory) {
       prependAnchorRef.current = null;
@@ -786,9 +843,12 @@ export function ChatStream({
     pinnedToBottomRef.current = true;
     jumpTargetRef.current = null;
     setShowScrollDown(false);
-    const id = requestAnimationFrame(() => scrollToBottom("auto"));
+    scrollToBottom("auto");
     return () => {
-      cancelAnimationFrame(id);
+      scrollRequest.current=null;
+      scrollChanged.current=false;
+      readingAnchor.current=null;
+      writtenTop.current=null;
       if (activeRafRef.current) {
         cancelAnimationFrame(activeRafRef.current);
         activeRafRef.current = 0;
@@ -799,8 +859,7 @@ export function ChatStream({
   // Follow streaming assistant text, reasoning deltas, new user/assistant messages, and working-state transitions
   // whenever the user is pinned near the bottom (never hijacks scroll if user intentionally scrolled up to read history).
   useEffect(() => {
-    const id = requestAnimationFrame(() => applyScrollLayout());
-    return () => cancelAnimationFrame(id);
+    applyScrollLayout();
   }, [
     session.messages.length,
     lastMessage?.id,
@@ -1483,7 +1542,6 @@ export function ChatStream({
         pinnedToBottomRef={pinnedToBottomRef}
         jumpTargetRef={jumpTargetRef}
         measuredRef={measuredRef}
-        applyScrollLayout={applyScrollLayout}
         onRevealLayout={onRevealLayoutStable}
         scheduleSyncActiveTurn={scheduleSyncActiveTurn}
         scrollToBottom={scrollToBottom}
@@ -1524,6 +1582,22 @@ export function ChatStream({
               </button>
             </div>
           ))}
+        </div>
+      )}
+      {session.streamSync && (
+        <div role="status" className="flex gap-2 px-4 py-1 text-xs">
+          {t(lang,session.streamSync.failed?"chat.stream.unsynced":"chat.stream.syncing")}
+          {session.streamSync.failed && <button type="button" onClick={()=>
+            window.dispatchEvent(new CustomEvent("ww:read-stream",{detail:session.streamSync?.id}))}>
+            {t(lang,"chat.stream.read")}
+          </button>}
+        </div>
+      )}
+      {session.execution && (
+        <div role="status" className="flex gap-3 px-4 py-1 text-[12px] tabular-nums" style={{color:"var(--text-muted)"}}>
+          <span>{t(lang,"chat.execution.step_label",{step:Math.max(1,session.execution.step)})}</span>
+          <span>{t(lang,`chat.execution.${session.execution.phase}`)}</span>
+          {session.execution.retryAt && <RetryCountdown until={session.execution.retryAt}/>}
         </div>
       )}
       {session.compactProgress && (
@@ -1660,4 +1734,12 @@ export function ChatStream({
       />
     </div>
   );
+}
+function RetryCountdown({until}:{until:number}) {
+  const [now,setNow]=useState(Date.now);
+  useEffect(()=>{
+    const timer=setInterval(()=>setNow(Date.now()),500);
+    return ()=>clearInterval(timer);
+  },[until]);
+  return <span>{Math.max(0,Math.ceil((until-now)/1000))} s</span>;
 }

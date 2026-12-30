@@ -40,7 +40,7 @@ const (
 	// DataTextDelta carries an incremental assistant text fragment.
 	// DataTextDelta 携带助手回复的增量文本片段。
 	DataTextDelta DataKind = "text_delta"
-	// DataTextDone marks the completion of one assistant text block with full text.
+	// DataTextDone closes a block. A delta sink receives only the boundary.
 	// DataTextDone 标志着一段完整助手文本块的结束。
 	DataTextDone DataKind = "text_done"
 	// DataReasonDelta carries an incremental reasoning summary fragment.
@@ -263,6 +263,14 @@ type ModelData struct {
 	Finish       *FinishInfo
 }
 
+// ToolChoice selects the host-authorized tool policy for one model request.
+// ToolChoice 指定本次模型请求的宿主工具策略。
+type ToolChoice string
+
+// ToolChoiceNone disables tools even when the model would otherwise call one.
+// ToolChoiceNone 在收尾请求中明确禁止工具调用。
+const ToolChoiceNone ToolChoice = "none"
+
 // Request is the strongly-typed vendor-neutral inference or agent turn envelope.
 // Request 是强类型、厂商中立的单次模型推理或代理回合请求信封。
 type Request struct {
@@ -280,6 +288,7 @@ type Request struct {
 // Shape captures optional wire-level request shaping knobs.
 // Shape 保存线协议层的可选塑形开关（如扁平工具、加密思考、缓存控制等）。
 type Shape struct {
+	ToolChoice                 ToolChoice `json:"toolChoice,omitempty"`
 	FlatTools                  bool
 	EncryptedReasoning         bool
 	ReasoningSummary           string

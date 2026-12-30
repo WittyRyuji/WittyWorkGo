@@ -2,14 +2,9 @@ package library
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"errors"
-	"io"
-	"io/fs"
-	"os"
 	"path/filepath"
 	"strings"
+	"wittycode/core/filesystem"
 )
 
 // target joins canonical location and file identity to protect names and hard links.
@@ -25,46 +20,18 @@ func (t target) resource() ResourceID {
 	return ResourceID{WorktreeID: t.root, Path: filepath.ToSlash(t.Path)}
 }
 
-// resolve canonicalizes existing ancestors before accepting a new leaf.
-// resolve 先核实已有父目录，再接纳尚未创建的路径。
+// resolve translates a filesystem observation to the private arbitration key.
+// resolve 将文件系统观测转换为私有仲裁键。
 func resolve(root string, a ResourceAccess) (target, error) {
-	if !filepath.IsAbs(root) || !filepath.IsLocal(a.Path) {
-		return target{}, ErrScope
-	}
-	root, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return target{}, err
-	}
-	path := filepath.Join(root, a.Path)
-	real, err := filepath.EvalSymlinks(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		if _, e := os.Lstat(path); !errors.Is(e, fs.ErrNotExist) {
-			return target{}, ErrScope
-		}
-		parent, e := filepath.EvalSymlinks(filepath.Dir(path))
-		if e != nil {
-			return target{}, e
-		}
-		real = filepath.Join(parent, filepath.Base(path))
-	} else if err != nil {
-		return target{}, err
-	}
-	rel, err := filepath.Rel(root, real)
-	if err != nil || !filepath.IsLocal(rel) {
-		return target{}, ErrScope
-	}
-	a.Path = rel
-	t := target{ResourceAccess: a, root: root, key: pathKey(real)}
-	info, err := os.Lstat(real)
-	if err == nil {
-		if info.IsDir() != a.Tree || !info.IsDir() && !info.Mode().IsRegular() {
-			return target{}, ErrScope
-		}
-		t.identity, err = fileIdentity(real, info)
-	} else if errors.Is(err, fs.ErrNotExist) && !a.Tree {
-		return t, nil
-	}
-	return t, err
+	v, err := filesystem.Resolve(root, filesystem.FileIdentity{Path: a.Path, Tree: a.Tree, Write: a.Write})
+	a.Path = v.Path
+	return target{ResourceAccess: a, root: v.Root, key: v.Key, identity: v.Identity}, err
+}
+
+// observation uses a resolved identity without granting new access.
+// observation 传递已解析的文件身份，不附加权限。
+func (t target) observation() filesystem.FileIdentity {
+	return filesystem.FileIdentity{Root: t.root, Path: t.Path, Key: t.key, Identity: t.identity, Tree: t.Tree, Write: t.Write}
 }
 
 // overlaps matches ancestors, resolved aliases, and physical hard links.
@@ -77,86 +44,40 @@ func overlaps(a, b target) bool {
 		b.Tree && strings.HasPrefix(a.key, strings.TrimSuffix(b.key, string(filepath.Separator))+string(filepath.Separator))
 }
 
-// Version reads a consistent content digest without following an escaping link.
-// Version 在工作树内读取一致的内容摘要。
+// observed leaves the reconciliation fence under Library control.
+// observed 将核对屏障保留在资源管理器内。
+func observed(v filesystem.FileObservation) FileVersion {
+	return FileVersion{Exists: v.Exists, Identity: v.Identity, Digest: v.Digest, Mode: v.Mode, Revision: v.Revision}
+}
+
+// Version reports a filesystem version without a review grant.
+// Version 返回文件观测版本，不附带核对许可。
 func Version(root, path string) (FileVersion, error) {
-	t, err := resolve(root, ResourceAccess{Path: path})
-	if err != nil {
-		return FileVersion{}, err
-	}
-	return inspect(t)
+	v, e := filesystem.Version(root, path)
+	return observed(v), e
 }
 
-// inspect refuses a replacement or concurrent modification during hashing.
-// inspect 拒绝在读取摘要期间被替换或改写的文件。
+// inspect checks a previously resolved identity.
+// inspect 核对先前解析的资源身份。
 func inspect(t target) (FileVersion, error) {
-	if t.identity == "" {
-		return FileVersion{}, nil
-	}
-	name := filepath.Join(t.root, t.Path)
-	f, err := os.Open(name)
-	if err != nil {
-		return FileVersion{}, err
-	}
-	defer f.Close()
-	before, err := f.Stat()
-	if err != nil {
-		return FileVersion{}, err
-	}
-	id, err := fileIdentity(name, before)
-	if err != nil || id != t.identity {
-		return FileVersion{}, ErrConflict
-	}
-	hash := sha256.New()
-	if _, err = io.Copy(hash, f); err != nil {
-		return FileVersion{}, err
-	}
-	after, err := os.Lstat(name)
-	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || before.ModTime() != after.ModTime() || before.Mode() != after.Mode() {
-		return FileVersion{}, ErrConflict
-	}
-	return FileVersion{Exists: true, Identity: id, Digest: hex.EncodeToString(hash.Sum(nil)), Mode: uint32(after.Mode()), Revision: after.ModTime().UnixNano()}, nil
+	v, e := filesystem.Inspect(t.observation())
+	return observed(v), e
 }
 
-// scan inventories mutation scopes only. A partial walk cannot justify releasing a tree.
-// scan 只枚举修改范围，未完成的遍历不能作为释放整棵工作树的依据。
+// scan converts a complete mutation inventory to version evidence.
+// scan 将完整修改范围的观测转换为版本证据。
 func scan(ctx context.Context, targets []target) (map[string]FileVersion, error) {
-	out := make(map[string]FileVersion)
+	a := make([]filesystem.FileIdentity, 0, len(targets))
 	for _, t := range targets {
-		if !t.Write {
-			continue
-		}
-		if !t.Tree {
-			v, err := Version(t.root, t.Path)
-			if err != nil {
-				return nil, err
-			}
-			out[t.Path] = v
-			continue
-		}
-		err := filepath.WalkDir(filepath.Join(t.root, t.Path), func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if err = ctx.Err(); err != nil {
-				return err
-			}
-			if d.IsDir() {
-				return nil
-			}
-			if d.Type()&os.ModeSymlink != 0 {
-				return ErrScope
-			}
-			rel, err := filepath.Rel(t.root, path)
-			if err != nil {
-				return err
-			}
-			out[rel], err = Version(t.root, rel)
-			return err
-		})
-		if err != nil {
-			return nil, err
-		}
+		a = append(a, t.observation())
+	}
+	v, e := filesystem.Scan(ctx, a)
+	if e != nil {
+		return nil, e
+	}
+	out := make(map[string]FileVersion, len(v))
+	for p, x := range v {
+		out[p] = observed(x)
 	}
 	return out, nil
 }

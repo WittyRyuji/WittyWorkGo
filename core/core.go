@@ -52,7 +52,19 @@ const (
 	DomainMemory  WittyDomain = 7
 	DomainFusion  WittyDomain = 8
 	DomainCloud   WittyDomain = 9
-	DomainPlan    WittyDomain = 64
+	// DomainRouter identifies the Router event domain.
+	// DomainRouter 标识 Router 事件域。
+	DomainRouter WittyDomain = 30
+	// DomainDrive identifies the Drive event domain.
+	// DomainDrive 标识 Drive 事件域。
+	DomainDrive WittyDomain = 31
+	// DomainLattice identifies the Lattice event domain.
+	// DomainLattice 标识 Lattice 事件域。
+	DomainLattice WittyDomain = 32
+	// DomainFileSystem identifies the FileSystem event domain.
+	// DomainFileSystem 标识 FileSystem 事件域。
+	DomainFileSystem WittyDomain = 33
+	DomainPlan       WittyDomain = 64
 )
 
 // Phase 2 registered WittyKind constants across System (0-999), Model (1000-1999), Session (2000-2999), and Capsule (3000-3999).
@@ -435,6 +447,14 @@ func (d WittyDomain) String() string {
 		return "fusion"
 	case DomainCloud:
 		return "cloud"
+	case DomainRouter:
+		return "router"
+	case DomainDrive:
+		return "drive"
+	case DomainLattice:
+		return "lattice"
+	case DomainFileSystem:
+		return "filesystem"
 	case DomainPlan:
 		return "plan"
 	default:
@@ -443,3 +463,54 @@ func (d WittyDomain) String() string {
 }
 
 //endregion -----------------------------------------------------------------
+
+// Resource coordination events keep the complete hundreds prefix.
+// 资源协调事件保留完整百位前缀。
+const (
+	// KindRouterDecision records a routing decision.
+	// KindRouterDecision 记录路由决定。
+	KindRouterDecision WittyKind = 30001
+	// KindRouterBlocked reports a blocked dispatch.
+	// KindRouterBlocked 报告派发阻塞。
+	KindRouterBlocked WittyKind = 30101
+	// KindRouterResumed resumes a confirmed turn.
+	// KindRouterResumed 从可靠位置恢复回合。
+	KindRouterResumed WittyKind = 30201
+	// KindDriveObserved publishes a verified revision.
+	// KindDriveObserved 发布可信版本。
+	KindDriveObserved WittyKind = 31001
+	// KindDriveReused reports an authorized result hit.
+	// KindDriveReused 报告已授权结果复用。
+	KindDriveReused WittyKind = 31101
+	// KindDriveInvalidated retires stale dependencies.
+	// KindDriveInvalidated 淘汰过期依赖。
+	KindDriveInvalidated WittyKind = 31201
+	// KindLatticeResident reports a residency change.
+	// KindLatticeResident 报告驻留量变化。
+	KindLatticeResident WittyKind = 32001
+	// KindLatticeFlushed acknowledges a step flush.
+	// KindLatticeFlushed 确认步骤写回。
+	KindLatticeFlushed WittyKind = 32101
+	// KindLatticePressure announces memory pressure changes.
+	// KindLatticePressure 通知压力变化。
+	KindLatticePressure WittyKind = 32201
+	// KindFileSystemObserved reports a file observation.
+	// KindFileSystemObserved 报告文件观测。
+	KindFileSystemObserved WittyKind = 33001
+	// KindFileSystemDraining announces queue draining.
+	// KindFileSystemDraining 通知队列排空。
+	KindFileSystemDraining WittyKind = 33101
+	// KindFileSystemFailed reports an IO failure.
+	// KindFileSystemFailed 报告读写故障。
+	KindFileSystemFailed WittyKind = 33201
+)
+
+// WittyKindParse checks the original wire integer before conversion to uint16.
+// WittyKindParse 转为无符号十六位前检查外部事件编号。
+func WittyKindParse(v int) (WittyKind, error) {
+	if v <= 0 || v > 65535 {
+		return 0, ErrInvalidKind
+	}
+	k := WittyKind(v)
+	return k, WittyKindValidate(k)
+}

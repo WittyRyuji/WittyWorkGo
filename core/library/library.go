@@ -6,15 +6,16 @@ import (
 	"errors"
 	"sync"
 	"wittycode/core"
+	"wittycode/core/filesystem"
 )
 
 var (
 	// ErrConflict indicates an incompatible file revision.
 	// ErrConflict 表示文件基线不兼容。
-	ErrConflict = errors.New("file version changed")
+	ErrConflict = filesystem.ErrConflict
 	// ErrScope rejects unauthorized or ambiguous paths.
 	// ErrScope 拒绝越界或不明确的资源范围。
-	ErrScope = errors.New("invalid resource scope")
+	ErrScope = filesystem.ErrScope
 	// ErrStale rejects retired agents, duplicate requests and stale grants.
 	// ErrStale 拒绝已退出的执行者、重复请求和过期许可。
 	ErrStale = errors.New("stale resource request")
@@ -66,6 +67,7 @@ type BorrowID uint64
 // Event carries the identity and affected scope of a single transition.
 // Event 携带一次状态转移的身份和范围。
 type Event struct {
+	Borrower  core.AgentRef  `json:"borrower,omitempty"`
 	Kind      core.WittyKind `json:"kind"`
 	Agent     core.AgentRef  `json:"agent"`
 	RequestID RequestID      `json:"requestId"`

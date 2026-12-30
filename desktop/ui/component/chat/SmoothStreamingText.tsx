@@ -1,7 +1,8 @@
 // Adaptive 60fps smooth reveal buffer for streaming Markdown bubbles + strict React.memo isolation for completed messages.
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ChatAttachment, LanguageCode, ProjectFolderItem } from "../../bridge/types";
-import { renderMarkdownBlocks } from "./ChatMarkdown";
+import { MarkdownTail } from "../../bridge/markdownTail";
+import { MarkdownUnit } from "./ChatMarkdown";
 
 export interface SmoothStreamingTextProps {
   content: string;
@@ -36,8 +37,11 @@ function advanceSafeIndex(text: string, idx: number, cur: number): number {
   // Never reveal an unclosed Markdown link [label](long-url) mid-URL:
   // expanding a raw 120-char file:/// URL to 3 wrapped lines and then collapsing it to 1 line when ')' arrives
   // causes visible vertical layout bounce. Snap past ')' if already buffered, or hold before '[' until ')' arrives.
-  const lineStart = text.lastIndexOf("\n", next - 1) + 1;
-  const openBracket = text.lastIndexOf("[", next - 1);
+  const offset = Math.max(0, next - 241);
+  const near = text.slice(offset, next);
+  const lineStart = offset + near.lastIndexOf("\n") + 1;
+  const opening = near.lastIndexOf("[");
+  const openBracket = opening < 0 ? -1 : offset + opening;
   if (openBracket >= lineStart && next - openBracket <= 200 && text.length - openBracket <= 240) {
     const closeInSlice = text.indexOf(")", openBracket);
     const newlineAfterOpen = text.indexOf("\n", openBracket);
@@ -49,7 +53,11 @@ function advanceSafeIndex(text: string, idx: number, cur: number): number {
         (text[next - 1] === "]" && text[next] === "(") ||
         (closeInSlice < 0 && text.slice(openBracket, next).includes("](")));
     if (looksLikeLink) {
-      if (closeInSlice >= next && closeInSlice - openBracket <= 280 && !text.slice(openBracket, closeInSlice).includes("\n")) {
+      if (
+        closeInSlice >= next &&
+        closeInSlice - openBracket <= 280 &&
+        !text.slice(openBracket, closeInSlice).includes("\n")
+      ) {
         next = closeInSlice + 1;
       } else if (closeInSlice < 0 && openBracket > cur) {
         return openBracket;
@@ -92,6 +100,19 @@ function SmoothStreamingTextInner({
   const rafIdRef = useRef<number>(0);
   const lastTsRef = useRef<number>(0);
 
+  const oldestRef = useRef(0);
+  const catchup = useRef(false);
+  const [visibility, setVisibility] = useState(0);
+  useEffect(() => {
+    const reveal = () => {
+      if (!document.hidden) {
+        catchup.current = true;
+        setVisibility((n) => n + 1);
+      }
+    };
+    document.addEventListener("visibilitychange", reveal);
+    return () => document.removeEventListener("visibilitychange", reveal);
+  }, []);
   const onOpenLocalFileRef = useRef(onOpenLocalFile);
   onOpenLocalFileRef.current = onOpenLocalFile;
   const onPreviewAttachmentRef = useRef(onPreviewAttachment);
@@ -108,7 +129,13 @@ function SmoothStreamingTextInner({
   }, [shownLen, streaming]);
 
   useEffect(() => {
-    if (!streaming || prefersReducedMotion()) {
+    const pending = content.length - shownLenRef.current;
+    const now = performance.now();
+    if (pending > 0 && !oldestRef.current) oldestRef.current = now;
+    if (!streaming || prefersReducedMotion() || document.hidden || pending >= 8192 || catchup.current) {
+      catchup.current =
+        streaming && (pending >= 2048 || (oldestRef.current > 0 && now - oldestRef.current >= 40));
+      oldestRef.current = 0;
       if (rafIdRef.current) {
         window.cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = 0;
@@ -141,8 +168,17 @@ function SmoothStreamingTextInner({
     lastTsRef.current = performance.now();
     const tick = (now: number) => {
       const target = targetRef.current;
-      // Adaptive frame budget: throttle long streaming replies (>4K chars) to ~25fps so full Markdown re-renders stay O(1) smooth.
-      const minFrameMs = target.length > 4000 ? 40 : 12;
+      // Keep short replies animated without building a backlog on long bursts.
+      // 短回复渐进显示，积压时直接追平。
+      const outstanding = target.length - shownLenRef.current;
+      if (outstanding >= 8192 || (oldestRef.current && now - oldestRef.current >= 120)) {
+        shownLenRef.current = target.length;
+        setShownLen(target.length);
+        carryRef.current = oldestRef.current = rafIdRef.current = 0;
+        catchup.current = true;
+        return;
+      }
+      const minFrameMs = 12;
       const elapsedMs = now - lastTsRef.current;
       if (elapsedMs < minFrameMs) {
         rafIdRef.current = window.requestAnimationFrame(tick);
@@ -157,23 +193,22 @@ function SmoothStreamingTextInner({
         carryRef.current = 0;
         return;
       }
-      // Smooth adaptive velocity: glides calmly across small burst pauses (48 + 6.5*backlog chars/s)
-      // while accelerating cleanly on large fast-model dumps so perceived latency stays low.
-      const rate = backlog > 280 ? 48 + backlog * 14 : 48 + backlog * 6.5;
+      const rate = 190 + backlog * 42;
       carryRef.current += rate * dt;
       const whole = Math.floor(carryRef.current);
       if (whole >= 1) {
         carryRef.current -= whole;
         const next = advanceSafeIndex(target, Math.min(target.length, cur + whole), cur);
         if (next === cur) {
-          // Holding briefly before an incomplete markdown link URL; pause rAF until next SSE chunk extends target.
-          rafIdRef.current = 0;
+          // The timeout still applies to a stalled link or unpaired character.
+          rafIdRef.current = window.requestAnimationFrame(tick);
           carryRef.current = 0;
           return;
         }
         shownLenRef.current = next;
         setShownLen(next);
         if (next >= target.length) {
+          oldestRef.current = 0;
           rafIdRef.current = 0;
           carryRef.current = 0;
           return;
@@ -182,7 +217,7 @@ function SmoothStreamingTextInner({
       rafIdRef.current = window.requestAnimationFrame(tick);
     };
     rafIdRef.current = window.requestAnimationFrame(tick);
-  }, [content, streaming]);
+  }, [content, streaming, visibility]);
 
   useEffect(() => {
     return () => {
@@ -194,23 +229,36 @@ function SmoothStreamingTextInner({
   }, []);
 
   const visibleText =
-    !streaming || shownLen >= content.length ? content : content.slice(0, shownLen);
+    !streaming || shownLen >= content.length || content.length - shownLen >= 8192 || catchup.current
+      ? content
+      : content.slice(0, shownLen);
 
-  const rendered = useMemo(
-    () =>
-      renderMarkdownBlocks(visibleText, streaming, {
-        lang,
-        liveBackend,
-        projects,
-        activeProjectName,
-        onOpenLocalFile: (pathOrAbs, highlightLines) =>
-          onOpenLocalFileRef.current?.(pathOrAbs, highlightLines),
-        onPreviewAttachment: (att) => onPreviewAttachmentRef.current?.(att),
-      }),
-    [visibleText, streaming, lang, liveBackend, projects, activeProjectName],
+  const source = useRef(new MarkdownTail());
+  const options = useMemo(
+    () => ({
+      lang,
+      liveBackend,
+      projects,
+      activeProjectName,
+      onOpenLocalFile: ((...args) => onOpenLocalFileRef.current?.(...args)) as typeof onOpenLocalFile,
+      onPreviewAttachment: ((att) => onPreviewAttachmentRef.current?.(att)) as typeof onPreviewAttachment,
+    }),
+    [lang, liveBackend, projects, activeProjectName],
   );
-
-  return <>{rendered}</>;
+  const units = source.current.update(visibleText, streaming);
+  return (
+    <div data-revealed={visibleText.length} data-expected={content.length}>
+      {units.map((part, i) => (
+        <MarkdownUnit
+          key={part.start}
+          mode={part.mode}
+          text={part.text}
+          active={streaming && i === units.length - 1}
+          options={options}
+        />
+      ))}
+    </div>
+  );
 }
 
 export const SmoothStreamingText = memo(

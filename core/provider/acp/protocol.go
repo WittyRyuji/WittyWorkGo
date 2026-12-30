@@ -504,7 +504,7 @@ func runACPTurnWithOptions(
 	onInteract provider.InteractFunc,
 ) error {
 	origin := "acp:" + profile.ID
-	em := provider.NewEmitter(origin, emit)
+	em := provider.NewStreamEmitter(ctx, origin, emit)
 
 	var emitMu sync.Mutex
 	var emitErr error

@@ -30,6 +30,7 @@ import (
 	"wittycode/core"
 	"wittycode/core/capsule"
 	"wittycode/core/provider"
+	"wittycode/core/router"
 )
 
 // region Test Doubles ------------------------------------------------------
@@ -135,7 +136,7 @@ func TestSessionSendSSEPersistenceAndLedger(t *testing.T) {
 	sw.RegisterStream("a", &fakeStreamBackend{})
 	spy := &spySyncDriver{}
 
-	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw, Sync: spy})
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw, Sync: spy})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -197,7 +198,7 @@ func TestSessionSendSSEPersistenceAndLedger(t *testing.T) {
 	if err := mgr.Close(); err != nil {
 		t.Fatalf("mgr.Close: %v", err)
 	}
-	mgr2, err := NewManager(ManagerConfig{Local: dl, Switcher: sw, Sync: spy})
+	mgr2, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw, Sync: spy})
 	if err != nil {
 		t.Fatalf("reopen Manager: %v", err)
 	}
@@ -290,7 +291,7 @@ func TestLazyModelSwitchDirectAndCompacting(t *testing.T) {
 	sw.RegisterStream("a", backendA)
 	sw.RegisterStream("b", backendB)
 
-	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -383,7 +384,7 @@ func TestCatalogLifecycleAndRebuild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewDataLocal: %v", err)
 	}
-	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: provider.NewSwitcher()})
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: provider.NewSwitcher()})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -432,7 +433,7 @@ func TestCatalogLifecycleAndRebuild(t *testing.T) {
 	_ = os.Remove(dl.SessionIndexDB() + "-wal")
 	_ = os.Remove(dl.SessionIndexDB() + "-shm")
 
-	mgr2, err := NewManager(ManagerConfig{Local: dl, Switcher: provider.NewSwitcher()})
+	mgr2, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: provider.NewSwitcher()})
 	if err != nil {
 		t.Fatalf("reopen mgr2: %v", err)
 	}
@@ -503,7 +504,7 @@ func TestSingleSlotConcurrencyCancelAndACP(t *testing.T) {
 	sw.RegisterStream("slow", blocking)
 	sw.RegisterAgent("acp", acpAgent)
 
-	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -562,7 +563,7 @@ func TestAutoTitlePlaceholderStrippingAndEvent(t *testing.T) {
 	sw := provider.NewSwitcher()
 	sw.RegisterStream("gpt", &fakeStreamBackend{})
 
-	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -603,7 +604,7 @@ func TestSessionSetProjectAndForkBranch(t *testing.T) {
 	sw := provider.NewSwitcher()
 	sw.RegisterStream("gpt", &fakeStreamBackend{})
 
-	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -663,7 +664,7 @@ func TestPerModelTokenLedgerPersistenceAndLegacyBackfill(t *testing.T) {
 	sw := provider.NewSwitcher()
 	sw.RegisterStream("gpt", &fakeStreamBackend{})
 
-	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -684,7 +685,7 @@ func TestPerModelTokenLedgerPersistenceAndLegacyBackfill(t *testing.T) {
 	}
 
 	// 1. Reopen on a fresh Manager and verify both models' usage survived restart intact.
-	mgr2, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr2, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager 2: %v", err)
 	}
@@ -705,7 +706,7 @@ func TestPerModelTokenLedgerPersistenceAndLegacyBackfill(t *testing.T) {
 	}
 	_ = mgr2.Close()
 
-	mgr3, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr3, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager 3: %v", err)
 	}
@@ -765,7 +766,7 @@ func TestHotCacheRecoveryDualRetryCloseSyncAndCap(t *testing.T) {
 	sw.RegisterStream("cancel", cancelBe)
 	sw.RegisterStream("gpt", okBe)
 
-	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -1019,7 +1020,7 @@ func TestOpenDiscardsStaleCommittedHotCache(t *testing.T) {
 	sw := provider.NewSwitcher()
 	sw.RegisterStream("gpt", &fakeStreamBackend{})
 
-	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -1046,7 +1047,7 @@ func TestOpenDiscardsStaleCommittedHotCache(t *testing.T) {
 		t.Fatalf("seed stale hot_cache.json: %v", err)
 	}
 
-	mgr2, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr2, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager 2: %v", err)
 	}
@@ -1088,7 +1089,7 @@ func TestActiveTurnReturnsRunningHotCache(t *testing.T) {
 			return nil
 		},
 	})
-	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -1160,7 +1161,7 @@ func TestSteerSubStepSafePointNoErrorCard(t *testing.T) {
 			return nil
 		},
 	})
-	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -1256,7 +1257,7 @@ func TestSteerPersistsACPToolProgressSnapshot(t *testing.T) {
 			return sCtx.Err()
 		},
 	})
-	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -1348,7 +1349,7 @@ func TestACPTimelinePreservesToolBeforeTextAndPairsUnfinishedSteer(t *testing.T)
 			return nil
 		},
 	})
-	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -1414,7 +1415,7 @@ func TestHotCacheMemoryCapTruncationNoPanic(t *testing.T) {
 			return nil
 		},
 	})
-	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -1450,7 +1451,7 @@ func TestDeletedSessionSkipsLateHotCacheWrite(t *testing.T) {
 		t.Fatalf("NewDataLocal: %v", err)
 	}
 	sw := provider.NewSwitcher()
-	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -1501,7 +1502,7 @@ func TestTurnStartTimeoutFailsSendingPromptly(t *testing.T) {
 			return nil
 		},
 	})
-	mgr, err := NewManager(ManagerConfig{
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{},
 		Local:        dl,
 		Switcher:     sw,
 		StartTimeout: 80 * time.Millisecond,
@@ -1592,7 +1593,7 @@ func TestRemoteResumableACPSkipsLocalCompaction(t *testing.T) {
 	sw := provider.NewSwitcher()
 	sw.RegisterAgent("acp", agent)
 
-	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -1670,7 +1671,7 @@ func TestCompactNowFoldsToolsAndClearsRemoteSession(t *testing.T) {
 	sw := provider.NewSwitcher()
 	sw.RegisterAgent("acp", agent)
 
-	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -1841,7 +1842,7 @@ func newIntegritySession(t *testing.T, fb *fakeStreamBackend) (*core.DataLocal, 
 	}
 	sw := provider.NewSwitcher()
 	sw.RegisterStream("gpt", fb)
-	mgr, err := NewManager(ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -2267,7 +2268,7 @@ func TestIntegrityPrematureEOFAndIncompleteReasonPersistence(t *testing.T) {
 		// Reopen session via fresh Manager and confirm IncompleteReason persisted in current_window.jsonl & shard.
 		sw2 := provider.NewSwitcher()
 		sw2.RegisterStream("gpt", reasonFB)
-		mgr2, err := NewManager(ManagerConfig{Local: rDL, Switcher: sw2})
+		mgr2, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: rDL, Switcher: sw2})
 		if err != nil {
 			t.Fatalf("reopen manager: %v", err)
 		}
@@ -2655,3 +2656,32 @@ func TestP43CancelReservationAndHandoff(t *testing.T) {
 }
 
 //endregion
+
+// unitRunner isolates the one-step session adapter from its higher layer in white-box tests.
+// unitRunner 在白盒测试中隔离上层循环，仅运行会话适配器的一步。
+type unitRunner struct{}
+
+// Run uses the real provider and persistence hooks supplied to a single test step.
+// Run 在单步测试中使用真实的模型与持久化回调。
+func (unitRunner) Run(ctx context.Context, r *TurnRun) error {
+	meter, finish := r.Host.Meter(r.Request.ModelID, "step", r.Observe)
+	e := r.Stream(ctx, r.Request, meter)
+	if err := finish(); err != nil {
+		return err
+	}
+	if e != nil {
+		r.AllowResume = true
+		return e
+	}
+	parts := r.Take()
+	if len(parts) == 0 {
+		parts = []provider.Part{{Kind: provider.PartText}}
+	}
+	return r.Record(ctx, []provider.Message{{Role: provider.RoleAssistant, Parts: parts}})
+}
+
+// NewStore binds the real storage ports for exactly one admitted turn.
+// NewStore 对当前获准回合绑定独立存储端口。
+func (unitRunner) NewStore(r *TurnRun) StepStore {
+	return router.NewStorage(r.Turn, r.Host.Capsule(), r.Host.Pool())
+}

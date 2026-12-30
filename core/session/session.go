@@ -19,6 +19,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"wittycode/core/drive"
+	"wittycode/core/filesystem"
+	"wittycode/core/lattice"
 
 	"wittycode/core"
 	"wittycode/core/capsule"
@@ -126,6 +129,8 @@ type ModelTokenTotals struct {
 // TokenLedger tracks cumulative token usage across restarts and cross-model switches without double-counting.
 // TokenLedger 跨重启与跨模型切换累计会话 Token 用量，按模型维度持久化明细并通过序列去重防止重复累加。
 type TokenLedger struct {
+	Attempt          *UsageAttempt               `json:"attempt,omitempty"`
+	Missing          int                         `json:"missing,omitempty"`
 	TotalInput       int                         `json:"totalInput"`
 	TotalOutput      int                         `json:"totalOutput"`
 	TotalCached      int                         `json:"totalCached"`
@@ -143,6 +148,7 @@ type TokenLedger struct {
 // ManagerConfig configures the Session Manager assembling DataLocal, Switcher, and optional SyncDriver.
 // ManagerConfig 配置会话管理器所需的本地存储路径解析器、模型切换器与可选云同步驱动。
 type ManagerConfig struct {
+	Runner        TurnRunner
 	Local         *core.DataLocal
 	Switcher      *provider.Switcher
 	Sync          SyncDriver
@@ -210,6 +216,13 @@ type PromptResolver func(ctx PromptResolveContext) PromptResolution
 // SendRequest carries one user turn input and optional runtime callbacks for Session.Send.
 // SendRequest 承载单次用户发送的输入内容、系统指令、可用工具及可选交互/摘要/提示词解析回调。
 type SendRequest struct {
+	review                    bool
+	Intent                    FollowUpIntent
+	TargetTurn                core.TurnID
+	RetryLimit                int
+	RetryInterval             time.Duration
+	MaxSteps                  int
+	resume                    *RecoveryPoint
 	handoff                   uint64
 	Policy                    ContextPolicy
 	CompactVersion            string
@@ -250,10 +263,18 @@ type openCall struct {
 // Manager owns session/index.db and caches live Session runtime handles.
 // Manager 管辖全局侧栏索引库 session/index.db 并管理活跃会话实例生命周期。
 type Manager struct {
-	resources *library.Library
-	cfg       ManagerConfig
-	sync      SyncDriver
-	catalog   *catalogDB
+	rootWriters sync.Map
+	treeMu      sync.Mutex
+	children    *childRegistry
+	io          *filesystem.Scheduler
+	pool        *lattice.Pool
+	project     *drive.ProjectMap
+	cancelWatch context.CancelFunc
+	watchers    sync.WaitGroup
+	resources   *library.Library
+	cfg         ManagerConfig
+	sync        SyncDriver
+	catalog     *catalogDB
 
 	mu      sync.Mutex
 	open    map[core.SessionID]*Session
@@ -283,10 +304,16 @@ type queuedSteer struct {
 // Session manages one conversation's state machine, single execution slot, lazy model switch, and Capsule.
 // Session 管理单条会话的状态机、单活执行槽位、A->B 懒切换、Token 账本及 Capsule 持久化。
 type Session struct {
-	mgr *Manager
-	sid core.SessionID
-	cap *capsule.Capsule
-	seq *core.DataSequence
+	usageMu   sync.Mutex
+	liveActor core.AgentRef
+	guidance  []SendRequest
+	accepting bool
+	recovery  *RecoveryPoint
+	local     *core.DataLocal
+	mgr       *Manager
+	sid       core.SessionID
+	cap       *capsule.Capsule
+	seq       *core.DataSequence
 
 	mu                  sync.Mutex
 	state               State

@@ -16,6 +16,7 @@ import (
 	"wittycode/core/harness"
 	"wittycode/core/library"
 	"wittycode/core/provider"
+	"wittycode/core/router"
 	"wittycode/core/session"
 	"wittycode/core/tool"
 )
@@ -24,7 +25,7 @@ import (
 // newP43Manager 创建未注册正式工具的隔离宿主。
 func newP43Manager(t *testing.T, dl *core.DataLocal) *session.Manager {
 	t.Helper()
-	m, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: provider.NewSwitcher()})
+	m, err := session.NewManager(session.ManagerConfig{Runner: harness.NewRunner(), Local: dl, Switcher: provider.NewSwitcher()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,29 +85,29 @@ func TestP43DispatcherRecords(t *testing.T) {
 		kinds[e.Kind]++
 		return nil
 	})
-	cfg := harness.DispatchConfig{Session: s, Root: root, Parse: parse, Emit: emit, Check: func(context.Context, provider.ToolCall, []tool.Access) error {
+	cfg := router.DispatchConfig{Session: s, Root: root, Parse: parse, Emit: emit, Check: func(context.Context, provider.ToolCall, []tool.Access) error {
 		checks++
 		if checks == 202 {
 			return errors.New("access downgraded")
 		}
 		return nil
 	}}
-	d, err := harness.NewDispatcher(cfg, a, harness.Limits{})
+	d, err := router.NewRouter(cfg, a, router.Limits{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	advance := func(k harness.Signal, calls ...harness.CallState) {
-		if _, err := d.Apply(t.Context(), harness.Event{Agent: a, Signal: k, Calls: calls, HasContent: true}); err != nil {
+	advance := func(k router.Signal, calls ...router.CallState) {
+		if _, err := d.Apply(t.Context(), router.Event{Agent: a, Signal: k, Calls: calls, HasContent: true}); err != nil {
 			t.Fatalf("%v %v", k, err)
 		}
 	}
-	advance(harness.Begin)
+	advance(router.Begin)
 	for i := 1; i <= 101; i++ {
-		advance(harness.BudgetReady)
+		advance(router.BudgetReady)
 		call := provider.ToolCall{ID: fmt.Sprintf("call-%d", i), Name: "shell"}
 		index := fmt.Sprintf("T1.%d", i)
-		advance(harness.Response, harness.CallState{Index: index, Tool: call.Name, CallID: call.ID, Signature: call.ID})
-		result, err := d.Execute(t.Context(), harness.InvocationRequest{Turn: 1, Ordinal: i, Call: call})
+		advance(router.Response, router.CallState{Index: index, Tool: call.Name, CallID: call.ID, Signature: call.ID})
+		result, err := d.Dispatch(t.Context(), router.InvocationRequest{Turn: 1, Ordinal: i, Call: call})
 		if err != nil || result.CallID != call.ID || result.IsError != (i >= 100) || !strings.Contains(result.Output, index) {
 			t.Fatal(i, result, err)
 		}
@@ -117,14 +118,17 @@ func TestP43DispatcherRecords(t *testing.T) {
 		if err != nil || state.Owner != a || state.Writer != 0 {
 			t.Fatal(state, err)
 		}
-		advance(harness.Advance)
+		advance(router.Advance)
 	}
 	if invoked != 100 || kinds[core.KindLibraryScopeReduced] != 100 || kinds[core.KindHarnessDispatched] != 100 || kinds[core.KindHarnessNotDispatched] != 1 {
 		t.Fatal(invoked, kinds)
 	}
-	advance(harness.BudgetReady)
-	advance(harness.Response)
-	advance(harness.Advance)
+	advance(router.BudgetReady)
+	advance(router.Response)
+	advance(router.Advance)
+	if err := m.Resources().EndTurn(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
 	if state, _ := s.Resources().Snapshot(root, "artifact"); state.Owner.AgentID != "" {
 		t.Fatal("orphaned ownership")
 	}
@@ -262,37 +266,40 @@ func TestP43Settle(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := core.AgentRef{SessionID: s.ID(), TurnID: "new", AgentID: "main", Epoch: 1}
-	cfg := harness.DispatchConfig{Root: root, Session: s, Check: func(context.Context, provider.ToolCall, []tool.Access) error { return nil }, Parse: func(provider.ToolCall) (tool.Invocation, error) { return controlledEdit{}, nil }}
-	d, err := harness.NewDispatcher(cfg, a, harness.Limits{})
+	cfg := router.DispatchConfig{Root: root, Session: s, Check: func(context.Context, provider.ToolCall, []tool.Access) error { return nil }, Parse: func(provider.ToolCall) (tool.Invocation, error) { return controlledEdit{}, nil }}
+	d, err := router.NewRouter(cfg, a, router.Limits{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []harness.Signal{harness.Begin, harness.BudgetReady, harness.Response} {
-		if _, err = d.Apply(t.Context(), harness.Event{Agent: a, Signal: k, Calls: []harness.CallState{{Index: "T1.1", CallID: "edit-1", Tool: "edit"}}}); err != nil {
+	for _, k := range []router.Signal{router.Begin, router.BudgetReady, router.Response} {
+		if _, err = d.Apply(t.Context(), router.Event{Agent: a, Signal: k, Calls: []router.CallState{{Index: "T1.1", CallID: "edit-1", Tool: "edit"}}}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	req := harness.InvocationRequest{Turn: 1, Ordinal: 1, Call: provider.ToolCall{ID: "edit-1", Name: "edit"}, Expected: map[string]library.FileVersion{"name": old}}
-	if _, err = d.Execute(t.Context(), req); !errors.Is(err, library.ErrRunning) {
+	req := router.InvocationRequest{Turn: 1, Ordinal: 1, Call: provider.ToolCall{ID: "edit-1", Name: "edit"}, Expected: map[string]library.FileVersion{"name": old}}
+	if _, err = d.Dispatch(t.Context(), req); !errors.Is(err, library.ErrRunning) {
 		t.Fatal(err)
 	}
-	if _, err = d.Apply(t.Context(), harness.Event{Agent: a, Signal: harness.Advance}); !errors.Is(err, library.ErrRunning) {
+	if _, err = d.Apply(t.Context(), router.Event{Agent: a, Signal: router.Advance}); !errors.Is(err, library.ErrRunning) {
 		t.Fatal("advanced too early")
 	}
 	if err = d.Settle(t.Context(), "T1.1", tool.ExecutionEvidence{Complete: true, Quiescent: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = d.Execute(t.Context(), req); !errors.Is(err, harness.ErrTransition) {
+	if _, err = d.Dispatch(t.Context(), req); !errors.Is(err, router.ErrTransition) {
 		t.Fatal("duplicate execution", err)
 	}
 	if data, err := os.ReadFile(dest); err != nil || string(data) != "user patched" {
 		t.Fatal(string(data), err)
 	}
-	if _, err = d.Apply(t.Context(), harness.Event{Agent: a, Signal: harness.Stop}); err != nil {
+	if _, err = d.Apply(t.Context(), router.Event{Agent: a, Signal: router.Stop}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = d.Apply(t.Context(), harness.Event{Agent: a, Signal: harness.Drained}); err != nil {
+	if _, err = d.Apply(t.Context(), router.Event{Agent: a, Signal: router.Drained}); err != nil {
 		t.Fatal(err)
+	}
+	if e := m.Resources().EndTurn(t.Context(), a); e != nil {
+		t.Fatal(e)
 	}
 	if state, _ := m.Resources().Snapshot(root, "name"); state.Writer != 0 || state.Owner.AgentID != "" || state.Review {
 		t.Fatal(state)

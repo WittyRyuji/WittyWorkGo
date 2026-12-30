@@ -2,8 +2,9 @@
 
 > 2026-12-28 · 基线 `82c0c06` · 交付证据见[验收报告](p43_acceptance_report.md)，实施顺序见[计划](p43_implementation_plan.md)。
 > [P4 总图](harness_design_v2.md#p43-router) · [P4.2 上下文契约](harness_p42_context.md) · [连续 Steer 交接缺陷](#steer-handoff)
+> **版本边界**　下文按 P4.3 的已交付文件与 `Dispatcher` 行为描述。[P4.4 接入](harness_p44_loop.md#routing) 保留资源规则、事件号和原子交接，调整调用与提交位置。
 
-P4.3 是一个阶段。每个 Agent 独立运行 Router。一个 Manager 内的所有会话共享 Library。现有桌面发送路径已接入核心调度预留。真实多步模型循环及工具注册分别留给 P4.4 和 P4.5。
+P4.3 是一个阶段。每个 Agent 独立运行 Router。一个 Manager 内的所有会话共享 Library。现有桌面发送路径已接入核心调度预留。P4.4 已接入[单回合执行循环](harness_p44_loop.md#turn-loop)，P4.5 负责生产工具注册。
 
 ## 1. 谁决定下一步
 
@@ -90,6 +91,12 @@ go test -race -count=1 ./...
 3. `Release` 只接受读许可。所有修改通过 `Complete` 提交事实。`Quiescent` 表示写入活动已停止，`Complete` 表示证据完整。未停止时保持许可，宿主通过 `Settle` 提交最终证据。只有可靠净变化加入既有所有权集合。存疑范围由 `Reconcile` 在确认停止和重新核对后恢复，历史不明改动不能自动认领。`Library.Baseline` 绑定最近的核对代次，旧补丁即使仍可精确匹配也不能跨越该屏障。删除会话遇到在途执行返回 `ErrRunning`，遇到存疑记录返回 `ErrReview`，完成核对后才能删除。
 4. 实例清单位于 `session/<sid>/runtime/change/<InstanceID>.json`，包含调用索引、来源、目标、操作与前后版本。只保存在本机，不随日志清理。启动扫描未结束和存疑记录。未核对完毕时禁止通过删除会话丢弃保护。工作树扫描用于本阶段隔离验证，时间与范围内文件总量相关。只有受控执行证据能确认中间写入，外部进程没有完整追踪保证。
 5. 执行限制由宿主传入。默认输出软停 80%，连续非法 3 次，相同调用 3 次提醒、6 次收尾，上游重试建议最长 60 秒。仅零内容可重试。连续两次空响应终止，收尾最多一次。已完成工具不随压缩重发。
+
+### P4.4 迁移结果
+
+1. 每个 Turn 由自己的 Harness Loop 反复触发 `core/router`。`Next` 保持可重放。Router 直接向平级模块派发。原 `core/harness/router.go`、`dispatch.go` 的实现已迁入 [Router](../core/router/router.go) 和[动作派发](../core/router/dispatch.go)。桌面只投影状态，界面重连和补读均不会再派发工具。
+2. Library 保留准入、排队、借用、版本判定和恢复屏障。Tool 继续判断 Shell 的访问模式。实际文件观测、读取和写入调度由 FileSystem 提供，Router 按执行身份把版本证据送回 Library。命中可复用结果也要复核当前权限与版本。
+3. `ReleaseTurn` 表达结束决定。正常路径先收口在途修改，再由 Capsule 确认 `TurnEnd`，归还本轮 Owner 后通知 Session。异常退出遵循[故障恢复](harness_p44_loop.md#recovery)，不能为释放资源而伪造成功提交。
 
 ## 7. 事件注册
 

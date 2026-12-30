@@ -228,3 +228,34 @@ func imagePartDataURL(img *provider.ImagePart) string {
 }
 
 //endregion -----------------------------------------------------------------
+
+// finalizePayload applies the host prohibition after all user overlays.
+// finalizePayload 在自定义覆盖项合并后强制执行宿主禁用决定。
+func finalizePayload(payload, extra []byte, choice provider.ToolChoice, gemini bool) ([]byte, error) {
+	raw, e := mergeExtraArgs(payload, extra)
+	if e != nil || choice != provider.ToolChoiceNone {
+		return raw, e
+	}
+	var base map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &base); err != nil {
+		return nil, err
+	}
+	if gemini {
+		delete(base, "tool_config")
+		base["toolConfig"] = json.RawMessage(`{"functionCallingConfig":{"mode":"NONE"}}`)
+	} else {
+		delete(base, "parallel_tool_calls")
+		base["tool_choice"] = json.RawMessage(`"none"`)
+	}
+	return json.Marshal(base)
+}
+
+// transientCode recognizes explicit overload and rate-limit errors, never arbitrary text.
+// transientCode 仅接受明确的过载与限流错误码，不按任意报错文本重试。
+func transientCode(code string) bool {
+	switch strings.ToLower(code) {
+	case "429", "500", "502", "503", "504", "rate_limit_exceeded", "server_error", "overloaded_error", "overloaded", "rate_limit_error":
+		return true
+	}
+	return false
+}

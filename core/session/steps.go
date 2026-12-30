@@ -84,6 +84,12 @@ func (s *Session) PrepareStep(ctx context.Context, r StepRequest, emitter core.D
 		s.mu.Unlock()
 		close(done)
 	}()
+	return s.prepareBoundStep(ctx, r, emitter, view)
+}
+
+// prepareBoundStep runs inside the existing reservation and never changes cancellation ownership.
+// prepareBoundStep 复用当前回合预留，不改变取消权或完成通知。
+func (s *Session) prepareBoundStep(ctx context.Context, r StepRequest, emitter core.DataEmitter, view StepView) (StepView, error) {
 	if r.Target.ModelID == "" || r.Target.ModelID == "Fusion" {
 		return view, ErrNoModelSelected
 	}
@@ -177,6 +183,15 @@ func (s *Session) CommitStepTurn(ctx context.Context, v StepView, turn capsule.T
 	defer s.setState(StateIdle)
 	leave := s.enterCommitPhase()
 	defer leave()
+	return s.commitBoundStep(ctx, v, turn, emitter)
+}
+
+// commitBoundStep publishes a staged snapshot while the caller owns the turn slot.
+// commitBoundStep 在调用方持有回合槽时发布已暂存的上下文。
+func (s *Session) commitBoundStep(ctx context.Context, v StepView, turn capsule.TurnRecord, emitter core.DataEmitter) error {
+	if v.generation != s.modelGeneration() || v.count > len(turn.Messages) || capsule.MessageDigest(turn.Messages[:v.count]) != v.turn {
+		return ErrInvalidConfig
+	}
 	src, err := s.cap.Messages()
 	if err != nil {
 		return err

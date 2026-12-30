@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"wittycode/core"
+	"wittycode/core/filesystem"
 	"wittycode/core/provider"
 )
 
@@ -134,6 +135,12 @@ func (f SummarizerFunc) Summarize(ctx context.Context, req SummarizeRequest) (st
 // Config configures one per-session Capsule instance; zero thresholds default to locked production limits.
 // Config 配置单个会话的 Capsule 实例；阈值留零时自动采用锁定的生产指标。
 type Config struct {
+	// RootWriter fences physical appends across reopen while other SID views are alive.
+	// RootWriter 在其他子视图存活时跨根会话重开维持同一追加锁。
+	RootWriter           *sync.Mutex
+	IO                   *filesystem.Scheduler
+	Root                 *Capsule
+	ParentSID            core.SessionID
 	Local                *core.DataLocal
 	SessionID            core.SessionID
 	TargetShardBytes     int64
@@ -172,6 +179,7 @@ type ToolReceipt struct {
 // while keeping full verbatim tool traces in cold shards and current_window.jsonl.
 // TurnRecord 在分片中完整逐字记录一轮用户到助手的对话内容与用量；可选 ContextMessages（不落盘至分片）用于向 current_context.jsonl 写入轻量不可变活跃上下文。
 type TurnRecord struct {
+	Commit              *Frame             `json:"-"`
 	ToolStates          map[string]string  `json:"toolStates,omitempty"`
 	TurnSeq             uint32             `json:"turnSeq"`
 	ModelID             string             `json:"modelId,omitempty"`
@@ -231,6 +239,7 @@ type SwitchRecord struct {
 // Record is the strongly-typed envelope written as one line inside context.XXXX.jsonl.
 // Record 是写入 context.XXXX.jsonl 每行的强类型记录信封。
 type Record struct {
+	Frame      *Frame            `json:"frame,omitempty"`
 	Seq        uint64            `json:"seq"`
 	SessionID  core.SessionID    `json:"sid"`
 	TurnSeq    uint32            `json:"turnSeq"`
@@ -335,34 +344,36 @@ func ClonePromptState(src *PromptState) *PromptState {
 // SessionHeader combines human-readable session metadata persisted in session.json with context shard cursors stored in session_self.db.
 // SessionHeader 汇聚存于 session.json 的会话基本信息（唯一真相源）与存于 session_self.db 的上下文分片游标，并与 session/index.db 对齐。
 type SessionHeader struct {
-	SessionID       core.SessionID   `json:"sid"`
-	Title           string           `json:"title"`
-	WorkspaceID     core.WorkspaceID `json:"wid,omitempty"`
-	ProjectID       core.ProjectID   `json:"pid,omitempty"`
-	MetaID          string           `json:"metaId,omitempty"`
-	ModelID         string           `json:"modelId,omitempty"`
-	Effort          provider.Effort  `json:"effort,omitempty"`
-	ContextWindow   int              `json:"contextWindow,omitempty"`
-	PermissionMode  string           `json:"permissionMode,omitempty"`
-	TurnCount       uint32           `json:"turnCount"`
-	Pinned          bool             `json:"pinned"`
-	Archived        bool             `json:"archived"`
-	Revision        int64            `json:"revision"`
-	ActiveShard     uint32           `json:"activeShard"`
-	LastTurnSeq     uint32           `json:"lastTurnSeq"`
-	CompactionUpTo  uint32           `json:"compactionUpto"`
-	UsageLedgerJSON string           `json:"usageLedgerJson"`
-	PromptState     *PromptState     `json:"promptState,omitempty"`
-	CreatedAt       int64            `json:"createdAt"`
-	UpdatedAt       int64            `json:"updatedAt"`
-	LastOpenedAt    int64            `json:"lastOpenedAt,omitempty"`
-	DeletedAt       int64            `json:"deletedAt"`
+	RootSID, ParentSID core.SessionID
+	SessionID          core.SessionID   `json:"sid"`
+	Title              string           `json:"title"`
+	WorkspaceID        core.WorkspaceID `json:"wid,omitempty"`
+	ProjectID          core.ProjectID   `json:"pid,omitempty"`
+	MetaID             string           `json:"metaId,omitempty"`
+	ModelID            string           `json:"modelId,omitempty"`
+	Effort             provider.Effort  `json:"effort,omitempty"`
+	ContextWindow      int              `json:"contextWindow,omitempty"`
+	PermissionMode     string           `json:"permissionMode,omitempty"`
+	TurnCount          uint32           `json:"turnCount"`
+	Pinned             bool             `json:"pinned"`
+	Archived           bool             `json:"archived"`
+	Revision           int64            `json:"revision"`
+	ActiveShard        uint32           `json:"activeShard"`
+	LastTurnSeq        uint32           `json:"lastTurnSeq"`
+	CompactionUpTo     uint32           `json:"compactionUpto"`
+	UsageLedgerJSON    string           `json:"usageLedgerJson"`
+	PromptState        *PromptState     `json:"promptState,omitempty"`
+	CreatedAt          int64            `json:"createdAt"`
+	UpdatedAt          int64            `json:"updatedAt"`
+	LastOpenedAt       int64            `json:"lastOpenedAt,omitempty"`
+	DeletedAt          int64            `json:"deletedAt"`
 }
 
 // Capsule owns context persistence, sharding, FTS5 indexing, compaction, and cold-shard history search for one session.
 // Capsule 管辖单个会话的上下文快照、分片读写、FTS5 索引、压缩与冷分片历史检索。
 type Capsule struct {
-	mu     sync.Mutex
+	mu     *sync.Mutex
+	rootID core.SessionID
 	cfg    Config
 	dir    string
 	idx    *selfIndex
@@ -382,6 +393,26 @@ func New(cfg Config) (*Capsule, error) {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
 	cfg = normalizeConfig(cfg)
+	root := cfg.SessionID
+	lock := new(sync.Mutex)
+	if cfg.Root == nil && cfg.RootWriter != nil {
+		cfg.RootWriter.Lock()
+		defer cfg.RootWriter.Unlock()
+	}
+	if cfg.Root != nil {
+		root = cfg.Root.rootID
+		if root == cfg.SessionID {
+			return nil, ErrInvalidConfig
+		}
+		lock = cfg.Root.mu
+		var e error
+		cfg.Local, e = cfg.Local.ForChild(root, cfg.SessionID)
+		if e != nil {
+			return nil, e
+		}
+		lock.Lock()
+		defer lock.Unlock()
+	}
 
 	dir, err := cfg.Local.SessionDir(cfg.SessionID)
 	if err != nil {
@@ -391,7 +422,7 @@ func New(cfg Config) (*Capsule, error) {
 		return nil, fmt.Errorf("create session dir: %w", err)
 	}
 
-	dbPath, err := cfg.Local.SessionSelfDB(cfg.SessionID)
+	dbPath, err := cfg.Local.SessionSelfDB(root)
 	if err != nil {
 		return nil, err
 	}
@@ -409,13 +440,21 @@ func New(cfg Config) (*Capsule, error) {
 		return nil, err
 	}
 
-	cap := &Capsule{
+	cap := &Capsule{mu: lock, rootID: root,
 		cfg: cfg,
 		dir: dir,
 		idx: idx,
 	}
+	if cfg.Root != nil {
+		cap.dir = cfg.Root.dir
+		if err := cap.openChild(); err != nil {
+			_ = idx.close()
+			return nil, err
+		}
+		return cap, nil
+	}
 	hdr, hErr := idx.loadHeader()
-	if err := cap.upgradeCalls(); err != nil {
+	if err := cap.upgradeIndex(context.Background()); err != nil {
 		_ = idx.close()
 		return nil, err
 	}
@@ -430,9 +469,12 @@ func New(cfg Config) (*Capsule, error) {
 		hdr, hErr = idx.loadHeader()
 	}
 	if hErr == nil {
-		_ = cap.repairShardTailLocked(hdr.ActiveShard)
+		if shards, e := cap.listShardNumbersLocked(); e == nil && len(shards) > 0 {
+			_ = cap.repairShardTailLocked(shards[len(shards)-1])
+		}
 	}
-	if cap.needsShardPointerRebuildLocked() {
+	drift := cap.needsShardPointerRebuildLocked()
+	if drift {
 		if _, rErr := cap.RebuildIndex(context.Background()); rErr != nil && !errors.Is(rErr, ErrShardCorrupt) {
 			_ = idx.close()
 			return nil, fmt.Errorf("rebuild shard pointer index: %w", rErr)
@@ -454,7 +496,36 @@ func New(cfg Config) (*Capsule, error) {
 			}
 		}
 	}
-	cap.catchUpCachesLocked()
+	// The index transaction may already include TurnEnd while metadata and both projections lag.
+	// 索引事务可能已经包含回合完成记录，而元数据与两个投影仍然滞后。
+	var committed uint32
+	if err = idx.db.QueryRow("SELECT coalesce(max(turn_seq),0) FROM records WHERE sid=? AND kind='turn'", cfg.SessionID).Scan(&committed); err != nil {
+		_ = idx.close()
+		return nil, err
+	}
+	force := committed > hdr.LastTurnSeq
+	if force {
+		if _, err = cap.RebuildIndex(context.Background()); err != nil {
+			_ = idx.close()
+			return nil, err
+		}
+		hdr, err = idx.loadHeader()
+		if err != nil {
+			_ = idx.close()
+			return nil, err
+		}
+	}
+	cap.catchUpCachesLocked(force || needsRebuild || drift)
+	if cfg.RootWriter != nil {
+		cap.mu = cfg.RootWriter
+	}
+	if path, e := cfg.Local.LegacyWindow(cfg.SessionID); e == nil {
+		if _, e = os.Stat(path); e == nil {
+			if cache, e := cap.readWindowTurnsLocked(); e == nil && len(cache) > 0 && cache[len(cache)-1].TurnSeq == hdr.LastTurnSeq {
+				_ = os.Remove(path)
+			}
+		}
+	}
 	return cap, nil
 }
 
@@ -572,8 +643,28 @@ func (c *Capsule) AppendTurn(ctx context.Context, turn TurnRecord) (ShardPointer
 		Role:      provider.RoleAssistant,
 		CreatedAt: turn.CreatedAt,
 		Turn:      &turn,
+		Frame:     turn.Commit,
 	}
 
+	if f := turn.Commit; f != nil {
+		if f.Version != 2 || f.Kind != TurnEnd || len(f.References) == 0 || f.TurnID == "" || turn.TurnSeq != hdr.LastTurnSeq+1 {
+			return ShardPointer{}, false, ErrInvalidConfig
+		}
+		var last, closed uint64
+		e := c.idx.db.QueryRow("SELECT coalesce(max(epoch),0),count(CASE WHEN kind='turn_end' THEN 1 END) FROM frames WHERE sid=? AND turn_id=?", rec.SessionID, f.TurnID).Scan(&last, &closed)
+		if e != nil {
+			return ShardPointer{}, false, e
+		}
+		if closed != 0 || last > f.Epoch {
+			return ShardPointer{}, false, ErrInvalidConfig
+		}
+		for i, id := range f.References {
+			edge, e := c.reference(c.idx.db, rec, id)
+			if e != nil || edge.Frame.Step != uint32(i) || i == 0 && edge.Kind != TurnBegin || i != 0 && edge.Kind != StepEnd {
+				return ShardPointer{}, false, ErrShardCorrupt
+			}
+		}
+	}
 	ptr, nextShard, rolled, err := c.appendShardRecordLocked(hdr.ActiveShard, rec)
 	if err != nil {
 		return ShardPointer{}, false, err

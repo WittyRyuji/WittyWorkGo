@@ -1,4 +1,6 @@
-import { useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { desktopApi } from "../../bridge/events";
+import { t } from "../../bridge/locale";
 import { AlertCircle, RefreshCw, RotateCcw, Upload, Volume2 } from "lucide-react";
 import type { LanguageCode, ProviderSummary, RuntimePreferences } from "../../bridge/types";
 import {
@@ -44,6 +46,20 @@ export function SessionsTab({
   onImportAvatarNative,
   notify,
 }: SessionsTabProps) {
+  const memory = prefs.lattice ?? {limitMiB:128,dynamic:false,freePercent:10,pressure:85};
+  const changeMemory = (patch: Partial<typeof memory>) => onChangePrefs({lattice:{...memory,...patch}});
+  const [stats,setStats] = useState<{used:number;limit:number;pressure:boolean}>();
+  useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const read = async () => {
+      try {const next=await desktopApi.settings.memoryStats(); if (!stopped) setStats(next);}
+      catch {return;}
+      if (!stopped) timer=setTimeout(read,2000);
+    };
+    void read();
+    return () => {stopped=true;clearTimeout(timer);};
+  }, []);
   const avatarFileRef = useRef<HTMLInputElement>(null);
   const soundFileRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
@@ -556,8 +572,21 @@ export function SessionsTab({
         />
       </SettingRow>
 
-      <SectionHeading>{lang === "zh-CN" ? "重连设置 (P4+)" : "Auto-Reconnect (P4+)"}</SectionHeading>
 
+      <SectionHeading>{t(lang,"settings.lattice.title")}</SectionHeading>
+      <SettingRow label={t(lang,"settings.lattice.cap")} hint={stats ? t(lang,"settings.lattice.stats",{used:(stats.used/1048576).toFixed(1),cap:Math.floor(stats.limit/1048576)}) : undefined}>
+        <Stepper editableLabel={t(lang,"settings.lattice.cap")} value={memory.limitMiB} min={128} max={1048576} step={128} suffix=" MiB" onChange={limitMiB=>changeMemory({limitMiB})}/>
+      </SettingRow>
+      <SettingRow label={t(lang,"settings.lattice.free")}>
+        <ToggleSwitch checked={memory.dynamic} onChange={dynamic=>changeMemory({dynamic})} ariaLabel={t(lang,"settings.lattice.free")}/>
+      </SettingRow>
+      {memory.dynamic && <SettingRow label={t(lang,"settings.lattice.ratio")}>
+        <Stepper value={memory.freePercent} min={1} max={100} suffix="%" onChange={freePercent=>changeMemory({freePercent})}/>
+      </SettingRow>}
+      <SettingRow label={t(lang,"settings.lattice.pressure")}>
+        <Stepper value={memory.pressure} min={11} max={100} suffix="%" onChange={pressure=>changeMemory({pressure})}/>
+      </SettingRow>
+      <SectionHeading>{lang === "zh-CN" ? "重连设置 (P4+)" : "Auto-Reconnect (P4+)"}</SectionHeading>
       <SettingRow
         label={lang === "zh-CN" ? "重连间隔（秒）" : "Reconnect Interval (seconds)"}
         hint={lang === "zh-CN" ? "正文请求遇到 HTTP 502 时的重试等待间隔。" : "Delay before retrying HTTP 502 responses."}

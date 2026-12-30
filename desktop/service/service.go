@@ -134,6 +134,9 @@ func (b *Bundle) Close() {
 		b.cancel()
 	}
 	if b.Session != nil {
+		if stream, ok := b.Session.events.(*DeliverySink); ok {
+			stream.forget("")
+		}
 		b.Session.closeOwnedSecretBox()
 	}
 }
@@ -165,6 +168,12 @@ func NewBundle(deps Deps) (*Bundle, error) {
 	wsSvc := NewWorkspace(deps.Local, router)
 	wsSvc.setWindowDelegate(deps.Window)
 	settingsSvc := NewSettings(deps.Local, router, version, deps.OnAAFConfig)
+	if deps.Sessions != nil {
+		settingsSvc.pool = deps.Sessions.Pool()
+		if prefs, e := settingsSvc.RuntimePrefs(); e == nil {
+			_ = settingsSvc.pool.SetPolicy(prefs.Lattice)
+		}
+	}
 	settingsSvc.setHTTPClient(deps.HTTPClient)
 	settingsSvc.setSecretBox(deps.SecretBox)
 	settingsSvc.setWindowDelegate(deps.Window)

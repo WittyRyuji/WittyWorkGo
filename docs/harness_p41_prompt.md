@@ -190,7 +190,7 @@
 **项目地图**
 
 - 每个模块一行：模块、路径、职责，外加项目一条工程特点。不写怎么验证、不写坑（那些归长期记忆）。19 个包约 630 token，2k 上限留有余量。
-- **P4.1 只留位置和预算**：生成、按需更新、存放（`.witty_map.md` 还是只在 Fusion Drive）全归 Phase 7（旧版设计 `D:\Development\WittyCode\docs\fusion-route-design-2026-11-18.md` 第 8.3 节）。Phase 7 前这段为空，空段不写。
+- **P4.1 只留位置和预算**。Phase 7 前该段为空，空段不写。[P4.4 的 Drive](harness_p44_loop.md#drive) 管理工程文件、版本和结果引用，不向提示词注入地图。面向模型的模块职责摘要、生成更新和 `.witty_map.md` 的存放由 Phase 7 确定。
 - 新建会话和压缩后各发一次；会话中途不更新，过期不追加（仓库变化靠模型自己读文件）。
 
 ### 3.4 外层格式
@@ -422,9 +422,9 @@ and the user's current message overrides all of them.</base>
 | Word、PPT、Excel、PDF | 先提取再计算摘要和切片。PDF 见下文完整性约束。提取器报告不完整时保留缺失提示，部分正文不得登记为可复用全文 |
 | 图片 / GIF / 视频 | 沿用现有 `core/tool/media.go` 缩放、GIF 3 帧、视频最多 8 帧链路 |
 | 音频、压缩包、可执行文件 | 拒收并明确提示 |
-| 本地可读路径与极短简介 | 具工作区原路径且内容摘要验真通过的保留 `path`；其余（拖拽流/提取文档/源文件已改动）按内容寻址原子写入 `<DataRoot>/cache/attachment/<sha256[:16]>.txt`（冲突回退 64 位名，写盘失败诚实报错）。入库同步生成 ≤120 字确定性 `brief`，复用严格遵循 §3.6 四态策略：仅当同内容正文仍在本轮可见历史/同轮内，或当前模型具备 `read` 权限且经摘要校验本地可读时发 `<file ... reused="true" />`；无工具且已被压缩移出历史时沿用原 ID 重发允许正文 |
+| 本地可读路径与极短简介 | 具工作区原路径且内容摘要验真通过的保留 `path`；其余（拖拽流/提取文档/源文件已改动）按内容寻址原子写入 `<DataRoot>/cache/attachment/<sha256[:16]>.txt`（冲突回退 64 位名，写盘失败诚实报错）。入库同步生成 ≤120 字确定性 `brief`，复用严格遵循 `3.6 四态策略：仅当同内容正文仍在本轮可见历史/同轮内，或当前模型具备 `read` 权限且经摘要校验本地可读时发 `<file ... reused="true" />`；无工具且已被压缩移出历史时沿用原 ID 重发允许正文 |
 | 引用片段 | 围栏反引号数 = `max(3, 片段内最长连续反引号 + 1)` |
-| 界面气泡投影 | `current_window.jsonl` 将 `<file ...>...</file>` 投影为紧凑附件头 `[Attached file: name · bytes]`，跳过 `RoleDeveloper` 更新块；冷分片与 `current_context.jsonl` 保持 100% 原文 |
+| 界面气泡投影 | 根会话的 `current_sse_ui.jsonl`（旧投影 `current_window.jsonl` 仅作迁移输入）将 `<file ...>...</file>` 投影为紧凑附件头 `[Attached file: name · bytes]`，跳过 `RoleDeveloper` 更新块；冷分片与 `current_context.jsonl` 保持 100% 原文 |
 
 **PDF 完整性。** 明文和 Flate 流经过同一文字操作符解析器，支持 `Tj`、`TJ`、单引号和双引号。双引号的两个间距参数不进入正文。字面量、八进制转义和十六进制操作数统一校验，保留可打印 ASCII、允许的空白及带 BOM 的合法 UTF-16。无法可靠解码时只保留可读文字并标记 `partial`，没有可读文字时拒绝。保留最多 160 个流、每流输入 2 MiB、解压输出 16 MiB 的限制。
 

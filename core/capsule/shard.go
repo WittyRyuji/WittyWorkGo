@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+	"wittycode/core/filesystem"
 )
 
 // region Structs -----------------------------------------------------------
@@ -215,6 +216,18 @@ func (c *Capsule) PruneToolOutputs(ctx context.Context, keepRecentTurns uint32) 
 // and rolling to activeShard+1 after finishing the record once >= 90% (7.2 MiB) is reached.
 // appendShardRecordLocked 向当前分片追加记录：写前守卫 15.9 MiB 硬顶，写完若达 90%（7.2 MiB）水位则滚卷至下一分片。
 func (c *Capsule) appendShardRecordLocked(activeShard uint32, rec Record) (ShardPointer, uint32, bool, error) {
+	if rec.Frame != nil && rec.Frame.Kind == TurnEnd && rec.Turn != nil {
+		copy := *rec.Turn
+		copy.Messages = nil
+		rec.Turn = &copy
+	}
+	if c.cfg.Root != nil || c.rootID != "" {
+		var high int
+		if err := c.idx.db.QueryRow("SELECT COALESCE(MAX(shard_no),0) FROM records").Scan(&high); err != nil {
+			return ShardPointer{}, activeShard, false, err
+		}
+		activeShard = max(activeShard, uint32(high))
+	}
 	line, err := json.Marshal(rec)
 	if err != nil {
 		return ShardPointer{}, activeShard, false, fmt.Errorf("encode shard record: %w", err)
@@ -227,7 +240,7 @@ func (c *Capsule) appendShardRecordLocked(activeShard uint32, rec Record) (Shard
 	}
 
 	shardNo := activeShard
-	shardPath, err := c.cfg.Local.SessionContextShard(c.cfg.SessionID, shardNo)
+	shardPath, err := c.cfg.Local.SessionContextShard(c.rootID, shardNo)
 	if err != nil {
 		return ShardPointer{}, activeShard, false, err
 	}
@@ -235,26 +248,20 @@ func (c *Capsule) appendShardRecordLocked(activeShard uint32, rec Record) (Shard
 	curSize := fileSizeOrZero(shardPath)
 	rolled := false
 	// Defensive guard: if writing would exceed the 15.9 MiB hard cap on a non-empty shard, roll before writing.
-	if curSize > 0 && curSize+lineLen > c.cfg.HardShardCapBytes {
+	if curSize >= c.cfg.RollThresholdBytes || curSize > 0 && curSize+lineLen > c.cfg.HardShardCapBytes {
 		shardNo++
 		rolled = true
-		shardPath, err = c.cfg.Local.SessionContextShard(c.cfg.SessionID, shardNo)
+		shardPath, err = c.cfg.Local.SessionContextShard(c.rootID, shardNo)
 		if err != nil {
 			return ShardPointer{}, activeShard, false, err
 		}
 		curSize = fileSizeOrZero(shardPath)
 	}
 
-	f, err := os.OpenFile(shardPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return ShardPointer{}, activeShard, false, fmt.Errorf("open shard %d: %w", shardNo, err)
+	out := c.cfg.IO.Append(context.Background(), filesystem.WriteRequest{Root: string(c.rootID), Path: shardPath, Offset: curSize, Data: line, Barrier: rec.Frame == nil || rec.Frame.Kind != StepChunk})
+	if out.Err != nil {
+		return ShardPointer{}, activeShard, false, out.Err
 	}
-	defer func() { _ = f.Close() }()
-
-	if _, err := f.Write(line); err != nil {
-		return ShardPointer{}, activeShard, false, fmt.Errorf("write shard %d: %w", shardNo, err)
-	}
-
 	ptr := ShardPointer{
 		ShardNo:    shardNo,
 		ByteOffset: curSize,
@@ -273,6 +280,22 @@ func (c *Capsule) appendShardRecordLocked(activeShard uint32, rec Record) (Shard
 // readRecordAtLocked seeks directly to ptr inside context.<ShardNo>.jsonl and decodes the Record.
 // readRecordAtLocked 校验 16 MiB 读取闸门后直接按字节偏移定位解码单条分片记录。
 func (c *Capsule) readRecordAtLocked(ptr ShardPointer) (Record, error) {
+	r, e := c.rawRecord(ptr)
+	if e != nil {
+		return Record{}, e
+	}
+	if r.SessionID != "" && r.SessionID != c.cfg.SessionID {
+		return Record{}, ErrShardCorrupt
+	}
+	if e = c.expand(&r, c.idx.db); e != nil {
+		return Record{}, e
+	}
+	return r, nil
+}
+
+// rawRecord reads one frame without following references.
+// rawRecord 读取单条记录，不追随其内部引用。
+func (c *Capsule) rawRecord(ptr ShardPointer) (Record, error) {
 	if ptr.ByteLen == 0 {
 		return Record{}, fmt.Errorf("%w: zero byte length", ErrShardCorrupt)
 	}
@@ -283,7 +306,7 @@ func (c *Capsule) readRecordAtLocked(ptr ShardPointer) (Record, error) {
 		return Record{}, fmt.Errorf("%w: negative offset %d", ErrShardCorrupt, ptr.ByteOffset)
 	}
 
-	shardPath, err := c.cfg.Local.SessionContextShard(c.cfg.SessionID, ptr.ShardNo)
+	shardPath, err := c.cfg.Local.SessionContextShard(c.rootID, ptr.ShardNo)
 	if err != nil {
 		return Record{}, err
 	}
@@ -312,7 +335,7 @@ func (c *Capsule) readRecordAtLocked(ptr ShardPointer) (Record, error) {
 // pruneShardLocked rewrites one shard atomically stripping raw bodies from eligible tool outputs and refreshes DB pointers.
 // pruneShardLocked 对单个分片执行裁剪重写（保留最小回执），并在单事务内刷新 session_self.db 的字节偏移指针。
 func (c *Capsule) pruneShardLocked(shardNo uint32, cutoffTurn uint32) (int, int64, error) {
-	shardPath, err := c.cfg.Local.SessionContextShard(c.cfg.SessionID, shardNo)
+	shardPath, err := c.cfg.Local.SessionContextShard(c.rootID, shardNo)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -329,7 +352,7 @@ func (c *Capsule) pruneShardLocked(shardNo uint32, cutoffTurn uint32) (int, int6
 	prunedCount := 0
 	for i := range records {
 		r := &records[i].rec
-		if r.Kind == RecordToolOutput && r.ToolOutput != nil && r.TurnSeq <= cutoffTurn && !r.ToolOutput.Pruned && r.ToolOutput.Body != "" {
+		if r.SessionID == c.cfg.SessionID && r.Kind == RecordToolOutput && r.ToolOutput != nil && r.TurnSeq <= cutoffTurn && !r.ToolOutput.Pruned && r.ToolOutput.Body != "" {
 			r.ToolOutput.Body = ""
 			r.ToolOutput.Pruned = true
 			prunedCount++
@@ -402,7 +425,7 @@ func (c *Capsule) needsShardPointerRebuildLocked() bool {
 		return false
 	}
 	for _, shardNo := range shards {
-		shardPath, pErr := c.cfg.Local.SessionContextShard(c.cfg.SessionID, shardNo)
+		shardPath, pErr := c.cfg.Local.SessionContextShard(c.rootID, shardNo)
 		if pErr != nil {
 			continue
 		}
@@ -419,7 +442,7 @@ func (c *Capsule) needsShardPointerRebuildLocked() bool {
 		if idxEnd <= 0 {
 			continue
 		}
-		shardPath, pErr := c.cfg.Local.SessionContextShard(c.cfg.SessionID, shardNo)
+		shardPath, pErr := c.cfg.Local.SessionContextShard(c.rootID, shardNo)
 		if pErr != nil {
 			continue
 		}
@@ -438,7 +461,7 @@ func (c *Capsule) needsShardPointerRebuildLocked() bool {
 // Skipping trailing blank/corrupt lines prevents infinite RebuildIndex loops after scanShardFileLocked tolerates corrupt lines.
 // tailHasValidRecordLocked 检查分片偏移 startOffset 之后是否存在至少一条可解析记录，避免跳过损坏残行后每次重启触发无限全量重建索引。
 func (c *Capsule) tailHasValidRecordLocked(shardNo uint32, startOffset int64) bool {
-	shardPath, err := c.cfg.Local.SessionContextShard(c.cfg.SessionID, shardNo)
+	shardPath, err := c.cfg.Local.SessionContextShard(c.rootID, shardNo)
 	if err != nil {
 		return false
 	}
@@ -520,7 +543,7 @@ type scannedShardRecord struct {
 // repairShardTailLocked checks the active shard for an interrupted trailing partial/corrupt JSONL line and truncates ONLY that trailing line.
 // repairShardTailLocked 在打开胶囊时检测活跃分片最末一行是否存在崩溃残留的半截坏行，严格仅截断末尾残缺行，绝不误删中间坏行之后的正常历史。
 func (c *Capsule) repairShardTailLocked(shardNo uint32) error {
-	shardPath, err := c.cfg.Local.SessionContextShard(c.cfg.SessionID, shardNo)
+	shardPath, err := c.cfg.Local.SessionContextShard(c.rootID, shardNo)
 	if err != nil {
 		return err
 	}
@@ -589,7 +612,7 @@ func (c *Capsule) repairShardTailLocked(shardNo uint32) error {
 // scanShardFileLocked reads every JSONL line from context.<shardNo>.jsonl with accurate byte offsets.
 // scanShardFileLocked 顺序扫描单个分片文件并精确计算每条记录的字节偏移与长度。
 func (c *Capsule) scanShardFileLocked(shardNo uint32) ([]scannedShardRecord, error) {
-	shardPath, err := c.cfg.Local.SessionContextShard(c.cfg.SessionID, shardNo)
+	shardPath, err := c.cfg.Local.SessionContextShard(c.rootID, shardNo)
 	if err != nil {
 		return nil, err
 	}
@@ -702,15 +725,7 @@ func writeFileAtomic(target string, payload []byte) error {
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return fmt.Errorf("ensure parent dir: %w", err)
 	}
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, payload, 0o600); err != nil {
-		return fmt.Errorf("write temp file: %w", err)
-	}
-	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("replace %s: %w", filepath.Base(target), err)
-	}
-	return nil
+	return filesystem.Replace(target, payload)
 }
 
 //endregion -----------------------------------------------------------------

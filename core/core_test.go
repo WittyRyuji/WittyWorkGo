@@ -572,3 +572,14 @@ func TestP43EventNumbers(t *testing.T) {
 		}
 	}
 }
+
+// TestP44DomainEdges checks unsigned decoding before narrowing a wire number.
+// TestP44DomainEdges 验证事件解码先检查范围再缩窄类型。
+func TestP44DomainEdges(t *testing.T) {
+	for _, v := range []int{32767, 32768, 32999, 33000, 33999, 64000, 64999, 65000, 65535, 65536} {
+		k, err := WittyKindParse(v)
+		if (err == nil) != (v < 65000) || err == nil && (int(k) != v || int(WittyKindToGroup(k)) != v/100) {
+			t.Fatal(v, k, err)
+		}
+	}
+}

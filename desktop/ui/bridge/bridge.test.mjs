@@ -31,7 +31,7 @@ import {
   toDesktopPrefsDTO,
   upsertRuntimeSubAgentFromTool,
 } from "./mappers.ts";
-import { WITTY_KIND } from "./events.ts";
+import { WITTY_KIND, validEventNumber, isRegisteredEvent } from "./events.ts";
 import { sanitizeMarkdownHtml } from "../component/sanitizeHtml.ts";
 import { DEFAULT_RUNTIME_PREFS } from "./client.ts";
 import { getLocaleCatalog, parseLocaleMarkdown, t } from "./locale.ts";
@@ -3397,4 +3397,358 @@ describe("P4.2 budget, progress and local log events", () => {
     assert.equal(step.output,"onetwoend");
     assert.equal(step.toolIndex,"T1.1");
   });
+});
+
+describe("P4.4 scoped execution", () => {
+  it("keeps unsigned domain boundaries distinct from actual event registration",()=>{
+    for(const k of [32767,32768,32999,33000,33999,64000,64999]) assert.ok(validEventNumber(k));
+    for(const k of [-1,0,1.5,65000,65535,65536]) assert.ok(!validEventNumber(k));
+    assert.equal(isRegisteredEvent(32999),false);
+    assert.equal(isRegisteredEvent(33201),true);
+  });
+  const apply = (s, kind, seq, payload) =>
+    applyDataWittyFrame([s], {sid: s.id, kind, seq, payload, ts: Date.now()}, "")[0];
+  it("drops stale turn and epoch transitions, including after a later state", () => {
+    const s = {id:"p44-session", model:"test", messages:[], activeTurnId:"B",
+      execution:{phase:"model", step:1, seq:10, epoch:3}};
+    const frame = (turnId,epoch)=>({agent:{turnId,epoch},step:2});
+    assert.equal(apply(s,WITTY_KIND.HARNESS_RESOURCE_WAITING,11,frame("A",3)).execution.phase,"model");
+    assert.equal(apply(s,WITTY_KIND.HARNESS_QUESTION,12,frame("B",2)).execution.phase,"model");
+    const waiting=apply(s,WITTY_KIND.HARNESS_QUESTION,13,frame("B",3));
+    assert.equal(waiting.execution.phase,"answer");
+    assert.equal(apply(waiting,WITTY_KIND.HARNESS_RETRY,12,frame("B",3)).execution.phase,"answer");
+  });
+  it("separates Continue and review barriers from retry", () => {
+    const card = {kind:"error",pendingTurn:true,pendingTurnId:"x"};
+    assert.equal(canRetryErrorCard(card),true);
+    assert.equal(canRetryErrorCard({...card,continueId:"opaque"}),false);
+    assert.equal(canRetryErrorCard({...card,needsReview:true}),false);
+  });
+  it("preserves user limits through both preference mappers", () => {
+    const lattice={limitMiB:131072,dynamic:true,freePercent:10,pressure:85};
+    const prefs=mergeDesktopPrefsFromGo(DEFAULT_RUNTIME_PREFS,{lattice,reconnectLimit:0});
+    assert.equal(prefs.reconnectLimit,0);
+    assert.deepEqual(toDesktopPrefsDTO(prefs,true).lattice,lattice);
+    assert.equal(WITTY_KIND.FILE_SYSTEM_FAILED,33201);
+    assert.equal(WITTY_KIND.LATTICE_PRESSURE,32201);
+  });
+});
+// Desktop stream counterexamples. The reference parser is intentionally independent.
+// 桌面流式反例。全量参考解析器必须与增量状态机相互独立。
+import { InlineStream } from "./inlineStream.ts";
+import { parseInlineThinkSegments, projectSegments } from "./activityExtractor.ts";
+import { MarkdownTail, segmentSize } from "./markdownTail.ts";
+import { StreamDelivery, updateCRC } from "./streamDelivery.ts";
+import { compactDeltas, restoreAssistant, observeDelivery } from "./streamRecovery.ts";
+import { desktopApi, subscribeBackendEvents } from "./events.ts";
+
+describe("Desktop incremental stream",()=>{
+ it("P01/P02 matches full grammar at all split points and every partial prefix",()=>{
+   const corpus=[
+     "中文🙂A<thINK> x\r\ny </ThINk>文本<thought>二</thought>尾",
+     "<think></think>!<thinking> \n </thinking><thought>still open",
+     "A<think>  </think>B<thinking>ok</thinking>C<thought>t</thought>D",
+     "``x`<think>literal</think>``<THINK>real</think>",
+     "  ~~~~go\r\n<think>x</think>\n~~~\n~~~~   \r\n<thought>ok</thought>",
+     "   ````js\n<think>code</think>\n```\n```` \r\n<think>x</think>",
+     "```info`word```<think>ok</think>\n`<thinking>open",
+     "x <think>abc<Thi</think> z <thi",
+     "a | b\n--- | ---\n[x](https://a.b) | <thought>Z</thought>",
+     "    ~~~\n<think>indent</think>\n~~~\r\n",
+   ];
+   for(const raw of corpus){
+     const expected=parseInlineThinkSegments(raw);
+     const scan=new InlineStream();
+     for(let i=0;i<raw.length;i++){
+       const result=scan.push(raw[i]);
+       assert.deepEqual(result,parseInlineThinkSegments(raw.slice(0,i+1)),raw.slice(0,i+1));
+       assert.deepEqual(projectSegments(result),splitInlineThinkTags(raw.slice(0,i+1)));
+       const split=new InlineStream();split.push(raw.slice(0,i));assert.deepEqual(split.push(raw.slice(i)),expected);
+     }
+     assert.equal(scan.scanned,raw.length);assert.ok(scan.peakPending<=10);
+   }
+ });
+ it("P03 preserves ordered native thinking, block snapshots, tool boundaries and StrictMode replay",()=>{
+  const sid="stream-p3";
+  let state=[{id:sid,model:"test",messages:[],turnCount:0}];
+  let seq=0;
+  const emit=(kind,payload)=>{
+   const e={sid,kind,payload,ts:1,seq:++seq};
+   const after=applyDataWittyFrame(state,e,"");
+   assert.equal(after,applyDataWittyFrame(state,e,""));
+   state=after;
+   return after[0].messages.at(-1);
+  };
+  emit(1001,{});
+  const original=emit(1004,{Text:"a"});
+  emit(1004,{Text:"b"});emit(1005,{});
+  assert.equal(original.blocks[0].steps[0].text,"a");
+  emit(1002,{Text:"before<think>inside</think>after"});
+  const before=emit(1002,{Text:"!"});
+  const frozen=before.blocks[0];
+  const next=emit(1002,{Text:"tail"});
+  assert.equal(next.blocks[0],frozen);assert.equal(before.blocks.at(-1).content,"after!");
+  emit(1003,{Text:"duplicate"});
+  emit(1006,{CallID:"tool",Name:"git",Status:"running"});
+  emit(1007,{CallID:"tool",Name:"git",Status:"done"});
+  const last=emit(1002,{Text:"next"});
+  assert.equal(last.blocks.at(-1).content,"next");
+  assert.ok(!last.content.includes("duplicate"));
+  assert.deepEqual(last.activitySteps.filter(x=>x.kind==="thinking").map(x=>x.text),["ab","inside"]);
+  assert.equal(last.activitySteps.filter(x=>x.kind==="tool").length,1);
+  emit(2005,{turnSeq:1});
+ });
+ it("P01 retracts an empty inline activity instead of duplicating the preceding prose",()=>{
+    for(const raw of ["A<think>  </think>B","<thinking></thinking>正文","a<thought>one</thought>b<think>  </think>c"]){
+      const sid="empty-"+raw;
+      let state=[{id:sid,messages:[],model:"test"}],seq=0;
+      for(const Text of raw)state=applyDataWittyFrame(state,{sid,seq:++seq,kind:1002,payload:{Text}},"");
+      assert.equal(state[0].messages.at(-1).content,parseInlineThinkSegments(raw).filter(s=>s.kind==="text").map(s=>s.content).join("\n\n"));
+    }
+ });
+ it("P04 scans 128/256/512 KiB once for fixed and random cuts including long unclosed spans",()=>{
+   let seed=44;
+   for(const size of [1,8,256,4096,0])for(const prefix of ["","<thinking>","```go\n"]){
+     let previous=0;
+     for(const kib of [128,256,512]){
+       const raw=prefix+"x".repeat(kib*1024-prefix.length),p=new InlineStream();
+       let segments;
+       for(let i=0;i<raw.length;){
+        seed=(Math.imul(seed,1664525)+1013904223)>>>0;
+        const width=size||1+seed%5001;
+        segments=p.push(raw.slice(i,i+width));i+=width;
+       }
+       assert.equal(p.scanned,raw.length);
+       assert.ok(!previous||p.scanned/previous<=2.2);
+       assert.equal(segments[0].content.length,raw.length-(prefix==="<thinking>"?10:0));
+       previous=p.scanned;
+     }
+   }
+ });
+ it("R01 preserves every source unit, code, tables, lists and surrogate boundaries",()=>{
+  for(const text of ["t".repeat(3999),"z".repeat(4000),"z".repeat(4001),"x".repeat(segmentSize-1)+"🙂"+"y".repeat(50000),"```go\n"+"a\n".repeat(10000),"x | y\n---|---\n"+"a | b\n".repeat(3500),"- item\n".repeat(4096)]){
+    const cursor=new MarkdownTail();
+    for(let i=1;i<text.length+4096;i+=4096){
+      const v=text.slice(0,i);
+      const runs=cursor.update(v,true);
+      assert.equal(runs.map(x=>x.text).join(""),v);
+      assert.ok(runs.slice(0,-1).every(x=>!(/[\uD800-\uDBFF]$/).test(x.text)));
+    }
+    assert.equal(cursor.update(text,false).map(x=>x.text).join(""),text);
+    assert.equal(cursor.update("reset",true)[0].text,"reset");
+  }
+ });
+});
+
+describe("Desktop post-coalescing delivery",()=>{
+ const raw="文🙂<>&".repeat(408),bytes=Buffer.from(raw),check=updateCRC(0,bytes);
+ const id=(n,sid="a")=>({version:1,sid,streamId:"s-"+sid,turnSeq:7,turnId:"turn",epoch:4,deliveryNo:n});
+ const frame=(n,sid="a")=>({sid,seq:n*4,kind:n===1?2004:n===2?1002:2005,payload:n===2?{Text:raw}:{},delivery:n===3?{...id(3,sid),end:{committed:true,textBytes:bytes.length,reasonBytes:0,textCRC:check,reasonCRC:0}}:id(n,sid)});
+ const pieces=(sid="a")=>{
+   const e=frame(2,sid),b=Buffer.from(JSON.stringify(e)),length=1351;
+   const partCount=Math.ceil(b.length/length);
+   return Array.from({length:partCount},(_,i)=>({group:"g",sid,delivery:e.delivery,partIndex:i,partCount,totalBytes:b.length,data:b.subarray(i*length,(i+1)*length).toString("base64")}));
+ };
+ const setup=()=>{
+  const log=[],gaps=[],ends=[];
+  return {log,gaps,ends,r:new StreamDelivery(e=>log.push(e),d=>gaps.push(d),(d,f)=>ends.push([d,f]))};
+ };
+ it("T02 compacts only identical adjacent data kinds, items and executions",()=>{
+  const a=frame(2),b={...a,payload:{ItemID:"b",Text:"b"}},c={...b,kind:1004};
+  const result=compactDeltas([a,a,b,c,frame(2,"z")]);
+  assert.equal(result.length,4);assert.equal(result[0].payload.Text,raw+raw);assert.equal(result[1].payload.Text,"b");
+ });
+ it("T03 accepts reordered fragments once, even when Done and two listeners arrive first",()=>{
+  const {r,log,gaps,ends}=setup();
+  r.receive(frame(1));r.receive(frame(1));r.receive(frame(3));
+  for(const p of pieces().reverse()){r.fragment(p);r.fragment(p)}
+  r.receive(frame(2));r.receive(frame(3));
+  assert.equal(check,0+updateCRC(updateCRC(0,bytes.slice(0,33)),bytes.slice(33)));
+  assert.deepEqual(log.map(e=>e.seq),[4,8,12]);
+  assert.equal(log[1].payload.Text,raw);assert.equal(gaps.length,0);assert.equal(ends.length,1);assert.equal(ends[0][1],false);
+  r.dispose();
+ });
+ it("T03 charges unfinished parts and reordered frames to one budget per SID",()=>{
+   for(const mode of ["future","second-primary","combined","count","orphan"]){
+     const {r,gaps}=setup();
+     r.receive(frame(1));
+     const p=pieces()[0];
+     const future={...p,delivery:id(4),group:"future",totalBytes:700000,partCount:183};
+     if(mode==="future"){
+       r.fragment({...future,totalBytes:1200000,partCount:313});
+     }else if(mode==="second-primary"){
+       r.fragment(p);
+       r.fragment({...p,group:"other"});
+     }else if(mode==="combined"){
+       r.fragment(future);
+       r.receive({...frame(2),delivery:id(5),payload:{Text:"a".repeat(500000)}});
+     }else if(mode==="count"){
+       r.fragment(future);
+       for(let i=0;i<64;i++)r.receive({...frame(2),delivery:id(5+i),payload:{Text:"a"}});
+     }else{
+       for(const part of pieces())r.fragment(part);
+       r.fragment(p);
+     }
+     assert.equal(gaps.length,mode==="orphan"?0:1,mode);
+     assert.equal(r.groups.size,0,mode);
+     r.dispose();
+   }
+ });
+ it("T03 rejects missing first, middle, last and corrupt parts without delivering a false success",async()=>{
+  const {r,log,gaps,ends}=setup();
+  const count=pieces().length;
+  for(const missing of [0,1,count-1,"oversize","corrupt"]){
+   const sid="s"+missing,p=pieces(sid);
+   r.receive(frame(1,sid));
+   if(missing==="oversize")r.fragment({...p[0],totalBytes:1<<29});
+   else if(missing==="corrupt"){r.fragment(p[0]);r.fragment({...p[0],data:"AAAA"})}
+   else p.forEach((v,i)=>{if(i!==missing)r.fragment(v)});
+   r.receive(frame(3,sid));
+  }
+  await new Promise(resolve=>setTimeout(resolve,295));
+  assert.equal(log.length,5);assert.equal(gaps.length,5);assert.equal(ends.length,5);
+  assert.ok(ends.every(([,wrong])=>wrong));r.dispose();
+ });
+ it("T05 reconciles a lost Done once and T07 excludes old hooks, wrong checksums and failed turns",()=>{
+   const {r,ends}=setup();
+   r.receive(frame(1));r.receive(frame(2));
+   assert.equal(r.silent(0).length,0);assert.equal(r.silent(Infinity).length,1);
+   r.reconcile(frame(3).delivery);r.reconcile(frame(3).delivery);
+   assert.equal(ends.length,1);assert.equal(ends[0][1],true);
+   r.receive(frame(1,"b"));r.receive(frame(2,"b"));
+   const end=frame(3,"b");end.delivery.end.textCRC++;r.receive(end);
+   assert.equal(ends[1][1],true);
+   r.receive(frame(1,"c"));r.receive({...frame(2,"c"),kind:1,delivery:{...id(2,"c"),end:{committed:false}}});
+   assert.equal(ends[2][0].end.committed,false);
+   r.dispose();
+ });
+ it("T06 recovers exactly the requested historical response without clobbering successor or draft",()=>{
+   const input={role:"user",content:"draft",attachments:[{}]},later={role:"assistant",desktopStream:"next",streaming:true,content:"new"},error={role:"assistant",specialCard:{kind:"error"}};
+   const s={id:"a",model:"test",messages:[input,{role:"assistant",id:"stable",desktopStream:"s-a",content:"partial"},error,later],desktopStream:"next",turnCount:8,runState:"working",usage:{input:10},draft:"typed"};
+   const d=frame(3).delivery,t={turnSeq:7,createdAt:1,assistantBlocks:[{kind:"text",text:"full"}]};
+   for(const fake of [{...d,sid:"b"},{...d,end:{committed:false}}])assert.equal(restoreAssistant(s,fake,t,""),s);
+   assert.equal(restoreAssistant(s,d,{...t,turnSeq:6},""),s);
+   for(const status of ["error","cancelled","pending"])assert.equal(restoreAssistant(s,d,{...t,status},""),s);
+   const result=restoreAssistant(s,d,t,"");
+   assert.equal(result.messages[1].id,"stable");assert.equal(result.messages[1].content,"full");
+   assert.equal(result.messages[0],input);assert.equal(result.messages[2],error);assert.equal(result.messages[3],later);
+   assert.equal(result.draft,"typed");assert.equal(result.usage,s.usage);assert.equal(result.runState,"working");
+ });
+ it("R03 isolates 32 interleaved sessions and releases all partial groups on each of 20 teardowns",()=>{
+  for(let loop=0;loop<20;loop++){
+   const {r,log,ends}=setup();
+   const ids=Array.from({length:32},(_,i)=>String(i));
+   for(const s of ids){r.receive(frame(1,s));r.fragment(pieces(s)[0])}
+   for(const s of ids.reverse()){
+     if(s!=="0")for(const p of pieces(s).slice(1))r.fragment(p);
+     if(s!=="0")r.receive(frame(3,s));
+   }
+   assert.equal(ends.length,31);assert.ok(ends.every(([,problem])=>!problem));
+   assert.ok(log.every(e=>e.sid===e.delivery.sid));
+   r.dispose();assert.deepEqual(r.silent(Infinity),[]);assert.equal(r.groups.size,0);
+  }
+ });
+ it("T05/T06/T08 tests recovery budgets, hidden-tab wake, missing final render, stale generation and teardown", async()=>{
+   const save={window:globalThis.window,document:globalThis.document,requestAnimationFrame:globalThis.requestAnimationFrame,cancelAnimationFrame:globalThis.cancelAnimationFrame};
+   const {Window}=await import("happy-dom");
+   const w=new Window(), reads=[],delays=[];
+   let hidden=false,generation=1,requests=0,lag=true;
+   const page=desktopApi.session.loadPageBefore,list=desktopApi.session.listCatalog;
+   const initial=()=>({id:"a",model:"x",turnCount:0,desktopStream:"s-a",activeTurnId:"turn",execution:{epoch:4},messages:[{id:"target",role:"assistant",desktopStream:"s-a",content:"prefix",streaming:true}],usage:{input:9},draft:"keep"});
+   let s=initial(),active;
+   const turn={turnSeq:7,createdAt:1,assistantBlocks:[{kind:"text",text:raw}]};
+   const drain=async()=>{for(let n=0;n<12;n++)await new Promise(resolve=>setImmediate(resolve))};
+   const start=()=>{
+     active?.close();
+     s=initial();
+     active=observeDelivery({flush:()=>{},avatar:"",current:()=>s,update:(_,fn)=>{s=fn(s)},generation:()=>generation,visible:()=>false,
+       send:e=>{if(e.delivery.end){
+        // A transport-complete terminal whose previous React update never landed.
+        // 模拟传输完整但界面丢掉最后一批更新。
+        s={...s,lastRenderedStream:"s-a",appliedBytes:lag?0:bytes.length,messages:[{...s.messages[0],deliveryNo:3,streaming:false}]};
+       }}
+     });
+     active.receiver.receive(frame(1));
+     active.receiver.receive(frame(2));
+     return active;
+   };
+   try{
+    Object.assign(globalThis,{window:w,document:w.document,requestAnimationFrame:fn=>setImmediate(fn),cancelAnimationFrame:clearImmediate});
+    Object.defineProperty(w.document,"hidden",{get:()=>hidden,configurable:true});
+    w.setTimeout=(fn,ms)=>{delays.push(ms);return setImmediate(fn)};
+    w.clearTimeout=clearImmediate;
+    desktopApi.session.loadPageBefore=async request=>{reads.push(request);return {turns:[turn]}};
+    desktopApi.session.listCatalog=async()=>{requests++;return [{id:"a",lastDelivery:frame(3).delivery}]};
+    start().receiver.receive(frame(3));
+    await drain();
+    assert.deepEqual(reads,[{sid:"a",beforeTurnSeq:8,pageSize:1}]);
+    assert.equal(s.messages[0].content,raw);assert.equal(s.messages.length,1);assert.equal(s.draft,"keep");assert.equal(s.usage.input,9);
+    lag=false;
+    start().receiver.receive(frame(3));
+    await drain();assert.equal(reads.length,1);
+    hidden=true;
+    start().reset();await drain();assert.equal(requests,0);
+    hidden=false;w.document.dispatchEvent(new w.Event("visibilitychange"));await drain();
+    assert.equal(requests,1);assert.equal(reads.length,2);assert.equal(s.messages[0].content,raw);
+    let resolve;
+    desktopApi.session.loadPageBefore=()=>new Promise(r=>{resolve=r});
+    start().receiver.reconcile(frame(3).delivery);
+    generation++;s=initial();resolve({turns:[turn]});await drain();
+    assert.equal(s.messages[0].content,"prefix");
+    let attempts=0;
+    desktopApi.session.loadPageBefore=async()=>{attempts++;return {turns:[{...turn,turnSeq:6}]}};
+    start().receiver.reconcile(frame(3).delivery);
+    await drain();assert.deepEqual(delays,[100,300,900]);assert.equal(attempts,4);assert.equal(s.streamSync.failed,true);
+    assert.equal(s.messages[0].content,"prefix");
+    desktopApi.session.loadPageBefore=async()=>{attempts++;return {turns:[turn]}};
+    for(let i=0;i<3;i++)w.dispatchEvent(new w.CustomEvent("ww:read-stream",{detail:"s-a"}));
+    await drain();assert.equal(attempts,5);assert.equal(s.messages[0].content,raw);
+    desktopApi.session.loadPageBefore=()=>new Promise(r=>{resolve=r});
+    start().receiver.reconcile(frame(3).delivery);
+    active.close();resolve({turns:[turn]});await drain();assert.equal(s.messages[0].content,"prefix");
+   }finally{
+    active?.close();
+    desktopApi.session.loadPageBefore=page;desktopApi.session.listCatalog=list;
+    Object.assign(globalThis,save);
+    await w.happyDOM.close();
+   }
+ });
+});
+
+describe("Desktop subscription lifetime",()=>{
+ it("T05 keeps one listener after reconnects, malformed SSE and 20 mount cycles",async()=>{
+  const {Window}=await import("happy-dom");
+  const saved={window:globalThis.window,sessionStorage:globalThis.sessionStorage,EventSource:globalThis.EventSource};
+  const w=new Window({url:"http://127.0.0.1/"});
+  let sources=[],received=0,resets=0,parts=0;
+  class LocalSource {
+   constructor(){sources.push(this)}
+   close(){this.closed=true}
+  }
+  const handler={onData:()=>received++,onStreamReset:()=>resets++,onPart:()=>parts++};
+  try{
+   Object.assign(globalThis,{window:w,sessionStorage:w.sessionStorage,EventSource:LocalSource});
+   w.sessionStorage.setItem("wittyworkgo.devapi.base","http://127.0.0.1");
+   w.sessionStorage.setItem("wittyworkgo.devapi.token","test");
+   for(let i=0;i<20;i++){
+    const off=subscribeBackendEvents(handler);
+    const e=sources.at(-1);e.onopen();e.onerror();e.onopen();
+    e.onmessage({data:"{"});
+    e.onmessage({data:JSON.stringify({name:"witty:data",data:{seq:0}})});
+    off();assert.ok(e.closed);assert.equal(e.onmessage,null);assert.equal(e.onopen,null);assert.equal(e.onerror,null);
+   }
+   assert.equal(received,20);assert.equal(resets,60);
+   w._wails={flags:{test:true}};
+   for(let i=0;i<20;i++){
+    const off=subscribeBackendEvents(handler);
+    w._wails.dispatchWailsEvent({name:"witty:data-part",data:{partIndex:0}});
+    off();w._wails.dispatchWailsEvent({name:"witty:data-part",data:{partIndex:1}});
+   }
+   assert.equal(parts,20);
+   await new Promise(r=>setImmediate(r));
+  }finally{
+    Object.assign(globalThis,saved);
+    await w.happyDOM.close();
+  }
+ });
 });

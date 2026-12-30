@@ -274,3 +274,49 @@ func TestRoutesSSEAndServeLifecycle(t *testing.T) {
 }
 
 //endregion -----------------------------------------------------------------
+
+// TestSSESlowClientDisconnect isolates overflow, reconnect, and repeated teardown.
+// TestSSESlowClientDisconnect 验证慢订阅者溢出不影响正常连接、重连和重复清理。
+func TestSSESlowClientDisconnect(t *testing.T) {
+	h := NewSSEEventHub()
+	slow, cancel := h.subscribe()
+	fast, stop := h.subscribe()
+	defer stop()
+	for i := 0; i < 72; i++ {
+		h.Emit("stream", i)
+		select {
+		case frame, ok := <-fast:
+			if !ok || len(frame) == 0 {
+				t.Fatal(i)
+			}
+		default:
+			t.Fatal("healthy subscriber blocked")
+		}
+	}
+	for i := 0; i < 64; i++ {
+		if _, ok := <-slow; !ok {
+			t.Fatal(i)
+		}
+	}
+	select {
+	case _, ok := <-slow:
+		if ok {
+			t.Fatal("overflow remained live")
+		}
+	default:
+		t.Fatal("slow subscriber was silently abandoned")
+	}
+	cancel()
+	cancel()
+	next, cleanup := h.subscribe()
+	h.Emit("new", 1)
+	if len(<-next) == 0 {
+		t.Fatal("reconnect")
+	}
+	h.Close()
+	h.Close()
+	cleanup()
+	if _, ok := <-next; ok {
+		t.Fatal("not closed")
+	}
+}

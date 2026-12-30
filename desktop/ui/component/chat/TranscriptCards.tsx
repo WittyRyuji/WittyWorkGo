@@ -619,6 +619,11 @@ export function TranscriptSpecialCard({
                       </div>
                     )}
 
+                    {sc.needsReview && <p role="status">{t(lang,"chat.card.needs_review")}</p>}
+                    {sc.continueId && (
+                      <button type="button" className="calm-ctl cursor-pointer rounded-[7px] border px-3 py-1.5 text-[12px] font-medium"
+                        onClick={() => onResolveSpecialCard?.(msgId,"retried","__continue__")}>{t(lang,"chat.card.continue_turn")}</button>
+                    )}
                     {canRetryErrorCard(sc) && (
                       <div className="flex flex-wrap items-center gap-2 pt-0.5">
                         <button

@@ -2,6 +2,7 @@
 
 > **历史设计 v1**　本文保留 2026-12-22 基于 `baa1314` 的方案、编号和测量依据。阶段边界见 [Harness 总图 v2](harness_design_v2.md)，已交付的装配、重试和预算契约以 [P4.1 规范](harness_p41_prompt.md) 为准。
 > **P4.2 更新**　保留 v1 的提案和测量供追溯。第 4、5、9、10、11 节中的原始流程，以及 C1、C15、C16、N6、D4 的旧建议，涉及本地日志、遮蔽水位、读回、即时压缩和停止时，以 [P4.2 正式规范](harness_p42_context.md) 和[验收报告](p42_acceptance_report.md)为准。P4.3 不应沿用旧的 `MaskAt` 转移。
+> **P4.4 设计衔接**　[单 Turn 循环](harness_p44_loop.md) 明确 Loop 归属、Router 直接派发、Lattice 步间写回及 Root Capsule 提交。旧稿中的整轮 HotCache 重写和直接派发示例仅保留作历史对照。执行和交付分别见[执行验收](p44_acceptance_report.md)与[桌面交付契约](desktop_design.md#p44-delivery)。
 > 依赖基线：[docs/layout_spec.md](layout_spec.md) · [docs/go_style_guide.md](go_style_guide.md) · [docs/guideline.md](guideline.md) · [docs/session_design.md](session_design.md) · [docs/provider_design.md](provider_design.md)
 > 约束：`CGO_ENABLED=0`；不新增第三方依赖；`core/harness` 只用标准库；`core/tool` 的第三方依赖仅限 `golang.org/x/text`；`core/session` 不 import `core/harness`。
 

@@ -22,6 +22,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"wittycode/core/drive"
+	"wittycode/core/filesystem"
+	"wittycode/core/lattice"
 
 	"wittycode/core"
 	"wittycode/core/capsule"
@@ -38,7 +41,8 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if err := cfg.Local.EnsureBaseDirs(); err != nil {
 		return nil, err
 	}
-	resources, err := openResources(cfg.Local)
+	children := &childRegistry{roots: make(map[core.SessionID]core.SessionID)}
+	resources, err := openResources(cfg.Local, children)
 	if err != nil {
 		return nil, err
 	}
@@ -50,14 +54,17 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if drv == nil {
 		drv = NopSyncDriver{}
 	}
-	return &Manager{
+	watch, cancel := context.WithCancel(context.Background())
+	m := &Manager{children: children, pool: lattice.NewPool(), project: drive.NewProjectMap(), io: filesystem.NewScheduler(), cancelWatch: cancel,
 		resources: resources,
 		cfg:       cfg,
 		sync:      drv,
 		catalog:   cat,
 		open:      make(map[core.SessionID]*Session),
 		opening:   make(map[core.SessionID]*openCall),
-	}, nil
+	}
+	m.watchers.Go(func() { m.pool.Watch(watch) })
+	return m, nil
 }
 
 // Close cancels active turns, closes every open Session Capsule, and shuts down session/index.db cleanly.
@@ -95,6 +102,9 @@ func (m *Manager) Close() error {
 		}()
 	}
 	wg.Wait()
+	m.cancelWatch()
+	m.watchers.Wait()
+	m.io.Close()
 	if err := m.catalog.close(); err != nil {
 		errs = append(errs, err)
 	}
@@ -123,7 +133,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (*Session, err
 		return nil, err
 	}
 
-	capCfg := capsule.Config{Local: m.cfg.Local, SessionID: sid}
+	capCfg := capsule.Config{Local: m.cfg.Local, SessionID: sid, IO: m.io, RootWriter: m.rootWriter(sid)}
 	if m.cfg.CapsuleConfig != nil {
 		m.cfg.CapsuleConfig(&capCfg)
 	}
@@ -134,6 +144,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (*Session, err
 
 	now := time.Now().Unix()
 	if err := capInst.UpdateHeader(func(h *capsule.SessionHeader) {
+		h.RootSID = sid
 		h.Title = strings.TrimSpace(opts.Title)
 		h.WorkspaceID = opts.WorkspaceID
 		h.ProjectID = opts.ProjectID
@@ -161,7 +172,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (*Session, err
 	}
 
 	sess := &Session{
-		mgr:   m,
+		mgr: m, local: m.cfg.Local,
 		sid:   sid,
 		cap:   capInst,
 		seq:   core.NewDataSequence(),
@@ -258,7 +269,9 @@ func (m *Manager) Open(ctx context.Context, sid core.SessionID) (*Session, error
 		if openErr != nil {
 			return nil, openErr
 		}
-		m.sync.OnSessionOpen(ctx, sid)
+		if sess.cap.RootID() == sid {
+			m.sync.OnSessionOpen(ctx, sid)
+		}
 		return sess, nil
 	}
 }
@@ -269,11 +282,15 @@ func (m *Manager) openFromDisk(ctx context.Context, sid core.SessionID) (*Sessio
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	dbPath, err := m.cfg.Local.SessionSelfDB(sid)
+	local, root, err := m.children.resolve(m.cfg.Local, sid)
 	if err != nil {
 		return nil, err
 	}
-	metaPath, err := m.cfg.Local.SessionMetaFile(sid)
+	dbPath, err := local.SessionSelfDB(sid)
+	if err != nil {
+		return nil, err
+	}
+	metaPath, err := local.SessionMetaFile(sid)
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +298,14 @@ func (m *Manager) openFromDisk(ctx context.Context, sid core.SessionID) (*Sessio
 		return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, sid)
 	}
 
-	capCfg := capsule.Config{Local: m.cfg.Local, SessionID: sid}
+	capCfg := capsule.Config{Local: local, SessionID: sid, IO: m.io, RootWriter: m.rootWriter(sid)}
+	if root != sid {
+		owner, e := m.Open(ctx, root)
+		if e != nil {
+			return nil, e
+		}
+		capCfg.Root = owner.cap
+	}
 	if m.cfg.CapsuleConfig != nil {
 		m.cfg.CapsuleConfig(&capCfg)
 	}
@@ -332,15 +356,15 @@ func (m *Manager) openFromDisk(ctx context.Context, sid core.SessionID) (*Sessio
 		}
 	}
 
-	recoveredHot, _ := loadHotCacheFromDisk(m.cfg.Local, sid)
+	recoveredHot, _ := loadHotCacheFromDisk(local, sid)
 	if recoveredHot != nil && recoveredHot.TurnSeq > 0 && recoveredHot.TurnSeq <= hdr.LastTurnSeq {
 		// Turn already committed durably to Capsule before a prior crash removed hot_cache.json; discard stale copy to prevent duplicates.
 		recoveredHot = nil
-		_ = removeHotCacheFile(m.cfg.Local, sid)
+		_ = removeHotCacheFile(local, sid)
 	}
 
 	opened := &Session{
-		mgr:   m,
+		mgr: m, local: local,
 		sid:   sid,
 		cap:   capInst,
 		seq:   core.NewDataSequence(),
@@ -353,6 +377,10 @@ func (m *Manager) openFromDisk(ctx context.Context, sid core.SessionID) (*Sessio
 		ledger:            ledger,
 		hotCache:          recoveredHot,
 		hotCachePersisted: recoveredHot != nil,
+	}
+	if err = opened.restoreRun(); err != nil {
+		_ = capInst.Close()
+		return nil, err
 	}
 	opened.restoreCompaction(ctx)
 	_ = opened.cleanRuntime(ctx, false)
@@ -502,6 +530,15 @@ func (m *Manager) Fork(ctx context.Context, srcSID core.SessionID, uptoTurnSeq u
 // Delete soft-deletes a session with a DeletedAt tombstone (PGV Tier 0 sync safe) and closes any open handle.
 // Delete 使用软删除时间戳标记会话（兼容 PGV Tier 0 防复活同步）并关闭活跃句柄。
 func (m *Manager) Delete(ctx context.Context, sid core.SessionID) error {
+	m.treeMu.Lock()
+	defer m.treeMu.Unlock()
+	if err := m.protectChildren(sid); err != nil {
+		return err
+	}
+	local, _, e := m.children.resolve(m.cfg.Local, sid)
+	if e != nil {
+		return e
+	}
 	if err := m.resources.CloseSession(ctx, sid, true); err != nil {
 		return err
 	}
@@ -522,16 +559,16 @@ func (m *Manager) Delete(ctx context.Context, sid core.SessionID) error {
 		_ = sess.closeInternal()
 		_ = sess.clearHotCacheFile()
 	} else {
-		_ = removeHotCacheFile(m.cfg.Local, sid)
+		_ = removeHotCacheFile(local, sid)
 	}
-	dir, e := m.cfg.Local.SessionRuntime(sid)
+	dir, e := local.SessionRuntime(sid)
 	if e != nil {
 		return e
 	}
 	if e = os.RemoveAll(dir); e != nil {
 		return e
 	}
-	path, e := m.cfg.Local.SessionCheckpoint(sid)
+	path, e := local.SessionCheckpoint(sid)
 	if e != nil {
 		return e
 	}
@@ -589,3 +626,10 @@ func (m *Manager) UnloadInactiveHotCacheAttachments(activeSID core.SessionID) {
 }
 
 //endregion -----------------------------------------------------------------
+
+// rootWriter keeps a single physical writer per root even when its UI view is closed.
+// rootWriter 在主界面关闭后依然维持同一物理写入锁。
+func (m *Manager) rootWriter(sid core.SessionID) *sync.Mutex {
+	v, _ := m.rootWriters.LoadOrStore(sid, new(sync.Mutex))
+	return v.(*sync.Mutex)
+}

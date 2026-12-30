@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"wittycode/core"
+	"wittycode/core/harness"
 	"wittycode/core/provider"
 	"wittycode/core/provider/api"
 	"wittycode/core/provider/gpt"
@@ -198,7 +199,7 @@ func (e *nativeEnv) open() {
 	sw.RegisterStream("api", apiCli)
 	sw.RegisterStream("grok", grokCli)
 	sw.RegisterStream("gpt", gptCli)
-	e.mgr, err = session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+	e.mgr, err = session.NewManager(session.ManagerConfig{Runner: harness.NewRunner(), Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,6 +214,7 @@ func (e *nativeEnv) open() {
 	if err != nil {
 		t.Fatal(err)
 	}
+	manualRetryFixture(t, e.b)
 }
 
 func (e *nativeEnv) create(win int) string {
@@ -854,5 +856,20 @@ func TestNativeEffortCache(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// manualRetryFixture disables automatic retries to expose one-shot failures to manual Retry assertions.
+// manualRetryFixture 显式设置自动重试次数为零，确保单次失败可验证手动重试。
+func manualRetryFixture(t *testing.T, b *service.Bundle) {
+	t.Helper()
+	prefs, err := b.Settings.RuntimePrefs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefs.ReconnectLimit = 0
+	saved, err := b.Settings.UpdateRuntimePrefs(prefs)
+	if err != nil || saved.ReconnectLimit != 0 {
+		t.Fatal("cannot disable automatic retry", err)
 	}
 }

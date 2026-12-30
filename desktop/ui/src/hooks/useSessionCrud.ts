@@ -107,7 +107,7 @@ export function useSessionCrud({
             existing.messages.some((m) => m.deliveryState === "sending" || m.streaming)),
       );
       // Clicking the already-active tab/sidebar item during an in-flight turn must NEVER re-hydrate from disk and clobber live streaming state.
-      if (isAlreadyActive && existing && existing.messages.length > 0 && hasActiveInflight) {
+      if (existing && (isAlreadyActive || existing.desktopStream) && existing.messages.length > 0 && hasActiveInflight) {
         return;
       }
       const openSeq = (sessionOpenSeqRef.current.get(id) ?? 0) + 1;
@@ -313,6 +313,8 @@ export function useSessionCrud({
   const handleDeleteSession = useCallback(
     (sid: string) => {
       if (liveBackend && liveSessionIdsRef.current.has(sid)) {
+        sessionOpenSeqRef.current.set(sid,(sessionOpenSeqRef.current.get(sid)??0)+1);
+        window.dispatchEvent(new CustomEvent("ww:forget-stream",{detail:sid}));
         void desktopApi.session.delete(sid).catch(() => {});
         liveSessionIdsRef.current.delete(sid);
       }
@@ -440,6 +442,7 @@ export function useSessionCrud({
         );
         return;
       }
+      const generation=sessionOpenSeqRef.current.get(sid);
       loadingOlderSidsRef.current.add(sid);
       setSessions((prev) =>
         prev.map((s) => (s.id === sid ? { ...s, loadingOlderHistory: true } : s)),
@@ -456,7 +459,7 @@ export function useSessionCrud({
           prev.map((s) => {
             if (s.id !== sid) return s;
             // Guard against concurrent Session.Open changing the oldestTurnSeq cursor while loadPageBefore was in flight.
-            if (s.oldestTurnSeq !== beforeSeq) {
+            if (sessionOpenSeqRef.current.get(sid)!==generation || s.oldestTurnSeq !== beforeSeq) {
               return { ...s, loadingOlderHistory: false };
             }
             const existingIds = new Set(s.messages.map((m) => m.id));

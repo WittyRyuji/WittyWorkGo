@@ -41,7 +41,8 @@ const (
 // DataLocal is the sole authoritative path resolver for WittyCode's local UserData tree.
 // DataLocal 是 WittyCode 本地 UserData 目录树的唯一权威路径解析器。
 type DataLocal struct {
-	root string
+	child, parent SessionID
+	root          string
 }
 
 //endregion -----------------------------------------------------------------
@@ -274,6 +275,9 @@ func (d *DataLocal) SessionDir(sid SessionID) (string, error) {
 	if err := SessionIDValidate(sid); err != nil {
 		return "", err
 	}
+	if d.child == sid && d.parent != "" {
+		return filepath.Join(d.SessionRootDir(), string(d.parent), "agent", string(sid)), nil
+	}
 	return filepath.Join(d.SessionRootDir(), string(sid)), nil
 }
 
@@ -307,14 +311,14 @@ func (d *DataLocal) SessionCurrentContext(sid SessionID) (string, error) {
 	return filepath.Join(dir, "current_context.jsonl"), nil
 }
 
-// SessionCurrentWindow returns <DataRoot>/session/<sid>/current_window.jsonl.
-// SessionCurrentWindow 返回最新 3 轮结构化界面缓存路径 current_window.jsonl。
+// SessionCurrentWindow returns <DataRoot>/session/<sid>/current_sse_ui.jsonl.
+// SessionCurrentWindow 返回最新 3 轮结构化界面缓存路径 current_sse_ui.jsonl。
 func (d *DataLocal) SessionCurrentWindow(sid SessionID) (string, error) {
 	dir, err := d.SessionDir(sid)
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "current_window.jsonl"), nil
+	return filepath.Join(dir, "current_sse_ui.jsonl"), nil
 }
 
 // SessionRuntime resolves private, unsynced tool streams owned by this session.
@@ -482,3 +486,41 @@ func (d *DataLocal) LogInfoFile(day string, shard uint32) (string, error) {
 }
 
 //endregion -----------------------------------------------------------------
+
+// AgentDir resolves a validated persistent child without creating any directory.
+// AgentDir 在根会话下解析持久子会话目录，不创建文件。
+func (d *DataLocal) AgentDir(root, sid SessionID) (string, error) {
+	dir, err := d.SessionDir(root)
+	if err != nil {
+		return "", err
+	}
+	if err = SessionIDValidate(sid); err != nil {
+		return "", err
+	}
+	if root == sid {
+		return dir, nil
+	}
+	return filepath.Join(dir, "agent", string(sid)), nil
+}
+
+// LegacyWindow returns the old name only for the one-time projection migration.
+// LegacyWindow 仅为一次性迁移提供旧投影路径。
+func (d *DataLocal) LegacyWindow(sid SessionID) (string, error) {
+	dir, err := d.SessionDir(sid)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "current_window.jsonl"), nil
+}
+
+// ForChild scopes metadata and runtime resolvers without changing the shared root.
+// ForChild 隔离持久子会话的元数据和运行目录，不改变共享根目录。
+func (d *DataLocal) ForChild(root, sid SessionID) (*DataLocal, error) {
+	if _, err := d.AgentDir(root, sid); err != nil {
+		return nil, err
+	}
+	v := *d
+	v.parent = root
+	v.child = sid
+	return &v, nil
+}

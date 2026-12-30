@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"wittycode/core"
@@ -64,6 +65,8 @@ type PendingAttachmentRef struct {
 // HotCache represents the sole uncommitted turn slot (in-flight, cancelled, or errored) held outside Capsule.
 // HotCache 表示独立于 Capsule 的单活未下沉回合槽位（流式进行中/中断/出错态），支持原地含附件或纯文本重试。
 type HotCache struct {
+	NeedsReview      bool                              `json:"needsReview,omitempty"`
+	Recoverable      bool                              `json:"recoverable,omitempty"`
 	pendingID        string                            // Process-local identity, never persisted or derived from the turn number.
 	TurnSeq          uint32                            `json:"turnSeq"`
 	Status           string                            `json:"status"`
@@ -94,6 +97,8 @@ type HotCache struct {
 // PendingTurnView projects an uncommitted HotCache into a UI-ready WindowTurn plus retry capability flags.
 // PendingTurnView 将未下沉的 HotCache 投影为前端可直接渲染的 WindowTurn 及双模式重试能力标识。
 type PendingTurnView struct {
+	NeedsReview    bool               `json:"needsReview,omitempty"`
+	ContinueID     string             `json:"continueId,omitempty"`
 	PendingTurnID  string             `json:"pendingTurnId"`
 	Turn           capsule.WindowTurn `json:"turn"`
 	HasAttachments bool               `json:"hasAttachments"`
@@ -103,6 +108,9 @@ type PendingTurnView struct {
 // RetryOptions configures an in-place Retry of the session's current pending HotCache.
 // RetryOptions 配置原地重试当前未下沉失败/中断回合的参数（含去附件纯文本重试、模型覆盖与最新指令/压缩设置）。
 type RetryOptions struct {
+	RetryLimit          int
+	RetryInterval       time.Duration
+	MaxSteps            int
 	Policy              ContextPolicy
 	CompactVersion      string
 	PendingTurnID       string
@@ -477,24 +485,20 @@ func truncateStringByJSONLen(s string, maxEncodedBytes int) string {
 	return s
 }
 
-// appendBoundedJSONString appends delta to dst without exceeding remaining JSON-encoded bytes on a valid UTF-8 boundary.
-// Returns the appended raw chunk, its exact JSON-encoded byte cost, and whether the budget was reached.
-// appendBoundedJSONString 按 JSON 序列化后精确字节预算与 UTF-8 安全边界追加增量文本，返回追加片段、JSON 编码字节增量与是否触顶。
-func appendBoundedJSONString(dst *strings.Builder, delta string, remaining int) (string, int, bool) {
+// boundedJSONChunk checks the serialized budget without storing a second copy of an accepted delta.
+// boundedJSONChunk 按序列化字节计算剩余额度，不保留已接收增量的第二份正文。
+func boundedJSONChunk(delta string, remaining int) (string, int, bool) {
 	if delta == "" {
 		return "", 0, false
 	}
 	if remaining <= 0 {
 		return "", 0, true
 	}
-	encLen := jsonEncodedLen(delta)
-	if encLen <= remaining {
-		dst.WriteString(delta)
-		return delta, encLen, false
+	n := jsonEncodedLen(delta)
+	if n <= remaining {
+		return delta, n, false
 	}
-	prefix := truncateStringByJSONLen(delta, remaining)
-	chunk := prefix + hotCacheTruncatedMarker
-	dst.WriteString(chunk)
+	chunk := truncateStringByJSONLen(delta, remaining) + hotCacheTruncatedMarker
 	return chunk, jsonEncodedLen(chunk), true
 }
 

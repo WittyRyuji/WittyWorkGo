@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/gif"
@@ -46,6 +47,7 @@ import (
 	"wittycode/core/provider/acp"
 	"wittycode/core/provider/api"
 	"wittycode/core/provider/gpt"
+	"wittycode/core/provider/wire"
 	"wittycode/core/session"
 )
 
@@ -290,7 +292,7 @@ func newTestBundle(t *testing.T) (*Bundle, *core.DataLocal, *memEventSink, *stub
 	sw.RegisterStream("mock", &fakeStreamBackend{chunks: []string{"Hello ", "from ", "WittyWorkGo!"}})
 	sw.RegisterAgent("acp", acpHost)
 
-	mgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := session.NewManager(session.ManagerConfig{Runner: harness.NewRunner(), Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("session.NewManager: %v", err)
 	}
@@ -2785,7 +2787,7 @@ func TestPermissionScopeRules(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	// Reopen through a fresh Manager simulating app restart.
-	reopenMgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: b.Session.switcher})
+	reopenMgr, err := session.NewManager(session.ManagerConfig{Runner: harness.NewRunner(), Local: dl, Switcher: b.Session.switcher})
 	if err != nil {
 		t.Fatalf("reopen Manager: %v", err)
 	}
@@ -3208,7 +3210,7 @@ func TestIntegrityPrivateZoneAndSensitivePathGuard(t *testing.T) {
 	}
 	sw := provider.NewSwitcher()
 	sw.RegisterStream("mock", &workDirCaptureBackend{})
-	mgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := session.NewManager(session.ManagerConfig{Runner: harness.NewRunner(), Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -3643,7 +3645,7 @@ func TestIntegrityACPRealCommandApprovalMatrix(t *testing.T) {
 		t.Fatalf("SelectModel(auto): %v", err)
 	}
 
-	// 1. Table-driven Auto policy cases covering §4.1 and §4.3(b).
+	// 1. Table-driven Auto policy cases covering `4.1 and `4.3(b).
 	autoCases := []struct {
 		name string
 		ir   provider.InteractionRequest
@@ -4148,7 +4150,7 @@ func TestIntegritySteerBusyAndHandoffCancelRaces50x(t *testing.T) {
 				return emit(provider.ModelData{Kind: provider.DataFinished})
 			},
 		})
-		mgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+		mgr, err := session.NewManager(session.ManagerConfig{Runner: harness.NewRunner(), Local: dl, Switcher: sw})
 		if err != nil {
 			t.Fatalf("iter %d NewManager: %v", i, err)
 		}
@@ -4220,7 +4222,7 @@ func TestIntegritySteerBusyAndHandoffCancelRaces50x(t *testing.T) {
 				return emit(provider.ModelData{Kind: provider.DataFinished})
 			},
 		})
-		mgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+		mgr, err := session.NewManager(session.ManagerConfig{Runner: harness.NewRunner(), Local: dl, Switcher: sw})
 		if err != nil {
 			t.Fatalf("iter %d NewManager: %v", i, err)
 		}
@@ -4462,7 +4464,7 @@ func TestP41PersonaClearGlobalRulesAndOversizePrecheck(t *testing.T) {
 	}
 	sw := provider.NewSwitcher()
 	sw.RegisterStream("mock", fb)
-	mgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := session.NewManager(session.ManagerConfig{Runner: harness.NewRunner(), Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -4788,3 +4790,241 @@ func TestP43SteerHandoffLanguages(t *testing.T) {
 }
 
 //endregion
+
+// TestP44DeltaClock excludes pre-request latency from the first coalescing window.
+// TestP44DeltaClock 排除请求准备阶段耗时，确保首批增量从实际到达时计时。
+func TestP44DeltaClock(t *testing.T) {
+	var sent []core.DataWitty
+	c := newDeltaCoalescer(time.Second, func(e core.DataWitty) { sent = append(sent, e) })
+	c.batchStart = time.Now().Add(-time.Hour)
+	for i, chunk := range []string{"a", "b", "c"} {
+		e := core.DataWitty{Kind: core.KindModelTextDelta, Seq: uint32(i + 1), Payload: provider.ModelData{Kind: provider.DataTextDelta, Text: chunk}}
+		if err := c.Emit(t.Context(), e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.Flush()
+	if len(sent) != 1 || sent[0].Payload.(provider.ModelData).Text != "abc" || sent[0].Seq != 3 {
+		t.Fatal(sent)
+	}
+}
+
+// TestStreamDeliveryChecksums exercises source sequence gaps, item boundaries and terminal snapshots.
+// TestStreamDeliveryChecksums 验证合帧跳号、内容项边界、拒绝事件与终态摘要隔离。
+func TestStreamDeliveryChecksums(t *testing.T) {
+	sink := &memEventSink{}
+	d := NewDeliverySink(sink).(*DeliverySink)
+	c := newDeltaCoalescer(time.Hour, func(e core.DataWitty) { d.Emit(EventDataWitty, e) })
+	initial := core.DataWitty{Kind: core.KindSessionTurnStart, SessionID: "s", Seq: 1, Payload: session.TurnStartPayload{TurnID: "turn", TurnSeq: 7, Epoch: 5}}
+	send := func(e core.DataWitty) {
+		t.Helper()
+		if err := c.Emit(context.Background(), e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(initial)
+	for i, id := range []string{"a", "a", "a", "b", "b"} {
+		e := initial
+		e.Seq += uint32(i + 1)
+		e.Kind = core.KindModelTextDelta
+		if i == 4 {
+			e.Kind = core.KindModelReasonDelta
+		}
+		e.Payload = provider.ModelData{ItemID: id, Text: "文"}
+		send(e)
+	}
+	send(core.DataWitty{SessionID: "s", Kind: core.KindModelFinished, Seq: 9})
+	if d.latest("s") != nil {
+		t.Fatal("request boundary committed")
+	}
+	send(core.DataWitty{SessionID: "s", Kind: core.KindSystemError})
+	send(core.DataWitty{SessionID: "s", Kind: core.KindSessionTurnDone, Seq: 10, Payload: session.TurnDonePayload{TurnSeq: 7}})
+	events := sink.snapshot()
+	if len(events) != 7 {
+		t.Fatal(len(events))
+	}
+	for i, source := range []int{1, 4, 5, 6, 9, 0, 10} {
+		v, ok := events[i].payload.(DeliveredEvent)
+		if i == 5 {
+			if ok {
+				t.Fatal("numbered rejection")
+			}
+			continue
+		}
+		if !ok || int(v.Seq) != source || int(v.Delivery.Number) != min(i+1, 6) {
+			t.Fatalf("position %d: %+v", i, v)
+		}
+	}
+	last := d.latest("s")
+	if last == nil || !last.End.Committed || last.End.TextBytes != 12 || last.End.ReasonBytes != 3 || last.End.TextCRC != crc32.ChecksumIEEE([]byte("文文文文")) || last.End.ReasonCRC != crc32.ChecksumIEEE([]byte("文")) {
+		t.Fatal(last)
+	}
+	last.End.TextBytes = 0
+	if d.latest("s").End.TextBytes != 12 {
+		t.Fatal("shared snapshot")
+	}
+	send(initial)
+	send(core.DataWitty{SessionID: "s", Kind: core.KindSystemError, Seq: 14})
+	if next := d.latest("s"); next.StreamID == last.StreamID || next.End.Committed || next.End.TextBytes != 0 {
+		t.Fatal(next)
+	}
+	d.forget("s")
+	if d.latest("s") != nil {
+		t.Fatal("retained watermark")
+	}
+}
+
+// TestStreamReentrantFlush ensures callbacks run outside the coalescer lock.
+// TestStreamReentrantFlush 验证回调重入不死锁且顺序稳定。
+func TestStreamReentrantFlush(t *testing.T) {
+	var c *deltaCoalescer
+	var order []int
+	c = newDeltaCoalescer(0, func(e core.DataWitty) {
+		order = append(order, int(e.Seq))
+		if e.Seq == 1 {
+			_ = c.Emit(context.Background(), core.DataWitty{Seq: 2})
+			c.Flush()
+		}
+	})
+	_ = c.Emit(context.Background(), core.DataWitty{Seq: 1})
+	if !reflect.DeepEqual(order, []int{1, 2}) {
+		t.Fatal(order)
+	}
+}
+
+// TestStreamProviderBoundaries feeds local Responses, Gemini, Chat and normalized ACP events
+// through the same stream bridge, including cancellation before commit.
+// TestStreamProviderBoundaries 将本地协议替身和 ACP 归一事件接入同一桌面通道，覆盖提交前取消。
+func TestStreamProviderBoundaries(t *testing.T) {
+	responses := []string{
+		`{"type":"response.created","response":{"id":"sim"}}`,
+		`{"type":"response.reasoning_summary_text.delta","item_id":"r","delta":"思考"}`,
+		`{"type":"response.output_text.delta","item_id":"a","delta":"结果"}`,
+		`{"type":"response.completed","response":{"id":"sim","status":"completed","usage":{"input_tokens":1,"output_tokens":2}}}`,
+	}
+	gemini := []string{
+		`{"responseId":"test","candidates":[{"content":{"parts":[{"thought":true,"text":"思考"}]}}]}`,
+		`{"responseId":"test","candidates":[{"content":{"parts":[{"text":"结果"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2}}`,
+	}
+	chat := []string{
+		`{"id":"chat","choices":[{"delta":{"reasoning_content":"思考"}}]}`,
+		`{"id":"chat","choices":[{"delta":{"content":"结果"},"finish_reason":"stop"}]}`,
+		`{"id":"chat","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2}}`,
+		"[DONE]",
+	}
+	for _, tc := range []struct {
+		name string
+		rows []string
+	}{
+		{"Responses", responses}, {"Chat", chat}, {"ChatGPTPlan", responses}, {"Grok", responses}, {"Gemini", gemini}, {"ACP", nil},
+	} {
+		for _, cancelled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/cancel=%t", tc.name, cancelled), func(t *testing.T) {
+				target := &memEventSink{}
+				sink := NewDeliverySink(target).(*DeliverySink)
+				co := newDeltaCoalescer(time.Hour, func(e core.DataWitty) { sink.Emit(EventDataWitty, e) })
+				sid, idErr := core.NewSessionID()
+				if idErr != nil {
+					t.Fatal(idErr)
+				}
+				bridge := session.NewStreamBridge(sid, nil, co)
+				if err := bridge.EmitEvent(core.KindSessionTurnStart, session.TurnStartPayload{TurnID: "turn", TurnSeq: 1, Epoch: 1}); err != nil {
+					t.Fatal(err)
+				}
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				emit := func(md provider.ModelData) error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if err := bridge.EmitModelData(md); err != nil {
+						return err
+					}
+					if md.Kind == provider.DataReasonDelta {
+						if err := bridge.EmitModelData(provider.ModelData{Kind: provider.DataToolProgress, ToolProgress: &provider.ToolProgress{
+							Name: "git", CallID: "t", Status: "running", Output: "progress",
+						}}); err != nil {
+							return err
+						}
+						if cancelled {
+							stop()
+							return ctx.Err()
+						}
+					}
+					return nil
+				}
+				var err error
+				if tc.rows == nil {
+					for _, md := range []provider.ModelData{
+						{Kind: provider.DataStarted}, {Kind: provider.DataReasonDelta, ItemID: "acp", Text: "思考"},
+						{Kind: provider.DataTextDelta, ItemID: "acp", Text: "结果"}, {Kind: provider.DataUsage, Usage: &provider.Usage{InputTokens: 1, OutputTokens: 2}}, {Kind: provider.DataFinished},
+					} {
+						if err = emit(md); err != nil {
+							break
+						}
+					}
+				} else {
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("Content-Type", "text/event-stream")
+						for _, row := range tc.rows {
+							_, _ = fmt.Fprintf(w, "data: %s\n\n", row)
+						}
+					}))
+					defer server.Close()
+					req := provider.Request{ModelID: "local:fixture", Messages: []provider.Message{{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: "go"}}}}}
+					opts := wire.Options{ProviderName: tc.name, BaseURL: server.URL, NativeModel: "test"}
+					client := provider.NewHTTPClient(provider.HTTPConfig{IdleTimeout: 5 * time.Second})
+					stream := wire.StreamResponses
+					switch tc.name {
+					case "Gemini":
+						stream = wire.StreamGemini
+					case "Chat":
+						stream = wire.StreamChat
+					case "Grok":
+						opts.StripCacheKey = true
+						opts.StripServiceTier = true
+					case "ChatGPTPlan":
+						opts.PromptCache = true
+					}
+					err = stream(ctx, client, opts, req, emit)
+				}
+				if cancelled {
+					if err == nil || !errors.Is(ctx.Err(), context.Canceled) {
+						t.Fatal("cancellation lost", err)
+					}
+					err = bridge.EmitEvent(core.KindSystemError, session.ErrorPayload{Message: "stopped"})
+				} else {
+					if err != nil {
+						t.Fatal(err)
+					}
+					err = bridge.EmitEvent(core.KindSessionTurnDone, session.TurnDonePayload{TurnSeq: 1})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				co.Flush()
+				last := sink.latest(sid)
+				if last == nil || last.End == nil || last.End.Committed == cancelled || last.End.ReasonBytes != 6 {
+					t.Fatal("terminal state", last)
+				}
+				seen := map[core.WittyKind]int{}
+				for i, e := range target.snapshot() {
+					frame, ok := e.payload.(DeliveredEvent)
+					if !ok || int(frame.Delivery.Number) != i+1 {
+						t.Fatal(i)
+					}
+					seen[frame.Kind]++
+				}
+				if seen[core.KindModelToolProgress] != 1 || seen[core.KindModelReasonDelta] != 1 {
+					t.Fatal(seen)
+				}
+				if !cancelled && (last.End.TextBytes != 6 || seen[core.KindModelFinished] != 1 || seen[core.KindModelUsage] != 1) {
+					t.Fatal(seen, last.End)
+				}
+				if cancelled && (last.End.TextBytes != 0 || seen[core.KindSessionTurnDone] > 0) {
+					t.Fatal(seen)
+				}
+			})
+		}
+	}
+}

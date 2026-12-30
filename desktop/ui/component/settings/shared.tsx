@@ -195,6 +195,7 @@ export function Stepper({
   min,
   max,
   step = 1,
+  editableLabel,
   suffix = "",
   onChange,
 }: {
@@ -202,6 +203,7 @@ export function Stepper({
   min: number;
   max: number;
   step?: number;
+  editableLabel?: string;
   suffix?: string;
   onChange: (next: number) => void;
 }) {
@@ -219,6 +221,19 @@ export function Stepper({
       >
         <Minus className="h-3.5 w-3.5" />
       </button>
+      {editableLabel ? (
+        <label className="font-code flex items-center gap-1 text-[12px]">
+          <input type="number" key={value} aria-label={editableLabel} min={min} max={max} defaultValue={value}
+            className="w-[84px] bg-transparent text-right" style={{color:"var(--text-primary)"}}
+            onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur();}}
+            onBlur={e=>{
+              const n=e.currentTarget.valueAsNumber;
+              if(Number.isSafeInteger(n)&&n>=min&&n<=max)onChange(n);
+              else e.currentTarget.value=String(value);
+            }}/>
+          {suffix}
+        </label>
+      ) : (
       <span
         className="font-code min-w-[52px] px-2 text-center text-[12px] font-semibold"
         style={{ color: "var(--text-primary)" }}
@@ -226,6 +241,7 @@ export function Stepper({
         {value}
         {suffix}
       </span>
+      )}
       <button
         type="button"
         disabled={value >= max}

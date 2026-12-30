@@ -74,7 +74,7 @@ func privateJSON(path string, v any) error {
 // runtimePath rejects redirects outside the private session folder.
 // runtimePath 拒绝重定向的运行目录。
 func (s *Session) runtimePath(create bool) (string, error) {
-	dir, err := s.mgr.cfg.Local.SessionRuntime(s.sid)
+	dir, err := s.localData().SessionRuntime(s.sid)
 	if err != nil {
 		return "", err
 	}
@@ -320,8 +320,8 @@ func (s *Session) cleanRuntime(ctx context.Context, manual bool) error {
 		return err
 	}
 	if !manual {
-		checkpoint, _ := s.mgr.cfg.Local.SessionCheckpoint(s.sid)
-		hot, _ := s.mgr.cfg.Local.SessionHotCache(s.sid)
+		checkpoint, _ := s.localData().SessionCheckpoint(s.sid)
+		hot, _ := s.localData().SessionHotCache(s.sid)
 		for _, p := range []string{checkpoint, hot} {
 			if _, e := os.Stat(p); !os.IsNotExist(e) {
 				return nil

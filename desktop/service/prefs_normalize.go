@@ -16,6 +16,7 @@ package service
 import (
 	"strings"
 	"unicode/utf8"
+	"wittycode/core/lattice"
 
 	"wittycode/core"
 )
@@ -92,25 +93,25 @@ func DefaultDesktopInterface() DesktopInterfaceDTO {
 // DefaultDesktopPrefs 返回默认桌面运行偏好，含 4 个标准内置 Fusion 分组与专家身份契约。
 func DefaultDesktopPrefs() DesktopPrefsDTO {
 	return DesktopPrefsDTO{
-		DefaultAgentName:         "Iris",
-		DefaultAgentAvatar:       "",
-		DefaultModel:             "",
-		DefaultEffort:            "medium",
-		DefaultPermission:        "auto",
-		StartupBehavior:          "blank-new",
-		LastActiveSessionID:      "",
-		FollowUpMode:             "queue",
-		MaxImageSide:             2048,
-		MaxAttachmentMB:          DefaultMaxAttachmentMB,
-		CompactAuto:              true,
-		CompactAt:                85,
-		MaskAuto:                 true,
-		MaskKeep:                 1,
-		MaxStepsEnabled:          false,
-		MaxSteps:                 80,
-		MaxOpenSessions:          8,
-		ReconnectIntervalSec:     5,
-		ReconnectLimit:           3,
+		DefaultAgentName:     "Iris",
+		DefaultAgentAvatar:   "",
+		DefaultModel:         "",
+		DefaultEffort:        "medium",
+		DefaultPermission:    "auto",
+		StartupBehavior:      "blank-new",
+		LastActiveSessionID:  "",
+		FollowUpMode:         "queue",
+		MaxImageSide:         2048,
+		MaxAttachmentMB:      DefaultMaxAttachmentMB,
+		CompactAuto:          true,
+		CompactAt:            85,
+		MaskAuto:             true,
+		MaskKeep:             1,
+		MaxStepsEnabled:      false,
+		MaxSteps:             80,
+		MaxOpenSessions:      8,
+		ReconnectIntervalSec: 5,
+		ReconnectLimit:       3, Lattice: lattice.DefaultPolicy(),
 		SoundEnabled:             true,
 		SoundQuestion:            "./sound/question.wav",
 		SoundComplete:            "./sound/complete.wav",
@@ -331,7 +332,10 @@ func normalizeDesktopPrefs(p DesktopPrefsDTO) DesktopPrefsDTO {
 	if p.ReconnectIntervalSec < 1 {
 		p.ReconnectIntervalSec = def.ReconnectIntervalSec
 	}
-	if p.ReconnectLimit < 1 {
+	if lattice.MemoryPolicyValidate(p.Lattice) != nil {
+		p.Lattice = def.Lattice
+	}
+	if p.ReconnectLimit < 0 || p.ReconnectLimit > 10 {
 		p.ReconnectLimit = def.ReconnectLimit
 	}
 	if p.StorageAlertAt < 50 || p.StorageAlertAt > 99 {

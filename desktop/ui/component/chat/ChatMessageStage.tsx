@@ -54,7 +54,6 @@ export interface ChatMessageStageProps {
   pinnedToBottomRef: MutableRefObject<boolean>;
   jumpTargetRef: MutableRefObject<number | null>;
   measuredRef: MutableRefObject<{ content: number; viewport: number }>;
-  applyScrollLayout: () => void;
   onRevealLayout?: () => void;
   scheduleSyncActiveTurn: () => void;
   scrollToBottom: (behavior?: ScrollBehavior) => void;
@@ -112,7 +111,6 @@ export function ChatMessageStage({
   pinnedToBottomRef,
   jumpTargetRef,
   measuredRef,
-  applyScrollLayout,
   onRevealLayout,
   scheduleSyncActiveTurn,
   scrollToBottom,
@@ -152,7 +150,7 @@ export function ChatMessageStage({
             jumpTargetRef.current = null;
             if (e.deltaY < 0) {
               const el = e.currentTarget;
-              if (el.scrollHeight > el.clientHeight + 48) {
+              if (measuredRef.current.content > measuredRef.current.viewport + 48) {
                 pinnedToBottomRef.current = false;
               }
               if (
@@ -168,39 +166,7 @@ export function ChatMessageStage({
           onPointerDown={() => {
             jumpTargetRef.current = null;
           }}
-          onScroll={(e) => {
-            const el = e.currentTarget;
-            if (
-              measuredRef.current.content !== el.scrollHeight ||
-              measuredRef.current.viewport !== el.clientHeight
-            ) {
-              applyScrollLayout();
-              return;
-            }
-            if (
-              jumpTargetRef.current !== null &&
-              Math.abs(el.scrollTop - jumpTargetRef.current) <= 4
-            ) {
-              jumpTargetRef.current = null;
-            }
-            if (jumpTargetRef.current === null) {
-              const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-              const nearBottom = distFromBottom <= 48;
-              pinnedToBottomRef.current = nearBottom;
-              const shouldShow = !nearBottom && el.scrollHeight > el.clientHeight + 48;
-              setShowScrollDown((prev) => (prev === shouldShow ? prev : shouldShow));
-              scheduleSyncActiveTurn();
-              if (
-                el.scrollTop <= 96 &&
-                !nearBottom &&
-                session.hasMoreHistory &&
-                !session.loadingOlderHistory &&
-                onLoadOlderHistory
-              ) {
-                onLoadOlderHistory();
-              }
-            }
-          }}
+          onScroll={scheduleSyncActiveTurn}
           style={{ overflowAnchor: "none" }}
           className={`flex min-h-0 flex-1 flex-col overflow-y-auto ${
             turnItems.length > 0
@@ -503,8 +469,18 @@ export function ChatMessageStage({
             <motion.div
               key={msg.id}
               data-turn-anchor={turnAnchorSet.has(msg.id) ? msg.id : undefined}
-              initial={{ opacity: 0, y: 6, filter: "blur(4px)" }}
-              animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
+              data-stream-message={msg.id}
+              data-stream-no={msg.deliveryNo}
+              data-stream-id={msg.desktopStream}
+              data-stream-display={msg.streaming ? "live" : "settled"}
+              // Do not animate a blur over an ever-growing WebView2 surface during live output.
+              // 实时回复保留位移与淡入，避免 WebView2 对持续增长的气泡执行模糊合成。
+              initial={msg.streaming || msg.desktopStream
+                ? { opacity: 0, y: 6 }
+                : { opacity: 0, y: 6, filter: "blur(4px)" }}
+              animate={msg.streaming || msg.desktopStream
+                ? { opacity: 1, y: 0 }
+                : { opacity: 1, y: 0, filter: "blur(0px)" }}
               transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
               className="flex items-start gap-3"
             >
@@ -645,7 +621,7 @@ export function ChatMessageStage({
                               className="text-[13.6px] leading-[1.64] select-text"
                               style={{ color: "var(--text-body)" }}
                             >
-                              <SmoothStreamingText
+                              <SmoothStreamingText key={session.renderGeneration??0}
                                 content={blk.content}
                                 streaming={Boolean(msg.streaming && isLastBlk)}
                                 lang={lang}
@@ -714,7 +690,7 @@ export function ChatMessageStage({
                         className="text-[13.6px] leading-[1.64] select-text"
                         style={{ color: "var(--text-body)" }}
                       >
-                        <SmoothStreamingText
+                        <SmoothStreamingText key={session.renderGeneration??0}
                           content={msg.content}
                           streaming={Boolean(msg.streaming)}
                           lang={lang}

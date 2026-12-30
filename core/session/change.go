@@ -8,6 +8,7 @@ import (
 	"strings"
 	"wittycode/core"
 	"wittycode/core/library"
+	"wittycode/core/provider"
 )
 
 // Resources returns the shared host scheduler for all sessions in a manager.
@@ -24,12 +25,19 @@ func (l *ToolLog) InstanceID() string {
 
 // changeJournal stores manifests independently of expirable tool output.
 // changeJournal 将修改清单独立于可过期工具日志保存。
-type changeJournal struct{ local *core.DataLocal }
+type changeJournal struct {
+	local    *core.DataLocal
+	children *childRegistry
+}
 
 // dir rejects redirects at every session-owned directory boundary.
 // dir 拒绝在各级会话私有目录中通过链接跳转。
 func (j changeJournal) dir(sid core.SessionID, create bool) (string, error) {
-	dir, err := j.local.SessionDir(sid)
+	local, _, err := j.children.resolve(j.local, sid)
+	if err != nil {
+		return "", err
+	}
+	dir, err := local.SessionDir(sid)
 	if err != nil {
 		return "", err
 	}
@@ -84,13 +92,14 @@ func (j changeJournal) Save(r library.Record, initial bool) error {
 
 // openResources restores uncertain writes even from sessions not opened by the UI.
 // openResources 同时恢复界面尚未打开的其他会话遗留的存疑写入。
-func openResources(local *core.DataLocal) (*library.Library, error) {
-	j := changeJournal{local: local}
+func openResources(local *core.DataLocal, children *childRegistry) (*library.Library, error) {
+	j := changeJournal{local: local, children: children}
 	l := library.New(j)
 	list, err := os.ReadDir(local.SessionRootDir())
 	if err != nil {
 		return nil, err
 	}
+	var ids []core.SessionID
 	for _, item := range list {
 		if !item.IsDir() {
 			continue
@@ -99,6 +108,31 @@ func openResources(local *core.DataLocal) (*library.Library, error) {
 		if err != nil {
 			continue
 		}
+		ids = append(ids, sid)
+		dir, _ := local.SessionDir(sid)
+		childDir := filepath.Join(dir, "agent")
+		if st, err := os.Lstat(childDir); err == nil && (!st.IsDir() || st.Mode()&os.ModeSymlink != 0) {
+			return nil, library.ErrScope
+		}
+		childrenList, e := os.ReadDir(childDir)
+		if e != nil && !os.IsNotExist(e) {
+			return nil, e
+		}
+		for _, child := range childrenList {
+			id, e := core.SessionIDParse(child.Name())
+			if e != nil {
+				continue
+			}
+			if !child.IsDir() || child.Type()&os.ModeSymlink != 0 || id == sid {
+				return nil, library.ErrScope
+			}
+			if e = children.bind(local, sid, id); e != nil {
+				return nil, e
+			}
+			ids = append(ids, id)
+		}
+	}
+	for _, sid := range ids {
 		dir, err := j.dir(sid, false)
 		if os.IsNotExist(err) {
 			continue
@@ -144,4 +178,20 @@ func (s *Session) Resources() *library.Library { return s.mgr.resources }
 // EventBridge 使资源事件与模型事件共用会话序号。
 func (s *Session) EventBridge(emit core.DataEmitter) *StreamBridge {
 	return NewStreamBridge(s.sid, s.seq, emit)
+}
+
+// Publish forwards a routed transition through the session sequence.
+// Publish 使用所属会话的序号投递路由结果。
+func (s *Session) Publish(emit core.DataEmitter, k core.WittyKind, v any) error {
+	return s.EventBridge(emit).EmitEvent(k, v)
+}
+
+// OpenLog exposes only the write and completion capabilities of one execution.
+// OpenLog 仅导出一次执行的日志写入与完成能力。
+func (s *Session) OpenLog(t uint32, index int, call provider.ToolCall, id string, emit core.DataEmitter) (func(string, []byte) error, func(string, *int, string) (provider.ToolResult, error), error) {
+	log, e := s.StartToolLog(t, index, call, id, emit)
+	if e != nil {
+		return nil, nil, e
+	}
+	return log.WriteChunk, log.Finish, nil
 }

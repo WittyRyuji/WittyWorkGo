@@ -372,7 +372,7 @@ func TestP41L2CrossProviderPrefixCacheAndAttachmentDedup(t *testing.T) {
 	sw.RegisterStream("grok", grokCli)
 	sw.RegisterAgent("acp", acpHost)
 
-	mgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := session.NewManager(session.ManagerConfig{Runner: harness.NewRunner(), Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -871,7 +871,7 @@ func TestP41RemediationA1ThroughE3(t *testing.T) {
 		sw.RegisterStream("api", apiCli)
 		sw.RegisterAgent("acp", acpHost)
 
-		mgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+		mgr, err := session.NewManager(session.ManagerConfig{Runner: harness.NewRunner(), Local: dl, Switcher: sw})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -893,6 +893,7 @@ func TestP41RemediationA1ThroughE3(t *testing.T) {
 		env.dl = dl
 		env.mgr = mgr
 		env.bundle = bundle
+		manualRetryFixture(t, bundle)
 		return env
 	}
 
@@ -1949,7 +1950,7 @@ func TestP41SecondReviewR1ThroughS7(t *testing.T) {
 		sw.RegisterStream("api", apiCli)
 		sw.RegisterAgent("acp", acpHost)
 
-		mgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+		mgr, err := session.NewManager(session.ManagerConfig{Runner: harness.NewRunner(), Local: dl, Switcher: sw})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1971,6 +1972,7 @@ func TestP41SecondReviewR1ThroughS7(t *testing.T) {
 		env.dl = dl
 		env.mgr = mgr
 		env.bundle = bundle
+		manualRetryFixture(t, bundle)
 		return env
 	}
 
@@ -2764,7 +2766,7 @@ func TestP41ThirdReviewBatch1_P23_P15(t *testing.T) {
 		}
 		sw := provider.NewSwitcher()
 		sw.RegisterStream("api", apiCli)
-		mgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+		mgr, err := session.NewManager(session.ManagerConfig{Runner: harness.NewRunner(), Local: dl, Switcher: sw})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2784,6 +2786,7 @@ func TestP41ThirdReviewBatch1_P23_P15(t *testing.T) {
 		env.dl = dl
 		env.mgr = mgr
 		env.bundle = bundle
+		manualRetryFixture(t, bundle)
 		return env
 	}
 	getReqs := func(env *b1Env, route string) []recordedHTTPReq {
@@ -3312,7 +3315,7 @@ func TestP41ThirdReviewBatch2_P11(t *testing.T) {
 	})
 	sw := provider.NewSwitcher()
 	sw.RegisterStream("api", apiCli)
-	mgr, _ := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+	mgr, _ := session.NewManager(session.ManagerConfig{Runner: harness.NewRunner(), Local: dl, Switcher: sw})
 	t.Cleanup(func() { _ = mgr.Close() })
 	bundle, _ := service.NewBundle(service.Deps{Local: dl, Sessions: mgr, Switcher: sw, SecretBox: box, Events: noopSink{}, Window: autoConfirmWindow{}})
 	t.Cleanup(func() { bundle.Close() })
@@ -3510,13 +3513,14 @@ func TestP41ThirdReviewBatch3_P21_P14_P22(t *testing.T) {
 		})
 		sw := provider.NewSwitcher()
 		sw.RegisterStream("api", apiCli)
-		mgr, _ := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+		mgr, _ := session.NewManager(session.ManagerConfig{Runner: harness.NewRunner(), Local: dl, Switcher: sw})
 		t.Cleanup(func() { _ = mgr.Close() })
 		bundle, _ := service.NewBundle(service.Deps{Local: dl, Sessions: mgr, Switcher: sw, SecretBox: box, Events: noopSink{}, Window: autoConfirmWindow{}})
 		t.Cleanup(func() { bundle.Close() })
 		env.dl = dl
 		env.mgr = mgr
 		env.bundle = bundle
+		manualRetryFixture(t, bundle)
 		return env
 	}
 	getReqs := func(env *b3Env) []recordedHTTPReq {
@@ -4043,7 +4047,7 @@ func TestP41ThirdReviewBatch4_Interface_P12_P13(t *testing.T) {
 		})
 		sw := provider.NewSwitcher()
 		sw.RegisterAgent("acp", acpHost)
-		mgr, _ := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+		mgr, _ := session.NewManager(session.ManagerConfig{Runner: harness.NewRunner(), Local: dl, Switcher: sw})
 		t.Cleanup(func() { _ = mgr.Close() })
 		bundle, _ := service.NewBundle(service.Deps{Local: dl, Sessions: mgr, Switcher: sw, SecretBox: box, Events: noopSink{}, Window: autoConfirmWindow{}})
 		t.Cleanup(func() { bundle.Close() })

@@ -1,6 +1,7 @@
 # WittyWorkGo — Locked Directory, `package core` & Storage Specification
 
-> **Locked storage layout · P4.2 update · 2026-12-28**
+> **P4.4 storage and compatibility baseline · 2026-12-30**
+> Apply [P4.4 storage](#p44-layout) and [package ownership](#p44-dag) to new sessions. Keep the old readers for existing histories. See [validation evidence](p44_acceptance_report.md).
 > Scope: Complete **Local UserData (`core.DataLocal`)** on-disk layout, **`package core` API contract**, **Tier 0–2 Cloud Sync model**, and **Go Repository (`WittyWorkGo/`)** package layout across Phases 1–8.  
 > Hard Scope Rule: **Phases 1–8 contain ZERO experimental feature implementations.** Any experimental ideas (including PGV-dependent $Q/K/\text{Warm}$ dynamic scoring, Weekly Dreaming procedural skills, `HyperMemory`, and `WittyFabric`) are parked strictly in the Appendix outside the 8-phase roadmap.
 
@@ -46,7 +47,7 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 │       ├── session.json                # Authoritative selection (modelId, effort, contextWindow), promptState, usage and metadata
 │       ├── session_self.db             # Disposable cursors, shard pointers, FTS5, tool_calls and index_versions
 │       ├── current_context.jsonl       # [Tier 1 SYNC] Fixed-name active/compacted LLM context snapshot (neutral provider.Message)
-│       ├── current_window.jsonl        # [Tier 1 SYNC] Structured UI render cache of latest 3 turns (instant open on new machine)
+│       ├── current_sse_ui.jsonl        # [Tier 1 SYNC] Structured UI render cache of latest 3 turns (instant open on new machine)
 │       ├── hot_cache.json              # One recoverable failed or interrupted turn with trusted attachment references. Local only
 │       ├── hot_cache_oversize.json     # [Phase 3.5 — LOCAL ONLY, NEVER SYNC] Preserved raw backup created only when an oversized legacy hot_cache.json user text must be degraded to avoid deadlock
 │       ├── compact_checkpoint.json      # Local only, last completed summary prefix and recovery identity
@@ -86,7 +87,7 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 | `session/<sid>/runtime/` | **Never Sync** | Raw execution logs and local lookup metadata. Exclude from snapshots, Fork, exports and general cache rotation |
 | `settings.json`, `workspace.json`, `project/<pid>/meta.json` | **Tier 0** | Lightweight config & `MetaId` / fingerprint (local disk paths stripped) |
 | `session/<sid>/session.json` and `session/index.db` (logical catalog metadata) | **Tier 0 (Highest)** | The session header owns the model and effort. The sidebar index is derived. Future sync must respect the local-only cache boundary and avoid copying raw SQLite WAL files |
-| `session/<sid>/current_context.jsonl` + `current_window.jsonl` | **Tier 1 (Instant Open)** | Tiny (`~10–40 KB` compressed/session); opening a session on a new machine pulls both in `3–5s` for immediate 3-turn UI rendering + instant continuation |
+| `session/<sid>/current_context.jsonl` + `current_sse_ui.jsonl` | **Tier 1 (Instant Open)** | Tiny (`~10–40 KB` compressed/session); opening a session on a new machine pulls both in `3–5s` for immediate 3-turn UI rendering + instant continuation |
 | `session/<sid>/context.0000.jsonl`.. | **Tier 2 (Reverse Lazy + Priority)** | Background trickle downloads shards in **reverse order** (newest first) while a session is open. On explicit user scroll or model `recall`, background trickle suspends immediately so the requested shard downloads with elevated priority. Immutable completed shards never re-upload. |
 | `memory/` (`index.db`, `journal.jsonl`, `YYMMDD/`) | **Tier 0/1** | L0 index + remote PGV sync + self-contained daily L1 `.md` & `asset/` |
 
@@ -108,14 +109,12 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
    - The existing `StoreToolOutput` path for persisted `tool_output` records retains its 4 MiB cap. `PruneToolOutputs` preserves receipts and updates physical offsets. The runtime log path bypasses this truncation.
    - Release a successful zero-exit log after the turn commits and no reader or recovery state needs it. Keep failed, timed-out, cancelled and interrupted logs locally across restarts until explicit cleanup or session deletion. A missing log must not redirect to another invocation.
    - `DataLocal.SessionCheckpoint` stores the last valid cumulative summary and source identity. A committed compaction records the retained messages, commit ID and covered step. Recover interrupted writes from the durable record without appending the same compaction again.
-3. **Cloud-Optimized Shard Rolling (`8MB / 90% / 15.9MB / 16MB`)**:
-   - Shard filenames are 0-based and letter-prefixed (`context.0000.jsonl`, `context.0001.jsonl`, ...).
-   - Target shard size: **8 MB** (`~2 MB` zstd-compressed for fast on-demand remote recall).
-   - Roll trigger: when reaching **90% (`7.2 MB`)**, finish writing the current JSONL record intact, then open the next shard for the subsequent record (plus defensive guard: if `written + len > 15.9 MB` on a non-empty shard, roll before writing).
-   - Hard single-file ceiling: **15.9 MB**; reader single-read gate: **16 MB**.
-4. **Instant Window Rendering (`current_window.jsonl`) & 3-Turn Lazy Pagination**:
-   - `session/<sid>/current_window.jsonl` caches the latest **3 rendered turns** in structured JSONL (preserving user blocks, thinking blocks, tool cards, assistant Markdown, and stats) for 1-read instant UI hydration locally and on new machines (Tier 1 sync).
-   - Scrolling up past the latest 3 turns seeks **3 additional turns** per page via `session_self.db` byte offsets into `context.XXXX.jsonl`.
+3. **Shard rolling and record limits**
+   - Number transcript shards from `context.0000.jsonl`. The target is 8 MiB. At 90% of that target, finish the current record and roll before the next one. If an append would exceed the 15.9 MiB ceiling on a nonempty shard, roll first.
+   - Enforce the record budget on encoded bytes. Readers apply a 16 MiB limit. P4.4 blocks support plain or DEFLATE encoding. The [execution report](p44_acceptance_report.md) distinguishes logical size from disk allocation.
+4. **Instant window rendering and history pagination**
+   - Only the root writes `current_sse_ui.jsonl` for the latest three turns. Persistent child views load their own recent turns from authorized records. Each SID keeps a separate `current_context.jsonl` model projection.
+   - Ordinary history scrolls back three turns at a time. Desktop repair can request one exact historical turn. The [delivery budget](desktop_design.md#p44-delivery) applies to desktop messages and is independent of storage record limits.
 5. **Selection and admission** ([session contract](session_design.md#p41-retry))
    - Selecting B persists the choice immediately. Execution switches lazily. A bound request keeps its original target, while a later selection governs subsequent requests. Usage follows the model that executed.
    - Before Send, Steer or Retry starts, sanitize the history for the effective target. If compaction would evict a reusable body, include its projected replacement in the input check. ACP checks the possible resume and fresh branches separately.
@@ -136,6 +135,39 @@ Naming rule: **all singular directory names** (`auth`, `cache`, `session`, `proj
 - For a 14-character session ID such as `a7k2-m9p4-x3q8`, `session/<sid>/current_context.jsonl` uses 44 characters and `session/<sid>/hot_cache_oversize.json` uses 46.
 - `cache/attachment/<16 hex digits>.txt` uses 37 characters. A conflicting short name can require the 85-character full-digest path. Existing paths are verified before reuse.
 - Count the actual root, separator, relative name and any temporary file suffix when checking path limits. User-selected repository paths and UNC roots vary.
+
+<a id="p44-layout"></a>
+
+### 1.6 P4.4 · one Root Capsule per persistent session tree
+
+See the [execution design](harness_p44_loop.md#capsule) and [session contract](session_design.md#p44-session). The layout below supersedes the single-SID examples for persistent subtrees. Sections 1.1–1.5 describe the existing storage and synchronization boundaries.
+
+```text
+session/
+├── index.db                       # Root session catalog
+└── <RootSID>/
+    ├── session.json               # Root metadata, selection and own usage
+    ├── session_self.db            # Rebuildable root index, scoped by SID
+    ├── context.NNNN.jsonl         # Root append stream, including persistent child records
+    ├── current_context.jsonl      # Effective root model context
+    ├── current_sse_ui.jsonl       # Only the root persists the three-turn UI projection
+    ├── compact_checkpoint.json    # Optional local root checkpoint
+    ├── runtime/                   # Private root logs and change evidence
+    └── agent/
+        └── <SID>/                 # Persistent child, at any logical depth
+            ├── session.json       # Child metadata, parent reference, selection and own usage
+            ├── current_context.jsonl
+            ├── compact_checkpoint.json
+            └── runtime/
+```
+
+- Keep child paths flat under the root. The parent SID records logical nesting. Extend `core.DataLocal` for these paths and check the actual length including runtime manifests and atomic replacement suffixes on Windows and UNC. Child directories do not create extra root catalog entries. Ephemeral QS work has no per-child tree, shard, index or UI snapshot. The parent records only the final result in history.
+- Each persistent SID owns its effective input and recovery scope. Only the root stores `current_sse_ui.jsonl`. Load a child's latest three turns from authorized records when the sidebar opens. Migrate `current_window.jsonl` after validating the new projection. Preserve the original on failure. Keep legacy hot snapshots readable through idempotent recovery.
+- The root writer orders physical records by `RecordSeq`. Scope turn numbers, paging, tool receipts, compaction and projection cursors by SID. Use `(sid, turn_seq, tool_index)` to resolve calls. A child must never read a sibling's content just because they share the same shard. `session_self.db` stores rebuildable pointers, small metadata and a search index. Verify hits against history without retaining a second searchable copy of the full text.
+- Preserve the existing local-only rules. Uncommitted blocks are local recovery data. Publish only authorized, committed records and projections. A mixed shard containing uncommitted or out-of-scope records cannot be synced wholesale. The new root UI projection inherits the prior Tier 1 role. Logs, change evidence, checkpoints, indexes, Lattice pages and machine paths remain local.
+- [Desktop delivery](desktop_design.md#p44-delivery) keeps the stream identity, part buffers, terminal checksums and render cursors in the host or UI. They add no file, database column or sync tier. The root UI projection contains structured recent messages. Repair reads one committed turn by its SID and logical turn number through the existing history API. Neither UI transport nor Markdown rendering consumes the Lattice budget.
+- [Lattice](harness_p44_loop.md#lattice) manages the in-memory Step buffer. A block acknowledgement allows page reuse. Step completion allows continuation. Turn completion publishes the logical history once. Do not serialize a second copy of the accumulated Turn. Apply record limits after encoding and preserve random access across shard rolls. Any compressed representation requires a versioned reader and a tested migration path.
+- [Drive](harness_p44_loop.md#drive) maps project versions and result references. Keep live project content at its source. Use verified immutable references or retain only the necessary historical payload for exact recovery. Do not introduce cross-zone raw path references, full project mirrors or per-session copies of shared cache entries. Track project outputs separately from application data.
 
 ---
 
@@ -171,6 +203,15 @@ WittyWorkGo/
 │   ├── p41_final_fix_report.md         # P4.1 offline acceptance and residual limits
 │   ├── harness_p42_context.md          # Execution logs, recall, budgets and recovery
 │   ├── p42_acceptance_report.md        # P4.2 implementation and acceptance evidence
+│   ├── harness_p43_router.md            # Library, per-agent routing and admission
+│   ├── p43_acceptance_report.md         # P4.3 acceptance evidence
+│   ├── harness_p44_loop.md              # P4.4 single-Turn Loop and resource design
+│   ├── p44_implementation_plan.md       # Implementation batches
+│   ├── p44_provider_live_report.md      # Isolated, authorized provider checks
+│   ├── p44_acceptance_report.md         # Execution, storage and memory evidence
+│   ├── p44_desktop_stream_fix_plan.md   # Desktop delivery and rendering requirements
+│   ├── p44_desktop_stream_acceptance.md # WebView2 and Desktop API evidence
+│   ├── p44_desktop_stream_*.csv         # Original, matched before, after and comparison data
 │   ├── fusion_discussion.md            # Phase 7 core/fusion pending discussion draft (to be locked as fusion_design.md)
 │   └── ...                             # One <phase>_design.md per phase
 ├── core/                               # Domain kernel & packages (NO internal/, all single lowercase singular words)
@@ -190,14 +231,18 @@ WittyWorkGo/
 │   ├── capsule/                        # Layer 1 history, calls.go, projection.go, window and index recovery
 │   ├── library/                        # Layer 1 resource ownership, FIFO, versions, mutation evidence and recovery
 │   ├── session/                        # Layer 2 admission, runtime.go, log_query.go, compaction.go, steps.go and sync hooks
-│   ├── harness/                        # Layer 2 prompt, deterministic router and controlled dispatcher
+│   ├── harness/                        # Layer 2 prompt assembly and per-Turn Loop
+│   ├── router/                         # [P4.4] Layer 2 decisions and direct action dispatch
+│   ├── drive/                          # [P4.4] Layer 1 project map and result references
+│   ├── lattice/                        # [P4.4] Layer 1 context cache budget and Step buffers
+│   ├── filesystem/                     # [P4.4] Layer 0 file observations and bounded IO
 │   ├── safety/                         # [Phase 3.5 baseline DONE — safety.go; Phase 5 expansion] Shell tokenizer & Ask/Auto/Full boundary (P3.5); egress gate, Argon2id passphrase, scrubber, Layer-1 permissions store & SHA-256 pinning (P5)
 │   ├── sandbox/                        # [Phase 5 — Planned] Standalone OS-level sandbox isolation, <DataRoot>/auth/ read-block & System Memory Safe guards
 │   ├── tool/                           # [Phase 3.5 DONE — encoding.go, media.go, proc_*.go; Phase 4–5] Lossless text codec, media budget/GIF/ffmpeg & console guards (P3.5); stateless incremental edit & WriteScope (P4), PermissionRouter, IO/Shell with session-owned runtime logs
 │   │   ├── browser/                    # [Phase 5 — Planned] Off-screen Web-Browser automation
 │   │   └── screen/                     # [Phase 5 — Planned] Computer Use & Off-Screen Testing
 │   ├── memory/                         # [Phase 6 — Planned] Simplified deterministic local cross-provider shared memory & per-package SQLite dual-handle store
-│   ├── fusion/                         # [Phase 7 — Planned] Local multi-model seat orchestration (built ON TOP OF core/harness) & local Fusion Drive
+│   ├── fusion/                         # [Phase 7 — Planned] Multi-model orchestration on Harness and shared Drive integration
 │   └── cloud/                          # [Phase 8 — Planned] Layer 1 cloud client driven by session runtime SyncDriver (cloud.go, auth.go, drive.go, meta.go, pgv.go, qos.go)
 ├── desktop/                            # [Phase 3–8] Wails v3 desktop host + UX-Reborn (P3 native base -> P4–P8 vertical UI per domain)
 │   ├── desktop.go                      # Go desktop shell assembly, AssetHandler, lifecycle Close() (incl. SecretBox zeroing)
@@ -238,10 +283,12 @@ Naming convention across `package core` (and future value-type helpers):
 | **`core/id_codec.go`** | `SessionID` (`xxxx-xxxx-xxxx` Base36)<br>`ProjectID` (`xxxx-xxxx` Base36; reserved `DefaultProjectID = "defa-ult0"`)<br>`WorkspaceID` (`xxxx-xxxx` Base36)<br>`MemoryID` (`xxxx` Base36)<br>`UserID` (`xxxxxxxx` Base62) | `NewSessionID()`<br>`NewProjectID()` *(skips `DefaultProjectID`)*<br>`NewWorkspaceID()`<br>`NewMemoryID()` | `SessionIDParse` / `SessionIDValidate`<br>`ProjectIDParse` / `ProjectIDValidate`<br>`WorkspaceIDParse` / `WorkspaceIDValidate`<br>`MemoryIDParse` / `MemoryIDValidate`<br>`UserIDParse` / `UserIDValidate`<br>`DayFormat(t)` / `DayValidate(day)` |
 | **`core/core_test.go`** | — | — | Consolidated white-box unit tests |
 
+The [P4.4 event design](harness_p44_loop.md#events) keeps `WittyKind` as `uint16` and the maximum domain at 64. Registered domains are 30 Router, 31 Drive, 32 Lattice and 33 FileSystem. The public names and paths in the table above describe the current registry.
+
 ### 2.3 Strict Unidirectional Dependency DAG & Dual-Branch Entry Dispatch (Zero Import Cycles)
 
 - **Dual-Branch Turn Dispatch** at host entry (`main.go` / `desktop/`):
-  - **Single-model path through P4.2.** The desktop injects a prompt resolver into `core/session`. Session owns the active operation and asks Capsule for projections and durable snapshots. See [the P4.2 specification](harness_p42_context.md). P4.3 adds the [shared Library and Router](harness_p43_router.md). P4.4 connects the agent loop.
+  - **Single-model path through P4.3.** The desktop injects a prompt resolver into `core/session`. Session owns the active operation and asks Capsule for projections and durable snapshots. See [P4.2](harness_p42_context.md) and the [shared Library and Router](harness_p43_router.md). P4.4 connects one Loop per Turn as described below.
   - **Multi-Model branch**: routes into **`core/fusion`** (Phase 7), which **depends downward on `core/harness`** to drive multiple coordinated agent seats.
   - `core/harness` **never** imports `core/fusion`.
 - **Dependency Inversion for Layer 0 `core/provider` ↔ Layer 1 `core/safety`**:
@@ -257,6 +304,19 @@ Naming convention across `package core` (and future value-type helpers):
 | **Layer 2** | `core/session`, `core/harness` | Session and Harness can use `core/library`. Session uses lower layers and a resolver callback. It never imports `harness` or `memory`. Harness may use `session`, `tool` and `safety`. Neither depends on `fusion` |
 | **Layer 3** | `core/fusion` | Layer 0–2 (`fusion` depends on `harness` + `session`; neither `harness` nor `cloud` imports `fusion`) |
 | **Layer 4** | `main.go`, `desktop/` (`aaf/`, `devapi/`, `service/`, `ui/`), `temp/` | Layer 0–3 (Mode Dispatch branches directly to `harness` for single-model OR `fusion` for multi-model) |
+
+<a id="p44-dag"></a>
+
+#### P4.4 dependencies
+
+The [routing contract](harness_p44_loop.md#routing) preserves the preceding layers. The [import audit](../scripts/audit_repo.go) checks the registered package boundaries. Hosts wire dependencies through small consumer-owned interfaces.
+
+| Layer | Target responsibility |
+|---|---|
+| 0 | `core/filesystem` provides platform-specific observation, range reads, append, atomic replacement and bounded IO scheduling. It has no session or policy knowledge. `core/provider` retains the protocol boundary. |
+| 1 | Tool, Safety, Library, Drive, Lattice and Capsule are peers. Library owns borrow and version state. FileSystem supplies observations. Drive owns map metadata. Lattice manages memory. Capsule owns context and persistence semantics. No peer orchestrates another. |
+| 2 | Session declares a single-Turn runner and controls admission. Harness implements the runner with one Loop per Turn. Harness invokes `core/router` for decisions and direct dispatch. Router owns no Loop and never imports Harness or Session. Session never imports Harness. |
+| 3–4 | Fusion remains a future consumer. The host wires services, lifetimes and delivery. No external dispatcher bypasses Router to orchestrate the peer modules. |
 
 ### 2.4 Per-Package Structural Rules (`docs/go_style_guide.md`)
 

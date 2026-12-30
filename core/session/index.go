@@ -61,6 +61,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_meta ON sessions (meta_id, deleted_at, u
 // CatalogEntry represents one lightweight sidebar catalog row stored in session/index.db.
 // CatalogEntry 表示全局侧栏目录 session/index.db 中的单条轻量会话摘要记录。
 type CatalogEntry struct {
+	child          bool
 	SessionID      core.SessionID   `json:"sid"`
 	Title          string           `json:"title"`
 	WorkspaceID    core.WorkspaceID `json:"wid,omitempty"`
@@ -146,6 +147,9 @@ func (c *catalogDB) close() error {
 // upsert inserts or updates one CatalogEntry using portable ANSI ON CONFLICT syntax.
 // upsert 采用跨库兼容的标准 ANSI ON CONFLICT 语法写入或更新单条目录项。
 func (c *catalogDB) upsert(e CatalogEntry) error {
+	if e.child {
+		return nil
+	}
 	const q = `
 		INSERT INTO sessions (
 			sid, title, wid, pid, meta_id, model_id, effort, permission_mode,
@@ -313,7 +317,7 @@ func (c *catalogDB) rebuildFromSessions(ctx context.Context, local *core.DataLoc
 // catalogEntryFromHeader projects a capsule.SessionHeader directly into a CatalogEntry.
 // catalogEntryFromHeader 将单会话头直接投影为侧栏目录条目。
 func catalogEntryFromHeader(h capsule.SessionHeader) CatalogEntry {
-	return CatalogEntry{
+	return CatalogEntry{child: h.RootSID != "" && h.RootSID != h.SessionID,
 		SessionID:      h.SessionID,
 		Title:          h.Title,
 		WorkspaceID:    h.WorkspaceID,

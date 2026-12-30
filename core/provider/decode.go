@@ -14,6 +14,7 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 	"strings"
 )
@@ -53,8 +54,9 @@ type openToolBlock struct {
 // ModelData sequence: Started -> Deltas/Begun -> Done -> Usage -> Finished.
 // StreamEmitter 将各协议的零散增量统一归约为严格有序的 ModelData 序列（仅限单协程顺序使用）。
 type StreamEmitter struct {
-	origin string
-	emit   EmitFunc
+	deltaOnly bool
+	origin    string
+	emit      EmitFunc
 
 	started  bool
 	finished bool
@@ -72,6 +74,26 @@ type StreamEmitter struct {
 
 //endregion -----------------------------------------------------------------
 // region Constructors ------------------------------------------------------
+
+// deltaSinkKey scopes the streaming contract to the consumer that owns the request.
+// deltaSinkKey 仅为拥有本次请求的消费方指定增量流协议。
+type deltaSinkKey struct{}
+
+// WithDeltaSink tells protocol decoders that the consumer assembles text and reasoning.
+// WithDeltaSink 表明本次请求由消费方组装正文与思考，结束帧只保留边界和签名。
+func WithDeltaSink(ctx context.Context) context.Context {
+	return context.WithValue(ctx, deltaSinkKey{}, true)
+}
+
+// NewStreamEmitter preserves full Done frames unless the caller opted into delta delivery.
+// NewStreamEmitter 只对明确接管增量的请求省去结束帧正文，独立调用方保持原契约。
+func NewStreamEmitter(ctx context.Context, origin string, emit EmitFunc) *StreamEmitter {
+	e := NewEmitter(origin, emit)
+	if ctx != nil {
+		e.deltaOnly, _ = ctx.Value(deltaSinkKey{}).(bool)
+	}
+	return e
+}
 
 // NewEmitter creates a StreamEmitter stamping origin on provider-specific opaque payloads.
 // NewEmitter 创建一个 StreamEmitter，并自动为原厂回放载荷打上 origin 来源标记。
@@ -122,7 +144,9 @@ func (e *StreamEmitter) PushText(itemID, delta string) error {
 
 	id := e.resolveItemID(itemID, "msg")
 	blk := e.ensureText(id)
-	blk.buf.WriteString(delta)
+	if !e.deltaOnly {
+		blk.buf.WriteString(delta)
+	}
 
 	return e.emit(ModelData{
 		Kind:   DataTextDelta,
@@ -132,7 +156,7 @@ func (e *StreamEmitter) PushText(itemID, delta string) error {
 }
 
 // CloseText emits DataTextDone for an open text block (idempotent).
-// CloseText 为尚未关闭的文本块补发包含完整正文的 DataTextDone（幂等）。
+// CloseText 幂等结束文本块，仅传统调用方收到完整正文。
 func (e *StreamEmitter) CloseText(itemID string) error {
 	if e.finished {
 		return nil
@@ -162,7 +186,9 @@ func (e *StreamEmitter) PushReasoning(itemID, delta string) error {
 
 	id := e.resolveItemID(itemID, "rsn")
 	blk := e.ensureReason(id)
-	blk.buf.WriteString(delta)
+	if !e.deltaOnly {
+		blk.buf.WriteString(delta)
+	}
 
 	return e.emit(ModelData{
 		Kind:   DataReasonDelta,

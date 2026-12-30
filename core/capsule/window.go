@@ -1,7 +1,7 @@
 /*
     WITTYCODE APPLICATION
 
-	Tier 1 instant-open context snapshot (current_context.jsonl) and 3-turn UI window cache (current_window.jsonl)
+	Tier 1 instant-open context snapshot (current_context.jsonl) and 3-turn UI window cache (current_sse_ui.jsonl)
 
     File    : core/capsule/window.go
 	Author	: Ryuji
@@ -30,8 +30,8 @@ import (
 
 // region Constants & Structs -----------------------------------------------
 
-// UI preview byte ceilings for current_window.jsonl tool blocks; verbatim outputs always remain untouched in context.XXXX.jsonl shards.
-// current_window.jsonl 中工具渲染块的预览字节上限（冷分片 context.XXXX.jsonl 始终保留完整原文，确保秒开不传数 MB 工具原文）。
+// UI preview byte ceilings for current_sse_ui.jsonl tool blocks; verbatim outputs always remain untouched in context.XXXX.jsonl shards.
+// current_sse_ui.jsonl 中工具渲染块的预览字节上限（冷分片 context.XXXX.jsonl 始终保留完整原文，确保秒开不传数 MB 工具原文）。
 const (
 	MaxWindowToolOutputBytes = 2 * 1024
 	MaxWindowToolArgsBytes   = 6 * 1024
@@ -128,16 +128,16 @@ func (c *Capsule) writeCurrentContextLocked(msgs []provider.Message) error {
 	return writeFileAtomic(ctxPath, buf.Bytes())
 }
 
-// catchUpCachesLocked repairs lagging or missing current_window.jsonl and current_context.jsonl from authoritative shards on Open.
-// Uses fast O(1) presence probes for current_context.jsonl and self-compacts legacy multi-MB current_window.jsonl caches once on open.
+// catchUpCachesLocked repairs lagging or missing current_sse_ui.jsonl and current_context.jsonl from authoritative shards on Open.
+// Uses fast O(1) presence probes for current_context.jsonl and self-compacts legacy multi-MB current_sse_ui.jsonl caches once on open.
 // catchUpCachesLocked 在打开胶囊时检测并追平落后于 hdr.LastTurnSeq 或缺失的缓存；采用 O(1) 快速探测避免冷启动全量解码数 MB 上下文，并对历史臃肿窗口缓存执行一次性原地瘦身。
-func (c *Capsule) catchUpCachesLocked() {
+func (c *Capsule) catchUpCachesLocked(force bool) {
 	hdr, err := c.idx.loadHeader()
 	if err != nil || hdr.LastTurnSeq == 0 {
 		return
 	}
 
-	// 1. Catch up current_window.jsonl if missing or behind hdr.LastTurnSeq; self-compact legacy oversized window caches once.
+	// 1. Catch up current_sse_ui.jsonl if missing or behind hdr.LastTurnSeq; self-compact legacy oversized window caches once.
 	winPath, winPathErr := c.cfg.Local.SessionCurrentWindow(c.cfg.SessionID)
 	winBehind := true
 	if winPathErr == nil {
@@ -162,7 +162,7 @@ func (c *Capsule) catchUpCachesLocked() {
 	// 2. Fast O(1) presence + compaction-alignment check when window is already caught up; if window was behind,
 	// current_context.jsonl is missing/empty, or a crash landed between saveHeader(CompactionUpTo) and rewriting
 	// current_context.jsonl, rebuild active context faithfully from authoritative shards.
-	if !winBehind {
+	if !winBehind && !force {
 		if ctxPath, cErr := c.cfg.Local.SessionCurrentContext(c.cfg.SessionID); cErr == nil && fileHasJSONLContent(ctxPath) {
 			if !c.activeContextBehindCompactionLocked(hdr, ctxPath) {
 				return
@@ -182,6 +182,12 @@ func (c *Capsule) catchUpCachesLocked() {
 		}
 		for _, entry := range entries {
 			rec := entry.rec
+			if rec.SessionID != "" && rec.SessionID != c.cfg.SessionID {
+				continue
+			}
+			if c.expand(&rec, c.idx.db) != nil {
+				return
+			}
 			switch rec.Kind {
 			case RecordCompaction:
 				if rec.Compaction != nil && rec.Compaction.UpToTurnSeq <= hdr.CompactionUpTo && strings.TrimSpace(rec.Compaction.Summary) != "" {
@@ -263,8 +269,8 @@ func (c *Capsule) activeContextBehindCompactionLocked(hdr SessionHeader, ctxPath
 //endregion -----------------------------------------------------------------
 // region 3-Turn Instant Window & Lazy Pagination ---------------------------
 
-// LoadWindow hydrates the latest 3 rendered turns from current_window.jsonl in a single read.
-// LoadWindow 单次读取 current_window.jsonl 秒开加载最新 3 轮界面渲染缓存，缺失时自动从分片回补。
+// LoadWindow hydrates the latest 3 rendered turns from current_sse_ui.jsonl in a single read.
+// LoadWindow 单次读取 current_sse_ui.jsonl 秒开加载最新 3 轮界面渲染缓存，缺失时自动从分片回补。
 func (c *Capsule) LoadWindow() (WindowPage, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -387,8 +393,8 @@ func (c *Capsule) loadPageBeforeLocked(beforeTurnSeq uint32, pageSize int) (Wind
 	}), nil
 }
 
-// appendWindowTurnLocked appends one turn and trims current_window.jsonl to the latest WindowTurns (default 3).
-// appendWindowTurnLocked 追加最新一轮并裁剪保留最新 WindowTurns（默认 3 轮）写回 current_window.jsonl。
+// appendWindowTurnLocked appends one turn and trims current_sse_ui.jsonl to the latest WindowTurns (default 3).
+// appendWindowTurnLocked 追加最新一轮并裁剪保留最新 WindowTurns（默认 3 轮）写回 current_sse_ui.jsonl。
 func (c *Capsule) appendWindowTurnLocked(wt WindowTurn) error {
 	turns, err := c.readWindowTurnsLocked()
 	if err != nil {
@@ -401,8 +407,8 @@ func (c *Capsule) appendWindowTurnLocked(wt WindowTurn) error {
 	return c.writeWindowTurnsLocked(turns)
 }
 
-// readWindowTurnsLocked decodes all cached WindowTurn lines from current_window.jsonl.
-// readWindowTurnsLocked 从 current_window.jsonl 解码缓存的结构化回合列表。
+// readWindowTurnsLocked decodes all cached WindowTurn lines from current_sse_ui.jsonl.
+// readWindowTurnsLocked 从 current_sse_ui.jsonl 解码缓存的结构化回合列表。
 func (c *Capsule) readWindowTurnsLocked() ([]WindowTurn, error) {
 	winPath, err := c.cfg.Local.SessionCurrentWindow(c.cfg.SessionID)
 	if err != nil {
@@ -413,7 +419,7 @@ func (c *Capsule) readWindowTurnsLocked() ([]WindowTurn, error) {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("read current_window.jsonl: %w", err)
+		return nil, fmt.Errorf("read current_sse_ui.jsonl: %w", err)
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil, nil
@@ -429,19 +435,22 @@ func (c *Capsule) readWindowTurnsLocked() ([]WindowTurn, error) {
 		}
 		var wt WindowTurn
 		if err := json.Unmarshal([]byte(line), &wt); err != nil {
-			return nil, fmt.Errorf("decode current_window.jsonl: %w", err)
+			return nil, fmt.Errorf("decode current_sse_ui.jsonl: %w", err)
 		}
 		turns = append(turns, wt)
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan current_window.jsonl: %w", err)
+		return nil, fmt.Errorf("scan current_sse_ui.jsonl: %w", err)
 	}
 	return turns, nil
 }
 
-// writeWindowTurnsLocked atomically writes turns (latest 3 turns) to current_window.jsonl.
-// writeWindowTurnsLocked 将最新 3 轮结构化界面缓存原子写入 current_window.jsonl。
+// writeWindowTurnsLocked atomically writes turns (latest 3 turns) to current_sse_ui.jsonl.
+// writeWindowTurnsLocked 将最新 3 轮结构化界面缓存原子写入 current_sse_ui.jsonl。
 func (c *Capsule) writeWindowTurnsLocked(turns []WindowTurn) error {
+	if c.cfg.Root != nil {
+		return nil
+	}
 	winPath, err := c.cfg.Local.SessionCurrentWindow(c.cfg.SessionID)
 	if err != nil {
 		return err
@@ -494,7 +503,7 @@ func turnToWindowTurn(turn TurnRecord) WindowTurn {
 	return wt
 }
 
-// CompactUserFileTagForWindow projects bulky <file ...>...</file> attachment parts into concise UI labels for current_window.jsonl
+// CompactUserFileTagForWindow projects bulky <file ...>...</file> attachment parts into concise UI labels for current_sse_ui.jsonl
 // while keeping cold shards and current_context.jsonl 100% verbatim for model inference.
 // CompactUserFileTagForWindow 将用户消息中体积庞大的 <file ...>...</file> 附件块投影为紧凑的界面展示标签，冷分片与活跃上下文仍保留完整原文。
 func CompactUserFileTagForWindow(text string) string {
@@ -610,7 +619,7 @@ func partToWindowBlock(p provider.Part) WindowBlock {
 	return WindowBlock{}
 }
 
-// TrimWindowPage clamps oversized tool_call args and tool_result text inside a WindowPage (including legacy multi-MB current_window.jsonl snapshots)
+// TrimWindowPage clamps oversized tool_call args and tool_result text inside a WindowPage (including legacy multi-MB current_sse_ui.jsonl snapshots)
 // while keeping user text, assistant text, thinking traces, images, and plan tool payloads intact.
 // TrimWindowPage 裁剪 WindowPage 中超长的工具参数与工具输出预览（兼容历史数 MB 旧缓存），绝不改动正文、思考、图片或完整冷分片。
 func TrimWindowPage(page WindowPage) WindowPage {

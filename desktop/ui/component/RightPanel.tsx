@@ -35,6 +35,7 @@ import type {
 } from "../bridge/types";
 import type { BinaryFileDTO, EmbeddedBrowserSyncReq, WebProbeDTO } from "../bridge/client";
 import { t } from "../bridge/locale";
+import { desktopApi, type WindowPageDTO } from "../bridge/events";
 import {
   getModelDisplayLabel,
   type FusionConfigSlice,
@@ -1007,6 +1008,8 @@ export function RightPanel({
           transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
           className="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
+      {activeModule.kind === "team" && Boolean(session.children?.length) &&
+        <ChildHistory key={session.id} root={session.id} ids={session.children ?? []} lang={lang} />}
       {/* BODY: PURE SESSION-SCOPED TEAM ORCHESTRATION & LIVE SUB-AGENT WORKING CONTEXT */}
       {activeModule.kind === "team" && (
         <TeamPane
@@ -1208,4 +1211,30 @@ export function RightPanel({
       </AnimatePresence>
     </aside>
   );
+}
+function ChildHistory({root,ids,lang}:{root:string;ids:string[];lang:LanguageCode}) {
+  const [selected,select]=useState("");
+  const [page,setPage]=useState<WindowPageDTO>();
+  const [failed,setFailed]=useState(false);
+  useEffect(()=>{
+    let current=true;
+    if (selected) {
+      void desktopApi.session.childWindow(root,selected)
+        .then(value=>{if(current)setPage(value);})
+        .catch(()=>{if(current)setFailed(true);});
+    }
+    return ()=>{current=false;};
+  },[root,selected]);
+  return <div className="max-h-[45%] overflow-auto border-b p-3 text-[12px]">
+    <div className="mb-2 font-medium">{t(lang,"chat.children")}</div>
+    <div className="flex flex-wrap gap-1">{ids.map(sid=>
+      <button type="button" className="calm-ctl rounded border px-2 py-1" key={sid} aria-expanded={selected===sid}
+        onClick={()=>{setPage(undefined);setFailed(false);select(selected===sid?"":sid);}}>{sid}</button>)}</div>
+    {failed && <p role="alert">{t(lang,"chat.children.error")}</p>}
+    {page?.turns?.slice(-3).map(turn=><div key={turn.turnSeq} className="mt-2 whitespace-pre-wrap break-words">
+      <strong>{turn.turnSeq} · {turn.modelId}</strong>
+      {[...(turn.userBlocks ?? []),...(turn.assistantBlocks ?? [])].map((block,i)=>
+        <p key={i}>{block.text ?? block.brief ?? block.toolName}</p>)}
+    </div>)}
+  </div>;
 }

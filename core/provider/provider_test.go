@@ -1045,3 +1045,54 @@ func TestImagePartMarshalJSONDedupAndIntegrity(t *testing.T) {
 }
 
 //endregion -----------------------------------------------------------------
+
+// TestStepDeltaContract ensures that only an opted-in sink can suppress accumulated Done text.
+// TestStepDeltaContract 验证只有明确接管增量的调用方才会省去结束帧全文。
+func TestStepDeltaContract(t *testing.T) {
+	for _, deltas := range []bool{false, true} {
+		ctx := t.Context()
+		if deltas {
+			ctx = WithDeltaSink(ctx)
+		}
+		var seen []ModelData
+		em := NewStreamEmitter(ctx, "test", func(d ModelData) error { seen = append(seen, d); return nil })
+		if err := em.PushReasoning("r", "分析"); err != nil {
+			t.Fatal(err)
+		}
+		if err := em.PushText("t", "正文"); err != nil {
+			t.Fatal(err)
+		}
+		if deltas && (em.texts["t"].buf.Len() != 0 || em.reasons["r"].buf.Len() != 0) {
+			t.Fatal("duplicate decoder buffer")
+		}
+		if err := em.SealReasoning("r", &ReasoningOpaque{Signature: "signature"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := em.Finish(FinishInfo{StopReason: "stop"}); err != nil {
+			t.Fatal(err)
+		}
+		ends := 0
+		for _, d := range seen {
+			if d.Kind != DataTextDone && d.Kind != DataReasonDone {
+				continue
+			}
+			ends++
+			want := "正文"
+			if d.Kind == DataReasonDone {
+				want = "分析"
+				if d.Reasoning == nil || d.Reasoning.Signature != "signature" {
+					t.Fatal("lost signature")
+				}
+			}
+			if deltas {
+				want = ""
+			}
+			if d.Text != want {
+				t.Fatal(deltas, d.Kind, d.Text)
+			}
+		}
+		if ends != 2 {
+			t.Fatal(ends)
+		}
+	}
+}

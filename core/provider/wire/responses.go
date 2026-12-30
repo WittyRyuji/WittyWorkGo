@@ -269,7 +269,7 @@ func EncodeResponsesRequest(opts Options, req provider.Request) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	return mergeExtraArgs(encoded, opts.ExtraArgs)
+	return finalizePayload(encoded, opts.ExtraArgs, req.Shape.ToolChoice, false)
 }
 
 // DecodeResponsesSSE consumes an SSE stream from a Responses endpoint and emits unified ModelData.
@@ -281,7 +281,7 @@ func DecodeResponsesSSE(
 	origin string,
 	emit provider.EmitFunc,
 ) error {
-	em := provider.NewEmitter(origin, emit)
+	em := provider.NewStreamEmitter(ctx, origin, emit)
 	var responseID string
 	terminal := false
 
@@ -517,6 +517,12 @@ func applyResponsesEvent(
 		return em.Finish(info)
 
 	case "response.failed", "error":
+		code := ""
+		if ev.Response != nil && ev.Response.Error != nil {
+			code = ev.Response.Error.Code
+		} else if ev.Error != nil {
+			code = ev.Error.Code
+		}
 		msg := "upstream responses stream failed"
 		if ev.Response != nil && ev.Response.Error != nil && ev.Response.Error.Message != "" {
 			msg = ev.Response.Error.Message
@@ -525,6 +531,7 @@ func applyResponsesEvent(
 		}
 		return &provider.Error{
 			Kind:        provider.ErrProvider,
+			Retryable:   transientCode(code),
 			Provider:    providerName,
 			Message:     msg,
 			RequestSent: true,

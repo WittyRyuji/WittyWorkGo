@@ -1,6 +1,7 @@
-# WittyWorkGo desktop shell and service contracts through P4.2
+# WittyWorkGo desktop shell and service contracts
 
-> **Windows desktop · P4.2 offline acceptance complete · 2026-12-28**
+> **Windows desktop · [P4.4 execution](#p44-desktop) and [stream delivery](#p44-delivery) · 2026-12-30**
+> [P4.3 admission and dispatch](p43_acceptance_report.md) are implemented. See [execution and storage](p44_acceptance_report.md) and [desktop acceptance](p44_desktop_stream_acceptance.md).
 > The native build targets Windows amd64 with Go 1.27, `CGO_ENABLED=0`, Wails v3.1.0 and WebView2. Other desktop platforms remain future work.
 > See [P4.2 acceptance](p42_acceptance_report.md) for the Windows walkthrough and [P4.1 acceptance](p41_final_fix_report.md) for retry and attachment coverage.
 > Frozen Boundary: `package temp` stays **strictly frozen** (kept only as `--legacy` fallback until deleted cleanly at the end of Phase 7).
@@ -49,9 +50,10 @@ WittyWorkGo/
     │   ├── aaf.go                    # aaf.Bridge (Wails service): Probe, SetEnabled, SetConfig, EmitSessionState, 10s heartbeat
     │   ├── discovery.go              # %LOCALAPPDATA%\AAF\runtime.json reader, 127.0.0.1 SSRF guard, short-timeout HTTP transport
     │   └── aaf_test.go               # Loopback SSRF, Bearer redaction, probe, event emission & heartbeat tests
-    ├── devapi/                       # [DONE] package devapi — opt-in loopback --desktop-api dev HTTP JSON-RPC (87 routes) + SSE bridge
+    ├── devapi/                       # [DONE] package devapi — opt-in loopback --desktop-api dev HTTP JSON-RPC + SSE bridge
     │   ├── devapi.go                 # Serve, NewHandler, SSEEventHub, strict url.Parse loopback CORS
-    │   └── devapi_test.go            # CORS bypass regression, 85-RPC route matrix, SSE & Serve lifecycle tests
+    │   └── devapi_test.go            # CORS regression, RPC route matrix, slow subscribers and SSE lifecycle tests
+    ├── stream.go                     # Byte-bounded native event fragmentation
     ├── service/                      # [DONE] package service — 5 pure-Go core UI services (zero Wails import, zero service_ stutter)
     │   ├── service.go                # .h-style header: Deps, EventSink, WindowDelegate, CompanionNotifier, Bundle
     │   ├── window.go                 # service.Window: frameless Min/Max/Close, Win32 resize, docked WS_CHILD browser, native pickers, allowlisted RevealPath
@@ -63,6 +65,7 @@ WittyWorkGo/
     │   ├── provider.go               # service.Provider: 4-backend BFF aggregator (api/gpt/grok/acp), BYOK CRUD, SecretBox redaction
     │   ├── provider_auth.go          # OAuth PKCE/Device sign-in orchestration and auth/acp.json custom binary path persistence
     │   ├── provider_probe.go         # Cold-start disk model cache, bounded background probe retries, and capability lookup
+    │   ├── stream_delivery.go        # Delivery identity, terminal counters and catalog watermark
     │   ├── session.go                # Send/Steer/Retry admission, prompt resolution, model choices and DataWitty events
     │   ├── permission_store.go       # Interaction approval gateway, core/safety adapter, and SecretBox-sealed auth/permissions.json persistence
     │   ├── attachment_prep.go        # Decode text, validate document bodies, prepare media and attach trusted part references
@@ -162,10 +165,10 @@ The desktop delegates turn ownership to `core/session`. The Wails and loopback d
 
 | Method | Request DTO | Response DTO | Notes |
 | :--- | :--- | :--- | :--- |
-| `ListCatalog(filter ListCatalogReq)` | `{ workspaceId?, projectId?, includeArchived?, limit? }` | `[]SessionCatalogDTO` | Reads the persisted catalog with live run state and permission overrides. The committed model and effort are authoritative. |
+| `ListCatalog(filter ListCatalogReq)` | `{ workspaceId?, projectId?, includeArchived?, limit? }` | `[]SessionCatalogDTO` | Reads the persisted catalog with live run state and permission overrides. The committed model and effort are authoritative. Optional `lastDelivery` holds the most recent terminal identity and counters for this host. |
 | `Create(req CreateSessionReq)` | `{ title?, workspaceId?, projectId?, modelId, effort?, contextWindow? }` | `SessionDetailDTO` | Allocates `core.SessionID`, opens Capsule, returns initial hydrated session |
 | `Open(sid string)` | `sid` | `SessionDetailDTO` | Returns the catalog, window, usage, optional active turn and optional `pendingTurn` with its current identity and retry capabilities. P4.2 also returns window budgets and any active or paused compression progress. |
-| `LoadPageBefore(req LoadPageReq)` | `{ sid, beforeTurnSeq, pageSize }` | `capsule.WindowPage` | Lazy 3-turn upward scroll pagination via `session_self.db` byte offsets |
+| `LoadPageBefore(req LoadPageReq)` | `{ sid, beforeTurnSeq, pageSize }` | `capsule.WindowPage` | History pagination defaults to three turns. [Delivery repair](#p44-delivery) requests one exact committed turn. |
 | `Rename(sid, title)` / `SetPinned(sid, pinned)` / `SetArchived(sid, archived)` / `SetProject(sid, pid)` / `Fork(sid)` / `Delete(sid)` | `sid` + value | `void` / `SessionDetailDTO` | Persists across `session.json` & `session/index.db` (tombstone delete, branch fork, and project binding) |
 | `SelectModel(req)` | `{ sid, modelId?, origin?, effort?, contextWindow?, permissionMode? }` | `void` | Persists the selection immediately. An effort-only call preserves the selected model and window. Execution switches lazily. |
 | `Send(req)` / `Steer(req)` | `SendTurnReq` with `sid`, `text`, optional `clientMessageId`, `attachments`, `contextChips` and turn options | `SendAckDTO` | Checks the projected input before reserving a slot or requesting a yield. A Steer may be queued. |
@@ -244,6 +247,49 @@ The progress display uses `jobId`, `phase`, `completed`, `estimatedTotal`, `atte
 
 See [the session service](../desktop/service/session.go), [the turn hook](../desktop/ui/src/hooks/useTurnExecution.ts), [the reducer](../desktop/ui/bridge/streamReducer.ts) and [the context specification](harness_p42_context.md).
 
+<a id="p44-desktop"></a>
+
+#### P4.4 · Turn status, recovery and memory settings
+
+[Execution contract](harness_p44_loop.md#turn-loop) · [Session state](session_design.md#p44-session) · [Memory policy](harness_p44_loop.md#lattice)
+
+The desktop displays the active Turn and Step of the selected SID. One Session can host many Turns. Each Turn runs its own Loop. The service retains admission and FIFO handoff. UI state cannot grant a file borrow, start another Loop or release an owner.
+
+| User action or state | Required behavior |
+|---|---|
+| Steer or Queue | Bind Steer to the active Turn and distinguish received from applied. A queued task starts a fresh Turn on admission. Stop returns unsent items by identity without overwriting a newer draft. |
+| Waiting | Distinguish a model question with options or free input, a tool approval, one-time compaction consent and a resource wait. Only the first three expect a matching response. File waits resolve through Library. |
+| Interrupted operation | Offer **Continue** after a confirmed Step. Offer **Retry** only for a matching, safe pending failure. Keep the existing oversize, attachment and draft protections. Show localized reasons with sensitive details removed. |
+| Retry countdown | An explicit reconnect limit of zero disables automatic attempts. Stop interrupts the countdown. Discard events from a stale execution. |
+| Root or child history | Read the root's three-turn UI projection from `current_sse_ui.jsonl` after migration. Load the selected child SID's latest three turns on demand and release its sidebar view when closed. A QS result enters the parent history only once. |
+| Usage | Show effective context occupancy separately from cumulative actual usage, cache breakdown and local memory. Label estimates and missing values. Do not add a child's usage twice. |
+
+Settings shows the **Lattice cache limit** shared across sessions. Its counter covers the registered buffers and cache pages between context storage and the Harness Loop. The Go runtime, WebView2 and SQLite query allocations are outside that counter. Default to a fixed 128 MiB, with optional **Free Mem** percentage, a user ceiling and an adjustable pressure threshold of 85% by default. Show the current effective limit and usage separately from configured values. Validate numeric bounds in the service as well as the form. The automatic cap follows external pressure and may fall below 128 MiB for safety. The 16 MiB Step buffer and its separate 8 MiB emergency allowance both count toward the host budget. Keep Lattice pressure independent of model compaction settings.
+
+The live bridge exposes `Settings.MemoryStats()`, `Session.Continue({sid, continueId})` and `Session.ChildWindow({root, sid})`. Session detail includes the active Turn identity and available child SIDs. The frontend passes a targeted `steer` intent with the active Turn ID, preserves queue behavior and hides Retry on unverified executions. The pressure, free-memory share and fixed cap are independent of context compaction.
+
+<a id="p44-delivery"></a>
+
+#### P4.4 · Streaming from the host to the visible message
+
+**Ownership.** Session commits a Turn once. Desktop checks separately that the user can see it. The [root UI projection](layout_spec.md#p44-layout) contains recent structured turns. In-flight fragments, React state and display cursors live in Desktop. They consume neither Lattice pages nor model input tokens. The model-facing [delta contract](provider_design.md#p44-provider) also applies to ACP after adaptation.
+
+| Stage | Contract |
+|---|---|
+| Coalesce | [Session service](../desktop/service/session.go) merges adjacent deltas of the same SID, kind and ItemID within a 24 ms window. Control events flush the prior batch. A jump in source `seq` is normal. |
+| Identify | [DeliverySink](../desktop/service/stream_delivery.go) binds `sid + turnSeq + turnId + epoch + streamId` at Turn start and assigns consecutive `deliveryNo` values after coalescing. `issuedMs` uses the host clock. Out-of-turn notices and `seq=0` rejections keep their identity. Dispatch runs outside the state lock. |
+| Transport | [Windows host](../desktop/launch_windows.go) measures the complete event wrapper. At most 6 KiB goes inline, larger events use [parts](../desktop/stream.go) of at most 3,840 raw bytes exclusively in the main window. [Desktop API](../desktop/devapi/devapi.go) sends complete SSE events. A full 64-entry subscriber queue disconnects only that subscriber. |
+| Receive | Early and official Wails subscriptions and EventSource use [one receiver](../desktop/ui/bridge/streamDelivery.ts). One sequential assembly can hold up to 16 MiB per SID. Out-of-order groups reserve their declared lengths and share **64 entries and 1 MiB** with waiting complete frames. Late parts of consumed frames cannot create another timer. A gap lasting 250 ms or a corrupt group requires reconciliation. |
+| Check | Count raw UTF-8 text and reasoning separately with CRC32/IEEE before presentation. Model completion closes a request. Only the Session terminal event confirms a successful Turn. A committed response still needs a matching applied byte count, message identity, final delivery number and visible cursor. |
+
+**Repair is read-only.** [Stream recovery](../desktop/ui/bridge/streamRecovery.ts) checks the visible tail after two frames and can remount the affected view before reading history. On an idle event, reconnect, visibility change or an unfinished foreground stream silent for two seconds, reconcile the catalog's `lastDelivery` with the bound execution. Silence or an idle catalog entry alone cannot prove completion. The host drops its per-SID terminal counters on deletion and at shutdown.
+
+For target turn `t`, call `LoadPageBefore({sid, beforeTurnSeq: t + 1, pageSize: 1})`, using zero at the uint32 ceiling. Require the exact turn, a valid open generation and matching execution. A missing watermark needs a completed historical record. Never substitute an older turn, a cancelled attempt or a different SID. A failed first read allows three more attempts after 100, 300 and 900 ms. Exhaustion leaves the original text and a localized read-again action. Repair preserves pending inputs, attachments, approvals and Usage. It never calls Send, Steer, Retry, Continue or Compact.
+
+**Rendering.** [The incremental scanner](../desktop/ui/bridge/inlineStream.ts) carries incomplete tags and code delimiters across deltas. Native reasoning appends to its active step. [The live hook](../desktop/ui/src/hooks/useLiveBootstrap.ts) batches ordinary deltas per frame and drains them at control boundaries. Its 6 ms dequeue budget cannot interrupt a React commit. [Markdown](../desktop/ui/bridge/markdownTail.ts) reuses completed units and targets 16 KiB for long tails. [Reveal](../desktop/ui/component/chat/SmoothStreamingText.tsx) catches up at 8,192 pending JS string units, 120 ms, visibility return or completion. Live replies retain the fade and position animation without applying a blur to a growing surface. [ChatStream](../desktop/ui/component/ChatStream.tsx) schedules one geometry pass per frame and keeps a reader's anchor when content above it changes.
+
+[Repair plan](p44_desktop_stream_fix_plan.md) · [Windows acceptance and failure injection](p44_desktop_stream_acceptance.md) · [Comparison CSV](p44_desktop_stream_comparison.csv)
+
 ### 3.5 `service.Workspace` (`desktop/service/workspace.go`)
 
 Confined workspace, project, and lightweight PRO editor IO (`workspace.json` + `project/<pid>/meta.json`).
@@ -284,11 +330,13 @@ The native bridge reads the companion endpoint from the **Agent Avatar Framework
 
 ## 4. Real-Time Streaming & Event Bus Contract
 
-Instead of inventing a second event protocol, Phase 3 directly forwards Phase 2's locked single-stream **`core.DataWitty`** envelopes from `core/session` to the React UI:
+The desktop transports the existing `core.DataWitty` envelope. [Delivery metadata](#p44-delivery) applies to a running Turn only. A native fragment is decoded before any business event is dispatched.
 
 | Channel Name | Payload Type | Direction | Consumer |
 | :--- | :--- | :--- | :--- |
-| `witty:data` | `core.DataWitty` (`{ seq, ts, kind, domain, sid, payload }`) | Go → Frontend | `desktop/ui/bridge/streamReducer.ts` routes by `sid` & `kind`: `KindModelTextDelta` (stream Markdown), `KindModelReasonDelta` (dynamic Thought capsule), `KindModelUsage` (live Token pie + TPS + Context ring + `SubModels` / `Sub*` ledger), `KindSessionState` (Tab blink + Left sidebar rim + Iris silhouette tint), `KindSessionSwitched` (toast & model badge), `KindSessionTurnDone` (commit turn), `KindSystemError` (Error card) |
+| `witty:data` | `{seq, ts, kind, domain, sid, payload, delivery?}` | Go → Frontend | One logical event. The receiver verifies ordered delivery before the reducer updates text, reasoning, usage or Turn state. Legacy envelopes remain valid. |
+| `witty:data-part` | `{sid, group, delivery?, partIndex, partCount, totalBytes, data}` | Go → Main WebView2 | Reassemble one serialized event from Base64 byte slices. Only the reconstructed event enters the reducer. |
+| `witty:stream-reset` | Diagnostic signal | Go → Main WebView2 | Recheck pending identities if native delivery cannot frame an event. The signal grants no execution rights. |
 | `witty:interact` | `InteractionEventDTO { sid, callId, kind, title, detail, options[] }` | Go → Frontend | Renders interactive `Asking` / `Approval` card in `ChatStream`; user reply calls `SessionService.ResolveInteraction` |
 | `witty:aaf` | `AafStatusDTO` | Go → Frontend | Live background heartbeat (`10s` interval + on-demand `Re-probe AAF`) updating the `5.5px` top-left service dot (`green / gray / red`) |
 | `witty:auth` | `AuthProgressDTO { backend, state, email?, errorText? }` | Go → Frontend | Updates OAuth sign-in state in `Settings -> Accounts & Models` when browser PKCE / Device Code completes |
@@ -300,6 +348,8 @@ Instead of inventing a second event protocol, Phase 3 directly forwards Phase 2'
 The service shares Send and Steer preflight. It reserves a runner or queues a follow-up through the session before acknowledging acceptance. Status labels only project that decision. An earlier runner cannot replace a newer status. Busy decisions use typed errors before translation.
 
 The bridge declares `AgentRefDTO`, `HarnessTransitionDTO` and `LibraryEventDTO`. The existing `witty:interact` path continues to carry questions and approvals. Resource waiting needs no user response. Controlled dispatch emits separate numbered transitions with the existing timestamp and sequence. See the [event registry](harness_p43_router.md).
+
+**P4.4 events.** Preserve the existing envelope and event identities. Mirror the [new domains](harness_p44_loop.md#events) only as registered. Validate unsigned values before conversion. Include the 32767 to 32768 boundary in bridge tests. Ordinary page reads and writeback blocks stay internal. Publish only state changes needed for display.
 
 ### Turn events used by the desktop
 

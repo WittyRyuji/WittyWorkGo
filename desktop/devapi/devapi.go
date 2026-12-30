@@ -175,6 +175,10 @@ func (h *SSEEventHub) Emit(name string, payload any) {
 		select {
 		case ch <- raw:
 		default:
+			// EventSource reconnects and rechecks its watermark instead of silently skipping this event.
+			// 队列满时只断开慢订阅者，让其重连核对游标，避免静默缺帧。
+			delete(h.clients, ch)
+			close(ch)
 		}
 	}
 	h.mu.Unlock()
@@ -196,6 +200,7 @@ func (h *SSEEventHub) subscribe() (chan []byte, func()) {
 		h.mu.Lock()
 		if _, ok := h.clients[ch]; ok {
 			delete(h.clients, ch)
+			close(ch)
 		}
 		h.mu.Unlock()
 	}
@@ -319,7 +324,9 @@ func NewHandlerWithToken(app *desktop.App, hub *SSEEventHub, token string) http.
 				if !ok {
 					return
 				}
-				_, _ = fmt.Fprintf(w, "data: %s\n\n", msg)
+				if _, err := fmt.Fprintf(w, "data: %s\n\n", msg); err != nil {
+					return
+				}
 				flusher.Flush()
 			}
 		}
@@ -735,6 +742,20 @@ func dispatchCall(ctx context.Context, app *desktop.App, method string, args []j
 			return nil, err
 		}
 		return app.Services.Session.Steer(ctx, req)
+	case "wittycode/desktop/service.Settings.MemoryStats":
+		return app.Services.Settings.MemoryStats(), nil
+	case "wittycode/desktop/service.Session.Continue":
+		var req service.ContinueReq
+		if err := decodeArg(args, 0, &req); err != nil {
+			return nil, err
+		}
+		return app.Services.Session.Continue(ctx, req)
+	case "wittycode/desktop/service.Session.ChildWindow":
+		var req service.ChildWindowReq
+		if err := decodeArg(args, 0, &req); err != nil {
+			return nil, err
+		}
+		return app.Services.Session.ChildWindow(ctx, req)
 	case "wittycode/desktop/service.Session.Retry":
 		var req service.RetryTurnReq
 		if err := decodeArg(args, 0, &req); err != nil {

@@ -92,10 +92,21 @@ func (s *wailsEventSink) Emit(name string, payload any) {
 	if w == nil {
 		return
 	}
-	w.DispatchWailsEvent(&application.CustomEvent{
-		Name: name,
-		Data: payload,
-	})
+	event := &application.CustomEvent{Name: name, Data: payload}
+	if name != service.EventDataWitty || len(event.ToJSON()) <= inlineBudget {
+		w.DispatchWailsEvent(event)
+		return
+	}
+	// Check the actual serialized wrapper and dispatch only to the trusted main window.
+	// 按真实事件外壳计量，每个分片仅进入可信主窗口。
+	measure := func(part dataPart) int {
+		return len((&application.CustomEvent{Name: dataPartEvent, Data: part}).ToJSON())
+	}
+	if err := splitEvent(payload, measure, func(part dataPart) {
+		w.DispatchWailsEvent(&application.CustomEvent{Name: dataPartEvent, Data: part})
+	}); err != nil {
+		w.DispatchWailsEvent(&application.CustomEvent{Name: "witty:stream-reset", Data: "fragment"})
+	}
 }
 
 // embeddedBrowserTab holds one docked child WebView2 instance and its last known URL and geometry.

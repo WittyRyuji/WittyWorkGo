@@ -1,9 +1,11 @@
+import { compactDeltas, observeDelivery } from "../../bridge/streamRecovery";
+import { metrics } from "../../bridge/streamDelivery";
 // Cold-start two-stage non-blocking hydration, boot-cache persistence, and Go backend event bus subscription.
 import {
   type Dispatch,
   type MutableRefObject,
   type SetStateAction,
-  useEffect,
+  useEffect, useRef,
 } from "react";
 import {
   CLEAN_MAIN_AGENT,
@@ -113,6 +115,9 @@ export function useLiveBootstrap({
   onRejectedMessage,
 }: UseLiveBootstrapParams) {
   // Persist lightweight non-sensitive boot cache so subsequent native launches paint sessions & theme in 0ms.
+  const visibleSid=useRef(activeSessionId);
+  visibleSid.current=activeSessionId;
+
   // Skip writing mid-stream and debounce 800ms so localStorage never stalls streaming or rapid startup updates.
   useEffect(() => {
     if (!liveBackend) return;
@@ -371,14 +376,22 @@ export function useLiveBootstrap({
     let deltaRafId = 0;
     const defaultAvatar = CLEAN_MAIN_AGENT.pack.avatarUrl;
 
-    const flushPendingDeltas = () => {
+    const flushPendingDeltas = (budgeted = false) => {
       if (deltaRafId) {
         window.cancelAnimationFrame(deltaRafId);
         deltaRafId = 0;
       }
       if (pendingDeltas.length === 0) return;
-      const batch = pendingDeltas;
-      pendingDeltas = [];
+      const until = performance.now() + 6;
+      let n = 0;
+      let size = 0;
+      while (n < pendingDeltas.length) {
+        const payload = pendingDeltas[n++]!.payload;
+        size += String(payload?.Text ?? payload?.text ?? "").length;
+        if (budgeted && (size >= 128 * 1024 || performance.now() >= until)) break;
+      }
+      const batch = compactDeltas(pendingDeltas.splice(0, n));
+      if (pendingDeltas.length) deltaRafId = window.requestAnimationFrame(() => flushPendingDeltas(true));
       setSessions((prev) => {
         let cur = prev;
         for (let i = 0; i < batch.length; i++) {
@@ -388,15 +401,24 @@ export function useLiveBootstrap({
       });
     };
 
-    const unsubscribe = subscribeBackendEvents({
-      onData: (env) => {
-        if (
-          env.kind === WITTY_KIND.MODEL_TEXT_DELTA ||
-          env.kind === WITTY_KIND.MODEL_REASON_DELTA
-        ) {
+    const delivery = observeDelivery({
+      flush: flushPendingDeltas,
+      avatar: defaultAvatar,
+      current: (sid) => sessionsRef?.current.find((s) => s.id === sid),
+      generation: (sid) => sessionOpenSeqRef.current.get(sid) ?? 0,
+      visible: (sid) => visibleSid.current === sid,
+      update: (sid, fn) => setSessions((prev) => prev.map((s) => (s.id === sid ? fn(s) : s))),
+      send: (env) => {
+        if (env.kind === WITTY_KIND.MODEL_TEXT_DELTA || env.kind === WITTY_KIND.MODEL_REASON_DELTA) {
           pendingDeltas.push(env);
+          const trace = metrics();
+          if (trace) trace.backlog = Math.max(trace.backlog, pendingDeltas.length);
+          if (document.hidden && pendingDeltas.length >= 64) {
+            flushPendingDeltas();
+            return;
+          }
           if (!deltaRafId) {
-            deltaRafId = window.requestAnimationFrame(flushPendingDeltas);
+            deltaRafId = window.requestAnimationFrame(() => flushPendingDeltas(true));
           }
           return;
         }
@@ -422,6 +444,20 @@ export function useLiveBootstrap({
         }
         setSessions((prev) => applyDataWittyFrame(prev, env, defaultAvatar));
       },
+    });
+    const unsubscribe = subscribeBackendEvents({
+      onData: (env) => {
+        const open = env.sid && delivery.receiver.pending(env.sid);
+        delivery.receiver.receive(env);
+        if (
+          open &&
+          (env.kind === WITTY_KIND.SESSION_TURN_START ||
+            (env.kind === WITTY_KIND.SESSION_STATE && String(env.payload?.state).toLowerCase() === "idle"))
+        )
+          delivery.reset();
+      },
+      onPart: (part) => delivery.receiver.fragment(part),
+      onStreamReset: delivery.reset,
       onInteract: (ev) => {
         flushPendingDeltas();
         if (prefsRef.current.soundEnabled) {
@@ -482,6 +518,7 @@ export function useLiveBootstrap({
         deltaRafId = 0;
       }
       pendingDeltas = [];
+      delivery.close();
       unsubscribe();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

@@ -16,8 +16,10 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"strings"
 
 	"wittycode/core"
 	"wittycode/core/capsule"
@@ -35,6 +37,8 @@ type StatePayload struct {
 // TurnStartPayload marks the start of one turn on KindSessionTurnStart, carrying optional clientMessageId for exact frontend ack matching.
 // TurnStartPayload 在 KindSessionTurnStart 事件上携带回合序号、目标模型、推理档位与前端消息匹配 ID。
 type TurnStartPayload struct {
+	TurnID           core.TurnID     `json:"turnId,omitempty"`
+	Epoch            uint64          `json:"epoch,omitempty"`
 	PendingTurnID    string          `json:"pendingTurnId,omitempty"`
 	RetryText        string          `json:"retryText,omitempty"`
 	TurnSeq          uint32          `json:"turnSeq"`
@@ -87,6 +91,8 @@ type CompactPayload struct {
 // ErrorPayload carries a non-sensitive diagnostic error string and optional stable machine code on KindSystemError.
 // ErrorPayload 在 KindSystemError 事件上携带错误摘要文本及可选的稳定机器错误码。
 type ErrorPayload struct {
+	NeedsReview     bool   `json:"needsReview,omitempty"`
+	ContinueID      string `json:"continueId,omitempty"`
 	PendingTurnID   string `json:"pendingTurnId,omitempty"`
 	Code            string `json:"code,omitempty"`
 	Message         string `json:"message"`
@@ -195,3 +201,30 @@ func modelDataKindToWittyKind(k provider.DataKind) (core.WittyKind, bool) {
 }
 
 //endregion -----------------------------------------------------------------
+
+// FailureDetail reduces sensitive provider failures to a typed reason before UI and persistence.
+// FailureDetail 在显示或持久化前将含敏感信息的上游错误收敛为类型原因。
+func FailureDetail(err error) (string, string) {
+	if err == nil {
+		return "", ""
+	}
+	code := "ERR_SESSION_RUNTIME"
+	var pe *provider.Error
+	if errors.As(err, &pe) {
+		code = "ERR_" + strings.ToUpper(string(pe.Kind))
+		if pe.Kind == provider.ErrAuth {
+			return code, "authentication failed"
+		}
+	}
+	if errors.Is(err, context.Canceled) {
+		code = "ERR_TURN_CANCELLED"
+	}
+	detail := err.Error()
+	lower := strings.ToLower(detail)
+	for _, key := range []string{"authorization", "bearer ", "x-goog-api-key", "api_key", "api-key", "apikey", "access_token", "secret", "sk-", "aiza", "cookie", "?key="} {
+		if strings.Contains(lower, key) {
+			return code, code
+		}
+	}
+	return code, detail
+}

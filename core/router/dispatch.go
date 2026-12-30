@@ -1,4 +1,4 @@
-package harness
+package router
 
 import (
 	"context"
@@ -12,33 +12,34 @@ import (
 	"wittycode/core"
 	"wittycode/core/library"
 	"wittycode/core/provider"
-	"wittycode/core/session"
+
 	"wittycode/core/tool"
 )
 
-// Dispatcher coordinates one reducer and one host without holding locks during execution.
-// Dispatcher 协调单个状态机与宿主，实际执行时不持有调度锁。
-type Dispatcher struct {
+// Router coordinates one reducer and one host without holding locks during execution.
+// Router 协调单个状态机与宿主，实际执行时不持有调度锁。
+type Router struct {
 	workers map[string]context.CancelFunc
 	pending map[string]library.Completion
 	mu      sync.Mutex
 	state   AgentState
 	cfg     DispatchConfig
-	bridge  *session.StreamBridge
 }
 
-// NewDispatcher binds host identity before any model arguments are parsed.
-// NewDispatcher 在解析模型参数之前绑定宿主身份。
-func NewDispatcher(cfg DispatchConfig, a core.AgentRef, l Limits) (*Dispatcher, error) {
+// NewRouter binds host identity before any model arguments are parsed.
+// NewRouter 在解析模型参数之前绑定宿主身份。
+func NewRouter(cfg DispatchConfig, a core.AgentRef, l Limits) (*Router, error) {
 	if cfg.Session == nil || cfg.Session.ID() != a.SessionID || a.AgentID == "" || a.TurnID == "" || a.Epoch == 0 || cfg.Parse == nil || cfg.Check == nil {
 		return nil, ErrTransition
 	}
-	return &Dispatcher{workers: make(map[string]context.CancelFunc), pending: make(map[string]library.Completion), state: NewAgent(a, l), cfg: cfg, bridge: cfg.Session.EventBridge(cfg.Emit)}, nil
+	initial := NewAgent(a, l)
+	initial.Step = cfg.CompletedSteps
+	return &Router{workers: make(map[string]context.CancelFunc), pending: make(map[string]library.Completion), state: initial, cfg: cfg}, nil
 }
 
 // State returns a detached agent snapshot for the driving loop.
 // State 为驱动循环返回独立的执行状态副本。
-func (d *Dispatcher) State() AgentState {
+func (d *Router) State() AgentState {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	state := d.state
@@ -48,7 +49,7 @@ func (d *Dispatcher) State() AgentState {
 
 // Apply serializes reducer inputs but never calls a consumer with the state locked.
 // Apply 串行化状态输入，在释放状态锁后再调用事件消费者。
-func (d *Dispatcher) Apply(ctx context.Context, e Event) ([]Action, error) {
+func (d *Router) Apply(ctx context.Context, e Event) ([]Action, error) {
 	d.mu.Lock()
 	if (e.Signal == Drained || e.Signal == Advance) && len(d.pending) != 0 {
 		d.mu.Unlock()
@@ -78,11 +79,9 @@ func (d *Dispatcher) Apply(ctx context.Context, e Event) ([]Action, error) {
 	}
 	for _, a := range actions {
 		if a.Kind != 0 {
-			_ = d.bridge.EmitEvent(a.Kind, Transition{Agent: next.Agent, Sequence: next.Sequence, Step: next.Step, Action: a})
+			_ = d.cfg.Session.Publish(d.cfg.Emit, a.Kind, Transition{Agent: next.Agent, Sequence: next.Sequence, Step: next.Step, Action: a})
 		}
-		if a.Effect == ReleaseTurn {
-			err = d.cfg.Session.Resources().EndTurn(ctx, next.Agent)
-		}
+
 	}
 	return actions, err
 }
@@ -150,9 +149,9 @@ func refused(c provider.ToolCall, index string, cause error) provider.ToolResult
 	return provider.ToolResult{CallID: c.ID, Name: c.Name, IsError: true, Output: string(raw)}
 }
 
-// Execute runs an issued call through both gates and reconciles even on cancellation.
-// Execute 对已发起调用强制执行双重准入，即使取消也必须核对变更。
-func (d *Dispatcher) Execute(ctx context.Context, r InvocationRequest) (provider.ToolResult, error) {
+// Dispatch runs an issued call through both gates and reconciles even on cancellation.
+// Dispatch 对已发起调用强制执行双重准入，即使取消也必须核对变更。
+func (d *Router) Dispatch(ctx context.Context, r InvocationRequest) (provider.ToolResult, error) {
 	state := d.State()
 	call := r.Call
 	index := fmt.Sprintf("T%d.%d", r.Turn, r.Ordinal)
@@ -207,7 +206,7 @@ func (d *Dispatcher) Execute(ctx context.Context, r InvocationRequest) (provider
 		}
 	}
 	req.Notify = func(ev library.Event) {
-		_ = d.bridge.EmitEvent(ev.Kind, ev)
+		_ = d.cfg.Session.Publish(d.cfg.Emit, ev.Kind, ev)
 	}
 	req.Waiting = func() { _ = signal(ResourceBlocked, 0) }
 	grant, err := manager.Acquire(ctx, req)
@@ -231,7 +230,9 @@ func (d *Dispatcher) Execute(ctx context.Context, r InvocationRequest) (provider
 		return err
 	}
 	abandon := func() error { return complete(tool.ExecutionEvidence{Quiescent: true, Complete: true}) }
-	if err = d.cfg.Check(ctx, call, access); err == nil {
+	if d.cfg.BeforeRun != nil && !d.cfg.BeforeRun() {
+		err = context.Canceled
+	} else if err = d.cfg.Check(ctx, call, access); err == nil {
 		err = manager.Validate(ctx, grant)
 	}
 	if check, ok := inv.(interface{ CheckBinding() error }); ok && err == nil {
@@ -244,18 +245,30 @@ func (d *Dispatcher) Execute(ctx context.Context, r InvocationRequest) (provider
 	if err = signal(Admitted, grant.ID); err != nil {
 		return provider.ToolResult{}, errors.Join(err, abandon())
 	}
-	log, err := d.cfg.Session.StartToolLog(r.Turn, r.Ordinal, call, instance, d.cfg.Emit)
+	write, finish, err := d.cfg.Session.OpenLog(r.Turn, r.Ordinal, call, instance, d.cfg.Emit)
 	if err != nil {
 		_ = signal(Exited, grant.ID)
 		_ = signal(Paired, grant.ID)
 		return refused(call, index, err), errors.Join(err, abandon())
 	}
 	var result tool.Result
+	var read readResult
 	runErr := ctx.Err()
-	if runErr == nil {
-		result, runErr = inv.Run(ctx, tool.Env{WorkDir: d.cfg.Root, WriteChunk: log.WriteChunk})
+	if reader, ok := inv.(ReadPort); ok && runErr == nil && !writes && call.Name == "read" {
+		result, runErr = d.read(ctx, reader, grant, access, write, r.Visible, &read)
+	} else if runErr == nil {
+		result, runErr = inv.Run(ctx, tool.Env{WorkDir: d.cfg.Root, WriteChunk: write})
 	} else {
 		result.Evidence = tool.ExecutionEvidence{Quiescent: true, Complete: true}
+	}
+	if writes && d.cfg.Cache.Map != nil {
+		for _, a := range resources {
+			path := a.Path
+			if a.Tree {
+				path = ""
+			}
+			d.cfg.Cache.Map.Invalidate(d.cfg.Root, path)
+		}
 	}
 	transitionErr := signal(Exited, grant.ID)
 	reconcileErr := complete(result.Evidence)
@@ -270,7 +283,8 @@ func (d *Dispatcher) Execute(ctx context.Context, r InvocationRequest) (provider
 	case reconcileErr != nil || runErr != nil:
 		status = "failed"
 	}
-	receipt, logErr := log.Finish(status, result.ExitCode, result.Summary)
+	receipt, logErr := finish(status, result.ExitCode, result.Summary)
+	enrichRead(&receipt, read)
 	if transitionErr == nil {
 		transitionErr = signal(Paired, grant.ID)
 	}
@@ -279,7 +293,7 @@ func (d *Dispatcher) Execute(ctx context.Context, r InvocationRequest) (provider
 
 // Settle confirms the stop of outstanding writers without executing the tool again.
 // Settle 在确认残余写入者停止后提交最终证据，不再次执行工具。
-func (d *Dispatcher) Settle(ctx context.Context, index string, evidence tool.ExecutionEvidence) error {
+func (d *Router) Settle(ctx context.Context, index string, evidence tool.ExecutionEvidence) error {
 	d.mu.Lock()
 	c, ok := d.pending[index]
 	d.mu.Unlock()

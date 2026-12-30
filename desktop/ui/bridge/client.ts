@@ -136,6 +136,7 @@ export const DEFAULT_RUNTIME_PREFS: RuntimePreferences = {
   maxOpenSessions: 8,
   reconnectIntervalSec: 5,
   reconnectLimit: 3,
+  lattice: {limitMiB:128,dynamic:false,freePercent:10,pressure:85},
   soundEnabled: true,
   soundQuestion: "./sound/question.wav",
   soundComplete: "./sound/complete.wav",

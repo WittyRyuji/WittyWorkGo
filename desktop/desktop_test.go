@@ -14,7 +14,9 @@
 package desktop
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -451,3 +453,48 @@ func (failingWriter) Write([]byte) (int, error) {
 }
 
 //endregion -----------------------------------------------------------------
+
+// TestStreamWireBoundaries measures the exact Wails name/data wrapper without importing Wails in headless CI.
+// TestStreamWireBoundaries 在无头 CI 中按原生 name/data 外壳测量转义后的完整事件。
+func TestStreamWireBoundaries(t *testing.T) {
+	wrap := func(name string, p any) []byte {
+		b, err := json.Marshal(struct {
+			Name string `json:"name"`
+			Data any    `json:"data"`
+		}{name, p})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	measure := func(part dataPart) int { return len(wrap(dataPartEvent, part)) }
+	for _, size := range []int{6143, 6144, 6145, 8191, 8192, 8193, 16384, 65536} {
+		v := service.DeliveredEvent{DataWitty: core.DataWitty{SessionID: "s", Seq: 9, Kind: core.KindModelTextDelta}, Delivery: service.Delivery{Version: 1, SID: "s", TurnSeq: 1, TurnID: "turn", Epoch: 1, StreamID: "test", Number: 2}}
+		text := "中文🦀\\\"<>&\n"
+		v.Payload = text
+		v.Payload = strings.Repeat("a", size-len(wrap(service.EventDataWitty, v))) + text
+		outer := wrap(service.EventDataWitty, v)
+		if len(outer) != size {
+			t.Fatal(len(outer))
+		}
+		if size <= inlineBudget {
+			continue
+		}
+		var out bytes.Buffer
+		count := 0
+		err := splitEvent(v, measure, func(p dataPart) {
+			if measure(p) > inlineBudget || p.Index != count || p.Delivery.Number != 2 || len(p.Data) > 3840 || p.Count < 2 {
+				t.Fatalf("size %d index %d", size, p.Index)
+			}
+			count++
+			out.Write(p.Data)
+		})
+		expected, _ := json.Marshal(v)
+		if err != nil || !bytes.Equal(out.Bytes(), expected) {
+			t.Fatalf("boundary %d: %v", size, err)
+		}
+	}
+	if splitEvent(core.DataWitty{SessionID: "x"}, func(dataPart) int { return 7000 }, func(dataPart) { t.Fatal("oversized header sent") }) == nil {
+		t.Fatal("no rejection")
+	}
+}

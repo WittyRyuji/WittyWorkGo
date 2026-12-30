@@ -1,12 +1,14 @@
 # 会话运行时与存储设计 · core、capsule、session
 
-> 已同步至 P4.2 离线验收版，2026-12-28。当前调用协议见 [P4.1 Retry](#p41-retry) 和 [P4.2 会话接口](#p42-session)，历史阶段划分见第 5 节。
+> 2026-12-30 · [P4.4 会话执行](#p44-session) 已接入。保留 [Retry](#p41-retry) 和 [P4.2 上下文](#p42-session) 契约。[验收记录](p44_acceptance_report.md)。
 > 依赖基线：[docs/layout_spec.md](layout_spec.md) · [docs/go_style_guide.md](go_style_guide.md) · [docs/guideline.md](guideline.md)  
 > 约束：`CGO_ENABLED=0`，本阶段仅引入纯 Go `modernc.org/sqlite`（仅用于 `core/capsule` 与 `core/session`；`package core` 保持 100% 标准库零外部依赖；全仓纯 Go 依赖总清单见 `docs/guideline.md`）。
 
 ---
 
 ## 1. 总体分层与依赖 DAG（严格单向无环）
+
+本节与第 2 节文件表保留早期接口及实现基线。P4.4 的现行分层与迁移见[会话接入](#p44-session)和[包依赖](layout_spec.md#p44-dag)。
 
 ```text
 Layer 4 (未来消费方):  main.go · desktop/ (Phase 3 Wails v3)
@@ -56,7 +58,7 @@ Layer 0:        core      core/provider   core/locale
 | **`capsule/capsule.go`** | `Capsule`, `Config`, `Summarizer` 接口, `Record`, `RecordKind`, `TurnRecord`, `ToolOutputRecord`, `ToolReceipt`, `CompactionRecord`, `WindowTurn`, `WindowBlock` | `New(cfg Config) (*Capsule, error)`<br>`(*Capsule).Close() error`<br>`(*Capsule).AppendTurn(ctx, turn) (ShardPointer, bool, error)`<br>`(*Capsule).StoreToolOutput(ctx, turnSeq, callID, toolName, statusCode, ok, rawBody) (ToolReceipt, bool, error)`<br>`(*Capsule).Messages() ([]provider.Message, error)` | 包契约入口与主控协调；串联分片写入、索引更新、活跃上下文与 3 轮窗口同步 |
 | **`capsule/shard.go`** | `ShardPointer`、`PruneStats` | `ReadRecordBySeq`、`ReadToolReceipt`、`PruneToolOutputs` | 8 MiB 目标、90% 滚卷、15.9 MiB 硬上限、16 MiB 读取闸门。旧式 `tool_output` 记录仍按 4 MiB 截断，裁剪后保留回执并更新物理指针 |
 | **`capsule/index.go`** | `selfIndex` (`*sql.DB` + `session.json`), `SearchHit`, `SessionHeader` | `openSelfIndex(dbPath, metaPath, sid)`<br>`ReadHeaderFromDir(dir, sid)`<br>`InsertRecord(ptr, rec, searchableText)`<br>`LookupTurnPointers(beforeTurnSeq, limit)`<br>`SearchFTS(query, limit) ([]SearchHit, error)`<br>`RebuildIndex(ctx) (int, error)` | 职责解耦：<br>• **`session/<sid>/session.json`**：会话基本信息唯一真相源（标题、模型/`Fusion`、档位、权限、置顶、Token 累计账本、轮数、时间戳），原子写盘且肉眼可读；旧库兜底回读采用 `mode=ro`（无 `-wal` 时附加 `immutable=1`）杜绝残留侧文件<br>• **`session/<sid>/session_self.db`**（WAL + `busy_timeout=5000`）：纯可抛弃重建的上下文索引库（`context_state` 分片游标 + `(shard_no, byte_offset, byte_len)` 指针表 + FTS5 `trigram`、逐次调用表及版本），从 `context.*.jsonl` 恢复已提交索引 |
-| **`capsule/window.go`** | `WindowPage` (`Turns []WindowTurn`, `HasMore bool`, `OldestTurnSeq uint32`) | `(*Capsule).LoadWindow() (WindowPage, error)`<br>`(*Capsule).LoadPageBefore(beforeTurnSeq uint32, pageSize int) (WindowPage, error)`<br>`(*Capsule).WriteCurrentContext(msgs []provider.Message) error`<br>`(*Capsule).ReadCurrentContext() ([]provider.Message, error)` | • 原子维护 `current_context.jsonl`（中性 `provider.Message` 快照，Tier 1 秒开续聊）<br>• 原子维护 `current_window.jsonl`（最新 **3 轮**结构化 UI 渲染缓存，Tier 1 零扫描渲染）<br>• 上滑翻页每次通过 `session_self.db` 字节偏移向前回溯 **3 轮**（`pageSize` 默认 3） |
+| **`capsule/window.go`** | `WindowPage` (`Turns []WindowTurn`, `HasMore bool`, `OldestTurnSeq uint32`) | `(*Capsule).LoadWindow() (WindowPage, error)`<br>`(*Capsule).LoadPageBefore(beforeTurnSeq uint32, pageSize int) (WindowPage, error)`<br>`(*Capsule).WriteCurrentContext(msgs []provider.Message) error`<br>`(*Capsule).ReadCurrentContext() ([]provider.Message, error)` | • 原子维护 `current_context.jsonl`（中性 `provider.Message` 快照，Tier 1 秒开续聊）<br>• 根会话维护 `current_sse_ui.jsonl`（最新 **3 轮**的结构化 UI 投影）。`current_window.jsonl` 仅供迁移<br>• 上滑翻页每次通过 `session_self.db` 字节偏移向前回溯 **3 轮**（`pageSize` 默认 3） |
 | **`capsule/history.go`** | `CompactRequest`、`CompactResult`、`HistoryQuery` | `CommitContext`、`LastCompaction`、`SearchHistory` | 保存已复核快照，检查来源和提交身份。历史检索与运行日志查询分别处理 |
 | **`capsule/projection.go`** | `ProjectionOptions`、`Projection` | `Project`、`StepEnds`、`SplitHistory`、`RecoveryHints` | 在工作副本上投影旧参数与附件。完整步骤之间才允许切分 |
 | **`capsule/calls.go`** | `ToolOutcome`、`ToolEntry` | `ToolCall`、`TurnContext` | 按发起顺序编号，以调用 ID 匹配乱序结果并重建索引 |
@@ -80,7 +82,7 @@ Layer 0:        core      core/provider   core/locale
 | **`session/stream.go`** | `StreamBridge`, `SSEEncoder` | `NewStreamBridge(sid, seq, emit) *StreamBridge`<br>`(*StreamBridge).EmitModelData(d provider.ModelData) error`<br>`(*StreamBridge).EmitEvent(kind core.WittyKind, payload any) error`<br>`EncodeSSE(w io.Writer, evt core.DataWitty) error` | **标准化单流 `DataWitty` 下行编码**：将 `provider.ModelData` 与会话/胶囊状态变更统一封装为有序 `core.DataWitty` 推向单条消费流（与 `wire/sse.go` 上行流解析清晰区分） |
 | **`session/switch.go`** | `SwitchTarget`、`SwitchOutcome`、`RetryPreview` | `SelectAndPersistModel`、`BindRequestTarget`、`EffectiveTargetRaw`、`prepareModelBeforeSend`、`commitRequestTarget` | 捕获请求目标和选型版本，预测压缩后的输入，校验通过后提交切换并发布目录 |
 | **`session/compaction.go`** | `ContextPolicy`、`WindowBudget`、`CompactProgress` | `ResolveWindowBudget`、`CompressionProgress` | 预算、分段请求、有限重试、断点和授权 |
-| **`session/steps.go`** | `StepRequest`、`StepView` | `PrepareStep`、`PendingStep`、`CommitStepTurn` | 热回合接续和最终发布。真实 Loop 在 P4.4 接入 |
+| **`session/steps.go`** | `StepRequest`、`StepView` | `PrepareStep`、`PendingStep`、`CommitStepTurn` | 热回合接续和最终发布。P4.4 的活跃 Loop 使用已绑定的内部执行路径 |
 | **`session/runtime.go`、`session/log_query.go`** | `ToolLog`、`ToolEvent`、`RecallQuery`、`RecallPage` | `BeginToolLog`、`WriteChunk`、`Finish`、`Recall`、`ClearRuntimeLogs` | 本机有序收集、终态确认和受控分页读回 |
 | **`session/sync.go`** | `SyncDriver` 接口, `SyncEvent`, `NopSyncDriver` | `OnSessionOpen(ctx, sid)`<br>`OnTurnCommitted(ctx, sid, latestShard)`<br>`OnScrollMiss(ctx, sid, shard)`<br>`OnHistoryMiss(ctx, sid, shard)`<br>`OnCatalogChanged(ctx, sid)` | 为 Phase 8 `core/cloud` 预留的极简驱动契约（5 个事件钩子），Phase 2–7 默认注入 `NopSyncDriver`，Phase 8 无缝接入 Tier 0–2 同步与高优按需拉取 |
 | **`session/session_test.go`** | — | — | 汇总集成单测（使用内存假 `StreamBackend`/`AgentBackend`：完整 `Send → DataWitty SSE → 落盘 → 重开 3 轮窗口 → 上滑分页`、跨模型 Token 账本、懒切换 `A→B` 直发与 B 正常质量压缩、损坏 `index.db` 自动重建、`SyncDriver` 钩子断言） |
@@ -135,7 +137,44 @@ Layer 0:        core      core/provider   core/locale
 
 `Manager.Resources` 与 `Session.Resources` 返回同一宿主的资源管理器。执行意图和完成记录保存在 `runtime/change/`，不依赖上下文索引。重启先恢复未结束的修改保护，再打开会话。详见[设计与恢复约束](harness_p43_router.md)。
 
+<a id="p44-session"></a>
+
+### P4.4 单 Turn 执行与会话存储
+
+[正式设计](harness_p44_loop.md) · [调用关系](harness_p44_loop.md#routing) · [数据归属](harness_p44_loop.md#capsule) · [恢复判据](harness_p44_loop.md#recovery)
+
+**生命周期。** 一个 Session 可以包含多个 Turn。每个 Turn 归属于本 SID 的 Agent，有且只有一个 Harness Loop。每个 Loop 可执行多个 Step，并在 Turn 内反复触发 Router。持久子 Agent 有自己的 SID、父 SID 和根 SID。角色、模型与远端 ACP 会话标识单独记录。一个 SID 仅有一个活跃 Turn，不同 SID 可以并行。
+
+| 边界 | Session 负责 | 当前 Turn 内的行为 |
+|---|---|---|
+| 准入 | 预留运行槽、绑定输入和执行代次，置 `StateRunning` | 通过 Session 定义、Harness 实现的 `TurnRunner` 启动一次 Loop |
+| 执行 | 保持取消、完成通知与队列身份。投递回答、Steer 和 Stop | 在所属 Turn 内调度模型、工具、压缩和等待。独立入口的 Idle 检查不得使活跃 Turn 再次抢槽 |
+| 恢复 | 校验逻辑 Turn、执行代次、输入和选型，阻止过期操作 | 尚无 `TurnEnd` 时允许从可靠位置继续。已提交的回合只能补清理，不得再次执行 |
+| 结束 | 收到唯一终态后完成交接，处理下一条获准的输入 | 停止在途修改，Capsule 确认 `TurnEnd` 后释放本轮 Owner 并通知 Session。异常路径保留待核对保护 |
+
+**提交和可见性。** 每个持久 SID 维护自己的 `current_context.jsonl`。Lattice 的脏数据只覆盖当前 Step。写回块确认只允许复用相应空间，`StepEnd` 允许继续，`TurnEnd` 才发布完整回合。历史与压缩快照共享已确认记录的引用，禁止整轮复制。用量按请求实时记账并防重，父视图汇总时避免重复计入子项。UI 只在主 SID 保存 `current_sse_ui.jsonl`。持久子会话按需加载三轮，独立 QS 只由父方收录最终结果。
+
+**根索引迁移。** [当前布局](layout_spec.md#p44-layout) 为一个主会话树共用一份 Root Capsule。物理 `RecordSeq` 在根内唯一，逻辑工具键扩为 `(sid, turn_seq, tool_index)`。游标、历史分页、压缩、重建与召回必须按 SID 限定。删除一个子会话不能删除兄弟记录或解除其他 SID 的保护。存在未删除的持久子会话时，父会话删除返回忙。管理器保持根级写锁至宿主关闭，重开父视图不改变子会话的写入互斥关系。旧库以其原 SID 迁移，保留旧身份和记录位置的映射。FTS5 仅维护检索索引，命中后按记录指针核对正文。
+
+#### 已提交但当前窗口缺字
+
+`Session.LoadPageBefore` 沿现有根索引读取历史，限定为请求的 SID。普通向上翻页默认三轮。桌面核对目标轮 `t` 时使用 `beforeTurnSeq=t+1` 和 `pageSize=1`，达到 uint32 上界时使用 0，再严格比对返回轮号。没有目标轮时不能取前一轮顶替。
+
+[桌面投递层](desktop_design.md#p44-delivery)在 `SessionCatalogDTO.lastDelivery` 附带宿主内最近一次结束的执行身份、末号、终态与校验计数。它不写入会话元数据或历史。前端同时核对 SID、Turn、Epoch、流身份和打开代次。缺少水位时，只接受精确匹配且状态为 `completed` 的记录。读取目录、恢复页面可见或收到 Idle 只是核对时机。失败、取消和待核对任务继续保留各自的恢复身份。
+
+显示回补只替换对应助手消息。不要循环调用会刷新打开信息的 `Open`。保留用户草稿、附件、审批卡、已加载的历史与后续回合。执行恢复仍按下一节处理。
+
+#### 实际入口与恢复判据
+
+- 生产调用在 `ManagerConfig.Runner` 注入 `harness.NewRunner()`。缺失时返回配置错误。`TurnRun` 绑定本次执行身份，`StepStore` 由 Router 实现。单次调用的自定义工具解析与准入通过受控端口注入。
+- `GuideTurn` 需指定 `TargetTurn`。`QueueTurn` 等待后继回合。未携带新意图字段的客户端沿用 P4.3 交接协议。
+- `PendingTurnView.continueId` 指示可继续的前缀。`needsReview` 指示不得重放的未核实执行。`Session.Continue` 单次消费恢复身份，已确认的最终回答只补回合发布。
+- `Manager.CreateChild` 绑定父会话和根会话。`ChildWindow` 按根校验最近三轮。`TreeUsage` 汇总各持久 SID 的账本。普通 `Usage` 保持当前 SID 口径。
+- `session_self.db` 用 `frames` 定位步骤完成关系，用 `search_overflow` 标记需回读长正文的候选。事务内重建可抛弃表，复制正文的旧 FTS 表在迁移后退出使用。
+
 ## 3. SQLite 与 PostgreSQL / pgvector（PGV）1:1 兼容表结构
+
+以下为 P4.3 运行基线，保留旧库迁移所需的实际列名、单会话主键和全文表结构。P4.4 的根级复合键及仅索引检索见 [index.go](../core/capsule/index.go)。
 
 为保证 Phase 8 迁移/同步到云端 PostgreSQL + pgvector（PGV）时**零表结构改造、零字段重命名、零冲突重写**，所有本地 SQL 严格遵循以下兼容军规：
 1. **禁用 SQLite 专有语法**：严禁使用 `AUTOINCREMENT`、`WITHOUT ROWID`、`INSERT OR REPLACE`、`GLOB`；统一采用 ANSI 标准 `ON CONFLICT (...) DO UPDATE SET ...`。
@@ -243,6 +282,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
 | `DomainCapsule (3)` | `3000–3999` | `KindCapsuleShardRolled (3001)`, `KindCapsuleMasked (3002)`, `KindCapsuleCompactStart (3003)`, `KindCapsuleCompactDone (3004)`, `KindCapsuleRecalled (3005)`, `KindCapsulePruned (3006)`, `KindCapsuleCompactProgress (3007)` |
 | `DomainHarness (4)` | `4000–4999` | 执行、派发及交互事件 |
 | `DomainLibrary (5)` | `5000–5999` | 归属、借用、变更及恢复事件，见[注册表](harness_p43_router.md) |
+
+[P4.4 注册域](harness_p44_loop.md#events) 为 30K Router、31K Drive、32K Lattice、33K FileSystem。保留 `uint16`、最高域 64、每域 1,000 槽与按功能划分的百位。原事件身份继续有效。
 
 `TurnStartPayload` 保留 `clientMessageId`、模型与轮次。重试时还携带 `pendingTurnId`、`retry` 和按需设置的 `stripAttachments`、`retryText`。`pendingRetry=true` 表示这次重试未能执行，原记录还可以重试。事件外层与事件编号保持不变。
 

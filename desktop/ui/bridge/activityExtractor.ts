@@ -28,6 +28,7 @@ const INLINE_OPEN_TAG_RE = /^<(think|thinking|thought)>/i;
 // inside fenced code blocks (``` / ~~~) and inline backtick code spans (`...`).
 export function parseInlineThinkSegments(raw: string): InlineThinkSegment[] {
   if (!raw) return [];
+  if (!raw.includes('<')) return [{kind:'text', content:raw}];
   const out: InlineThinkSegment[] = [];
   let visibleBuf = "";
   let i = 0;
@@ -161,8 +162,13 @@ export function splitInlineThinkTags(raw: string): {
   visible: string;
   inOpenThink: boolean;
 } {
-  if (!raw) return { thoughts: [], visible: "", inOpenThink: false };
-  const segs = parseInlineThinkSegments(raw);
+  return projectSegments(parseInlineThinkSegments(raw));
+}
+
+export function projectSegments(segs: InlineThinkSegment[]) {
+  if (segs.length === 1 && segs[0]?.kind === 'text') {
+    return {thoughts:[] as string[],visible:segs[0].content.trimStart(),inOpenThink:false};
+  }
   const thoughts: string[] = [];
   const visibleParts: string[] = [];
   let inOpenThink = false;

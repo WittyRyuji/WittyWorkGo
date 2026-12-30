@@ -197,3 +197,35 @@ func notifyReleased(a core.AgentRef, released []claim) {
 		c.notify(Event{Agent: a, Kind: core.KindLibraryFree, Resource: c.target.resource()})
 	}
 }
+
+// ResumeTurn fences stale callbacks while retaining previously confirmed ownership.
+// ResumeTurn 撤销旧回调资格并移交已确认所有权，不开放中间抢占窗口。
+func (l *Library) ResumeTurn(old, next core.AgentRef) error {
+	if key(old) != key(next) || old.Epoch == 0 || old.Epoch+1 != next.Epoch {
+		return ErrStale
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.deleted[old.SessionID] || l.epochs[key(old)] > old.Epoch {
+		return ErrStale
+	}
+	for _, g := range l.grants {
+		if g.req.Agent == old {
+			return ErrRunning
+		}
+	}
+	for _, q := range l.queue {
+		if q.req.Agent == old {
+			return ErrRunning
+		}
+	}
+	for i, c := range l.owners {
+		if c.agent == old {
+			l.owners[i].agent = next
+		}
+	}
+	l.closed[old] = true
+	l.epochs[key(next)] = next.Epoch
+	l.signalLocked()
+	return nil
+}

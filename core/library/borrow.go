@@ -3,10 +3,10 @@ package library
 import (
 	"context"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 	"wittycode/core"
+	"wittycode/core/filesystem"
 )
 
 // mutates distinguishes read grants from grants requiring a terminal manifest.
@@ -75,6 +75,7 @@ func (l *Library) Acquire(ctx context.Context, r BorrowRequest) (BorrowGrant, er
 		}
 	}
 	e.event(core.KindLibraryGranted, first)
+	l.notifyReaders(e, core.KindLibraryGranted)
 	return e.grant, nil
 }
 
@@ -107,7 +108,7 @@ func (l *Library) prepare(ctx context.Context, e *entry) error {
 		if !prior.Exists || prior.Identity != latest.Identity || prior.Mode != latest.Mode {
 			return ErrConflict
 		}
-		data, err := os.ReadFile(filepath.Join(e.targets[0].root, path))
+		data, err := filesystem.PatchSource(e.targets[0].root, path)
 		if err != nil || !e.req.Recheck(path, data) {
 			return ErrConflict
 		}
@@ -180,5 +181,28 @@ func (l *Library) Release(g BorrowGrant) error {
 	l.mu.Unlock()
 	notifyReleased(g.Agent, released)
 	e.event(core.KindLibraryReturned, e.targets[0])
+	l.notifyReaders(e, core.KindLibraryReturned)
 	return nil
+}
+
+// notifyReaders copies observers under lock and reports shared reads to the explicit owner afterwards.
+// notifyReaders 锁内复制观察者，锁外通知显式所有者发生了共享借用或归还。
+func (l *Library) notifyReaders(e *entry, k core.WittyKind) {
+	if e.mutates() {
+		return
+	}
+	l.mu.Lock()
+	owners := slices.Clone(l.owners)
+	l.mu.Unlock()
+	for _, owner := range owners {
+		if owner.agent == e.req.Agent || owner.notify == nil {
+			continue
+		}
+		for _, resource := range e.targets {
+			if overlaps(owner.target, resource) {
+				owner.notify(Event{Kind: k, Agent: owner.agent, Borrower: e.req.Agent, RequestID: e.req.ID, Resource: resource.resource()})
+				break
+			}
+		}
+	}
 }

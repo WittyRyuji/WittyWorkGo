@@ -1,5 +1,6 @@
 // Markdown block/inline renderer, safe link/path resolution, and LRU local-image preview cache.
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { metrics } from "../../bridge/streamDelivery";
+import { memo, useRef, type ReactNode, useEffect, useMemo, useState } from "react";
 import { Paperclip } from "lucide-react";
 import { desktopApi } from "../../bridge/events";
 import type {
@@ -701,3 +702,66 @@ export function renderMarkdownBlocks(raw: string, streaming = false, opts?: Mark
   return <div className="space-y-1">{blocks}</div>;
 }
 
+
+// Rows are immutable after their newline. Keep one table/list and one scrollable code pane.
+// 换行后行内容固定。表格、列表和代码分别维持单一容器。
+const StreamRow=memo(function StreamRow({text,mode,options}:{
+  text:string;mode:string;options:MarkdownRenderOptions;
+}){
+  if(mode==="code")return <>{text}</>;
+  if(mode==="ul"||mode==="ol")return <li>{renderInlineMarkdown(text.replace(/^\s*(?:[-*•]|\d+\.)\s+/,""),options)}</li>;
+  const Cell=mode==="header"?"th":"td";
+  return <tr className="border-b last:border-b-0" style={{borderColor:"var(--border)"}}>
+    {text.trim().replace(/^\|/,"").replace(/\|$/,"").split("|").map((cell,i)=>
+      <Cell key={i} className="px-2.5 py-1.5 text-left">{renderInlineMarkdown(cell.trim(),options)}</Cell>)}
+  </tr>;
+});
+
+function StreamSeries({text,mode,options}:{text:string;mode:string;options:MarkdownRenderOptions}){
+  const ref=useRef({at:0,scanned:0,lines:[] as {start:number;text:string}[]});
+  const state=ref.current;
+  if(text.length<state.scanned){state.at=state.scanned=0;state.lines=[]}
+  while(state.at<text.length){
+    const end=text.indexOf("\n",Math.max(state.at,state.scanned));
+    if(end<0)break;
+    state.lines.push({start:state.at,text:text.slice(state.at,end).replace(/\r$/,"")});
+    state.at=end+1;
+  }
+  state.scanned=text.length;
+  const rows=state.lines.slice();
+  if(state.at<text.length)rows.push({start:state.at,text:text.slice(state.at)});
+  const row=(r:typeof rows[number])=><StreamRow key={r.start} mode={mode} text={r.text} options={options}/>;
+  if(mode==="code"){
+    const title=rows[0]?.text.trimStart().slice(3).trim();
+    const code=rows.slice(1);
+    if(code.at(-1)?.text.trimStart().startsWith("```"))code.pop();
+    return <div className="my-2 overflow-x-auto rounded-[8px] border" style={{background:"var(--bg-card-soft)",borderColor:"var(--border)"}}>
+      {title&&<div className="font-code border-b px-3 py-1 text-[10.5px] select-none">{title}</div>}
+      <pre className="font-code m-0 px-3 py-2 text-[12px] leading-relaxed select-text"><code>{code.map((r,i)=>
+        <StreamRow key={r.start} text={(i?"\n":"")+r.text} mode={mode} options={options}/>)}</code></pre>
+    </div>;
+  }
+  if(mode==="table")return <div className="my-2 overflow-x-auto rounded-[8px] border">
+    <table className="w-full border-collapse text-[12.5px]">
+      <thead><StreamRow mode="header" text={rows[0]?.text??""} options={options}/></thead>
+      <tbody>{rows.slice(2).map(row)}</tbody>
+    </table></div>;
+  return mode==="ul"?<ul className="my-1.5 list-disc space-y-1 pl-5">{rows.map(row)}</ul>
+    :<ol className="my-1.5 list-decimal space-y-1 pl-5">{rows.map(row)}</ol>;
+}
+
+// Keep already painted units mounted. Only the last unit owns the cursor.
+// 稳定片段保持挂载，仅活动尾段持有光标。
+export const MarkdownUnit = memo(function MarkdownUnit({text,mode,active,options}:{
+  text:string;
+  mode:import("../../bridge/markdownTail").MarkdownPart["mode"];
+  active:boolean;
+  options:MarkdownRenderOptions;
+}){
+  const trace=metrics();
+  if(trace)trace.markdownChars=(trace.markdownChars??0)+text.length;
+  if(mode==="markdown"||(!active&&mode!=="fragment"&&mode!=="plain"))return renderMarkdownBlocks(text,active,options);
+  if(mode==="table"||mode==="code"||mode==="ol"||mode==="ul")return <StreamSeries text={text} mode={mode} options={options}/>;
+  if(mode==="fragment")return <span className="whitespace-pre-wrap">{text}</span>;
+  return <div className="whitespace-pre-wrap" style={{contain:"layout style"}}>{text}{active&&<span className="stream-cursor"/>}</div>;
+});

@@ -16,6 +16,7 @@ import (
 	"wittycode/core/provider/acp"
 
 	"wittycode/core/capsule"
+	"wittycode/core/harness"
 	"wittycode/core/provider"
 	"wittycode/core/session"
 	"wittycode/desktop/service"
@@ -174,7 +175,7 @@ func TestP42ACPRolling(t *testing.T) {
 	}}})
 	sw := provider.NewSwitcher()
 	sw.RegisterAgent("acp", host)
-	mgr, err := session.NewManager(session.ManagerConfig{Local: dl, Switcher: sw})
+	mgr, err := session.NewManager(session.ManagerConfig{Runner: harness.NewRunner(), Local: dl, Switcher: sw})
 	if err != nil {
 		t.Fatal(err)
 	}

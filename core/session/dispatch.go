@@ -27,10 +27,18 @@ func (s *Session) Admit(ctx context.Context, steer *SendRequest, compact bool) (
 		return ctx, false, ErrSessionClosed
 	}
 	if steer != nil {
+		if steer.Intent == GuideTurn {
+			queued, e := s.guideLocked(*steer)
+			return ctx, queued, e
+		}
 		if s.isCancelledSteerLocked(steer.ClientMessageID) {
 			return ctx, false, ErrSteerCancelled
 		}
 		if s.dispatch != nil || s.state != StateIdle || s.handedOffSteer != nil || len(s.pendingSteers) > 0 {
+			if steer.Intent == QueueTurn {
+				s.pendingSteers = append(s.pendingSteers, queuedSteer{req: *steer, target: steer.Target})
+				return ctx, true, nil
+			}
 			queued, err := s.enqueueLocked(*steer, steer.Target)
 			return ctx, queued, err
 		}
@@ -100,4 +108,30 @@ func (s *Session) CurrentDispatch(ctx context.Context) bool {
 	defer s.mu.Unlock()
 	d, _ := ctx.Value(dispatchKey{}).(*dispatch)
 	return d == s.latestDispatch
+}
+
+// guideLocked fences a directed input to this turn. An explicit model change yields to a queued successor.
+// guideLocked 将引导绑定到当前回合，显式换模时让位给排队的后继任务。
+func (s *Session) guideLocked(req SendRequest) (bool, error) {
+	if !s.accepting || s.liveActor.TurnID == "" || req.TargetTurn != s.liveActor.TurnID || s.isCancelledSteerLocked(req.ClientMessageID) {
+		return false, ErrSteerCancelled
+	}
+	if req.Target != nil && req.Target.ModelID != "" && s.hotCache != nil && req.Target.ModelID != s.hotCache.ModelID {
+		req.Intent = QueueTurn
+		s.accepting = false
+		s.pendingSteers = append(s.pendingSteers, queuedSteer{req: req, target: req.Target})
+		return true, nil
+	}
+	if req.ClientMessageID != "" {
+		if _, started := s.startedClientMsgIDs[req.ClientMessageID]; started {
+			return false, ErrSteerCancelled
+		}
+		for _, item := range s.guidance {
+			if item.ClientMessageID == req.ClientMessageID {
+				return true, nil
+			}
+		}
+	}
+	s.guidance = append(s.guidance, req)
+	return true, nil
 }

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // region Constants ---------------------------------------------------------
@@ -49,6 +50,7 @@ const maxErrorDetailChars = 400
 // Error is the normalized error returned by every core/provider backend and wire codec.
 // Error 是所有后端和协议编解码统一返回的标准错误结构体。
 type Error struct {
+	RetryAfter  time.Duration
 	Kind        ErrorKind
 	Provider    string
 	StatusCode  int

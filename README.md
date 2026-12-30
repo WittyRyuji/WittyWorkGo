@@ -8,7 +8,7 @@ English | [简体中文](README.zh-CN.md)
 
 **WittyWorkGo** is the pure-Go rebuild of **WittyCode**, converging `WittyCode` (coding agent & multi-model Fusion) and `WittyChat` (everyday multi-provider chat) into a single cross-platform binary (`Windows`, `macOS`, `Linux`) with a native Wails v3 desktop app.
 
-> **Alpha on `dev`.** Phases 1–3.5 are complete. [P4.1 prompt assembly](docs/harness_p41_prompt.md), [P4.2 context management](docs/harness_p42_context.md) and [P4.3 Library and Router](docs/harness_p43_router.md) are implemented. P4.4 connects the model loop.
+> **Alpha · P4.4 complete on `dev`.** Phases 1–3.5 and P4.1–P4.4 are implemented. [Turn execution and recovery](docs/harness_p44_loop.md) and [desktop streaming](docs/desktop_design.md#p44-delivery) have passed acceptance. Phase 4 continues with P4.5, which will register the seven production tools.
 
 ---
 
@@ -27,18 +27,23 @@ English | [简体中文](README.zh-CN.md)
   - Routed by `Surface` index (`SurfaceCLI = 0`, `SurfaceDesktop = 1`, extensible for future frontends) with `en-US` as canonical base and default startup language.
 - **Capsule & Session Storage (`core`, `core/capsule`, `core/session`)**:
   - Transcript shards roll at 90% of 8 MiB, with a 15.9 MiB record ceiling and a 16 MiB read limit. The legacy 4 MiB limit on stored tool outputs applies separately from the local execution log.
-  - `session/<sid>/session.json` owns session metadata. The per-session `session_self.db` indexes shard locations, tool calls and searchable history. The sidebar uses `session/index.db`.
-  - A three-turn window supports lazy pagination. Failed and interrupted turns stay in a local `hot_cache.json` until retried or committed. Model choice and reasoning effort survive index rebuilds. Usage follows the model that actually ran.
+  - `session/<sid>/session.json` owns session metadata. The root-scoped `session_self.db` indexes shard locations, tool calls and searchable history. The sidebar uses `session/index.db`.
+  - The root keeps three UI turns in `current_sse_ui.jsonl`. Persistent children use the same history index and load their own turns on demand. Step markers protect completed work across restarts. Model choice and reasoning effort survive index rebuilds. Usage follows the model that actually ran.
 - **Prompt assembly and recovery (`core/harness`, P4.1)**
   - The backend assembles repository rules, personal preferences, attachments and references. It checks the input budget before Send, Steer or Retry can trigger a summary.
   - If a new message is rejected before it starts, you can recover it without resending the previous turn or overwriting a newer draft. [Retry clients](docs/desktop_design.md#retry-client-migration) must supply `pendingTurnId`. An oversized retry also requires the matching one-use `retryVersion`.
 - **Long sessions and context budgets (P4.2)**
   - In **Settings → Sessions**, enable **Use the model’s long-context threshold** to apply a model-specific lower window to usage and compaction. With the default 85% setting, a 272,000-token effective window triggers compaction above 231,200 tokens.
   - Compaction saves each completed summary segment locally. Stop interrupts the current operation. A later matching request can resume from that point. With auto-compaction off, switching to a smaller window can prompt for one-time permission.
-  - The session layer supports indexed tool receipts and four read modes through `recall`. Offline tests exercise these interfaces with simulated tool steps. Live execution and tool registration follow in P4.4 and P4.5.
+  - The session layer supports indexed tool receipts and four read modes through `recall`. Offline tests exercise these interfaces with simulated tool steps. P4.4 runs the loop with controlled executors. P4.5 will register the production tools.
 - **Shared workspace coordination (P4.3)**
   - Sessions within a host share a resource manager. Controlled tools can borrow stable reads, queue competing writes and retain ownership of verified changes until the turn ends.
-  - The desktop queues follow-ups through one session reservation. The Router and dispatcher are tested with controlled executors. The native model loop does not yet expose shell access.
+  - The desktop queues follow-ups through one session reservation. The native model loop does not yet expose shell access.
+- **Turn execution and recovery (P4.4)**
+  - One Harness Loop runs each Turn and repeatedly invokes Router. Safe transient failures can retry before output starts. Set the reconnect limit to zero to disable retries. Use Continue for a recoverable step boundary.
+  - Lattice shares a 128 MiB default budget across active Step buffers and reusable context pages. Desktop delivery and rendering have separate limits. **Settings → Sessions** exposes the cap, Free Mem share and pressure threshold. Drive identifies reusable project results by version and access scope. FileSystem handles bounded writes.
+  - The desktop detects missing text and reasoning, then reads only the affected committed turn. This recovery never resends a model request or reruns a tool. On Windows, all six 4.25 MiB WebView2 runs displayed all 272 segments in the current window. See the [results and test conditions](docs/p44_desktop_stream_acceptance.md).
+  - [Live protocol checks](docs/p44_provider_live_report.md) cover OpenAI Responses, DeepSeek Chat Completions and Gemini with an isolated test declaration.
 
 ---
 
@@ -49,7 +54,7 @@ English | [简体中文](README.zh-CN.md)
 | **Phase 1** | `core/provider` + `core/locale` | 3 wire codecs, BYOK/GPT/Grok/ACP, `SecretBox`, multi-surface localization (`en-US` default), frozen `temp/` Strangler-Fig bridge | **DONE** |
 | **Phase 2** | `core` + `core/capsule` + `core/session` | Kernel (`DataLocal`, `DataWitty`, Base36/62 IDs, `Settings`), 8 MiB shards, PGV-compatible SQLite FTS5, 3-turn window, lazy `A→B` switch, `SyncDriver` hook | **DONE** |
 | **Phase 3 / 3.5** | `desktop/` + `core/tool` + `core/safety` baseline | Native `CGO_ENABLED=0` Wails v3.1.0 shell (`desktop/`, `desktop/service`, `desktop/aaf`, `desktop/devapi`, `desktop/ui`), full `core/locale`, modular 13-page Settings, live Providers/BYOK/ACP/AAF, Pro CodeMirror 6 + lossless codec, `HotCache` recovery, `Steer`, ACP sub-agent sidecar telemetry & 6D Audit closure | **DONE** |
-| **Phase 4** | `core/harness` + `core/library` + `core/session` + `core/capsule` + `core/tool` | **P4.1–P4.3 implemented.** Next up is the model loop, followed by tool registration, permissions and evaluation. | **IN PROGRESS** |
+| **Phase 4** | `core/harness` + `core/router` + shared session, storage and tool services | **P4.1–P4.4 complete**, including the per-turn Loop and desktop stream recovery. P4.5 adds production tool registration. | **IN PROGRESS** |
 | **Phase 5** | `core/safety` + `core/sandbox` + `browser/` `screen/` | Full Layer 1 `core/safety` (egress gate, optional Argon2id passphrase, AST shell auth, SHA-256 pinning), OS-level sandbox isolation, off-screen browser & computer use + native UI | Planned |
 | **Phase 6** | `core/memory` | Cross-provider 100% self-contained local shared memory (`L0` index + `L1` daily Markdown & `asset/`) + native UI | Planned |
 | **Phase 7** | `core/fusion` | Multi-model seat orchestration, cross-model handoff, local Fusion Drive + native UI (**delete `package temp`**) | Planned |
@@ -110,7 +115,12 @@ WittyWorkGo/
 │   ├── capsule/            # Layer 1 history, call index, projection, step boundaries and snapshots
 │   ├── safety/             # Layer 1 shell tokenizer & Ask/Auto/Full authorization baseline (expanded in P5)
 │   ├── tool/               # Layer 1 lossless text codec, image/GIF/ffmpeg media prep & console helpers (expanded in P4–5)
-│   ├── harness/            # Layer 2 prompt assembly, rule budgets and attachment handling
+│   ├── filesystem/         # Layer 0 file identity, ranges and write scheduling
+│   ├── library/            # Layer 1 ownership, version checks and recovery barriers
+│   ├── drive/              # Layer 1 project map and result references
+│   ├── lattice/            # Layer 1 context cache and Step writeback budget
+│   ├── router/             # Layer 2 deterministic transitions and dispatch
+│   ├── harness/            # Layer 2 prompt assembly, attachments and one Loop per Turn
 │   └── session/            # Layer 2 admission, runtime logs, recall, resumable compaction and model selection
 ├── desktop/                # Layer 4 native Wails v3 shell (launch_windows.go isolation, assets.go)
 │   ├── service/            # 5 pure-Go typed services: Window, Settings, Provider, Session, Workspace
@@ -131,6 +141,8 @@ Key engineering documents:
 - [Session design](docs/session_design.md) — model selection, recovery, confirmation and storage
 - [Desktop contract](docs/desktop_design.md) — Wails, development bridge, retry migration and draft recovery
 - [Phase 4 roadmap](docs/harness_design_v2.md) · [P4.1 specification](docs/harness_p41_prompt.md) · [P4.1 acceptance](docs/p41_final_fix_report.md)
+- [P4.4 single-turn loop](docs/harness_p44_loop.md) · [Implementation plan](docs/p44_implementation_plan.md) · [Acceptance report](docs/p44_acceptance_report.md) · [Live protocols](docs/p44_provider_live_report.md)
+- [P4.4 desktop delivery](docs/desktop_design.md#p44-delivery) · [Acceptance report](docs/p44_desktop_stream_acceptance.md) · [Before and after (CSV)](docs/p44_desktop_stream_comparison.csv)
 - [P4.3 shared resources and routing](docs/harness_p43_router.md) · [Implementation plan](docs/p43_implementation_plan.md) · [Acceptance report](docs/p43_acceptance_report.md)
 - [P4.2 context management](docs/harness_p42_context.md) · [P4.2 implementation and acceptance report](docs/p42_acceptance_report.md)
 - [docs/fusion_discussion.md](docs/fusion_discussion.md) — Phase 7 `core/fusion` pending architecture discussion draft (L1→L2/L3 orchestration & anti-affinity post-plan QS audit)

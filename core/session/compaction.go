@@ -129,7 +129,7 @@ func (s *Session) publishCompact(bridge *StreamBridge, p CompactProgress) {
 // loadCheckpoint verifies the structural constraints before any job can reuse the file.
 // loadCheckpoint 在复用前校验断点的会话归属和结构。
 func (s *Session) loadCheckpoint() compactCheckpoint {
-	path, _ := s.mgr.cfg.Local.SessionCheckpoint(s.sid)
+	path, _ := s.localData().SessionCheckpoint(s.sid)
 	var cp compactCheckpoint
 	raw, err := os.ReadFile(path)
 	if err != nil || json.Unmarshal(raw, &cp) != nil || cp.SID != s.sid || cp.Digest != checkpointDigest(cp) || cp.Version != 1 || cp.JobID == "" || cp.Completed <= 0 || cp.Next <= 0 || cp.Summary == "" {
@@ -141,7 +141,7 @@ func (s *Session) loadCheckpoint() compactCheckpoint {
 // checkpoint persists only completed work, under the same lock as deletion.
 // checkpoint 在删除互斥区内原子保存已完成的段。
 func (s *Session) checkpoint(cp compactCheckpoint) error {
-	path, err := s.mgr.cfg.Local.SessionCheckpoint(s.sid)
+	path, err := s.localData().SessionCheckpoint(s.sid)
 	if err != nil {
 		return err
 	}
@@ -157,7 +157,7 @@ func (s *Session) checkpoint(cp compactCheckpoint) error {
 // finishCheckpoint retires only the committed instance, never a newer operation.
 // finishCheckpoint 仅清理本次成功提交对应的断点。
 func (s *Session) finishCheckpoint(job string) {
-	path, _ := s.mgr.cfg.Local.SessionCheckpoint(s.sid)
+	path, _ := s.localData().SessionCheckpoint(s.sid)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cp := s.loadCheckpoint(); cp.JobID == job {
@@ -399,7 +399,7 @@ func (s *Session) summarize(ctx context.Context, p *compactPlan, sum capsule.Sum
 		}
 		summaryTarget := p.target
 		summaryTarget.ContextWindow = p.budget.Window
-		sum = newTargetModelSummarizer(s.mgr.cfg.Switcher, summaryTarget, effort)
+		sum = newTargetModelSummarizer(s.mgr.cfg.Switcher, summaryTarget, effort, s)
 	}
 	for cp.Next < len(tasks) {
 		end := nextSegment(tasks, cp.Next, p.budget, cp.Summary)

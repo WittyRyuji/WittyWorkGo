@@ -79,6 +79,11 @@ func (s *Session) Cancel(pendingClientIDs ...string) []string {
 		s.handedOffAborted = true
 	}
 	// 2. Capture all queued steers in FIFO order.
+	for _, item := range s.guidance {
+		recordUnsent(item.ClientMessageID)
+	}
+	s.guidance = nil
+	s.accepting = false
 	for _, item := range s.pendingSteers {
 		recordUnsent(item.req.ClientMessageID)
 	}
@@ -123,6 +128,11 @@ func (s *Session) DiscardPendingSteers() []string {
 		s.handedOffSteer = nil
 		s.handedOffAborted = true
 	}
+	for _, item := range s.guidance {
+		ids = append(ids, item.ClientMessageID)
+	}
+	s.guidance = nil
+	s.accepting = false
 	for _, item := range s.pendingSteers {
 		if id := strings.TrimSpace(item.req.ClientMessageID); id != "" {
 			ids = append(ids, id)
@@ -165,6 +175,19 @@ func (s *Session) Steer(req SendRequest, target *SwitchTarget) (bool, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if req.Intent == GuideTurn {
+		if target != nil {
+			req.Target = target
+		}
+		return s.guideLocked(req)
+	}
+	if req.Intent == QueueTurn && s.state == StateRunning {
+		if s.isCancelledSteerLocked(req.ClientMessageID) {
+			return false, ErrSteerCancelled
+		}
+		s.pendingSteers = append(s.pendingSteers, queuedSteer{req: req, target: target})
+		return true, nil
+	}
 	return s.enqueueLocked(req, target)
 }
 

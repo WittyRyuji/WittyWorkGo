@@ -8,7 +8,7 @@
 
 **WittyWorkGo** 是 **WittyCode** 的纯 Go 重构版，旨在将 `WittyCode`（编程代理与多模型 Fusion 协同）与 `WittyChat`（日常多模型对话）收口为单一跨平台纯 Go 内核与原生 Wails v3 桌面应用（支持 `Windows`、`macOS`、`Linux`）。
 
-> **当前进度**　`dev` 处于 Alpha 开发阶段。Phase 1–3.5 已完成，[P4.1 提示词装配](docs/harness_p41_prompt.md) 和 [P4.2 上下文管理](docs/harness_p42_context.md) 已通过离线验收。下一阶段为 [P4.3 Router 状态机](docs/harness_design_v2.md#p43-router)。
+> **Alpha · `dev` 已完成 P4.4。** Phase 1–3.5 和 P4.1–P4.4 已实现。[单回合执行与恢复](docs/harness_p44_loop.md)和[桌面流式显示](docs/desktop_design.md#p44-delivery)已通过验收。Phase 4 继续推进，下一步为 P4.5，注册七个生产工具。
 
 ---
 
@@ -27,15 +27,23 @@
   - 按 `Surface` 索引枚举路由（`SurfaceCLI = 0`、`SurfaceDesktop = 1`，可扩展后续端），以 `en-US` 作为基准校验语言与默认启动语言，CI 强校验所有语言词条与占位符 100% 对齐。
 - **上下文胶囊与会话运行时（`core`、`core/capsule`、`core/session`）**：
   - 历史分片以 8 MiB 为目标，达到 90% 后滚卷，单记录上限 15.9 MiB，读取上限 16 MiB。旧版持久工具输出的 4 MiB 限制与本机运行日志分开处理。
-  - `session/<sid>/session.json` 保存会话元数据。`session_self.db` 维护可重建的分片位置、工具调用索引和全文检索，`session/index.db` 用于侧栏目录。
-  - 最近 3 轮可立即打开，更早记录按需翻页。失败或中断的回合保存在本机 `hot_cache.json`，可原地重试。重建索引保留模型与思考档位，用量按实际执行模型统计。
+  - `session/<sid>/session.json` 保存会话元数据。根会话的 `session_self.db` 按会话隔离分片位置、工具调用和检索索引，`session/index.db` 用于侧栏目录。
+  - 主会话用 `current_sse_ui.jsonl` 保存最近三轮界面投影。持久子会话共用根索引，打开时按各自 SID 加载。已确认的步骤可跨重启恢复，模型与思考档位在重建后保留，用量按实际执行模型统计。
 - **提示词装配与失败恢复（`core/harness`，P4.1）**
   - 后端统一装配仓库规则、用户偏好、附件和引用。发送、引导和重试都在启动摘要前预估输入预算。
   - 新消息在执行前被拒绝时可单独恢复，保留原失败回合和新草稿。[重试调用方](docs/desktop_design.md#retry-client-migration) 必须提供 `pendingTurnId`，超限强制发送还须附上对应的一次性 `retryVersion`。
 - **长会话与上下文预算（P4.2）**
   - 在**设置 → 会话**勾选**按模型长上下文阈值管理窗口**后，占用显示和压缩预算使用该模型的有效窗口。以 272,000 token 的有效窗口为例，默认 85% 设置下，超过 231,200 token 时触发自动压缩。
   - 每段摘要完成后在本机保存进度。点击停止会中断当前操作，后续请求满足条件时可从断点继续。关闭自动压缩后切到小窗口模型，若仅历史放不下，可单独授权本次压缩。
-  - 会话层提供带索引的工具回执和 `recall` 四种读回模式。离线验收使用模拟工具步骤，真实执行循环和工具注册分别在 P4.4、P4.5 接入。
+  - 会话层提供带索引的工具回执和 `recall` 四种读回模式。P4.4 的执行循环使用受控执行器验证，P4.5 负责生产工具注册。
+- **共享工作区协作（P4.3）**
+  - 同一宿主的会话共享 Library。受控工具按权限借用文件，冲突写入排队，确认有修改的文件保留 Owner 至回合结束。
+  - 桌面沿用会话的单活预留和后续消息队列，原生模型暂未开放生产 Shell。
+- **回合执行、恢复与桌面流式显示（P4.4）**
+  - 每个 Turn 运行一个 Harness Loop，按步骤调用 Router。尚未开始输出、可安全重放的瞬时失败支持有限重试。重连上限设为 0 可关闭自动重试。可靠断点可使用「继续」。
+  - Lattice 默认由所有会话共享 128 MiB，管理活跃步骤缓冲和可复用上下文页。**设置 → 会话**可调整上限、可用内存占比和压力阈值。Drive 按版本与权限识别可复用结果，FileSystem 管理文件观测及写入。
+  - 桌面独立检查正文、思考和显示进度。遇到缺口只读回目标已提交轮，不重发模型请求或重跑工具。Windows WebView2 的六次 4.25 MiB 正式测量均在当前窗口显示 272/272 段。[查看实测与限制](docs/p44_desktop_stream_acceptance.md)。
+  - [真实上游验证](docs/p44_provider_live_report.md)覆盖 OpenAI Responses、DeepSeek Chat Completions 和 Gemini，使用独立的受控工具声明。
 
 ---
 
@@ -46,7 +54,7 @@
 | **Phase 1** | `core/provider` + `core/locale` | 3 协议编码、BYOK/GPT/Grok/ACP、`SecretBox`、多端本地化路由（默认 `en-US`）与已冻结的 `temp/` 临时桥接 | **DONE** |
 | **Phase 2** | `core` + `core/capsule` + `core/session` | 内核（`DataLocal`、`DataWitty`、Base36/62 ID、`Settings`）、8 MiB 分片、PGV 兼容 SQLite FTS5、3 轮窗口、懒切换 `A→B` 与 `SyncDriver` 钩子 | **DONE** |
 | **Phase 3 / 3.5** | `desktop/` + `core/tool` + `core/safety` 基线 | 原生 `CGO_ENABLED=0` Wails v3.1.0 桌面壳（`desktop/`、`desktop/service`、`desktop/aaf`、`desktop/devapi`、`desktop/ui`）、全量 `core/locale`、模块化 13 页设置中心、Pro CodeMirror 6 + 无损编码、`HotCache` 恢复、`Steer`、ACP 子代理侧车遥测与六维审计封板 | **DONE** |
-| **Phase 4** | `core/harness` + `core/session` + `core/capsule` + `core/tool` | **P4.1、P4.2 已完成**。下一步为 P4.3 路由状态机，随后接入执行循环、工具、权限和评测 | **进行中** |
+| **Phase 4** | `core/harness`、`core/router` 及共享会话、存储和工具服务 | **P4.1–P4.4 已完成**，含单回合循环和桌面流式恢复。下一步为 P4.5 生产工具注册 | **进行中** |
 | **Phase 5** | `core/safety` + `core/sandbox` + `browser/` `screen/` | 完整 Layer 1 `core/safety`（出站门禁、可选 Argon2id 主口令、Shell AST 授权、SHA-256 钉扎）、OS 级沙箱隔离、离屏浏览器与计算机操作 + 原生 UI | Planned |
 | **Phase 6** | `core/memory` | 跨 Provider 100% 自包含本地共享记忆（L0 索引 + L1 每日 Markdown 与 `asset/`）+ 原生 UI | Planned |
 | **Phase 7** | `core/fusion` | 多模型席位编排、跨模型交接、本地 Fusion Drive + 原生 UI（纯本地完全体达成，**彻底删除 `package temp`**） | Planned |
@@ -107,7 +115,12 @@ WittyWorkGo/
 │   ├── capsule/            # Layer 1 历史分片、调用索引、上下文投影、步骤切分和快照
 │   ├── safety/             # Layer 1 Shell 分词与 Ask/Auto/Full 权限基线（P5 扩展完整安全层）
 │   ├── tool/               # Layer 1 无损多编码编解码、图片/GIF/ffmpeg 媒体处理与终端隐藏（P4–5 扩展工具集）
-│   ├── harness/            # Layer 2 提示词装配、规则预算与附件处理
+│   ├── filesystem/         # Layer 0 文件身份、范围读取和写入调度
+│   ├── library/            # Layer 1 文件归属、版本核对与恢复屏障
+│   ├── drive/              # Layer 1 项目地图与结果引用
+│   ├── lattice/            # Layer 1 上下文缓存与步骤写回预算
+│   ├── router/             # Layer 2 状态转移与动作派发
+│   ├── harness/            # Layer 2 提示词、附件及每个 Turn 的 Loop
 │   └── session/            # Layer 2 回合准入、运行日志、按需读回、断点压缩与模型选择
 ├── desktop/                # Layer 4 原生 Wails v3 桌面壳（launch_windows.go 单文件隔离、assets.go）
 │   ├── service/            # 5 大强类型纯 Go 服务：Window、Settings、Provider、Session、Workspace
@@ -128,6 +141,9 @@ WittyWorkGo/
 - [会话设计](docs/session_design.md) — 模型选择、失败恢复、超限确认与存储
 - [桌面接口](docs/desktop_design.md) — Wails、开发桥接、重试迁移与草稿恢复
 - [Phase 4 总图](docs/harness_design_v2.md) · [P4.1 正式规范](docs/harness_p41_prompt.md) · [P4.1 验收报告](docs/p41_final_fix_report.md)
+- [P4.4 单回合循环](docs/harness_p44_loop.md) · [实施计划](docs/p44_implementation_plan.md) · [实施与验收报告](docs/p44_acceptance_report.md) · [上游实测](docs/p44_provider_live_report.md)
+- [P4.4 桌面交付契约](docs/desktop_design.md#p44-delivery) · [修复与验收报告](docs/p44_desktop_stream_acceptance.md) · [修复前后对照 CSV](docs/p44_desktop_stream_comparison.csv)
+- [P4.3 共享资源与路由](docs/harness_p43_router.md) · [实施计划](docs/p43_implementation_plan.md) · [验收报告](docs/p43_acceptance_report.md)
 - [P4.2 上下文管理规范](docs/harness_p42_context.md) · [P4.2 完整实施与验收报告](docs/p42_acceptance_report.md)
 - [docs/fusion_discussion.md](docs/fusion_discussion.md) — Phase 7 `core/fusion` 待讨论架构草案（L1→L2/L3 编排与 Plan 完成逆亲和对抗终审）
 - [docs/HANDOFF.md](docs/HANDOFF.md) — 当前里程碑进度与跨机交接状态

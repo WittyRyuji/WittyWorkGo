@@ -716,11 +716,34 @@ func (c *Capsule) SearchHistory(ctx context.Context, req HistoryQuery) (HistoryR
 	}
 
 	// Fetch slightly more candidates than maxHits to allow skipping already-delivered sequences.
-	hits, err := c.idx.searchFTS(query, maxHits*2)
-	if err != nil {
-		return HistoryResult{}, err
+	var hits []searchHit
+	for offset := 0; len(hits) < maxHits; offset += 64 {
+		if err := ctx.Err(); err != nil {
+			return HistoryResult{}, err
+		}
+		page, err := c.idx.searchFTS(query, 64, offset)
+		if err != nil {
+			return HistoryResult{}, err
+		}
+		for _, h := range page {
+			if _, ok := req.DeliveredSeqs[h.seq]; ok {
+				continue
+			}
+			rec, e := c.readRecordAtLocked(h.ptr)
+			if e != nil {
+				return HistoryResult{}, e
+			}
+			if strings.Contains(strings.ToLower(searchableTextLimit(rec, int(^uint(0)>>1))), strings.ToLower(query)) {
+				hits = append(hits, h)
+			}
+			if len(hits) == maxHits {
+				break
+			}
+		}
+		if len(page) < 64 {
+			break
+		}
 	}
-
 	var res HistoryResult
 	for _, h := range hits {
 		if err := ctx.Err(); err != nil {
@@ -737,7 +760,7 @@ func (c *Capsule) SearchHistory(ctx context.Context, req HistoryQuery) (HistoryR
 		if rErr != nil {
 			return res, rErr
 		}
-		fullText := searchableTextForRecord(rec)
+		fullText := searchableTextLimit(rec, int(^uint(0)>>1))
 		if fullText == "" {
 			continue
 		}

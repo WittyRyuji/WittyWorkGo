@@ -1284,3 +1284,93 @@ func TestPromptStateAndWindowDeveloperHide(t *testing.T) {
 }
 
 //endregion -----------------------------------------------------------------
+
+// TestP44ContentlessMigration checks actual FTS behavior after a legacy database upgrade.
+// TestP44ContentlessMigration 在真实旧索引升级后检查全文候选和短词回读。
+func TestP44ContentlessMigration(t *testing.T) {
+	c, dl, id := newTestCapsule(t, nil)
+	text := "中文检索 unique term"
+	_, _, err := c.AppendTurn(t.Context(), TurnRecord{Messages: []provider.Message{{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: text}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := c.cfg
+	if err = c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dbPath, _ := dl.SessionSelfDB(id)
+	db, err := sql.Open("sqlite", sqliteConnDSN(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec("DROP TABLE records_fts;CREATE VIRTUAL TABLE records_fts USING fts5(content,tokenize='trigram');INSERT INTO records_fts(rowid,content)VALUES(1,'old text');DELETE FROM index_versions"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	old, _ := dl.LegacyWindow(id)
+	cur, _ := dl.SessionCurrentWindow(id)
+	if err = os.Rename(cur, old); err != nil {
+		t.Fatal(err)
+	}
+	c, err = New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var terms, body int
+	if err = c.idx.db.QueryRow("SELECT count(*),count(content) FROM records_fts").Scan(&terms, &body); err != nil || terms != 1 || body != 0 {
+		t.Fatal(terms, body, err)
+	}
+	if _, err = os.Stat(old); !os.IsNotExist(err) {
+		t.Fatal("old projection retained", err)
+	}
+	for _, query := range []string{"中", "检索", "中文检索", "unique term", "not in record"} {
+		h, e := c.SearchHistory(t.Context(), HistoryQuery{Query: query})
+		if e != nil || (len(h.Excerpts) == 1) != (query != "not in record") {
+			t.Fatal(query, h, e)
+		}
+	}
+}
+
+// TestP44HeaderGap simulates a commit followed by a crash before publishing metadata and context.
+// TestP44HeaderGap 模拟提交后尚未发布元数据和上下文时的进程退出。
+func TestP44HeaderGap(t *testing.T) {
+	c, dl, sid := newTestCapsule(t, nil)
+	save := func(body string) {
+		if _, _, e := c.AppendTurn(t.Context(), TurnRecord{Messages: []provider.Message{{Role: provider.RoleUser, Parts: []provider.Part{{Kind: provider.PartText, Text: body}}}}}); e != nil {
+			t.Fatal(e)
+		}
+	}
+	save("one")
+	h, e := c.Header()
+	if e != nil {
+		t.Fatal(e)
+	}
+	history, e := c.Messages()
+	if e != nil {
+		t.Fatal(e)
+	}
+	save("two")
+	if e = c.idx.saveHeader(h); e != nil {
+		t.Fatal(e)
+	}
+	if e = c.WriteCurrentContext(history); e != nil {
+		t.Fatal(e)
+	}
+	if e = c.Close(); e != nil {
+		t.Fatal(e)
+	}
+	c, e = New(Config{Local: dl, SessionID: sid})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer c.Close()
+	h, e = c.Header()
+	if e != nil || h.TurnCount != 2 || h.LastTurnSeq != 2 {
+		t.Fatal(h.TurnCount, h.LastTurnSeq, e)
+	}
+	history, e = c.Messages()
+	if e != nil || len(history) != 2 || history[1].Parts[0].Text != "two" {
+		t.Fatal(len(history), e)
+	}
+}

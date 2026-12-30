@@ -244,7 +244,7 @@ func EncodeGeminiRequest(opts Options, req provider.Request) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return mergeExtraArgs(encoded, opts.ExtraArgs)
+	return finalizePayload(encoded, opts.ExtraArgs, req.Shape.ToolChoice, true)
 }
 
 // DecodeGeminiSSE consumes a native Gemini alt=sse stream and emits unified ModelData.
@@ -256,7 +256,7 @@ func DecodeGeminiSSE(
 	origin string,
 	emit provider.EmitFunc,
 ) error {
-	em := provider.NewEmitter(origin, emit)
+	em := provider.NewStreamEmitter(ctx, origin, emit)
 	if err := em.MarkStarted(); err != nil {
 		return err
 	}
@@ -311,6 +311,7 @@ func DecodeGeminiSSE(
 				Kind:        provider.ErrProvider,
 				Provider:    providerName,
 				StatusCode:  chunk.Error.Code,
+				Retryable:   chunk.Error.Code == 429 || chunk.Error.Code >= 500,
 				Message:     chunk.Error.Message,
 				RequestSent: true,
 			}

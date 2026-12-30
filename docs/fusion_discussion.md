@@ -4,6 +4,7 @@
 > **层级**：Layer 3（依赖 Layer 0–2：`core/harness`、`core/session`、`core/tool`、`core/safety`；`core/harness` 与 `core/cloud` 严禁反向依赖 `core/fusion`）  
 > **创建日期**：2026-12-21  
 > **使用方式**：按 **1–6** 编号逐项批注、补充或删改，待全部拍板后升格为锁定设计稿 `docs/fusion_design.md`。
+> **接入边界**　[P4.4 设计](harness_p44_loop.md#capsule) 约定持久子 SID 共用根历史并隔离上下文。临时独立 QS 只用隔离的热数据，结束时仅将最终结果交给父方入库。席位组织和评审策略仍在本阶段讨论。
 
 ---
 
@@ -96,11 +97,11 @@ Phase 7 的 `core/fusion` 负责在单模型 `core/harness` 之上构建**本地
 
 ---
 
-## 议题 6：成本滑块退化、局部 Diff 采样与本地 Fusion Drive
+## 议题 6：成本滑块退化、局部 Diff 采样与共享 Drive 接入
 
 - **拟议方案**：
   1. **成本滑块极简退化**：当 Fusion 偏好滑块拉到最低档（省流/极速模式）时，直接退化为单模型 `core/harness` 直跑，跳过多席位派工与终审开销。
   2. **宿主侧确定性 Diff 采样**：当外部 ACP 席位改动工作区时，由 Go 宿主直接通过 Git Diff 提取确定性变更集喂给 QS，不依赖子代理自报修改列表（防止子代理漏报/瞒报改动）。
-  3. **本地 Fusion Drive 与删除 `package temp`**：完成纯本地多模型编排与资产流转后，全面达成纯本地完全体，在 Phase 7 末尾彻底删除冻结的 `temp/` 旧桥接目录。
+  3. **共享 Drive 接入与删除 `package temp`**　项目地图与文件版本沿用 [Drive 的公共能力](harness_p44_loop.md#drive)。Phase 7 负责多模型编排、语义地图与资产流转，完成本地能力对齐后按原计划移除旧桥接目录。
 - **待讨论点**：
-  - `6.1` 本地 Fusion Drive 的产物暂存路径是否统一落在 `session/<sid>/` 还是 `project/<pid>/` 或临时工作树中？（需严格遵守 `docs/layout_spec.md` 的 6 单数目录与 260 字符路径预算。）
+  - `6.1` Fusion 特有的中间产物如何暂存和回收？遵守[目录和路径预算](layout_spec.md#p44-layout)，避免复制已有工程正文或另建一套文件版本地图。

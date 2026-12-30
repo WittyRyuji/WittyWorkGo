@@ -1,6 +1,8 @@
+import { InlineStream } from "./inlineStream";
+import { metrics } from "./streamDelivery";
 // Real-time DataWitty streaming envelope reducer, inline thinking/tool timeline state machine, and interaction event applier.
 import {
-  WITTY_KIND,
+  WITTY_KIND, isRegisteredEvent,
   type DataWittyEnvelope,
   type InteractionEventDTO,
 } from "./events";
@@ -21,8 +23,7 @@ import {
   flattenTextFromBlocks,
   formatActivityPayload,
   normalizeActivityToolStatus,
-  parseInlineThinkSegments,
-  splitInlineThinkTags,
+  projectSegments,
   type InlineThinkSegment,
 } from "./activityExtractor";
 import { settleRuntimeAgents, upsertRuntimeSubAgentFromTool } from "./personaCatalog";
@@ -40,15 +41,17 @@ interface LiveTurnTelemetry {
   streamedTextChars: number;
   streamedReasonChars: number;
   reportedOutTokens: number;
-  rawTextBuf: string;
-  reasonBuf: string;
-  archivedThoughts: string[];
+  parser: InlineStream;
+  itemId?: string;
+  snapshot?: ChatMessageBlock[];
+  prefix?: {id:string; text:string};
   toolStepMap: Map<string, string>;
   blocks: ChatMessageBlock[];
   activeTextBlockId?: string;
   activeThinkingLoc?: { blockId: string; stepId: string };
   inlineRunStartIdx?: number;
   inlineRunSeq?: number;
+  checkpoint?: {run:number;index:number;block:number;thought:boolean};
   stepIndex: number;
   usageStepSeq: number;
   stepStartedAt: number;
@@ -67,7 +70,7 @@ interface LiveTurnTelemetry {
 
 // Only a server-issued pending ID can identify the recoverable input. Compact has its own action.
 export function canRetryErrorCard(card: ChatMessage["specialCard"]): boolean {
-  if (card?.kind !== "error") return false;
+  if (card?.kind !== "error" || card.continueId || card.needsReview) return false;
   if (card.code === "ERR_COMPACT_FAILED") return true;
   return card.pendingTurn === true && Boolean(card.pendingTurnId);
 }
@@ -110,9 +113,7 @@ function createEmptyTelemetry(
     streamedTextChars: 0,
     streamedReasonChars: 0,
     reportedOutTokens: 0,
-    rawTextBuf: "",
-    reasonBuf: "",
-    archivedThoughts: [],
+    parser: new InlineStream(),
     toolStepMap: new Map(),
     blocks: [],
     stepIndex: 0,
@@ -128,15 +129,15 @@ function beginNextSubStep(tel: LiveTurnTelemetry, nowMs: number): void {
   tel.stepStartedAt = nowMs;
   tel.stepReasonStartedAt = undefined;
   tel.stepReasonDurationMs = undefined;
-  tel.rawTextBuf = "";
-  tel.reasonBuf = "";
-  tel.archivedThoughts = [];
+  tel.parser = new InlineStream();
+  tel.snapshot = tel.prefix = undefined;
   tel.toolStepMap = new Map();
   tel.blocks = [];
   tel.activeTextBlockId = undefined;
   tel.activeThinkingLoc = undefined;
   tel.inlineRunStartIdx = undefined;
   tel.inlineRunSeq = undefined;
+  tel.checkpoint = undefined;
   tel.stepAwaitingNewBubble = false;
 }
 
@@ -144,23 +145,25 @@ function ensureTailActivityBlock(
   tel: LiveTurnTelemetry,
   nowMs: number,
   seq: number,
-  preserveRawTextBuf = false,
+  preserveParser = false,
 ): Extract<ChatMessageBlock, { kind: "activity" }> {
   const tail = tel.blocks[tel.blocks.length - 1];
   if (tail && tail.kind === "activity") {
-    if (!preserveRawTextBuf) {
-      tel.rawTextBuf = "";
+    if (!preserveParser) {
+      tel.parser = new InlineStream();
       tel.inlineRunStartIdx = undefined;
       tel.inlineRunSeq = undefined;
+      tel.checkpoint = undefined;
     }
     return tail;
   }
   // Freeze the current visible text block cleanly in place — NEVER retract or swallow visible text into Thinking!
   tel.activeTextBlockId = undefined;
-  if (!preserveRawTextBuf) {
-    tel.rawTextBuf = "";
+  if (!preserveParser) {
+    tel.parser = new InlineStream();
     tel.inlineRunStartIdx = undefined;
     tel.inlineRunSeq = undefined;
+    tel.checkpoint = undefined;
   }
   const fresh: Extract<ChatMessageBlock, { kind: "activity" }> = {
     id: `act-${tel.stepIndex}-${seq}`,
@@ -218,19 +221,26 @@ function syncInlineTextRunBlocks(
   }
   const startIdx = tel.inlineRunStartIdx;
   const runSeq = tel.inlineRunSeq ?? seq;
-  const prevRun = tel.blocks.slice(startIdx);
+  // Commit all but the current candidate and its predecessor. An empty thought may
+  // disappear at its closing tag, joining the two adjacent text runs.
+  // 保留活动段和前一段，空思考闭合时相邻正文可能合并。
+  const saved=tel.checkpoint?.run===runSeq?tel.checkpoint:undefined;
+  const resume=saved?.block??startIdx;
+  const prevRun = tel.blocks.slice(resume);
   const prevTextBlocks = prevRun.filter(
     (b): b is Extract<ChatMessageBlock, { kind: "text" }> => b.kind === "text",
   );
   const nextRun: ChatMessageBlock[] = [];
-  let sawThought = false;
+  let sawThought = saved?.thought??false;
   let textOrdinal = 0;
-
-  for (let i = 0; i < segs.length; i++) {
+  for (let i = saved?.index??0; i < segs.length; i++) {
+    if(i===Math.max(0,segs.length-2)){
+      tel.checkpoint={run:runSeq,index:i,block:resume+nextRun.length,thought:sawThought};
+    }
     const seg = segs[i]!;
     if (seg.kind === "thought") {
       sawThought = true;
-      const clean = seg.content.trim();
+      const clean = seg.content;
       const status: ActivityStep["status"] = seg.open ? "running" : "done";
       const blkId = `iact-${tel.stepIndex}-${runSeq}-${i}`;
       const stepId = `ithink-${tel.stepIndex}-${runSeq}-${i}`;
@@ -298,7 +308,7 @@ function syncInlineTextRunBlocks(
     }
   }
 
-  tel.blocks.splice(startIdx, tel.blocks.length - startIdx, ...nextRun);
+  tel.blocks.splice(resume, tel.blocks.length - resume, ...nextRun);
   const tail = tel.blocks[tel.blocks.length - 1];
   tel.activeTextBlockId = tail && tail.kind === "text" ? tail.id : undefined;
 }
@@ -357,16 +367,40 @@ function ensureTurnTelemetry(sid: string, nowMs: number): LiveTurnTelemetry {
   return cur;
 }
 
-function buildCombinedThoughtTrace(tel: LiveTurnTelemetry, inlineThoughts: string[]): string[] {
+// Publish immutable snapshots, sharing unchanged blocks up to the active suffix.
+// 仅复制本次有变化的尾块，之前发布的快照不再修改。
+function publishTail(tel: LiveTurnTelemetry, from: number) {
+  const prior = tel.snapshot;
+  const blocks = tel.blocks.map((block, i) => {
+    if (i < from && prior?.[i]?.id === block.id) return prior[i]!;
+    return block.kind === "text" ? { ...block } : { ...block, steps: block.steps.map((s) => ({ ...s })) };
+  });
+  tel.snapshot = blocks;
+  const steps = blocks.flatMap((b) => (b.kind === "activity" ? b.steps : []));
+  const tail = blocks.at(-1);
+  let text = "";
+  if (tail) {
+    if (tel.prefix?.id !== tail.id) {
+      const parts: string[] = [];
+      for (let i = 0; i < blocks.length - 1; i++) {
+        const block = blocks[i]!;
+        if (block.kind === "text" && block.content.trim()) parts.push(block.content.trim());
+      }
+      tel.prefix = { id: tail.id, text: parts.join("\n\n") };
+    }
+    const suffix = tail.kind === "text" ? tail.content.trim() : "";
+    text = tel.prefix.text + (tel.prefix.text && suffix ? "\n\n" : "") + suffix;
+  }
+  return { blocks, steps, text };
+}
+
+function buildCombinedThoughtTrace(tel: LiveTurnTelemetry): string[] {
   const out: string[] = [];
-  for (const t of tel.archivedThoughts) {
-    if (t.trim()) out.push(t.trim());
-  }
-  if (tel.reasonBuf.trim()) {
-    out.push(tel.reasonBuf.trim());
-  }
-  for (const t of inlineThoughts) {
-    if (t.trim()) out.push(t.trim());
+  for (const b of tel.blocks) {
+    if (b.kind === "activity")
+      for (const step of b.steps) {
+        if (step.kind === "thinking" && step.text?.trim()) out.push(step.text.trim());
+      }
   }
   for (const step of tel.toolStepMap.values()) {
     if (step.trim()) out.push(step.trim());
@@ -456,6 +490,16 @@ export function applyDataWittyFrame(
   const nextSessions: SessionRecord[] = sessions.map((s): SessionRecord => {
     if (s.id !== sid) return s;
 
+    if (env.kind >= 4001 && env.kind <= 4209 && isRegisteredEvent(env.kind)) {
+      const transition = payload as { agent?: {turnId?:string;epoch?:number}; step?:number; action?: {id?:string;delayNs?:number} };
+      const actor = transition.agent;
+      if (!s.activeTurnId || actor?.turnId !== s.activeTurnId || (s.execution && (env.seq <= s.execution.seq || actor?.epoch !== s.execution.epoch))) return s;
+      const phases:Record<number,string> = {4001:"step",4002:"steer",4003:"stop",4004:"retry",4007:"final",4102:"resource",4104:"tool",4201:"answer",4204:"permission",4207:"consent"};
+      const messages = env.kind === WITTY_KIND.HARNESS_STEERED
+        ? s.messages.map(m => m.steeringPending && m.id === transition.action?.id ? {...m,steeringPending:false,deliveryState:"delivered" as const} : m) : s.messages;
+      return {...s,messages,execution:{step:transition.step ?? 0,phase:phases[env.kind] ?? "model",seq:env.seq,epoch:actor.epoch ?? 0,
+        retryAt: env.kind === WITTY_KIND.HARNESS_RETRY ? nowMs + Number(transition.action?.delayNs ?? 0) / 1e6 : undefined}};
+    }
     if (env.kind === WITTY_KIND.CAPSULE_COMPACT_START) {
       userStoppedSessions.delete(sid);
       return { ...s, compactSeq: env.seq, runState: "working", compactProgress: {
@@ -477,6 +521,7 @@ export function applyDataWittyFrame(
       };
     }
     if (env.kind === WITTY_KIND.SESSION_TURN_START) {
+      if (payload.turnId) s = {...s,desktopStream:env.delivery?.streamId,appliedBytes:0,lastRenderedStream:undefined,activeTurnId:String(payload.turnId),execution:{epoch:Number(payload.epoch),step:0,phase:"model",seq:env.seq}};
       userStoppedSessions.delete(sid);
       const turnModelId = String(payload.modelId ?? payload.ModelID ?? "").trim();
       const clientMessageId = String(payload.clientMessageId ?? payload.ClientMessageID ?? "").trim();
@@ -592,6 +637,16 @@ export function applyDataWittyFrame(
       return { ...s, runState: nextState };
     }
 
+    if (env.kind === WITTY_KIND.MODEL_TEXT_DONE) {
+      const tel = liveTurnTelemetryMap.get(sid);
+      if (tel) {
+        tel.parser = new InlineStream();
+        tel.activeTextBlockId = tel.checkpoint = undefined;
+        tel.inlineRunStartIdx = tel.inlineRunSeq = undefined;
+      }
+      return s;
+    }
+
     if (env.kind === WITTY_KIND.MODEL_REASON_DONE) {
       const tel = ensureTurnTelemetry(sid, nowMs);
       closeActiveThinkingStep(tel, nowMs);
@@ -651,11 +706,10 @@ export function applyDataWittyFrame(
       closeActiveThinkingStep(tel, nowMs);
       tel.stepReasonStartedAt ??= tel.stepStartedAt;
       tel.reasonStartedAt ??= tel.startedAt;
-      if (tel.reasonBuf.trim()) {
-        tel.archivedThoughts.push(tel.reasonBuf.trim());
-        tel.reasonBuf = "";
-      }
-
+      tel.snapshot=tel.prefix=undefined;
+      tel.parser=new InlineStream();
+      tel.checkpoint=undefined;
+      tel.inlineRunStartIdx=tel.inlineRunSeq=undefined;
       const normStatus = normalizeActivityToolStatus(rawStatus, env.kind);
       const formattedInput = formatActivityPayload(rawInputVal);
       const formattedOutput = formatActivityPayload(
@@ -715,7 +769,7 @@ export function applyDataWittyFrame(
         actBlk.durationMs = undefined;
       }
 
-      const combinedTrace = buildCombinedThoughtTrace(tel, []);
+      const combinedTrace = buildCombinedThoughtTrace(tel);
       const snapshotBlocks = cloneMessageBlocks(tel.blocks);
       const snapshotSteps = flattenActivityStepsFromBlocks(tel.blocks);
       const combinedText = flattenTextFromBlocks(tel.blocks);
@@ -746,6 +800,7 @@ export function applyDataWittyFrame(
       } else {
         msgs.push({
           id: `stream-${sid}-${env.seq}`,
+          desktopStream: env.delivery?.streamId, turnSeq: env.delivery?.turnSeq,
           role: "assistant",
           authorName: "Iris",
           modelName: tel.modelId || s.model,
@@ -787,6 +842,8 @@ export function applyDataWittyFrame(
       const delta = String(payload.Text ?? payload.text ?? "");
       if (!delta) return s;
       const isReason = env.kind === WITTY_KIND.MODEL_REASON_DELTA;
+      if (env.delivery)
+        s = { ...s, appliedBytes: (s.appliedBytes ?? 0) + new TextEncoder().encode(delta).length };
       const tel = ensureTurnTelemetry(sid, nowMs);
       const activeStreamIdxBefore = findActiveStreamingAssistantIndex(s.messages);
       const needsNewBubble = Boolean(tel.stepAwaitingNewBubble) || activeStreamIdxBefore < 0;
@@ -797,7 +854,6 @@ export function applyDataWittyFrame(
         tel.stepReasonStartedAt ??= nowMs;
         tel.reasonStartedAt ??= nowMs;
         tel.streamedReasonChars += delta.length;
-        tel.reasonBuf += delta;
         const tail = tel.blocks[tel.blocks.length - 1];
         if (
           tel.activeThinkingLoc &&
@@ -827,27 +883,40 @@ export function applyDataWittyFrame(
         }
       } else {
         tel.streamedTextChars += delta.length;
-        tel.rawTextBuf += delta;
+        const itemId = String(payload.ItemID ?? payload.itemId ?? "");
+        if (tel.itemId !== itemId) {
+          tel.itemId = itemId;
+          tel.parser = new InlineStream();
+          tel.checkpoint = undefined;
+          tel.inlineRunStartIdx = tel.inlineRunSeq = undefined;
+          tel.activeTextBlockId = undefined;
+        }
       }
-      const segs = !isReason ? parseInlineThinkSegments(tel.rawTextBuf) : [];
-      const hasInlineThink = segs.some((seg) => seg.kind === "thought");
-      const split = !isReason
-        ? splitInlineThinkTags(tel.rawTextBuf)
-        : { thoughts: [], visible: "", inOpenThink: false };
+      const stats = metrics();
+      const start = stats ? performance.now() : 0;
+      const before = tel.parser.scanned;
+      const segs = !isReason ? tel.parser.push(delta) : [];
+      const lastSegment = segs.at(-1);
+      const hasInlineThink = segs.length > 1 || lastSegment?.kind === "thought";
+      const split = hasInlineThink
+        ? {
+            visible: segs.find((seg) => seg.kind === "text" && seg.content.trimStart())?.content ?? "",
+            inOpenThink: lastSegment?.kind === "thought" && lastSegment.open,
+          }
+        : projectSegments(segs);
       if (!isReason) {
-        if (hasInlineThink) {
+        if (hasInlineThink || tel.checkpoint) {
           closeActiveThinkingStep(tel, nowMs);
           if (tel.inlineRunStartIdx === undefined && tel.activeTextBlockId) {
-            const prevIdx = tel.blocks.findIndex(
-              (b) => b.kind === "text" && b.id === tel.activeTextBlockId,
-            );
+            const prevIdx = tel.blocks.findIndex((b) => b.kind === "text" && b.id === tel.activeTextBlockId);
             if (prevIdx >= 0) {
               tel.inlineRunStartIdx = prevIdx;
               tel.inlineRunSeq = env.seq;
             }
           }
           syncInlineTextRunBlocks(tel, segs, nowMs, env.seq);
-          if (split.inOpenThink || split.thoughts.length > 0) {
+          if (!hasInlineThink) tel.checkpoint = undefined;
+          if (hasInlineThink) {
             tel.stepReasonStartedAt ??= nowMs;
             tel.reasonStartedAt ??= nowMs;
           }
@@ -890,10 +959,20 @@ export function applyDataWittyFrame(
           }
         }
       }
-      const combinedTrace = buildCombinedThoughtTrace(tel, split.thoughts);
-      const snapshotBlocks = tel.blocks.length > 0 ? cloneMessageBlocks(tel.blocks) : undefined;
-      const snapshotSteps = tel.blocks.length > 0 ? flattenActivityStepsFromBlocks(tel.blocks) : [];
-      const combinedText = flattenTextFromBlocks(tel.blocks);
+      const combinedTrace = buildCombinedThoughtTrace(tel);
+      const from = Math.max(
+        0,
+        Math.min(tel.snapshot?.length ?? 0, tel.blocks.length) - (hasInlineThink ? 2 : 1),
+      );
+      const published = publishTail(tel, from);
+      const snapshotBlocks = published.blocks.length ? published.blocks : undefined;
+      const snapshotSteps = published.steps;
+      const combinedText = published.text;
+      if (stats) {
+        stats.parsed?.push([env.delivery?.deliveryNo ?? 0, Date.now(), delta.length]);
+        stats.scanned += tel.parser.scanned - before;
+        stats.parseMs += performance.now() - start;
+      }
       const liveSpeed = buildLiveSpeed(tel, tel.reportedOutTokens, nowMs);
       const clock = formatClock(env.ts);
       const baseMsgs = needsNewBubble
@@ -913,9 +992,9 @@ export function applyDataWittyFrame(
           stepIndex: target.stepIndex ?? (tel.stepIndex || 1),
           stepToolCount: tel.toolStepMap.size || target.stepToolCount,
           thoughtStartedAt: target.thoughtStartedAt ?? tel.stepReasonStartedAt ?? tel.stepStartedAt,
-          thoughtTrace: combinedTrace.length > 0 ? combinedTrace : target.thoughtTrace,
-          activitySteps: snapshotSteps.length > 0 ? snapshotSteps : target.activitySteps,
-          blocks: snapshotBlocks ?? target.blocks,
+          thoughtTrace: combinedTrace.length > 0 ? combinedTrace : undefined,
+          activitySteps: snapshotSteps.length > 0 ? snapshotSteps : undefined,
+          blocks: snapshotBlocks,
           content: combinedText,
           thoughtDurationMs: combinedText ? (target.thoughtDurationMs ?? tel.stepReasonDurationMs) : undefined,
           tokens: liveSpeed.outputTokens,
@@ -924,6 +1003,7 @@ export function applyDataWittyFrame(
       } else {
         msgs.push({
           id: `stream-${sid}-${env.seq}`,
+          desktopStream: env.delivery?.streamId, turnSeq: env.delivery?.turnSeq,
           role: "assistant",
           authorName: "Iris",
           modelName: tel.modelId || s.model,
@@ -1222,6 +1302,7 @@ export function applyDataWittyFrame(
     }
 
     if (env.kind === WITTY_KIND.SESSION_TURN_DONE) {
+      s = {...s,lastRenderedStream:env.delivery?.streamId,activeTurnId:undefined,execution:undefined};
       userStoppedSessions.delete(sid);
       const tel = liveTurnTelemetryMap.get(sid);
       let finalSpeed = s.speed;
@@ -1233,7 +1314,7 @@ export function applyDataWittyFrame(
         if (tel.reportedOutTokens > 0 || tel.streamedTextChars > 0 || tel.streamedReasonChars > 0) {
           finalSpeed = buildLiveSpeed(tel, tel.reportedOutTokens, nowMs);
         }
-        liveTurnTelemetryMap.delete(sid);
+        if(!env.delivery)liveTurnTelemetryMap.delete(sid);
       }
       const doneTurnSeq =
         Number(payload.turnSeq ?? payload.TurnSeq ?? 0) || tel?.turnSeq || undefined;
@@ -1264,6 +1345,7 @@ export function applyDataWittyFrame(
         return {
           ...m,
           turnSeq: doneTurnSeq ?? m.turnSeq,
+          desktopStream: env.delivery?.streamId ?? m.desktopStream, deliveryNo:env.delivery?.deliveryNo,
           streaming: false,
           deliveryState: "delivered" as const,
           backendConfirmed: true,
@@ -1435,7 +1517,9 @@ export function applyDataWittyFrame(
           body: msgText,
           hasAttachments: allowPendingRetry ? hasAttachments : false,
           canRetryText: allowPendingRetry ? canRetryText : false,
-          pendingTurn: allowPendingRetry,
+          continueId: payload.continueId ? String(payload.continueId) : undefined,
+          needsReview: Boolean(payload.needsReview),
+          pendingTurn: allowPendingRetry && !payload.continueId && !payload.needsReview,
           pendingTurnId: allowPendingRetry ? pendingId : undefined,
         },
       };
@@ -1453,6 +1537,7 @@ export function applyDataWittyFrame(
           : [...updatedMsgs, errCardMsg];
       return {
         ...s,
+        activeTurnId: undefined, execution: undefined,
         runState: firstPendingSteerIdx >= 0 ? "working" : isCancelled ? "idle" : "error",
         runtimeAgents: settleRuntimeAgents(
           s.runtimeAgents,

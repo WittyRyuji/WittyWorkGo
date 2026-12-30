@@ -264,6 +264,9 @@ func (s *Session) publishCatalogHeader() (capsule.SessionHeader, error) {
 	if err != nil {
 		return hdr, err
 	}
+	if s.cap.RootID() != s.sid {
+		return hdr, nil
+	}
 	return hdr, s.mgr.catalog.upsert(catalogEntryFromHeader(hdr))
 }
 
@@ -1147,7 +1150,7 @@ func resolveNormalCompactEffort(target SwitchTarget) provider.Effort {
 func newTargetModelSummarizer(
 	switcher *provider.Switcher,
 	target SwitchTarget,
-	effort provider.Effort,
+	effort provider.Effort, s *Session,
 ) capsule.Summarizer {
 	return capsule.SummarizerFunc(func(ctx context.Context, req capsule.SummarizeRequest) (string, error) {
 		sanitized := provider.SanitizeHistory(req.Messages, target.Origin, target.Caps)
@@ -1193,6 +1196,7 @@ func newTargetModelSummarizer(
 			return nil
 		}
 
+		meter, finish := s.Meter(target.ModelID, "summary", emit)
 		prefix, _ := switcher.BackendOf(target.ModelID)
 		var err error
 		if _, isAgent := switcher.AgentBackend(prefix); isAgent {
@@ -1203,9 +1207,12 @@ func newTargetModelSummarizer(
 			if capsule.EstimateMessagesTokens(provReq.Messages)+capsule.EstimateTokens(provReq.Instructions)+req.TargetTokens > target.ContextWindow {
 				return "", &provider.Error{Kind: provider.ErrContextLimit, StatusCode: 413, Message: "ACP summary input exceeds window"}
 			}
-			err = switcher.RunAgent(compactCtx, provReq, emit, nil)
+			err = switcher.RunAgent(compactCtx, provReq, meter, nil)
 		} else {
-			err = switcher.Stream(compactCtx, provReq, emit)
+			err = switcher.Stream(compactCtx, provReq, meter)
+		}
+		if metErr := finish(); metErr != nil {
+			return "", metErr
 		}
 		if err == nil && finishIncomplete != "" {
 			return "", fmt.Errorf("compact summary incomplete (%s): existing context preserved", finishIncomplete)

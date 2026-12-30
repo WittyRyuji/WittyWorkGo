@@ -166,6 +166,15 @@ export function useTurnExecution({
         return;
       }
       if (liveBackend && !liveSessionIdsRef.current.has(sess.id)) return;
+      if (card.continueId && optionId === "__continue__") {
+        if (retrying.current.has(sess.id)) return;
+        retrying.current.add(sess.id);
+        void desktopApi.session.continueTurn(sess.id,card.continueId).then(ack => {
+          if (ack.accepted) setSessions(prev => prev.map(s => s.id === sess.id ? {...s,messages:s.messages.filter(m=>m.id!==msgId)}:s));
+        }).catch(err=>setSessions(prev=>prev.map(s=>s.id!==sess.id?s:{...s,messages:s.messages.map(m=>m.id===msgId&&m.specialCard?{...m,specialCard:{...m.specialCard,body:String(err)}}:m)})))
+          .finally(()=>retrying.current.delete(sess.id));
+        return;
+      }
       const stripAttachments = optionId === "__retry_text_only__";
       const lastUserIdx = (() => {
         for (let i = sess.messages.length - 1; i >= 0; i--) {
@@ -663,6 +672,8 @@ export function useTurnExecution({
       void desktopApi.session
         .steer({
           sid,
+          intent: target.activeTurnId ? "steer" : "queue",
+          targetTurn: target.activeTurnId,
           text,
           clientMessageId: userMsgId,
           attachments: wireAttachments,

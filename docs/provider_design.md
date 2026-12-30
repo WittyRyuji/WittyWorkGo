@@ -1,4 +1,6 @@
-# core/provider 架构与线路契约 · P4.2
+# core/provider 架构与线路契约
+
+> [P4.4 执行与用量](#p44-provider)已接入。分别查看[真实上游记录](p44_provider_live_report.md)、[执行验收](p44_acceptance_report.md)和[桌面交付验证](p44_desktop_stream_acceptance.md)。
 
 本设计遵守 [Go 工程规范](go_style_guide.md)。请求与消息结构保持厂商中立。会话层负责历史投影和可用预算，协议编码与用量解析由各线路适配。
 
@@ -60,6 +62,28 @@
 - **调用关联。** 模型侧终态回执含 `tool`、`index`、`status` 及可用的 `exitCode`。协议仍遵守各后端的工具名与 ID 契约。后续 `recall` 追加新的调用，通过 `sourceIndex` 指向原回执。运行日志正文不默认进入请求。外部 ACP 代理内部的工具数据由对方管理。
 
 验证入口为 [P4.2 跨线路测试](../tests/harness_p42_test.go)、[图片预算测试](../core/provider/image_budget_test.go)和[验收报告](p42_acceptance_report.md)。离线测试检查请求内容与次数，不能证明供应商实际收费或缓存命中。
+
+<a id="p44-provider"></a>
+
+### 1.4 P4.4 执行、重试和用量
+
+会话执行的流式请求通过 `provider.WithDeltaSink(ctx)` 显式接管文本及思考增量。三种原生 wire 和 ACP 的 `NewStreamEmitter` 在此模式下只向 Done 帧附加条目标识、边界和可选思考回放信息。独立调用方、独立摘要和默认 `NewEmitter` 仍可使用原来的完整 Done 契约。仅发 Done 的适配器由 Session 按条目标识补发一次增量。工具参数、Usage、工具进度与完成回执保持原语义。
+
+**两段流式链路分别处理故障。** 原生 API 的上游 SSE 和 ACP 的远端更新先适配到 `ModelData`。是否能重试模型请求由执行层依据输出、副作用与取消状态决定。桌面合帧、Wails 分片、EventSource 重连和界面补读只作用于[下游投递](desktop_design.md#p44-delivery)。下游恢复不会重新提交上游请求，也不会把分片、显示刷新或重复事件算成 Usage。协议中的 `ItemID`、源 `seq` 和桌面 `deliveryNo` 各有用途。
+
+[三线实测](p44_provider_live_report.md) 覆盖允许工具和禁用工具的对照。`Request` 保持 P4.1 的九字段和顺序。新增 `Request.Shape.ToolChoice`，在 [wire](../core/provider/wire/wire.go) 合并参数后强制 `none`，Router 仍拒绝在收尾阶段执行任何额外工具。
+
+[每个 Turn 的 Loop](harness_p44_loop.md#turn-loop) 通过 Router 取得统一请求结果。Provider 保留能力、编码、取消、协议错误及用量解释权。协议适配器不接管宿主回合，也不根据模型输出自行访问工作树。
+
+| 线路 | 执行与验证 |
+|---|---|
+| OpenAI Responses、Chat Completions、Gemini | 有工具和无工具共用单 Turn 入口。覆盖多调用配对、部分输出后断流及无内容重试。三种 wire 分别验证禁用工具的实际编码和上游行为（U1） |
+| ChatGPT Plan、Grok | 通过现有适配器验证实际模型、思考档位、缓存前缀、停止及用量。保留五条原生线路[回归基线](p42_acceptance_report.md) |
+| ACP | 按本地 SID 和后端绑定远端会话，换模和压缩仍遵循既有重建规则。只处理宿主可见的交互、停止与状态，不把远端内部调用重放为本地工具。独立验证续接、取消、外部副作用和用量缺失 |
+
+- **重发边界**　明确区分未输出、已有正文、思考或工具增量、远端执行结果未知。仅在零内容、操作安全且协议错误可重试时允许有限重发。保留限流等待建议和结构化原因。等待可取消，显式零次有效。收尾请求禁用工具，最多一次。
+- **用量边界**　区分每次尝试及增量、累计和最终回报，按来源防重。主请求、摘要、重试、收尾及子会话都记录实际发生的调用。缓存输入已计入总量时只做拆分，不能重复相加。缺失值标明未知，预估值保留来源。详见[恢复和用量](harness_p44_loop.md#recovery)。
+- **上下文与缓存**　`current_context.jsonl` 是本 SID 有效模型输入的中立投影。协议侧按最终请求核算。Lattice 命中只证明本机数据可用，不能推出远端缓存命中，也不能跳过未送达的必要材料。Tool 回执身份始终保留。
 
 ---
 

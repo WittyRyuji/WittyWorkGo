@@ -117,7 +117,7 @@ var allowedWailsMethods = map[string]map[string]bool{
 	},
 	"Settings": {
 		"Bootstrap": true, "LocaleBundle": true, "Interface": true, "UpdateInterface": true,
-		"ResetInterface": true, "RuntimePrefs": true, "UpdateRuntimePrefs": true,
+		"ResetInterface": true, "MemoryStats": true, "RuntimePrefs": true, "UpdateRuntimePrefs": true,
 		"ImportWallpaper": true, "ClearWallpaper": true, "ImportAvatar": true,
 		"CheckForUpdates": true, "StorageStats": true, "DiscoverLocalExtensions": true,
 		"InstallMarketSkill": true, "FetchOnlineSkills": true, "FetchSkillContent": true,
@@ -134,7 +134,7 @@ var allowedWailsMethods = map[string]map[string]bool{
 		"ListCatalog": true, "Create": true, "Open": true, "LoadPageBefore": true,
 		"Rename": true, "SetPinned": true, "SetArchived": true, "SetProject": true,
 		"Fork": true, "Delete": true, "SelectModel": true, "Send": true, "Steer": true,
-		"Retry": true, "Compact": true, "Cancel": true, "ResolveInteraction": true,
+		"ChildWindow": true, "Continue": true, "Retry": true, "Compact": true, "Cancel": true, "ResolveInteraction": true,
 		"IsFullAccessUnlocked": true, "UnlockFullAccess": true,
 	},
 	"Workspace": {
@@ -271,7 +271,7 @@ func checkLayerImport(filePath, impPkg string) string {
 
 	// Validate third-party package allowlist per registered layer (fail-closed for unregistered packages).
 	switch {
-	case dir == "core" || dir == "core/locale" || dir == "core/library" || dir == "core/safety" || dir == "core/skill" || dir == "core/harness" || dir == "core/fusion" || dir == "core/provider" || strings.HasPrefix(dir, "core/provider/") || dir == "desktop/aaf" || dir == "desktop/service" || dir == "desktop/devapi" || dir == "scripts":
+	case dir == "core/router" || dir == "core/filesystem" || dir == "core/drive" || dir == "core/lattice" || dir == "core" || dir == "core/locale" || dir == "core/library" || dir == "core/safety" || dir == "core/skill" || dir == "core/harness" || dir == "core/fusion" || dir == "core/provider" || strings.HasPrefix(dir, "core/provider/") || dir == "desktop/aaf" || dir == "desktop/service" || dir == "desktop/devapi" || dir == "scripts":
 		if isThirdParty {
 			return fmt.Sprintf("Pure-Go stdlib violation in %s: %s must not import third-party %s", filePath, dir, impPkg)
 		}
@@ -312,7 +312,20 @@ func checkLayerImport(filePath, impPkg string) string {
 		if impPkg != "wittycode/core" && impPkg != "wittycode/core/locale" && impPkg != "wittycode/core/tool" && !strings.HasPrefix(impPkg, "wittycode/core/tool/") {
 			return fmt.Sprintf("DAG violation in %s: core/tool may only import core/core+locale/tool, got %s", filePath, impPkg)
 		}
-	case dir == "core/safety" || dir == "core/library" || dir == "core/skill":
+	case dir == "core/router":
+		switch impPkg {
+		case "wittycode/core", "wittycode/core/locale", "wittycode/core/library", "wittycode/core/tool", "wittycode/core/provider", "wittycode/core/safety", "wittycode/core/capsule", "wittycode/core/filesystem", "wittycode/core/drive", "wittycode/core/lattice":
+		default:
+			return fmt.Sprintf("DAG violation in %s: router cannot import %s", filePath, impPkg)
+		}
+	case dir == "core/filesystem":
+		if impPkg != "wittycode/core" {
+			return fmt.Sprintf("DAG violation in %s: filesystem cannot import %s", filePath, impPkg)
+		}
+	case dir == "core/library" && impPkg == "wittycode/core/filesystem":
+	case dir == "core/capsule" && impPkg == "wittycode/core/filesystem":
+	case dir == "core/session" && (impPkg == "wittycode/core/filesystem" || impPkg == "wittycode/core/lattice" || impPkg == "wittycode/core/drive"):
+	case dir == "core/lattice" || dir == "core/drive" || dir == "core/safety" || dir == "core/library" || dir == "core/skill":
 		if impPkg != "wittycode/core" && impPkg != "wittycode/core/locale" {
 			return fmt.Sprintf("DAG violation in %s: %s may only import core/core+locale, got %s", filePath, dir, impPkg)
 		}

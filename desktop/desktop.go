@@ -26,6 +26,7 @@ import (
 	"sync"
 
 	"wittycode/core"
+	"wittycode/core/harness"
 	"wittycode/core/locale"
 	"wittycode/core/provider"
 	"wittycode/core/provider/acp"
@@ -203,7 +204,7 @@ func NewApp(cfg Config) (*App, error) {
 	// Load cached remote model specs if available without blocking startup on network.
 	_, _, _ = provider.LoadSpecCache(local.CacheModelSpecFile())
 
-	sessMgr, err := session.NewManager(session.ManagerConfig{
+	sessMgr, err := session.NewManager(session.ManagerConfig{Runner: harness.NewRunner(),
 		Local:    local,
 		Switcher: switcher,
 	})
@@ -238,7 +239,7 @@ func NewApp(cfg Config) (*App, error) {
 		SecretBox:  box,
 		HTTPClient: httpCli,
 		ProxyFunc:  httpCfg.Proxy,
-		Events:     cfg.Events,
+		Events:     service.NewDeliverySink(cfg.Events),
 		Window:     cfg.Window,
 		Companion:  aaf.NewSessionNotifier(aafBridge),
 		AppVersion: cfg.AppVersion,

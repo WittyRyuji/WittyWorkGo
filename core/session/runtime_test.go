@@ -19,7 +19,7 @@ func p42Session(t *testing.T) (*Manager, *Session) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := NewManager(ManagerConfig{Local: local})
+	m, err := NewManager(ManagerConfig{Runner: unitRunner{}, Local: local})
 	if err != nil {
 		t.Fatal(err)
 	}

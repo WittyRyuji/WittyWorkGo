@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -286,7 +287,9 @@ func (c *HTTPClient) DoStream(
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, defaultMaxErrorBodyLen))
 		_ = resp.Body.Close()
-		return nil, ClassifyHTTPStatus(providerName, resp.StatusCode, errBody)
+		e := ClassifyHTTPStatus(providerName, resp.StatusCode, errBody)
+		e.RetryAfter = retryDelay(resp.Header.Get("Retry-After"), time.Now())
+		return nil, e
 	}
 	return resp, nil
 }
@@ -340,3 +343,15 @@ func SanitizeHeaders(h http.Header) http.Header {
 }
 
 //endregion -----------------------------------------------------------------
+
+// retryDelay accepts delta seconds and HTTP dates without overflowing a duration.
+// retryDelay 解析秒数与 HTTP 日期，限制换算范围以避免溢出。
+func retryDelay(s string, now time.Time) time.Duration {
+	if n, err := strconv.ParseUint(s, 10, 63); err == nil {
+		return time.Duration(min(n, 86400)) * time.Second
+	}
+	if date, e := http.ParseTime(s); e == nil {
+		return max(0, date.Sub(now))
+	}
+	return 0
+}
